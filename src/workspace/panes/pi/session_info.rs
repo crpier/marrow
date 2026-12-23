@@ -10,7 +10,6 @@ pub(crate) enum PiActivity {
     Starting,
     Switching,
     Closing,
-    Question,
     Compacting,
     Sending,
     Working,
@@ -24,7 +23,6 @@ impl PiActivity {
             Self::Starting => "Starting",
             Self::Switching => "Switching",
             Self::Closing => "Closing",
-            Self::Question => "Waiting for answer",
             Self::Compacting => "Compacting",
             Self::Sending => "Sending",
             Self::Working => "Working",
@@ -32,14 +30,9 @@ impl PiActivity {
         }
     }
 
-    pub(crate) fn waiting_for_answer(self) -> bool {
-        self == Self::Question
-    }
-
     pub(crate) fn status_label(self, draft: bool) -> Option<&'static str> {
         match self {
-            // Questions already have an actionable extension-status hint.
-            Self::Question | Self::Idle => None,
+            Self::Idle => None,
             // The draft's own hint describes these states.
             Self::Starting | Self::Disconnected if draft => None,
             _ => Some(self.label()),
@@ -51,7 +44,6 @@ impl PiActivity {
 struct Pending {
     steers: usize,
     pi_follow_ups: usize,
-    den_follow_ups: usize,
     compact: bool,
     recovery: usize,
     drafts: usize,
@@ -96,7 +88,6 @@ impl Workspace {
             State::Starting => PiActivity::Starting,
             State::Switching => PiActivity::Switching,
             State::Closing => PiActivity::Closing,
-            _ if self.pi.interaction.waiting() => PiActivity::Question,
             _ if self.pi.delivery.compact_active.is_some() => PiActivity::Compacting,
             _ if self.pi.delivery.has_in_flight() => PiActivity::Sending,
             State::Running => PiActivity::Working,
@@ -106,7 +97,7 @@ impl Workspace {
 
     pub(crate) fn pi_pending_label(&self) -> Option<String> {
         let pending = self.pi_pending();
-        let queued = pending.steers + pending.pi_follow_ups + pending.den_follow_ups;
+        let queued = pending.steers + pending.pi_follow_ups;
         if self.pi.state == State::Idle
             && queued == 0
             && self
@@ -135,7 +126,6 @@ impl Workspace {
             match row.kind {
                 PiQueueKind::Steer => pending.steers += 1,
                 PiQueueKind::RemoteFollowUp => pending.pi_follow_ups += 1,
-                PiQueueKind::FollowUp => pending.den_follow_ups += 1,
                 PiQueueKind::Recovery => pending.recovery += 1,
                 PiQueueKind::UnsentDraft => pending.drafts += 1,
                 PiQueueKind::Compact => {}
@@ -153,11 +143,6 @@ impl Workspace {
         let stats = self.pi_session_stats();
         let name = self.pi_session_name().unwrap_or("Unnamed");
         let id = self.pi.session_id.as_deref().unwrap_or("Unknown");
-        let file = self
-            .pi
-            .session_file
-            .as_ref()
-            .map(|file| file.to_string_lossy());
         let directory = self
             .pi
             .directory
@@ -190,12 +175,12 @@ impl Workspace {
         };
         for (label, value, tone) in [
             ("Name", name, Plain),
-            ("ID", id, Plain),
             (
-                "Session file",
-                file.as_deref().unwrap_or("Not reported"),
+                "Conversation",
+                self.pi_agent_name().unwrap_or("Main"),
                 Plain,
             ),
+            ("ID", id, Plain),
             (
                 "Working directory",
                 directory.as_deref().unwrap_or("Unverified"),
@@ -244,7 +229,6 @@ impl Workspace {
         for (label, count) in [
             ("Steers (Pi)", pending.steers),
             ("Follow-ups (Pi)", pending.pi_follow_ups),
-            ("Follow-ups (Den)", pending.den_follow_ups),
             ("Recoverable, not queued (Den)", pending.recovery),
             ("Inactive unsent drafts (Den)", pending.drafts),
         ] {
@@ -253,7 +237,6 @@ impl Workspace {
         for (label, value) in [
             ("Sending", self.pi.delivery.has_in_flight()),
             ("Compaction queued", pending.compact),
-            ("Question awaiting answer", self.pi.interaction.waiting()),
             ("Unsent draft", self.has_pi_draft()),
         ] {
             let (value, tone) = if value { ("yes", Live) } else { ("no", Plain) };
@@ -334,9 +317,6 @@ mod tests {
         ] {
             w.finish_pi(PiUpdate { generation, event });
         }
-        assert!(w.handle(Input::Enter).is_none());
-        assert!(w.handle(Input::Paste("Den follow-up".into())).is_none());
-        assert!(w.handle(Input::Control('y')).is_none());
         assert!(w.schedule_pi_compaction(String::new()).is_none());
         assert!(w.focus_tab(source_tab));
         w.set_project_root(Some(pinned.path().to_owned()));
@@ -348,10 +328,6 @@ mod tests {
         assert!(text.contains(&format!(
             "Working directory: {}",
             pi_checkout.path().display()
-        )));
-        assert!(text.contains(&format!(
-            "Session file: {}",
-            pi_checkout.path().join("session.jsonl").display()
         )));
         assert!(!text.contains(&pinned.path().display().to_string()));
         for field in [
@@ -369,7 +345,6 @@ mod tests {
             "Estimated cost (USD): $0.012000",
             "Steers (Pi): 1",
             "Follow-ups (Pi): 1",
-            "Follow-ups (Den): 1",
             "Compaction queued: yes",
         ] {
             assert!(

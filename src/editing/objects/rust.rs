@@ -39,156 +39,16 @@ pub(super) fn function(doc: &Document, at: usize, around: bool) -> Option<(Range
     checked_range(doc, range, linewise, budget)
 }
 
-pub(super) fn parameter(
-    doc: &Document,
+pub(super) fn swap_siblings(
+    root: Node<'_>,
     at: usize,
-    around: bool,
-    end_line: usize,
-) -> Option<(Range<usize>, bool)> {
-    let budget = &Budget::new(doc.len());
-    let text = source(doc)?;
-    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), budget)?;
-    let mut list = tree
-        .root_node()
-        .descendant_for_byte_range(at, at.checked_add(1)?)?;
-    while !matches!(list.kind(), "parameters" | "arguments") {
-        list = list.parent()?;
-    }
-    if list.has_error() {
-        return None;
-    }
-    let mut walk = list.walk();
-    let mut previous: Option<Range<usize>> = None;
-    let mut chosen: Option<Range<usize>> = None;
-    let mut attributes = None;
-    let mut following = None;
-    for child in list.children(&mut walk) {
-        if budget.exhausted() {
-            return None;
-        }
-        match child.kind() {
-            "attribute_item" => {
-                attributes.get_or_insert(child.start_byte());
-                continue;
-            }
-            "line_comment" | "block_comment" => continue,
-            "_" => {}
-            _ if !child.is_named() => continue,
-            _ => {}
-        }
-        let range = attributes.take().unwrap_or(child.start_byte())..child.end_byte();
-        if chosen.is_some() {
-            following = Some(range.start);
-            break;
-        }
-        if range.end > at && doc.line_of(range.start) <= end_line {
-            chosen = Some(range);
-        } else {
-            previous = Some(range);
-        }
-    }
-    let mut range = chosen?;
-    if around {
-        let comma = |text: &str| text.trim_matches(|c: char| c.is_ascii_whitespace()) == ",";
-        if let Some(next) = following.filter(|&next| comma(&text[range.end..next])) {
-            range.end = next;
-        } else {
-            let tail = &text[range.end..list.end_byte() - 1];
-            if comma(tail) {
-                range.end += tail.find(',')? + 1;
-            } else if let Some(prev) = previous
-                .as_ref()
-                .filter(|prev| comma(&text[prev.end..range.start]))
-            {
-                range.start = prev.end;
-            } else if following.is_some() || previous.is_some() {
-                // Do not discard a comment in order to reach a separator.
-                return None;
-            }
-        }
-    }
-    checked_range(doc, range, false, budget)
-}
-
-pub(crate) fn function_boundary(
-    doc: &Document,
-    at: usize,
-    backward: bool,
-    end: bool,
-    count: usize,
-) -> Result<usize, &'static str> {
-    const TOO_SLOW: &str = "Rust syntax timed out";
-    if doc
-        .path()
-        .and_then(std::path::Path::extension)
-        .is_none_or(|extension| extension != "rs")
-    {
-        return Err("Rust source required");
-    }
-    if doc.len() > MAX_BYTES {
-        return Err("Rust syntax size limit");
-    }
-    let budget = &Budget::new(doc.len());
-    let text = doc.slice(0..doc.len());
-    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), budget).ok_or(TOO_SLOW)?;
-    let snapshot = doc.snapshot();
-    let mut targets = Vec::new();
-    let root = tree.root_node();
-    let mut walk = root.walk();
-    loop {
-        if budget.exhausted() {
-            return Err(TOO_SLOW);
-        }
-        let node = walk.node();
-        if node.kind() == "function_item" && !node.has_error() {
-            let target = if end {
-                doc.previous_grapheme(node.end_byte())
-            } else {
-                decorated_start(node, budget).ok_or(TOO_SLOW)?.start_byte()
-            };
-            if (backward && target < at || !backward && target > at)
-                && snapshot.is_grapheme_boundary(target)
-            {
-                targets.push(target);
-            }
-        }
-        if walk.goto_first_child() {
-            continue;
-        }
-        while !walk.goto_next_sibling() {
-            if !walk.goto_parent() {
-                break;
-            }
-        }
-        if walk.node() == root {
-            break;
-        }
-    }
-    targets.sort_unstable();
-    targets.dedup();
-    let index = if backward {
-        targets.len().checked_sub(count)
-    } else {
-        count.checked_sub(1)
-    };
-    index
-        .and_then(|index| targets.get(index))
-        .copied()
-        .ok_or("No Rust function boundary")
-}
-
-pub(crate) fn swap_ranges(
-    doc: &Document,
-    at: usize,
+    line: usize,
     function: bool,
     backward: bool,
+    budget: &Budget,
 ) -> Option<(Range<usize>, Range<usize>)> {
-    let budget = &Budget::new(doc.len());
-    let text = source(doc)?;
-    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), budget)?;
-    let root = tree.root_node();
     let (current, other) = if function {
-        let (node, start) = find(root, at, at, doc.line_of(at), budget)?;
+        let (node, start) = find(root, at, at, line, budget)?;
         if at < start || at >= node.end_byte() || node.has_error() {
             return None;
         }
@@ -255,29 +115,11 @@ pub(crate) fn swap_ranges(
         }
         (parts[i].0.clone(), peer.clone())
     };
-    let gap = if backward {
-        other.end..current.start
+    Some(if backward {
+        (other, current)
     } else {
-        current.end..other.start
-    };
-    if gap.start > gap.end || text[gap].trim() != if function { "" } else { "," } {
-        return None;
-    }
-    // The gap check protects the first item's trailing trivia. Check the
-    // second item too: leaving a same-line comment there can reassign it.
-    let last = current.end.max(other.end);
-    let tail = text[last..doc.line_end(doc.line_of(last))].trim_start();
-    let tail = if function {
-        tail
-    } else {
-        tail.strip_prefix(',').unwrap_or(tail).trim_start()
-    };
-    if tail.starts_with("//") || tail.starts_with("/*") {
-        return None;
-    }
-    let current = checked_range(doc, current, false, budget)?.0;
-    let other = checked_range(doc, other, false, budget)?.0;
-    Some((current, other))
+        (current, other)
+    })
 }
 
 fn swap_start<'tree>(node: Node<'tree>, budget: &Budget) -> Option<Node<'tree>> {
@@ -352,7 +194,7 @@ fn find<'tree>(
     containing.or(next)
 }
 
-fn decorated_start<'tree>(node: Node<'tree>, budget: &Budget) -> Option<Node<'tree>> {
+pub(super) fn decorated_start<'tree>(node: Node<'tree>, budget: &Budget) -> Option<Node<'tree>> {
     let mut first = node;
     let mut sibling = node;
     while let Some(prev) = sibling.prev_named_sibling() {

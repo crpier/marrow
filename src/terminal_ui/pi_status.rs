@@ -118,34 +118,23 @@ pub(super) fn pi_status_label(
     budget = budget.saturating_sub(label.len());
 
     let activity = workspace.pi_activity();
-    // Keep room for the first (blocking) status entry before optional session metadata.
-    let question_room = if activity.waiting_for_answer() {
-        workspace
-            .pi_status_entries()
-            .next()
-            .map_or(0, |(_, entry)| {
-                budget.min(GAP_WIDTH + display_width(entry, 0))
-            })
-    } else {
-        0
-    };
     let mut fields = Fields {
-        budget: budget - question_room,
+        budget,
         muted: theme.overlay_muted,
         spans: Vec::new(),
     };
-    if workspace.pi_history_waiting_here() {
-        for hint in [
-            "Reading saved Pi history… · Esc cancels",
-            "History · Esc cancels",
-            "Esc cancels",
-            "Esc",
-        ] {
-            if fields.push(hint, theme.progress_task) {
-                break;
-            }
+    // Identify the recipient before spending space on model and usage details.
+    if let Some(name) = workspace.pi_agent_name() {
+        let recipient = format!("@{}", safe_text(name));
+        if !fields.push(&recipient, theme.syntax.r#type) && fields.budget > GAP_WIDTH + 1 {
+            let room = fields.budget - GAP_WIDTH - 1;
+            fields.push(
+                format!("@{}", buffer_row::identity_suffix(&recipient[1..], room)),
+                theme.syntax.r#type,
+            );
         }
     }
+    let recipient = std::mem::take(&mut fields.spans);
     if let Some(room) = workspace.draft_capacity().filter(|&room| room <= 1024) {
         fields.push(format!("{room} B left"), theme.syntax.literal);
     }
@@ -163,7 +152,16 @@ pub(super) fn pi_status_label(
             fields.push(send, theme.status_foreground);
         }
     }
-    let controls = std::mem::take(&mut fields.spans);
+    if let Some(count) = workspace.pi_open_reviews() {
+        fields.push(
+            format!("{count} open review{}", if count == 1 { "" } else { "s" }),
+            theme.progress_task,
+        );
+    }
+    if let Some(agents) = workspace.pi_agents_label() {
+        fields.push(agents, theme.progress_task);
+    }
+    let controls = std::mem::replace(&mut fields.spans, recipient);
     let model = workspace.pi_model();
     let model_id = model.map(|model| safe_text(model.id()));
     let model_room = model_id
@@ -211,7 +209,6 @@ pub(super) fn pi_status_label(
         );
     }
     fields.spans.extend(controls);
-    fields.budget += question_room;
     fields.append_pi_details(workspace, theme);
     if let Some(name) = workspace.pi_session_name() {
         fields.push(safe_text(name), theme.syntax.r#type);

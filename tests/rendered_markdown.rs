@@ -612,7 +612,9 @@ fn closing_a_reader_forgets_its_position_only_in_that_tab() {
     open(&mut w, "gm");
     assert_eq!(w.active_document_id(), reader);
     keys(&mut w, "25Ggt:bd\n");
-    assert_eq!(w.document.path(), Some(path.as_path()));
+    // Closing the only listed view no longer resurfaces a clean source.
+    assert!(w.document.path().is_none() && w.document.is_empty());
+    open(&mut w, &format!(":e {}\n", path.display()));
     open(&mut w, "gm");
     assert_eq!(w.active_document_id(), reader);
     assert_eq!(w.cursor_line(), 0);
@@ -723,4 +725,73 @@ fn canceled_or_failed_render_never_replaces_the_source() {
     open(&mut w, "gm");
     assert_eq!(w.active_document_id(), source);
     assert!(w.message.contains("exceeds 512 KiB"), "{}", w.message);
+}
+
+fn assert_listed(w: &mut Workspace, count: usize) {
+    let mut effect = keys(w, ":buffers\n");
+    while let Some(Effect::Picker(request)) = effect {
+        effect = w.finish_picker(request.run());
+    }
+    assert_eq!(w.picker().unwrap().len(), count);
+    w.handle(Input::Control('c'));
+}
+
+#[test]
+fn gm_replaces_the_listed_view_without_taking_the_alternate_or_losing_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    let other = dir.path().join("other.txt");
+    std::fs::write(&path, "# Saved").unwrap();
+    std::fs::write(&other, "Other").unwrap();
+    let mut w = Workspace::open(&other).unwrap();
+    w.layout_panes(100, 24);
+    let original = w.active_document_id();
+    open(&mut w, &format!(":e {}\n", path.display()));
+    let source = w.active_document_id();
+    keys(&mut w, "A draft");
+    w.handle(Input::Escape);
+    open(&mut w, "gm");
+    let reader = w.active_document_id();
+    assert_listed(&mut w, 2);
+    w.handle(Input::Control('6'));
+    assert_eq!(w.active_document_id(), original);
+    keys(&mut w, "]b");
+    assert_eq!(w.active_document_id(), reader);
+    keys(&mut w, "gm");
+    assert_eq!(w.active_document_id(), source);
+    assert_eq!(w.document.snapshot().to_string(), "# Saved draft");
+    assert_listed(&mut w, 2);
+    keys(&mut w, "u");
+    assert_eq!(w.document.snapshot().to_string(), "# Saved");
+    keys(&mut w, "]b");
+    assert_eq!(w.active_document_id(), original);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "# Saved");
+}
+
+#[test]
+fn hidden_source_is_still_protected_and_a_split_keeps_both_visible_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "# Saved").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    w.layout_panes(100, 24);
+    let source = w.active_document_id();
+    keys(&mut w, "A draft");
+    w.handle(Input::Escape);
+    open(&mut w, ":render\n");
+    assert_listed(&mut w, 1);
+    keys(&mut w, ":qa\n");
+    assert!(!w.should_quit);
+    assert!(w.confirming_buffer_close());
+    w.handle(Input::Escape);
+    keys(&mut w, ":bd!\n");
+    assert_eq!(w.active_document_id(), source);
+    assert!(w.document.is_dirty());
+    keys(&mut w, ":vsplit\n");
+    open(&mut w, "gm");
+    assert_listed(&mut w, 2);
+    keys(&mut w, "gm");
+    assert_listed(&mut w, 1);
+    assert_eq!(w.pane_count(), 2);
+    assert_eq!(w.document.snapshot().to_string(), "# Saved draft");
 }

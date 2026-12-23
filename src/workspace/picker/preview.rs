@@ -121,9 +121,7 @@ pub(crate) enum RowKind<'a> {
         named: bool,
         attached: bool,
         outside_scope: bool,
-        last_message_age: Option<&'a str>,
     },
-    Nest(bool),
     PiExchange {
         reply: bool,
     },
@@ -159,7 +157,6 @@ impl Picker {
                 named,
                 attached,
                 outside_scope,
-                last_message_age,
                 ..
             } => {
                 let (title, suffix) = self.label(row)?.split_at(*title_bytes);
@@ -169,20 +166,17 @@ impl Picker {
                     named: *named,
                     attached: *attached,
                     outside_scope: *outside_scope,
-                    last_message_age: last_message_age.as_deref(),
                 }
             }
-            Target::Nest { choice, .. } => RowKind::Nest(choice.current),
             Target::Register(entry) => RowKind::Register(entry.letter),
-            Target::PiChoice(_) => RowKind::CurrentChoice(false),
             Target::PiCommand { kind, detail, .. } => RowKind::PiCommand(*kind, detail),
             Target::PiExchange(passage) => RowKind::PiExchange {
                 reply: passage.reply,
             },
             Target::PiThinking { current, .. } => RowKind::PiThinking(*current),
-            Target::Branch { current, .. } | Target::PiModel { current, .. } => {
-                RowKind::CurrentChoice(*current)
-            }
+            Target::Branch { current, .. }
+            | Target::PiAgent { current, .. }
+            | Target::PiModel { current, .. } => RowKind::CurrentChoice(*current),
             Target::SavedPath(_) if self.source == Source::Bookmarks => {
                 RowKind::Bookmark(self.label(row)?.split_once("  ")?.0)
             }
@@ -329,18 +323,12 @@ impl Workspace {
                         Some(self.document.line_of(*offset)),
                     );
                 }
-                Target::Nest { choice, .. } => {
-                    return choice
-                        .preview
-                        .as_ref()
-                        .map(|text| Input::Buffer(Rope::from(text.as_str()), None, None));
-                }
                 Target::Keybinding(..)
                 | Target::Branch { .. }
+                | Target::PiAgent { .. }
                 | Target::PiModel { .. }
                 | Target::PiThinking { .. }
                 | Target::PiSession { .. }
-                | Target::PiChoice(_)
                 | Target::PiCommand { .. }
                 | Target::Exploration(_) => {
                     return None;

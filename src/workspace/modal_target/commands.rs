@@ -377,8 +377,12 @@ impl Editor<'_> {
             let after = offset + text.len();
             text.push_str(self.document.newline());
             self.edit(offset..offset, text, after);
-        } else {
-            let _ = self.insert_newline(end, line, &mut auto_indent::SyntaxBudget::new(), leader);
+        } else if self
+            .insert_newline(end, line, &mut auto_indent::SyntaxBudget::new(), leader)
+            .is_ok()
+        {
+            self.document
+                .mark_open_line(self.document.line_start(line + 1));
         }
     }
 
@@ -1073,6 +1077,7 @@ impl Editor<'_> {
             }
             LeaveInsert => {
                 self.finish_visual_change();
+                self.document.mark_insert_exit(self.view.cursor);
                 self.modal.leave_insert();
                 let start = self.document.line_start(self.cursor_line());
                 if self.view.cursor > start {

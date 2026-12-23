@@ -1,5 +1,5 @@
 //! Bounded JSON-RPC framing for the language server's stdio connection.
-use super::{EventStreams, Events, Language};
+use super::{Encoding, EventStreams, Events, Language, diagnostics::Live};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -18,7 +18,7 @@ use tokio::{
 const MAX_HEADER: usize = 8 * 1024;
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-type Writer = Arc<Mutex<ChildStdin>>;
+pub(super) type Writer = Arc<Mutex<ChildStdin>>;
 
 pub(super) struct Connection {
     child: Child,
@@ -29,6 +29,8 @@ pub(super) struct Connection {
     pub(super) semantic_refresh: watch::Receiver<()>,
     pub(super) events: watch::Sender<Events>,
     next: u64,
+    diagnostics: Option<Live>,
+    diagnostic_replies: Option<mpsc::Receiver<Value>>,
 }
 
 impl Connection {
@@ -62,6 +64,7 @@ impl Connection {
         // A new server gets a new stream: late events from the old reader cannot affect it.
         let (events, snapshot) = watch::channel(Events::default());
         streams.send_replace(Some(snapshot));
+        let (diagnostics, diagnostic_replies) = mpsc::channel(2);
         let reader = tokio::spawn(read_messages(
             BufReader::new(output),
             Arc::clone(&writer),
@@ -69,6 +72,7 @@ impl Connection {
             status,
             refresh,
             events.clone(),
+            diagnostics,
         ));
         Ok(Self {
             child,
@@ -79,7 +83,38 @@ impl Connection {
             semantic_refresh,
             events,
             next: 0,
+            diagnostics: None,
+            diagnostic_replies: Some(diagnostic_replies),
         })
+    }
+
+    pub(super) fn enable_diagnostics(
+        &mut self,
+        language: Language,
+        root: &Path,
+        capabilities: &Value,
+        encoding: Encoding,
+    ) {
+        if let Some(replies) = self.diagnostic_replies.take() {
+            self.diagnostics = Live::start(
+                language,
+                root,
+                capabilities,
+                encoding,
+                self.events.clone(),
+                self.writer.clone(),
+                replies,
+            );
+        }
+    }
+
+    pub(super) fn diagnostics_synced(&self, before: u64) {
+        if let Some(live) = &self.diagnostics {
+            let generation = self.events.borrow().diagnostics.generation;
+            if generation != before {
+                live.synced(generation);
+            }
+        }
     }
 
     pub fn closed(&self) -> bool {
@@ -174,7 +209,7 @@ impl Drop for Connection {
     }
 }
 
-async fn send(writer: &Writer, value: Value) -> io::Result<()> {
+pub(super) async fn send(writer: &Writer, value: Value) -> io::Result<()> {
     let body = serde_json::to_vec(&value).map_err(io::Error::other)?;
     if body.len() > MAX_MESSAGE {
         return Err(io::Error::other("LSP request is too large"));
@@ -194,6 +229,7 @@ async fn read_messages(
     status: watch::Sender<Option<bool>>,
     refresh: watch::Sender<()>,
     events: watch::Sender<Events>,
+    diagnostics: mpsc::Sender<Value>,
 ) {
     loop {
         let value = match read_message(&mut input).await {
@@ -221,6 +257,13 @@ async fn read_messages(
                     // Decode away from the watch lock; the sync task may advance the file meanwhile.
                     let decoded = publication.decode();
                     events.send_if_modified(|state| state.diagnostics.publish(decoded));
+                } else if value["params"]["version"].is_null()
+                    && value["params"]["uri"]
+                        .as_str()
+                        .is_some_and(|uri| uri.ends_with(".html"))
+                {
+                    // A rejected push can prompt a fresh check, never provide the result.
+                    let _ = diagnostics.try_send(Value::Null);
                 }
             }
             // Reply to server requests even while idle.
@@ -245,6 +288,12 @@ async fn read_messages(
                     refresh.send_replace(());
                 }
             }
+        } else if value["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("den-diagnostics-"))
+        {
+            // Never block the reader (including interactive replies) on a stale check.
+            let _ = diagnostics.try_send(value);
         } else if tx.send(Ok(value)).await.is_err() {
             return;
         }

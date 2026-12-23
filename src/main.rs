@@ -8,6 +8,7 @@ mod file_position_store;
 mod image_attachment;
 mod jump_store;
 mod lsp_runtime;
+mod mark_store;
 mod pi_runtime;
 mod spell_runtime;
 mod tool_health;
@@ -22,10 +23,7 @@ use den::{
     syntax::Syntax,
     terminal_ui::{self, FrontendEvent, TerminalSession},
     theme::Theme,
-    workspace::{
-        ConfirmationInput, Effect, NestReply, NestRequest, OpenDocument, OpenedDocument, PiRequest,
-        SearchWorker, Workspace,
-    },
+    workspace::{ConfirmationInput, Effect, OpenDocument, OpenedDocument, SearchWorker, Workspace},
 };
 use lsp_runtime::LspRuntime;
 use std::{
@@ -40,12 +38,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-
-fn spawn_nest(request: NestRequest, tx: mpsc::Sender<NestReply>) {
-    tokio::spawn(async move {
-        let _ = tx.send(request.run().await).await;
-    });
-}
 
 fn spawn_open(request: OpenDocument, tx: mpsc::Sender<OpenedDocument>) {
     tokio::spawn(async move {
@@ -106,10 +98,11 @@ fn history_dir() -> Option<PathBuf> {
 }
 
 async fn restore_session_state(workspace: &mut Workspace, directory: PathBuf) -> io::Result<()> {
-    let (bookmarks, jumps, usage, commands, explorations) =
+    let (bookmarks, marks, jumps, usage, commands, explorations) =
         tokio::task::spawn_blocking(move || {
             (
                 bookmark_store::load(&directory.join("bookmarks")),
+                mark_store::load(&directory.join("marks")),
                 jump_store::load(&directory.join("jumps")),
                 usage_store::load(&directory.join("usage")),
                 command_history_store::load(&directory.join("prompt")),
@@ -122,6 +115,10 @@ async fn restore_session_state(workspace: &mut Workspace, directory: PathBuf) ->
     match bookmarks {
         Ok(entries) => workspace.restore_bookmarks(entries),
         Err(error) => warnings.push(format!("Cannot read project bookmarks: {error}")),
+    }
+    match marks {
+        Ok(state) => workspace.restore_marks(state.named, state.exits),
+        Err(error) => warnings.push(format!("Cannot load marks: {error}")),
     }
     match jumps {
         Ok(entries) => workspace.restore_jumps(entries),
@@ -156,14 +153,14 @@ async fn run() -> io::Result<()> {
              URL: open an HTTP(S) document read-only, without writing a local copy\n\
              --last-file: reopen the most recent available file from Den's history\n\
              --restore: reopen this project's file layout and remember it on quit\n\
-             --agent: open a native Pi conversation in the current directory (requires pi on PATH)\n\n\
+             --agent: start a Pi Roam session here (requires Node and Roam sign-in)\n\n\
              Config: ~/.config/den/config.toml (or under $XDG_CONFIG_HOME); terminal shells default to fish, then bash\n\
              Theme: Catppuccin Macchiato by default; override with ~/.config/den/theme.json or --theme PATH\n\n\
              Normal: h/j/k/l, 0/^/$, gg/G, w/b/e, W/B/E, f/F/t/T, d/c/y, p/P, r, J, .\n\
              Text objects: i/a + word, delimiter, quote, or paragraph (w/W, (), [], {{}}, <>, p)\n\
-             Structure: Rust/Python if/af, Python ic/ac and iy/ay, Rust ia/aa; [m/]m and [M/]M jump in Rust\n\
+             Rust, Python, JS/TS: if/af functions, ia/aa parameters or arguments, [m/]m starts, [M/]M ends; Python ic/ac and iy/ay\n\
              More objects: is/as identifier part, i_/a_ line body, operator n near end-of-line, operator r rest of paragraph\n\
-             Rust swaps: Sp/SP parameter or argument; Sf/SF function\n\
+             Rust, Python, JS/TS swaps: Sp/SP parameter or argument; Sf/SF function or method\n\
              Visual: v/V/Ctrl-v, o swaps ends, gv reselects, d/c/y, p/P replace, Esc cancels\n\
              Insert: i/a/I/A/o/O; Ctrl-w deletes a word; Ctrl-a/e move to line start/end; Escape returns\n\
              Macros: qa records, q stops, @a plays, @@ repeats; prefix a count to repeat\n\
@@ -183,17 +180,18 @@ async fn run() -> io::Result<()> {
              Git: ]c/[c hunk jumps, g/ preview, g. stage saved hunk, g, reset buffer hunk, gl blame, sgc changed files, gD repository changes\n\
              More pickers: sF filesystem, sd diagnostics, sto TODOs, sk keybindings\n\
              Review: g; diagnostic details; gA stages the project; :gitdiffall --staged reviews the index\n\
-             Agent drafts: Ctrl-s keeps text in memory, Ctrl-y submits, Ctrl-g steers Nest\n\
+             Agent drafts: Ctrl-s keeps text in memory, Ctrl-y submits, Ctrl-g steers\n\
              Pi: Space Space p opens Pi, Space Space i edits its draft, Visual Space Space a adds a selection\n\
              Exploration: su chooses an exploration; sU browses its files\n\
              Markdown: gm or :render toggles between source and rendered view\n\
              Window options: yow toggles wrap, [ow/]ow disable/enable; yos toggles spell-check, [os/]os disable/enable\n\
              Spelling: z= suggests, zg adds a word; y! displays the working directory\n\
-             Other tools: :copypath, :copylink (GitHub), [Space/]Space blank line, grn Rust rename, :renamereview save/undo, gra quick fixes\n\
+             Other tools: :copypath, :copylink (GitHub), [Space/]Space blank line\n\
              Panes: :split [FILE], :vsplit [FILE]; Ctrl-w h/j/k/l moves, w cycles, c closes\n\
              Pickers: sf or :files for Git files, s then Space or :buffers for open documents; Ctrl-t cycles Exact, Fuzzy, Regex\n\
-             Language navigation: gd definition, grr references, gri implementations, grs document symbols\n\
-             Formatting: gq runs rustfmt for Rust or Ruff fixes, import sorting and formatting for Python without saving\n\
+             Navigation: gd definition, K symbol help, grr references, gri implementations, grs document symbols\n\
+             Rust, Python, JS/TS: Ctrl-n/p same-symbol jumps, grn rename, :renamereview save/undo, gra same-buffer quick fixes\n\
+             Formatting without saving: gq runs rustfmt (Rust), Ruff fixes, import sorting and format (Python), or Prettier (JS/TS and *.component.html)\n\
              History: u, Ctrl-r, :history (j/k then Enter to visit a revision)\n\
              Git: g> stages all hunks in the saved buffer; g< resets all unstaged hunks in the buffer only\n\
              Other edits: gs/ds/cs surrounds, visual S, gcc/visual gc, gco/gcO start comments, >>/<<, >p/<p last change\n\
@@ -332,6 +330,7 @@ async fn run() -> io::Result<()> {
     workspace.use_confirmation_fences();
     workspace.set_scratch_history_dir(history_dir());
     let bookmark_dir = startup_state.as_ref().map(|dir| dir.join("bookmarks"));
+    let mark_dir = startup_state.as_ref().map(|dir| dir.join("marks"));
     let jump_dir = startup_state.as_ref().map(|dir| dir.join("jumps"));
     let usage_dir = startup_state.as_ref().map(|dir| dir.join("usage"));
     let command_history_dir = startup_state.as_ref().map(|dir| dir.join("prompt"));
@@ -396,7 +395,6 @@ async fn run() -> io::Result<()> {
     let (save_tx, mut save_rx) = mpsc::channel(1);
     let (explorer_tx, mut explorer_rx) = mpsc::channel(1);
     let (diff_tx, mut diff_rx) = mpsc::channel(1);
-    let (nest_tx, mut nest_rx) = mpsc::channel(2);
     let (pi_tx, mut pi_rx) = mpsc::channel(4);
     let mut pi = pi_runtime::PiRuntime::default();
     let mut diff_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -457,9 +455,6 @@ async fn run() -> io::Result<()> {
     let mut lsp = LspRuntime::new();
     let (markdown_tx, mut markdown_rx) = mpsc::channel(1);
     let mut markdown_running = false;
-    let (pi_history_tx, mut pi_history_rx) = mpsc::channel(1);
-    let mut pi_history_running = false;
-    let mut queued_pi_history = None;
     let (syntax_tx, mut syntax_rx) = mpsc::channel(1);
     let mut syntax = Syntax::default();
     let mut syntax_cancel = None;
@@ -520,13 +515,6 @@ async fn run() -> io::Result<()> {
                 pi.request(request, &pi_tx, &mut workspace);
             }
             workspace.flush_pi_view();
-            if !pi_history_running
-                && let Some(request) = workspace.next_pi_history_page().or_else(|| queued_pi_history.take())
-            {
-                let tx = pi_history_tx.clone();
-                pi_history_running = true;
-                tokio::task::spawn_blocking(move || { let _ = tx.blocking_send(request.run()); });
-            }
             let mut markdown_deadline = None;
             if !markdown_running {
                 let (update, deadline) = workspace.next_markdown_update(Instant::now());
@@ -653,7 +641,8 @@ async fn run() -> io::Result<()> {
                 // Paint the file at its restored caret before unrelated state I/O.
                 // Restore the command state before dispatching any buffered input.
                 restore_session_state(&mut workspace, directory).await?;
-                if !workspace.message.is_empty() { continue; }
+                // Paint restored gutter marks and any warnings before waiting for input.
+                continue;
             }
             let waiting_for_substitution = workspace.substitution_submission_pending();
             if workspace.request_confirmation_fence() {
@@ -693,15 +682,9 @@ async fn run() -> io::Result<()> {
                     }
                 },
                 Some(reply) = explorer_rx.recv() => workspace.finish_explorer(reply),
-                Some(reply) = nest_rx.recv() => workspace.finish_nest(reply),
                 Some(update) = pi_rx.recv() => {
-                    let question = workspace.pi_question_input_sequence();
                     if let Some(request) = workspace.finish_pi(update) {
                         pi.request(request, &pi_tx, &mut workspace);
-                    }
-                    if question != workspace.pi_question_input_sequence() {
-                        draining_input = true;
-                        expected_fence = fence_picker_handoff();
                     }
                 },
                 Some(reply) = diff_rx.recv() => {
@@ -740,12 +723,6 @@ async fn run() -> io::Result<()> {
                         queued_search.push_back(request);
                     }
                 }
-                Some(reply) = pi_history_rx.recv() => {
-                    pi_history_running = false;
-                    if let Some(request) = workspace.finish_pi_history(reply) {
-                        pi.request(request, &pi_tx, &mut workspace);
-                    }
-                },
                 Some(result) = markdown_rx.recv() => {
                     markdown_running = false;
                     workspace.finish_markdown_update(result);
@@ -800,9 +777,6 @@ async fn run() -> io::Result<()> {
                     workspace.finish_pane_file_check(id, observation);
                 }
                 _ = file_tick.tick() => {
-                    if let Some(request) = workspace.next_nest_update(Instant::now()) {
-                        spawn_nest(request, nest_tx.clone());
-                    }
                     if !check_pending && let Some((id, request)) = workspace.next_file_check(last_checked) {
                         last_checked = Some(id);
                         check_pending = true;
@@ -906,15 +880,7 @@ async fn run() -> io::Result<()> {
                         if let Some(cancel) = cancel {
                             lsp.input(Instant::now());
                             spell.input();
-                            let question = workspace.pi_question_input_sequence();
-                            let effect = workspace.handle(cancel);
-                            if question != workspace.pi_question_input_sequence() {
-                                draining_input = true;
-                                expected_fence = fence_picker_handoff();
-                            }
-                            if let Some(Effect::Pi(request @ PiRequest::Reply(_))) = effect {
-                                pi.request(request, &pi_tx, &mut workspace);
-                            }
+                            workspace.handle(cancel);
                         }
                         for (document, pane, saved, quit_after) in queued_close_saves.drain(..) {
                             workspace.finish_pane_save(document, pane, saved, quit_after);
@@ -935,12 +901,7 @@ async fn run() -> io::Result<()> {
                     if let Some(FrontendEvent::Input(input)) = event {
                         lsp.input(Instant::now());
                         spell.input();
-                        let question = workspace.pi_question_input_sequence();
                         let effect = workspace.handle(input);
-                        if question != workspace.pi_question_input_sequence() {
-                            draining_input = true;
-                            expected_fence = fence_picker_handoff();
-                        }
                         if workspace.take_rejected_input() {
                             rejection_message = Some(std::mem::take(&mut workspace.message));
                             draining_input = true;
@@ -1000,9 +961,7 @@ async fn run() -> io::Result<()> {
                                 workspace.guard_command_open();
                                 spawn_open(request, open_tx.clone());
                             }
-                            Effect::Nest(request) => spawn_nest(request, nest_tx.clone()),
                             Effect::Pi(request) => pi.request(request, &pi_tx, &mut workspace),
-                            Effect::PiHistory(request) => queued_pi_history = Some(request),
                             Effect::GitDiff(request) => {
                                 if let Some(previous) = diff_task.take() { previous.abort(); }
                                 let tx = diff_tx.clone();
@@ -1092,6 +1051,21 @@ async fn run() -> io::Result<()> {
     lsp.quiesce().await;
     terminals.shutdown();
     lsp.shutdown().await;
+    if result.is_ok()
+        && workspace.should_quit
+        && let Some(dir) = mark_dir
+    {
+        let changes = workspace.mark_changes();
+        let exit = workspace.exit_position();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || mark_store::merge(&dir, changes, exit))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+        {
+            eprintln!("den: cannot save marks: {error}");
+        }
+    }
     if let Some(dir) = position_dir {
         let positions = workspace.take_file_positions();
         if let Err(error) =

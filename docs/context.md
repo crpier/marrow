@@ -50,6 +50,8 @@ The configuration includes custom line, paragraph, variable-part, and Python-doc
 
 The user explicitly confirmed frequent macro use, dot-repeat as fundamental, visual mode, registers, persistent undo, and occasional undo-branch exploration through Undotree. The agreed requirements are captured in the README. Familiar shortcuts include `gq` for on-demand formatting, `ma/ms/md/mf` for project bookmarks, and the terminal navigation shortcuts recorded there; fixed built-in keybindings are the initial direction, not a user-remapping system.
 
+**Named marks (issue #14, Neovim reference behavior):** In configured headless Neovim, `ma/ms/md/mf`, `mm`, `mq` and `mg` retain their project shortcuts. On an indented line, `mz` at the last character followed by `'z` landed on the first nonblank; `` `z `` returned to the exact character. Inserting a line above moved the local mark, deleting the marked line unset it, and undo restored it. `mZ` followed by `` `Z `` from another file returned to the original file and column. Den keeps the same project shortcuts but uses project-scoped lowercase positions and exact backtick jumps only.
+
 The user often investigates a related repository from the same editor session: choose a repository in the Neovim project picker, open a file there, then use project grep, Git files, or LSP definition jumps. Returning to the original document via the open-documents picker (`<leader>space`) makes project commands apply to the original repository again. This is workflow evidence, not a requirement to replicate Neovim's automatic working-directory changes.
 
 ### Active indentation guide reference

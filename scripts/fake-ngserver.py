@@ -26,6 +26,7 @@ while header := sys.stdin.buffer.readline():
         assert params["rootUri"] == root.as_uri()
         send(id=request, result={"capabilities": {"definitionProvider": True, "textDocumentSync": 1}})
     elif method == "initialized":
+        verifier = (root / "ng-started").exists()
         with (root / "ng-started").open("a") as log:
             log.write("started\n")
     elif method in ("textDocument/didOpen", "textDocument/didChange"):
@@ -39,7 +40,21 @@ while header := sys.stdin.buffer.readline():
                 (root / "opened-template").touch()
         else:
             latest[uri] = params["contentChanges"][0]["text"]
+        if uri == html and "UNSAVED_TEMPLATE" in latest[uri]:
+            marker = "STALE-NG-PUSH"
+            if verifier:
+                assert method == "textDocument/didOpen" and latest[component].startswith("// unsaved")
+                if "REVISED" not in latest[uri]:
+                    # No reply: the next edit must preempt this check, not wait for timeout.
+                    (root / "pending-check").touch()
+                    continue
+                marker = "LIVE-NG-CHECK"
+            p = {"line": 0, "character": 0}
+            send(method="textDocument/publishDiagnostics", params={"uri": uri, "diagnostics": [
+                {"message": marker, "range": {"start": p, "end": p}}
+            ]})
     elif method == "textDocument/definition":
+        assert not verifier
         assert params["textDocument"]["uri"] == html
         assert "UNSAVED_TEMPLATE" in latest[html] and latest[component].startswith("// unsaved")
         p = {"line": 1, "character": 6}
@@ -49,7 +64,7 @@ while header := sys.stdin.buffer.readline():
     elif method == "shutdown":
         send(id=request, result=None)
     elif method == "exit":
-        (root / "ng-stopped").touch()
+        (root / ("check-stopped" if verifier else "ng-stopped")).touch()
         break
     else:
         raise AssertionError(message)

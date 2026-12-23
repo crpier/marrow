@@ -604,17 +604,6 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                 spans.push(Span::styled(format!(" {glyph} "), style));
                 path_spans(&mut spans, label, path_budget.into(), theme, &mut matches);
             }
-            PickerRowKind::Nest(current) => {
-                spans.push(Span::styled(
-                    if current { "* " } else { "  " },
-                    Style::default().fg(theme.picker_accent.into()),
-                ));
-                matches.push(&mut spans, &safe_text(label), |_| Style::default());
-                if !detail.is_empty() {
-                    spans.push(Span::raw("  "));
-                    matches.push(&mut spans, &safe_text(detail), |_| muted);
-                }
-            }
             PickerRowKind::CurrentChoice(current) => {
                 spans.push(Span::styled(if current { "* " } else { "  " }, muted));
                 matches.push(&mut spans, &safe_text(label), |_| Style::default());
@@ -663,7 +652,6 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                 named,
                 attached,
                 outside_scope,
-                last_message_age,
             } => {
                 let mismatch = Style::default().fg(theme.syntax.literal.into());
                 if attached {
@@ -676,10 +664,7 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                     spans.push(Span::styled("! ", mismatch));
                 }
                 let prefix: usize = spans.iter().map(Span::width).sum();
-                let available = usize::from(area.width).saturating_sub(prefix);
-                let min_body = if outside_scope { 20 } else { 10 };
-                let age = last_message_age.filter(|age| age.len() + min_body <= available);
-                let body = available.saturating_sub(age.map_or(0, |age| age.len() + 2));
+                let body = usize::from(area.width).saturating_sub(prefix);
                 let title = safe_text(title);
                 let directory = safe_text(directory);
                 let separator = "  ·  ";
@@ -720,10 +705,6 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                         muted
                     }
                 });
-                if let Some(age) = age {
-                    let padding = available.saturating_sub(display_width(&label, 0) + age.len());
-                    spans.push(Span::styled(format!("{}{age}", " ".repeat(padding)), muted));
-                }
             }
             PickerRowKind::Register(letter) => {
                 let color = match letter {

@@ -1,13 +1,17 @@
 //! Text objects. All boundaries are document grapheme boundaries.
 mod python;
-pub(crate) mod rust;
+mod rust;
+mod structure;
+pub(crate) use structure::function_boundary;
 mod small;
+mod swaps;
 use crate::document::Document;
 use std::{
     cell::Cell,
     ops::Range,
     time::{Duration, Instant},
 };
+pub(crate) use swaps::swap_ranges;
 use tree_sitter::{Language, ParseOptions, ParseState, Parser, Tree};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -355,18 +359,20 @@ impl TextObject {
         let range = match self.kind {
             ObjectKind::GitHunk => return None, // Resolved against the workspace's live Git snapshot.
             ObjectKind::Word | ObjectKind::BigWord => self.word(doc, at, count, seek, last_line)?,
-            ObjectKind::Function | ObjectKind::Class | ObjectKind::Docstring => {
-                return if count != 1 {
-                    None
-                } else if self.kind == ObjectKind::Function
-                    && doc
-                        .path()
-                        .and_then(|p| p.extension())
-                        .is_some_and(|ext| ext == "rs")
-                {
-                    rust::function(doc, at, self.around)
-                } else {
-                    python::object(doc, at, self, last_line)
+            ObjectKind::Function
+            | ObjectKind::Class
+            | ObjectKind::Docstring
+            | ObjectKind::Parameter => {
+                if count != 1 {
+                    return None;
+                }
+                return match self.kind {
+                    ObjectKind::Docstring => python::object(doc, at, self.around),
+                    ObjectKind::Parameter => structure::parameter(doc, at, self.around, last_line),
+                    ObjectKind::Function if doc.path()?.extension()? == "rs" => {
+                        rust::function(doc, at, self.around)
+                    }
+                    _ => structure::definition(doc, at, self, last_line),
                 };
             }
             ObjectKind::IdentifierPart
@@ -374,11 +380,6 @@ impl TextObject {
             | ObjectKind::NearEnd
             | ObjectKind::RestOfParagraph => {
                 return small::object(doc, at, self, count);
-            }
-            ObjectKind::Parameter => {
-                return (count == 1)
-                    .then(|| rust::parameter(doc, at, self.around, last_line))
-                    .flatten();
             }
             ObjectKind::Pair(open, close) => {
                 let limit = (seek && count == 1).then(|| doc.line_end(last_line));

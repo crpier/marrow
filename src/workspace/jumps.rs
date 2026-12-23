@@ -141,6 +141,7 @@ struct Nearby {
 #[derive(Default)]
 pub(super) struct Jumps {
     trails: BTreeMap<PaneId, Trail>,
+    previous: BTreeMap<PaneId, Location>,
     definitions: BTreeMap<PaneId, VecDeque<Location>>,
     nearby: BTreeMap<PaneId, Nearby>,
     new: VecDeque<Jump>,
@@ -169,6 +170,9 @@ impl Jumps {
     }
 
     pub fn split(&mut self, source: PaneId, new: PaneId) {
+        if let Some(previous) = self.previous.get(&source) {
+            self.previous.insert(new, previous.clone());
+        }
         if let Some(trail) = self.trails.get(&source) {
             self.trails.insert(new, trail.clone());
         }
@@ -178,6 +182,7 @@ impl Jumps {
     }
 
     pub fn remove(&mut self, pane: PaneId) {
+        self.previous.remove(&pane);
         self.trails.remove(&pane);
         self.nearby.remove(&pane);
         self.definitions.remove(&pane);
@@ -195,7 +200,12 @@ impl Jumps {
         self.definitions.get_mut(&pane)?.pop_back()
     }
 
+    pub fn previous(&self, pane: PaneId) -> Option<Location> {
+        self.previous.get(&pane).cloned()
+    }
+
     pub fn record(&mut self, pane: PaneId, origin: Location) {
+        self.previous.insert(pane, origin.clone());
         self.nearby.remove(&pane);
         let jump = Jump::new(origin);
         if self.trails.entry(pane).or_default().push(jump.clone()) {
@@ -239,7 +249,8 @@ impl Jumps {
         })
     }
 
-    pub fn finish(&mut self, pane: PaneId, travel: Travel) {
+    pub fn finish(&mut self, pane: PaneId, travel: Travel, origin: Location) {
+        self.previous.insert(pane, origin);
         let trail = self.trails.entry(pane).or_default();
         if let Some(tip) = travel.tip {
             // Allow one extra return point without dropping the oldest jump.
@@ -334,6 +345,7 @@ impl Jumps {
             .chain(&mut self.new)
             .map(|jump| &mut jump.location)
             .chain(self.definitions.values_mut().flatten())
+            .chain(self.previous.values_mut())
     }
 
     pub fn unload(&mut self, id: DocumentId, document: &crate::document::Document) {
@@ -350,6 +362,7 @@ impl Jumps {
                 let Location::Loaded { offset, .. } = *location else {
                     unreachable!()
                 };
+                let offset = super::panes::normal_offset(document, offset);
                 let line = document.line_of(offset);
                 *location = Location::Saved {
                     path: path.to_path_buf(),
@@ -358,6 +371,7 @@ impl Jumps {
                 };
             }
         } else {
+            self.previous.retain(|_, location| !matches(location));
             self.new.retain(|jump| !matches(&jump.location));
             for trail in self.trails.values_mut() {
                 let old_len = trail.entries.len();

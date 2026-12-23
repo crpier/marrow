@@ -2,10 +2,7 @@ use den::{
     document::{Document, Transaction},
     editing::Input,
     terminal_ui,
-    workspace::{
-        ConfirmationInput, Effect, PiAnswer, PiEvent, PiQuestion, PiQuestionKind, PiRequest,
-        PiUpdate, Workspace,
-    },
+    workspace::{ConfirmationInput, Effect, PiEvent, PiRequest, PiUpdate, Workspace},
 };
 use ratatui::{Terminal, backend::TestBackend};
 use std::{fs, path::Path, process::Command};
@@ -142,7 +139,7 @@ fn close_review_needs_a_new_key_for_each_target_and_cancel_wins_after_resize() {
     assert!(review.contains("-firstold") && review.contains("-second"));
 }
 
-fn attached_pi(document: Document) -> (Workspace, u64) {
+fn attached_pi(document: Document) -> Workspace {
     let mut w = Workspace::new(document);
     w.layout_panes(80, 18);
     w.use_confirmation_fences();
@@ -153,185 +150,11 @@ fn attached_pi(document: Document) -> (Workspace, u64) {
         generation,
         event: PiEvent::Ready,
     });
-    (w, generation)
-}
-
-fn ask_pi(w: &mut Workspace, generation: u64, sequence: u64, kind: PiQuestionKind) {
-    w.finish_pi(PiUpdate {
-        generation,
-        event: PiEvent::Question(PiQuestion {
-            sequence,
-            title: "Accept the question?".into(),
-            kind,
-        }),
-    });
-}
-
-fn confirm_pi(w: &mut Workspace, generation: u64, sequence: u64) {
-    ask_pi(
-        w,
-        generation,
-        sequence,
-        PiQuestionKind::Confirm {
-            message: "Check the details before answering.".into(),
-        },
-    );
-    assert_eq!(w.pi_question_input_sequence(), Some(sequence));
-    assert!(w.confirmation_owns_input());
-}
-
-fn assert_pi_reply(effect: Option<Effect>, generation: u64, sequence: u64, answer: PiAnswer) {
-    let Some(Effect::Pi(PiRequest::Reply(reply))) = effect else {
-        panic!("expected a Pi reply");
-    };
-    assert_eq!((reply.generation, reply.sequence), (generation, sequence));
-    assert_eq!(reply.answer, answer);
-}
-
-#[test]
-fn pi_confirmation_requires_a_fresh_key_and_a_draw_with_both_choices() {
-    for (key, confirmed) in [('y', true), ('Y', true), ('n', false), ('N', false)] {
-        let (mut w, generation) = attached_pi(Document::from_text("source"));
-        let choice = Input::Char(key);
-        confirm_pi(&mut w, generation, 1);
-        let warming = draw(&mut w, 80, 18);
-        assert!(warming.contains("Esc Cancel") && !warming.contains("y Yes"));
-        assert!(w.request_confirmation_fence());
-        assert!(send(&mut w, choice.clone(), false).is_none());
-        assert!(drained(&mut w).is_none());
-        assert!(draw(&mut w, 80, 18).contains("y Yes · n No"));
-
-        for (width, height) in [(18, 2), (6, 12)] {
-            draw(&mut w, width, height);
-            assert!(w.request_confirmation_fence());
-            assert!(drained(&mut w).is_none());
-            let hidden = draw(&mut w, width, height);
-            assert!(!hidden.contains("y/n") && !hidden.contains("y Yes"));
-            if height == 2 {
-                assert!(hidden.contains("Resize · Esc"));
-            }
-            assert!(w.handle(choice.clone()).is_none());
-            assert!(send(&mut w, choice.clone(), false).is_none());
-            assert!(!w.request_confirmation_fence());
-        }
-
-        draw(&mut w, 80, 18);
-        assert!(arm(&mut w).contains("y Yes · n No"));
-        assert!(send(&mut w, choice.clone(), true).is_none());
-        assert!(matches!(
-            w.route_confirmation_input(&choice, false, true),
-            ConfirmationInput::Ignore
-        ));
-        assert!(!w.request_confirmation_fence());
-        assert!(send(&mut w, choice.clone(), false).is_none());
-        assert!(w.request_confirmation_fence());
-        assert!(send(&mut w, choice.clone(), false).is_none());
-        assert_pi_reply(
-            drained(&mut w),
-            generation,
-            1,
-            PiAnswer::Confirmed(confirmed),
-        );
-        assert!(drained(&mut w).is_none());
-        assert!(matches!(
-            w.route_confirmation_input(&choice, true, false),
-            ConfirmationInput::Ignore
-        ));
-    }
-}
-
-#[test]
-fn pi_confirmation_drops_queued_answers_after_resize_replacement_or_timeout() {
-    let (mut w, generation) = attached_pi(Document::from_text("source"));
-    confirm_pi(&mut w, generation, 1);
-    assert!(arm(&mut w).contains("y Yes · n No"));
-    send(&mut w, Input::Char('y'), false);
-    assert!(w.request_confirmation_fence());
-    w.invalidate_confirmation_layout();
-    assert!(draw(&mut w, 18, 2).contains("Resize · Esc"));
-    assert!(drained(&mut w).is_none());
-
-    draw(&mut w, 80, 18);
-    assert!(arm(&mut w).contains("y Yes · n No"));
-    send(&mut w, Input::Char('y'), false);
-    assert!(w.request_confirmation_fence());
-    confirm_pi(&mut w, generation, 2);
-    assert!(drained(&mut w).is_none());
-
-    assert!(arm(&mut w).contains("y Yes · n No"));
-    send(&mut w, Input::Char('n'), false);
-    assert!(w.request_confirmation_fence());
-    w.finish_pi(PiUpdate {
-        generation,
-        event: PiEvent::QuestionClosed {
-            sequence: 2,
-            timed_out: true,
-        },
-    });
-    assert!(drained(&mut w).is_none());
-    assert_eq!(w.pi_question_input_sequence(), None);
-}
-
-#[test]
-fn pi_confirmation_cancel_wins_while_hidden_and_fenced() {
-    for cancel in [Input::Escape, Input::Control('c')] {
-        let (mut w, generation) = attached_pi(Document::from_text("source"));
-        confirm_pi(&mut w, generation, 3);
-        assert!(arm(&mut w).contains("y Yes · n No"));
-        send(&mut w, Input::Char('y'), false);
-        assert!(w.request_confirmation_fence());
-        let hidden = draw(&mut w, 18, 2);
-        assert!(hidden.contains("Resize · Esc"));
-        assert!(matches!(
-            w.route_confirmation_input(&cancel, false, true),
-            ConfirmationInput::Queued
-        ));
-        assert_pi_reply(drained(&mut w), generation, 3, PiAnswer::Cancelled);
-        assert_eq!(w.pi_question_input_sequence(), None);
-        assert!(drained(&mut w).is_none());
-    }
-}
-
-#[test]
-fn only_pi_confirmations_use_the_decision_fence() {
-    let (mut w, generation) = attached_pi(Document::from_text("source"));
-    ask_pi(
-        &mut w,
-        generation,
-        1,
-        PiQuestionKind::Input {
-            placeholder: "Type a name".into(),
-        },
-    );
-    assert!(!w.confirmation_owns_input());
-    assert!(!w.request_confirmation_fence());
-    send(&mut w, Input::Char('y'), false);
-    send(&mut w, Input::Char('n'), false);
-    assert_pi_reply(
-        send(&mut w, Input::Enter, false),
-        generation,
-        1,
-        PiAnswer::Text("yn".into()),
-    );
-    w.finish_pi(PiUpdate {
-        generation,
-        event: PiEvent::QuestionClosed {
-            sequence: 1,
-            timed_out: false,
-        },
-    });
-    ask_pi(
-        &mut w,
-        generation,
-        2,
-        PiQuestionKind::Select(vec!["One".into()]),
-    );
-    assert!(!w.confirmation_owns_input() && !w.request_confirmation_fence());
-    assert!(w.picker().is_some());
+    w
 }
 
 fn oversized_pi_quote(document: Document) -> Workspace {
-    let (mut w, _) = attached_pi(document);
+    let mut w = attached_pi(document);
     assert!(keys(&mut w, "gtggV  a").is_none());
     assert!(w.confirmation_owns_input());
     w

@@ -163,6 +163,8 @@ impl Macros {
             | Command::PickBookmarks
             | Command::BookmarkCurrent
             | Command::VisitBookmark(_)
+            | Command::SetMark(_)
+            | Command::JumpMark(_)
             | Command::OpenTerminal
             | Command::HideTerminal
             | Command::StopTerminal

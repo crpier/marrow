@@ -217,28 +217,15 @@ mod tests {
         editing::Input,
         workspace::{
             Effect, PickerPreview, Workspace,
-            pi::transcript::{MAX_BLOCKS, SavedDisplay, SavedLayout, Transcript},
+            pi::transcript::{MAX_BLOCKS, Transcript},
         },
     };
     use serde_json::{Value, json};
 
-    fn history(messages: &[Value]) -> (Transcript, SavedLayout) {
+    fn snapshot(messages: &[Value]) -> Transcript {
         let mut transcript = Transcript::default();
+        transcript.load(&json!(messages)).unwrap();
         transcript
-            .load_entries(messages.iter().enumerate().map(|(index, message)| {
-                Ok((
-                    index,
-                    json!({"type":"message", "id":index.to_string(), "message":message}),
-                ))
-            }))
-            .unwrap();
-        let layout = SavedLayout {
-            page: 0,
-            total: 1,
-            entries: 0..messages.len(),
-            pre_compaction: 0,
-        };
-        (transcript, layout)
     }
 
     fn open(document: Document) -> Workspace {
@@ -290,7 +277,7 @@ mod tests {
     fn tool_only_rounds_are_not_candidates_in_any_fold_mode() {
         let mut truncated = vec![Value::Null; MAX_BLOCKS + 1];
         truncated[0] = json!({"type":"toolCall", "id":"three", "name":"read", "arguments":{"path":"first.txt"}});
-        let (mut transcript, layout) = history(&[
+        let mut transcript = snapshot(&[
             json!({"role":"user", "content":"Inspect both paths"}),
             json!({"role":"assistant", "content":[
                 {"type":"toolCall", "id":"one", "name":"read", "arguments":{"path":"first.txt"}}
@@ -308,18 +295,13 @@ mod tests {
             json!({"role":"toolResult", "toolName":"read", "toolCallId":"three", "content":"Recorded payload"}),
         ]);
         for (index, display) in ["collapsed", "summary", "expanded"].into_iter().enumerate() {
-            let mut document = if index == 0 {
-                transcript.render_saved(&layout).unwrap()
-            } else {
-                transcript
-                    .change_saved_display(&layout, SavedDisplay::Tools(None))
-                    .unwrap()
-            };
-            if display == "expanded" {
-                document = transcript
-                    .change_saved_display(&layout, SavedDisplay::Thinking)
-                    .unwrap();
+            if index != 0 {
+                transcript.change_tools(None);
             }
+            if display == "expanded" {
+                transcript.toggle_thinking();
+            }
+            let document = transcript.render(false).unwrap();
             let projection = document.snapshot().to_string();
             assert!(projection.contains("Message truncated in Den."));
             assert_eq!(projection.contains("Tools ·"), display == "summary");
@@ -365,7 +347,7 @@ mod tests {
 
     #[test]
     fn toggling_scope_keeps_selected_candidate_and_does_not_restart_the_query() {
-        let (transcript, _) = history(&[
+        let transcript = snapshot(&[
             json!({"role":"user", "content":"Shared prompt"}),
             json!({"role":"assistant", "content":[
                 {"type":"thinking", "thinking":"Synthetic reasoning"},
@@ -434,7 +416,7 @@ mod tests {
         ] {
             let mut answer = PiSection {
                 block: Some(PiBlock::Message(key)),
-                entries: vec![(key, PiEntryKind::Assistant, Some("reply-id".into()))],
+                entries: vec![(key, PiEntryKind::Assistant)],
                 fragments: vec![PiFragment::Markdown(heading)],
                 ..PiSection::default()
             };
@@ -442,19 +424,16 @@ mod tests {
             answer.fragments.push(PiFragment::MessageBody {
                 key,
                 text: "Message truncated in Den. **My own words.**\n\n![diagram β](https://example.invalid/plot.png)\n\nAfter the diagram.",
-                literal: false,
             });
             answer.line("Synthetic trailing notice", tone);
             answer.fragments.push(PiFragment::MessageBody {
                 key,
                 text: "After the notice.",
-                literal: false,
             });
             let document = render_pi_transcript([answer], 0).unwrap();
             let md = document.rendered_markdown().unwrap();
             let (entry, ranges) = md.pi_passages().next().unwrap();
             assert_eq!(entry.key, key);
-            assert_eq!(entry.native_id.as_deref(), Some("reply-id"));
             assert_eq!(ranges.len(), 2);
             assert_eq!(
                 document.slice(ranges[0].clone()),
@@ -474,23 +453,15 @@ mod tests {
     }
 
     #[test]
-    fn folded_and_expanded_thinking_preserve_body_ranges_and_message_identity_on_the_page() {
-        let (mut transcript, mut layout) = history(&[
-            json!({"role":"user", "content":"Outside previous page"}),
-            json!({"role":"assistant", "content":[
-                {"type":"text", "text":"first λ"},
-                {"type":"thinking", "thinking":"internal reasoning only"},
-                {"type":"text", "text":"second β"}
-            ]}),
-            json!({"role":"user", "content":"Outside next page"}),
-        ]);
-        layout.entries = 1..2;
-        let saved = transcript.render_saved(&layout).unwrap();
-        let live = transcript.render(false).unwrap();
-        let expanded = transcript
-            .change_saved_display(&layout, SavedDisplay::Thinking)
-            .unwrap();
-        let live_expanded = transcript.render(true).unwrap();
+    fn folded_and_expanded_thinking_preserve_body_ranges_and_message_identity() {
+        let mut transcript = snapshot(&[json!({"role":"assistant", "timestamp":17, "content":[
+            {"type":"text", "text":"first λ"},
+            {"type":"thinking", "thinking":"internal reasoning only"},
+            {"type":"text", "text":"second β"}
+        ]})]);
+        let folded = transcript.render(false).unwrap();
+        transcript.toggle_thinking();
+        let expanded = transcript.render(true).unwrap();
         assert!(
             expanded
                 .snapshot()
@@ -498,16 +469,11 @@ mod tests {
                 .contains("internal reasoning only")
         );
         let mut identity = None;
-        for (saved_page, document) in [
-            (true, saved),
-            (true, expanded),
-            (false, live),
-            (false, live_expanded),
-        ] {
+        for document in [folded, expanded] {
             let mut workspace = open(document);
-            assert_eq!(counts(&workspace), if saved_page { (0, 0) } else { (2, 2) });
+            assert_eq!(counts(&workspace), (0, 0));
             input(&mut workspace, Input::Control('f'));
-            assert_eq!(counts(&workspace), if saved_page { (1, 1) } else { (3, 3) });
+            assert_eq!(counts(&workspace), (1, 1));
             input(&mut workspace, Input::Paste("second β".into()));
             assert_eq!(workspace.picker().unwrap().len(), 1);
             let message = selected_message(&workspace);
@@ -515,59 +481,52 @@ mod tests {
             let preview = preview(&mut workspace);
             assert!(preview.contains("first λ\nsecond β"));
             assert!(!preview.contains("internal reasoning"));
-            assert_eq!(preview.contains("No prompt on this page"), saved_page);
+            assert!(preview.contains("No prompt on this page"));
         }
     }
 
     #[test]
-    fn saved_plain_text_fallback_exposes_only_the_still_visible_passages() {
+    fn fallback_exposes_only_the_still_visible_passages() {
         let wide = format!(
-            "| wide marker {} | other |\n| --- | --- |\n{}\nlast visible β\n",
+            "| wide marker {} | other |\n| --- | --- |\n{}",
             "x".repeat(4096),
             "| a | β |\n".repeat(600)
         );
-        let (transcript, mut layout) = history(&[
-            json!({"role":"user", "content":"Not on this page"}),
+        let transcript = snapshot(&[
+            json!({"role":"user", "content":"Earlier prompt"}),
             json!({"role":"assistant", "content":wide}),
+            json!({"role":"assistant", "content":"last visible β"}),
         ]);
-        layout.entries = 1..2;
-        let saved = transcript.render_saved(&layout).unwrap();
-        assert!(saved.snapshot().to_string().contains("Showing plain text"));
-        let mut workspace = open(saved);
-        input(&mut workspace, Input::Control('f'));
-        input(&mut workspace, Input::Paste("last visible β".into()));
-        assert_eq!(counts(&workspace), (1, 1));
-        input(&mut workspace, Input::Control('u'));
-        input(&mut workspace, Input::Paste("Showing plain text".into()));
-        assert_eq!(counts(&workspace), (0, 1));
-
         let live = transcript.render(false).unwrap();
         assert!(
             live.snapshot()
                 .to_string()
                 .contains("Some transcript content omitted")
         );
-        assert!(
-            live.rendered_markdown()
-                .unwrap()
-                .pi_passages()
-                .next()
-                .is_none()
+        let mut workspace = open(live);
+        input(&mut workspace, Input::Control('f'));
+        input(&mut workspace, Input::Paste("last visible β".into()));
+        assert_eq!(counts(&workspace), (1, 1));
+        input(&mut workspace, Input::Control('u'));
+        input(
+            &mut workspace,
+            Input::Paste("Some transcript content omitted".into()),
         );
+        assert_eq!(counts(&workspace), (0, 1));
     }
 
     #[test]
     fn image_placeholders_are_searchable_in_prompts_and_replies() {
-        let (transcript, layout) = history(&[
+        let transcript = snapshot(&[
             json!({"role":"user", "content":[{"type":"image"}]}),
             json!({"role":"assistant", "content":[{"type":"image"}]}),
         ]);
-        let mut workspace = open(transcript.render_saved(&layout).unwrap());
+        let mut workspace = open(transcript.render(false).unwrap());
         input(&mut workspace, Input::Paste("image omitted".into()));
         assert_eq!(counts(&workspace), (1, 1));
         input(&mut workspace, Input::Control('f'));
         assert_eq!(counts(&workspace), (2, 2));
-        let label = "[Image omitted from saved history]";
+        let label = "[Image omitted]";
         assert_eq!(workspace.picker().unwrap().label(0), Some(label));
         assert_eq!(workspace.picker().unwrap().label(1), Some(label));
         assert_eq!(preview(&mut workspace).matches(label).count(), 2);

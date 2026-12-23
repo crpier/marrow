@@ -89,13 +89,15 @@ pub(super) struct Outcome {
 }
 
 impl Outcome {
-    pub(super) fn parse(value: &Value, error: bool, partial: bool, budget: usize) -> Self {
+    pub(super) fn parse(value: &Value, budget: usize) -> Self {
+        let error = value["isError"] == true;
+        let partial = value["partial"] == true;
         let details = &value["details"];
         let mut text = String::new();
         let mut den_clipped = false;
         let mut non_text = false;
         let content = &value["content"];
-        let result = if let Some(content) = content.as_str().or_else(|| value.as_str()) {
+        let result = if let Some(content) = content.as_str() {
             den_clipped = append(&mut text, content, budget);
             true
         } else if let Some(blocks) = content.as_array() {
@@ -137,23 +139,6 @@ impl Outcome {
         }
     }
 
-    pub(super) fn has_payload(&self) -> bool {
-        self.result.is_some() || self.diff.is_some()
-    }
-
-    // A missing payload is not the same as an explicitly empty result. Keep
-    // text actually reported earlier instead of clearing it on a status event.
-    pub(super) fn reuse_missing(&mut self, earlier: &mut Self) {
-        if !self.has_payload() && earlier.has_payload() {
-            self.diff = earlier.diff.take();
-            self.result = earlier.result.take();
-            self.partial = earlier.partial;
-            if let Some(result) = &mut self.result {
-                result.error = self.error;
-            }
-        }
-    }
-
     pub(super) fn len(&self) -> usize {
         self.result.as_ref().map_or(0, |result| result.text.len())
             + self.diff.as_ref().map_or(0, |diff| diff.text.len())
@@ -162,21 +147,13 @@ impl Outcome {
 
 impl Tool {
     pub(super) fn call(id: &Value, name: &Value, args: &Value) -> Self {
-        Self::parse_call(id, name, args, MAX_PATH)
-    }
-
-    pub(super) fn saved_call(id: &Value, name: &Value, args: &Value) -> Self {
-        Self::parse_call(id, name, args, 4096)
-    }
-
-    fn parse_call(id: &Value, name: &Value, args: &Value, path_limit: usize) -> Self {
         let name = single_line(name.as_str().unwrap_or("unknown"), 80);
         let path = args["path"].as_str().filter(|path| !path.is_empty());
         let path_clipped =
-            path.is_some_and(|path| path.len() > path_limit || path.chars().any(char::is_control));
+            path.is_some_and(|path| path.len() > MAX_PATH || path.chars().any(char::is_control));
         let path = path.map(|path| {
             if path_clipped {
-                Arc::from(path_label(path, path_limit))
+                Arc::from(path_label(path, MAX_PATH))
             } else {
                 Arc::from(path)
             }
@@ -233,21 +210,13 @@ impl Tool {
         &'a self,
         key: u64,
         turn: u64,
-        entry: Option<Arc<str>>,
         outcome: Option<&'a Outcome>,
         expanded: bool,
-        running: bool,
     ) -> PiSection<'a> {
         use PiTone::*;
         let (state, tone) = match outcome {
             Some(outcome) if outcome.error => ("error", Trouble),
-            _ if running => ("running", Live),
-            Some(outcome)
-                if outcome.partial && outcome.result.is_none() && outcome.diff.is_none() =>
-            {
-                ("no result", Muted)
-            }
-            Some(outcome) if outcome.partial => ("partial", Live),
+            Some(outcome) if outcome.partial => ("running", Live),
             Some(_) => ("finished", Success),
             None => ("called", Muted),
         };
@@ -257,7 +226,7 @@ impl Tool {
                 turn,
                 foldable: true,
             }),
-            entries: vec![(key, PiEntryKind::Tool, entry.clone())],
+            entries: vec![(key, PiEntryKind::Tool)],
             detail: Some(PiToolDetail {
                 path: self.path.clone().filter(|_| !self.path_clipped),
                 result: outcome.and_then(|outcome| outcome.result.clone()),
@@ -266,7 +235,7 @@ impl Tool {
             ..PiSection::default()
         };
         if outcome.is_some_and(|outcome| outcome.error) {
-            row.entries.push((key, PiEntryKind::Error, entry));
+            row.entries.push((key, PiEntryKind::Error));
         }
         let verb = match self.name.as_str() {
             "read" => "Read",
@@ -301,17 +270,12 @@ impl Tool {
         }
         row.fragments.push(PiFragment::Line(title));
         if expanded {
-            self.expanded(&mut row, outcome, running);
+            self.expanded(&mut row, outcome);
         }
         row
     }
 
-    fn expanded<'a>(
-        &'a self,
-        row: &mut PiSection<'a>,
-        outcome: Option<&'a Outcome>,
-        running: bool,
-    ) {
+    fn expanded<'a>(&'a self, row: &mut PiSection<'a>, outcome: Option<&'a Outcome>) {
         use PiTone::*;
         let language = self.path.as_deref().and_then(file_language);
         if let Some(path) = self.path.as_deref().filter(|p| {
@@ -380,14 +344,7 @@ impl Tool {
                 let (label, tone) = if result.error {
                     ("Error output", Trouble)
                 } else if result.partial {
-                    (
-                        if running {
-                            "Live output"
-                        } else {
-                            "Partial output"
-                        },
-                        Live,
-                    )
+                    ("Live output", Live)
                 } else {
                     ("Reported output", Tool)
                 };
@@ -415,7 +372,7 @@ impl Tool {
                 }
             }
             None => row.line(
-                if running {
+                if outcome.is_some_and(|result| result.partial) {
                     "No output yet."
                 } else {
                     "No text result reported."
@@ -426,7 +383,7 @@ impl Tool {
     }
 }
 
-pub(super) fn tool_id(id: &Value) -> &str {
+fn tool_id(id: &Value) -> &str {
     id.as_str().filter(|id| id.len() <= 256).unwrap_or_default()
 }
 

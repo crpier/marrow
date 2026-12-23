@@ -12,7 +12,6 @@ pub(in crate::workspace) struct OpenItem<'a> {
 enum Kind<'a> {
     Document,
     Draft(&'static str),
-    PiHistory { page: usize, total: usize },
     Explorer(&'a Path),
     Terminal(&'a TerminalProgram),
     // The viewer, not this placeholder, supplies the comparison text.
@@ -96,7 +95,6 @@ impl OpenItem<'_> {
         match self.kind {
             Kind::Document => self.document.generated_label().map(str::to_owned),
             Kind::Draft(label) => Some(label.into()),
-            Kind::PiHistory { page, total } => Some(format!("Pi history · {page}/{total}")),
             Kind::Explorer(root) => Some(format!(
                 "Explorer: {}",
                 root.file_name()
@@ -256,14 +254,10 @@ impl Workspace {
         let document = self.document_by_id(id)?;
         let kind = if self.resident_item_placement(id) == Placement::ExistingWindowOnly {
             Kind::ComparisonPlaceholder
-        } else if let Some((page, total)) = self.pi_history_page(id) {
-            Kind::PiHistory { page, total }
         } else if let Some(terminal) = self.terminals.buffers.get(&id) {
             Kind::Terminal(&terminal.program)
         } else if let Some(explorer) = self.panes.explorers.items.get(&id) {
             Kind::Explorer(&explorer.root)
-        } else if document.is_nest_draft() {
-            Kind::Draft("Nest prompt")
         } else if document.is_pi_draft() {
             Kind::Draft("Pi prompt")
         } else {

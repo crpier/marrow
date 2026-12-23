@@ -233,6 +233,7 @@ impl PathCompletionRequest {
                     call: None,
                     documentation: None,
                     import: None,
+                    resolve_call: None,
                 });
             }
         }

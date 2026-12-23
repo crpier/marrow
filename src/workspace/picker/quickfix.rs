@@ -7,6 +7,8 @@ use crate::{
 };
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
+mod reviews;
+
 pub(super) const MAX_ENTRIES: usize = 4096;
 pub(in crate::workspace) const EMPTY_MESSAGE: &str =
     "Quickfix is empty; pin picker results with Ctrl-q";
@@ -36,6 +38,7 @@ enum Destination {
 pub(in crate::workspace) struct FileLocation {
     // Diagnostic rows display a message, not the source we compare on visit.
     source: Option<String>,
+    review: Option<Arc<reviews::Review>>,
     pub(in crate::workspace) path: PathBuf,
     pub(in crate::workspace) at: (usize, usize),
     pub(super) text: String,
@@ -95,11 +98,10 @@ impl Destination {
             | Target::Keybinding(..)
             | Target::Branch { .. }
             | Target::Project(_)
+            | Target::PiAgent { .. }
             | Target::PiModel { .. }
             | Target::PiThinking { .. }
-            | Target::Nest { .. }
             | Target::PiSession { .. }
-            | Target::PiChoice(_)
             | Target::PiCommand { .. }
             | Target::PiExchange(_)
             | Target::MarkdownHeading { .. }
@@ -109,6 +111,7 @@ impl Destination {
         let code = matches!(target, Target::Lookup(hit) if hit.symbol.is_none());
         Some(Self::File(Arc::new(FileLocation {
             source,
+            review: None,
             path,
             at,
             text,
@@ -121,6 +124,9 @@ impl Destination {
         let source = match self {
             Self::Search(hit) => hit.text(),
             Self::File(location) => {
+                if let Some(review) = &location.review {
+                    return review.validate(location, doc);
+                }
                 let Some(source) = location.source.as_deref() else {
                     return Ok(line);
                 };
@@ -282,6 +288,10 @@ impl Workspace {
         } else {
             format!("Pinned {} quickfix entries", entries.len())
         };
+        self.pin_locations(entries);
+    }
+
+    fn pin_locations(&mut self, entries: Vec<(String, Destination)>) {
         self.picker = None;
         self.panes.tabs.layout.quickfix.newer.clear();
         self.replace_quickfix(
@@ -472,6 +482,13 @@ impl Workspace {
     ) -> Option<Effect> {
         let list = &self.panes.tabs.layout.quickfix;
         let (_, hit) = list.entries.get(index)?;
+        if let Destination::File(location) = hit
+            && let Some(review) = &location.review
+            && let Err(error) = review.check_target(location)
+        {
+            self.message = error.into();
+            return None;
+        }
         self.request_open(
             hit.path(),
             split,

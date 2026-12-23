@@ -88,7 +88,6 @@ impl PiQueuePanel {
             match item.kind {
                 PiQueueKind::Steer => ("Steer·Pi", "S"),
                 PiQueueKind::RemoteFollowUp => ("Follow·Pi", "P"),
-                PiQueueKind::FollowUp => ("Follow up", "F"),
                 PiQueueKind::Recovery => ("Recover", "R"),
                 PiQueueKind::UnsentDraft => ("Draft", "D"),
                 PiQueueKind::Compact => ("Compact", "C"),
@@ -117,7 +116,6 @@ impl PiQueuePanel {
             .map(|item| item.kind)
         {
             Some(PiQueueKind::Steer | PiQueueKind::RemoteFollowUp) => "Pi-owned",
-            Some(PiQueueKind::FollowUp) => "dd retract",
             Some(PiQueueKind::Recovery | PiQueueKind::UnsentDraft) => "dd recover",
             Some(PiQueueKind::Compact) => "dd cancel",
             None => "No pending work",
@@ -588,10 +586,8 @@ impl Workspace {
                     "Pending Pi compaction canceled"
                 } else if kind == PiQueueKind::Recovery {
                     "Pi message recovered into delete register"
-                } else if kind == PiQueueKind::UnsentDraft {
-                    "Unsent Pi draft recovered into delete register"
                 } else {
-                    "Pi follow-up retracted into delete register"
+                    "Unsent Pi draft recovered into delete register"
                 }
                 .into();
             }

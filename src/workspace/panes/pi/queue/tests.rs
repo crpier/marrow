@@ -44,10 +44,10 @@ fn value(text: &str) -> RegisterValue {
     RegisterValue::new(text, RegisterKind::Characterwise)
 }
 
-fn enqueue(w: &mut Workspace, value: RegisterValue) -> u64 {
-    let row = w.pi.delivery.row(PiQueueKind::FollowUp, value);
+fn add_recovery(w: &mut Workspace, value: RegisterValue) -> u64 {
+    let row = w.pi.delivery.row(PiQueueKind::Recovery, value);
     let id = row.id;
-    w.pi.delivery.follow_ups.push_back(row);
+    w.pi.delivery.recover(row);
     id
 }
 
@@ -85,20 +85,20 @@ fn mixed_content() -> RichText {
 }
 
 #[test]
-fn pi_queue_retracts_whole_rich_item_preserves_the_draft_and_never_undoes_delivery() {
+fn pi_queue_recovers_whole_rich_item_preserves_the_draft_and_never_undoes_delivery() {
     let mut w = conversation();
     let draft_revision = w.document.revision();
     keys(&mut w, "$h");
     let draft_cursor = w.view.cursor;
     let content = mixed_content();
-    enqueue(
+    add_recovery(
         &mut w,
         RegisterValue::from_content(content.clone(), RegisterKind::Characterwise),
     );
-    let next = enqueue(&mut w, value("different follow-up"));
+    let next = add_recovery(&mut w, value("different message"));
     select_queue(&mut w);
     // The rich annotation occupies one displayed line. Yank its neighboring
-    // image as an atomic selection, then retract from that continuation line.
+    // image as an atomic selection, then recover from that continuation line.
     keys(&mut w, "jjvlly");
     let yank = w.registers.get(RegisterName::parse('0')).unwrap();
     assert_eq!(yank.text(), "screen.png");
@@ -127,8 +127,8 @@ fn pi_queue_retracts_whole_rich_item_preserves_the_draft_and_never_undoes_delive
 #[test]
 fn pi_queue_search_selection_and_horizontal_motion_use_the_generated_target() {
     let mut w = conversation();
-    enqueue(&mut w, value("before\ncontinuation"));
-    enqueue(&mut w, value("alpha omega tail"));
+    add_recovery(&mut w, value("before\ncontinuation"));
+    add_recovery(&mut w, value("alpha omega tail"));
     select_queue(&mut w);
     input(&mut w, Input::Char('/'));
     input(&mut w, Input::Paste("omega".into()));
@@ -147,7 +147,7 @@ fn pi_queue_search_selection_and_horizontal_motion_use_the_generated_target() {
 #[test]
 fn pi_queue_chord_toggles_focus_without_draining_pending_work() {
     let mut w = conversation();
-    let id = enqueue(&mut w, value("held message"));
+    let id = add_recovery(&mut w, value("held message"));
     select_queue(&mut w);
     keys(&mut w, " pu");
     assert!(w.pi_queue_focused());
@@ -161,8 +161,8 @@ fn pi_queue_chord_toggles_focus_without_draining_pending_work() {
 #[test]
 fn pi_queue_never_retargets_dd_after_async_delivery_or_when_hidden() {
     let mut w = conversation();
-    let first = enqueue(&mut w, value("first"));
-    let second = enqueue(&mut w, value("second"));
+    let first = add_recovery(&mut w, value("first"));
+    let second = add_recovery(&mut w, value("second"));
     let sentinel = value("do not clobber me");
     w.registers.write(None, sentinel.clone(), true);
     select_queue(&mut w);
@@ -194,8 +194,8 @@ fn pi_queue_never_retargets_dd_after_async_delivery_or_when_hidden() {
 #[test]
 fn pi_queue_refresh_follows_identity_not_offset_and_rejects_replaced_compaction() {
     let mut w = conversation();
-    let first = enqueue(&mut w, value("first"));
-    enqueue(&mut w, value("surviving row"));
+    let first = add_recovery(&mut w, value("first"));
+    add_recovery(&mut w, value("surviving row"));
     w.pi.delivery.compact = Some(
         w.pi.delivery
             .row(PiQueueKind::Compact, value("old instructions")),
@@ -225,11 +225,7 @@ fn pi_queue_ownership_and_empty_compaction_are_not_register_writes() {
     let mut w = conversation();
     w.pi.delivery
         .remote(vec!["first steer".into()], vec!["remote follow-up".into()]);
-    let local = enqueue(&mut w, value("follow-up"));
-    let recovery =
-        w.pi.delivery
-            .row(PiQueueKind::Recovery, value("recover me"));
-    w.pi.delivery.recover(recovery);
+    add_recovery(&mut w, value("recover me"));
     w.pi.delivery.compact = Some(w.pi.delivery.row(PiQueueKind::Compact, value("")));
     let sentinel = value("prior yank");
     w.registers.write(None, sentinel.clone(), true);
@@ -237,20 +233,21 @@ fn pi_queue_ownership_and_empty_compaction_are_not_register_writes() {
     assert!(w.pi_queue_rows().map(|row| row.kind).eq([
         PiQueueKind::Steer,
         PiQueueKind::RemoteFollowUp,
-        PiQueueKind::FollowUp,
         PiQueueKind::Recovery,
         PiQueueKind::Compact,
     ]));
-    keys(&mut w, "dd");
-    assert_eq!(w.pi_queue_count(), 5);
-    assert!(w.message.contains("Pi owns"));
-    assert_eq!(w.registers.get(None), Some(&sentinel));
+    for action in ["dd", "jdd"] {
+        keys(&mut w, action);
+        assert_eq!(w.pi_queue_count(), 4);
+        assert!(w.message.contains("Pi owns"));
+        assert_eq!(w.registers.get(None), Some(&sentinel));
+    }
     keys(&mut w, "Gdd");
-    assert_eq!(w.pi_queue_count(), 4);
+    assert_eq!(w.pi_queue_count(), 3);
     assert_eq!(w.registers.get(None), Some(&sentinel));
     keys(&mut w, "dd");
     assert_eq!(w.registers.get(None).unwrap().text(), "recover me\n");
-    assert_eq!(w.pi_queue_rows().last().unwrap().id, local);
+    assert_eq!(w.pi_queue_count(), 2);
 }
 
 fn draw(w: &mut Workspace, width: u16, height: u16) -> Terminal<TestBackend> {
@@ -272,8 +269,8 @@ fn row(terminal: &Terminal<TestBackend>, y: u16) -> String {
 fn pi_queue_from_a_draft_stays_in_the_pi_tab_and_can_be_closed_like_a_window() {
     let mut w = conversation();
     w.pi.state = super::super::State::Running;
-    input(&mut w, Input::Control('y'));
-    assert!(w.document.is_empty());
+    w.pi.delivery
+        .remote(Vec::new(), vec!["remote follow-up".into()]);
     assert_eq!(w.pi_queue_count(), 1);
     keys(&mut w, ":tabnew");
     input(&mut w, Input::Enter);
@@ -294,10 +291,9 @@ fn pi_queue_from_a_draft_stays_in_the_pi_tab_and_can_be_closed_like_a_window() {
 #[test]
 fn pi_queue_is_visible_above_the_draft_and_keeps_its_caret_through_resize() {
     let mut w = conversation();
-    w.pi.delivery.remote(vec!["steer this".into()], Vec::new());
-    enqueue(
-        &mut w,
-        value("a long follow-up with a horizontal destination"),
+    w.pi.delivery.remote(
+        vec!["steer this".into()],
+        vec!["a long follow-up with a horizontal destination".into()],
     );
     w.pi.delivery.compact = Some(w.pi.delivery.row(PiQueueKind::Compact, value("")));
     let wide = draw(&mut w, 80, 24);
@@ -305,12 +301,12 @@ fn pi_queue_is_visible_above_the_draft_and_keeps_its_caret_through_resize() {
         .find(|&y| row(&wide, y).contains("Queue 3 · Space Space u"))
         .unwrap();
     assert!(row(&wide, header + 1).contains("Steer · Pi"));
-    assert!(row(&wide, header + 2).contains("Follow up"));
+    assert!(row(&wide, header + 2).contains("Follow up · Pi"));
     assert!(row(&wide, header + 3).contains("Compact when idle"));
     let theme = crate::theme::Theme::MACCHIATO;
     for (offset, color) in [
         (1, theme.picker_accent),
-        (2, theme.git.added),
+        (2, theme.overlay_border),
         (3, theme.syntax.keyword),
     ] {
         assert_eq!(
@@ -332,7 +328,7 @@ fn pi_queue_is_visible_above_the_draft_and_keeps_its_caret_through_resize() {
     let panel = w.pi_queue_panel().unwrap();
     assert!(panel.buffer.view.left_column > 0);
     assert_eq!(panel.buffer.view.cursor, before);
-    assert!(row(&narrow, caret.y).starts_with("F "));
+    assert!(row(&narrow, caret.y).starts_with("P "));
 
     let tiny = draw(&mut w, 16, 3);
     assert!((0..3).any(|y| row(&tiny, y).contains("Q3")));

@@ -79,11 +79,23 @@ fn counted_insert_sends_and_acknowledges_the_expanded_draft_once() {
 }
 
 #[test]
-fn counted_insert_queues_final_text_and_steers_with_the_final_snapshot() {
+fn counted_insert_sends_the_final_snapshot_for_follow_ups_and_steers() {
     let mut w = draft();
     type_text(&mut w, "3iABC");
-    assert!(w.handle(Input::Control('y')).is_none());
-    assert_eq!(w.pi_queue_rows().next().unwrap().value.text(), "ABCABCABC");
+    let Some(Effect::Pi(PiRequest::Deliver(request))) = w.handle(Input::Control('y')) else {
+        panic!("expected a follow-up");
+    };
+    assert_eq!(request.kind, PiDeliveryKind::FollowUp);
+    assert_eq!(request.message.text(), "ABCABCABC");
+    assert_eq!(w.document.snapshot().to_string(), "ABCABCABC");
+    assert!(w.pi_queue_rows().next().is_none());
+    update(
+        &mut w,
+        PiEvent::Delivered {
+            id: request.id,
+            result: Ok(()),
+        },
+    );
     assert!(w.document.is_empty());
 
     type_text(&mut w, "2iXY");
@@ -167,30 +179,27 @@ fn empty_ordinary_insert_submit_leaves_the_draft_ready_for_typing() {
 }
 
 #[test]
-fn queue_retraction_preserves_images_and_does_not_edit_the_draft() {
+fn rejected_follow_up_keeps_the_unchanged_rich_draft_exactly_once() {
     let mut w = draft();
     w.pi.model = Some(image_model());
     w.document.replace_rich(0..0, picture(), 0, 0).unwrap();
     let snapshot = draft_snapshot(&w.document);
-    assert!(w.handle(Input::Control('y')).is_none());
-    let row = w.pi_queue_rows().next().unwrap();
-    assert_eq!(row.label(), "Follow up");
-    assert!(row.retractable());
-    let id = row.id;
-    assert!(w.document.rich_spans().is_empty());
-    w.document
-        .replace_rich(0..0, RichText::plain("new draft"), 0, 0)
-        .unwrap();
-    assert_eq!(w.retract_pi_queue_row(id), Ok(snapshot));
-    assert_eq!(w.document.rich_content().text(), "new draft");
-    assert!(w.retract_pi_queue_row(id).is_err());
-    assert!(
-        w.finish_pi(PiUpdate {
-            generation: 0,
-            event: PiEvent::Ready
-        })
-        .is_none()
+    let Some(Effect::Pi(PiRequest::Deliver(request))) = w.send_pi_prompt(false) else {
+        panic!("expected immediate follow-up");
+    };
+    assert!(!w.pi_can_close());
+    assert!(w.send_pi_prompt(true).is_none());
+    assert_eq!(draft_snapshot(&w.document), snapshot);
+    update(
+        &mut w,
+        PiEvent::Delivered {
+            id: request.id,
+            result: Err("refused".into()),
+        },
     );
+    assert!(w.pi_can_close());
+    assert_eq!(draft_snapshot(&w.document), snapshot);
+    assert!(w.pi_queue_rows().next().is_none());
 }
 
 #[test]
@@ -199,15 +208,14 @@ fn rejected_inflight_rich_follow_up_moves_to_recovery_without_retry() {
     w.pi.model = Some(image_model());
     w.document.replace_rich(0..0, picture(), 0, 0).unwrap();
     let snapshot = draft_snapshot(&w.document);
-    assert!(w.send_pi_prompt(false).is_none());
-    let id = w.pi_queue_rows().next().unwrap().id;
-    let Some(PiRequest::Deliver(request)) = w.finish_pi(PiUpdate {
-        generation: 0,
-        event: PiEvent::Ready,
-    }) else {
-        panic!("expected a queued follow-up");
+    let Some(Effect::Pi(PiRequest::Deliver(request))) = w.send_pi_prompt(false) else {
+        panic!("expected immediate follow-up");
     };
-    assert_eq!(request.id, id);
+    let id = request.id;
+    w.document
+        .replace_rich(0..0, RichText::plain("new draft"), 0, 0)
+        .unwrap();
+    let newer = draft_snapshot(&w.document);
     assert!(request.message.has_images());
     assert!(w.retract_pi_queue_row(id).is_err());
     w.finish_pi(PiUpdate {
@@ -227,6 +235,7 @@ fn rejected_inflight_rich_follow_up_moves_to_recovery_without_retry() {
     let row = w.pi_queue_rows().next().unwrap();
     assert_eq!(row.label(), "Recover · not queued");
     assert_eq!(w.retract_pi_queue_row(id), Ok(snapshot));
+    assert_eq!(draft_snapshot(&w.document), newer);
 }
 
 #[test]
@@ -300,7 +309,7 @@ fn start_prompt(w: &mut Workspace, image: bool) -> (PiDelivery, RegisterValue) {
 }
 
 #[test]
-fn text_and_image_prompts_gate_follow_ups_until_their_matching_ack_and_ready() {
+fn text_and_image_prompts_gate_follow_ups_until_their_matching_ack() {
     for image in [false, true] {
         let mut w = draft();
         let (submission, _) = start_prompt(&mut w, image);
@@ -308,23 +317,20 @@ fn text_and_image_prompts_gate_follow_ups_until_their_matching_ack_and_ready() {
         assert!(w.message.contains("nothing was resent"));
         type_text(&mut w, "ccfollow-up");
         assert!(w.send_pi_prompt(false).is_none());
-        let queued = w.pi_queue_rows().next().unwrap().id;
-        assert_ne!(queued, submission.id);
-        type_text(&mut w, "inew unsent draft");
-        w.handle(Input::Escape);
+        assert!(w.pi_queue_rows().next().is_none());
         let newer = draft_snapshot(&w.document);
         assert!(update(&mut w, PiEvent::Ready).is_none());
         assert!(
             update(
                 &mut w,
                 PiEvent::Delivered {
-                    id: queued,
+                    id: submission.id + 1,
                     result: Ok(())
                 }
             )
             .is_none()
         );
-        assert!(update(&mut w, PiEvent::Ready).is_none());
+        assert!(w.send_pi_prompt(false).is_none());
         assert!(
             update(
                 &mut w,
@@ -336,11 +342,11 @@ fn text_and_image_prompts_gate_follow_ups_until_their_matching_ack_and_ready() {
             .is_none()
         );
         assert_eq!(draft_snapshot(&w.document), newer);
-        let Some(PiRequest::Deliver(next)) = update(&mut w, PiEvent::Ready) else {
-            panic!("expected follow-up dispatch after acknowledgement and readiness");
+        let Some(Effect::Pi(PiRequest::Deliver(next))) = w.send_pi_prompt(false) else {
+            panic!("expected follow-up on explicit submission without waiting for idle");
         };
         assert_eq!(next.kind, PiDeliveryKind::FollowUp);
-        assert_eq!(next.id, queued);
+        assert_ne!(next.id, submission.id);
         assert_eq!(next.message.text(), "follow-up");
     }
 }

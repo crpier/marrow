@@ -32,7 +32,6 @@ pub fn tool_start_error(tool: &str, directory: Option<&Path>, error: io::Error) 
         }
         "rustfmt" | "prettier" | "ruff" => "install it and retry gq",
         "wl-paste" | "pbpaste" | "xclip" => "p puts the editor register",
-        "pi" => "install it and retry :pi",
         "curl" => "use :e PATH for local files",
         "gio" => "install it and retry the Trash operation",
         "hunspell" => "install it with a dictionary and retry z=",

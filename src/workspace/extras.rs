@@ -153,9 +153,9 @@ impl Editor<'_> {
     pub(super) fn swap_structure(&mut self, function: bool, backward: bool) {
         let at = self.view.cursor;
         let Some((current, peer)) =
-            crate::editing::objects::rust::swap_ranges(self.document, at, function, backward)
+            crate::editing::objects::swap_ranges(self.document, at, function, backward)
         else {
-            *self.message = "No adjacent Rust item to swap".into();
+            *self.message = "No adjacent item to swap safely".into();
             return;
         };
         let current_text = self.document.slice(current.clone());

@@ -105,7 +105,6 @@ pub enum PaneCommand {
         newer: bool,
     },
     Coverage(crate::workspace::CoverageCommand),
-    Nest(NestCommand),
     Pi(PiCommand),
     Explorer {
         left: bool,
@@ -141,19 +140,12 @@ pub enum PaneCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NestCommand {
-    Sessions,
-    Attach(u64),
-    Create(Option<PathBuf>),
-    Prompt,
-    Edit(u64),
-    Cancel(u64),
-    Branches,
-    Fork,
-    ForkCancel,
-    ForkRetry,
-    ForkQuote,
-    Annotate { fork: bool },
+pub enum ReviewCommand {
+    Open { all: bool },
+    Thread,
+    Reply(String),
+    Resolve(bool),
+    Ask,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +154,9 @@ pub enum PiCommand {
     Prompt,
     Commands,
     Sessions,
+    Review(ReviewCommand),
+    Agents,
+    MainAgent,
     SessionInfo,
     Name(String),
     Rename,
@@ -173,7 +168,6 @@ pub enum PiCommand {
     Tools,
     ToggleThinking,
     Find,
-    Question,
     Queue,
     Abort,
     Compact(String),
@@ -265,33 +259,6 @@ impl PaneCommand {
                     _ => return None,
                 }));
             }
-            "nest" if arg.is_empty() => return Some(Self::Nest(NestCommand::Sessions)),
-            "nest" => {
-                return arg
-                    .parse()
-                    .ok()
-                    .map(|id| Self::Nest(NestCommand::Attach(id)));
-            }
-            "nestnew" => {
-                return Some(Self::Nest(NestCommand::Create(
-                    (!arg.is_empty()).then(|| arg.into()),
-                )));
-            }
-            "nestprompt" if arg.is_empty() => return Some(Self::Nest(NestCommand::Prompt)),
-            "nestbranches" if arg.is_empty() => return Some(Self::Nest(NestCommand::Branches)),
-            "nestfork" if arg.is_empty() => return Some(Self::Nest(NestCommand::Fork)),
-            "nestforkcancel" if arg.is_empty() => return Some(Self::Nest(NestCommand::ForkCancel)),
-            "nestforkretry" if arg.is_empty() => return Some(Self::Nest(NestCommand::ForkRetry)),
-            "nestforkquote" if arg.is_empty() => return Some(Self::Nest(NestCommand::ForkQuote)),
-            "nestedit" | "nestcancel" => {
-                return arg.parse().ok().map(|number| {
-                    Self::Nest(if name == "nestedit" {
-                        NestCommand::Edit(number)
-                    } else {
-                        NestCommand::Cancel(number)
-                    })
-                });
-            }
             "pi" => {
                 return Some(Self::Pi(PiCommand::Open(
                     (!arg.is_empty()).then(|| arg.into()),
@@ -322,6 +289,29 @@ impl PaneCommand {
             "pitools" if arg.is_empty() => return Some(Self::Pi(PiCommand::Tools)),
             "pithinkingview" if arg.is_empty() => return Some(Self::Pi(PiCommand::ToggleThinking)),
             "pifind" if arg.is_empty() => return Some(Self::Pi(PiCommand::Find)),
+            "pireview" if matches!(arg, "" | "all") => {
+                return Some(Self::Pi(PiCommand::Review(ReviewCommand::Open {
+                    all: arg == "all",
+                })));
+            }
+            "pithread" if arg.is_empty() => {
+                return Some(Self::Pi(PiCommand::Review(ReviewCommand::Thread)));
+            }
+            "piask" if arg.is_empty() => {
+                return Some(Self::Pi(PiCommand::Review(ReviewCommand::Ask)));
+            }
+            "pireply" => {
+                return Some(Self::Pi(PiCommand::Review(ReviewCommand::Reply(
+                    arg.into(),
+                ))));
+            }
+            "piresolve" | "pireopen" if arg.is_empty() => {
+                return Some(Self::Pi(PiCommand::Review(ReviewCommand::Resolve(
+                    name == "piresolve",
+                ))));
+            }
+            "piagents" if arg.is_empty() => return Some(Self::Pi(PiCommand::Agents)),
+            "pimain" if arg.is_empty() => return Some(Self::Pi(PiCommand::MainAgent)),
             "pisessions" | "pisession" if arg.is_empty() => {
                 return Some(Self::Pi(PiCommand::Sessions));
             }

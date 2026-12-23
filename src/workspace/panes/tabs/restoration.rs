@@ -210,8 +210,7 @@ impl Snapshot {
         for id in panes.tabs.ordered_ids() {
             let layout = panes.tabs.layout(id).expect("listed tab has a layout");
             let recent: Vec<_> = layout
-                .recent
-                .iter()
+                .owned()
                 .copied()
                 .filter(|id| files.contains_key(id))
                 .collect();

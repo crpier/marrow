@@ -3,9 +3,7 @@ use super::{
     Command, DocumentId, Effect, Input, Mode, Motion, Operator, PaneId, PiControl, PiQueueKind,
     PiRequest, Target, Workspace,
 };
-use crate::editing::panes::{
-    Axis, DiffColumns, GitDiffOptions, PaneCommand, PiCommand, PiHistoryAction,
-};
+use crate::editing::panes::{Axis, DiffColumns, GitDiffOptions, PaneCommand, PiCommand};
 
 use std::time::{Duration, Instant};
 
@@ -110,11 +108,7 @@ impl Workspace {
                         .any(|row| row.kind == PiQueueKind::Compact)
                 || matches!(
                     &effect,
-                    Some(
-                        Effect::AttachImage(_)
-                            | Effect::PiHistory(_)
-                            | Effect::Pi(PiRequest::Control(PiControl::New))
-                    )
+                    Some(Effect::AttachImage(_) | Effect::Pi(PiRequest::Control(PiControl::New)))
                 ))
         {
             self.coaching.pending_tip = tip;
@@ -232,9 +226,6 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
         })) => "Tip: gD opens repository changes",
         Pane(Pi(PiCommand::Open(None))) => "Tip: Space Space p starts Pi or focuses its prompt",
         Pane(Pi(PiCommand::Prompt)) => "Tip: Space Space i starts editing the Pi draft",
-        Pane(Pi(PiCommand::History(PiHistoryAction::Open))) => {
-            "Tip: Space Space B reads saved Pi history"
-        }
         Pane(Pi(PiCommand::Stash)) => "Tip: Space Space z stashes the Pi draft",
         Pane(Pi(PiCommand::PasteImage)) => "Tip: Space Space v attaches a clipboard image",
         Pane(Pi(PiCommand::ChooseImage)) => "Tip: Space Space o opens the image attachment prompt",
@@ -248,6 +239,11 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
         Pane(Pi(PiCommand::Thinking)) => "Tip: Space Space h chooses the Pi thinking level",
         Pane(Pi(PiCommand::CycleThinking)) => "Tip: Space Space H cycles the Pi thinking level",
         Pane(Pi(PiCommand::New)) => "Tip: Space Space n starts a fresh Pi session",
+        Pane(Pi(PiCommand::Review(crate::editing::panes::ReviewCommand::Open { all: false }))) => {
+            "Tip: Space Space r opens Pi review threads"
+        }
+        Pane(Pi(PiCommand::Agents)) => "Tip: Space Space g lists the session’s agents",
+        Pane(Pi(PiCommand::MainAgent)) => "Tip: Space Space b returns to the main agent",
         Pane(Pi(PiCommand::Sessions)) => "Tip: Space Space s finds saved Pi sessions",
         Pane(Pi(PiCommand::Abort)) => "Tip: Space Space a in Normal mode aborts the Pi turn",
         Pane(Pi(PiCommand::Compact(instructions))) if instructions.is_empty() => {
@@ -443,20 +439,8 @@ mod tests {
         assert!(suggestions.is_completion(0));
         assert!(w.handle(Input::Tab).is_none());
         assert!(w.handle(Input::Enter).is_none());
-        assert!(w.take_feedback().contains("No saved history"));
+        assert_eq!(w.take_feedback(), "Open older history in Pi Roam");
         assert_eq!(w.take_shortcut_tip(), None);
-        w.finish_pi(PiUpdate {
-            generation,
-            event: PiEvent::SessionFile("fixture.jsonl".into()),
-        });
-        assert!(matches!(
-            press(&mut w, ":pihistory\n"),
-            Some(Effect::PiHistory(_))
-        ));
-        assert_eq!(
-            w.take_shortcut_tip(),
-            Some("Tip: Space Space B reads saved Pi history")
-        );
     }
 
     #[test]
@@ -490,13 +474,15 @@ mod tests {
             ("pithinking", &[Char(' '), Char(' '), Char('h')]),
             ("pithinkingnext", &[Char(' '), Char(' '), Char('H')]),
             ("pinew", &[Char(' '), Char(' '), Char('n')]),
-            ("pihistory", &[Char(' '), Char(' '), Char('B')]),
             ("pistash", &[Char(' '), Char(' '), Char('z')]),
             ("piattach", &[Char(' '), Char(' '), Char('o')]),
             ("pipaste", &[Char(' '), Char(' '), Char('v')]),
             ("picompact", &[Char(' '), Char(' '), Char('C')]),
             ("registers", &[Char('s'), Char('"')]),
             ("reg", &[Char('s'), Char('"')]),
+            ("pireview", &[Char(' '), Char(' '), Char('r')]),
+            ("piagents", &[Char(' '), Char(' '), Char('g')]),
+            ("pimain", &[Char(' '), Char(' '), Char('b')]),
             ("pisessions", &[Char(' '), Char(' '), Char('s')]),
             ("pisession", &[Char(' '), Char(' '), Char('s')]),
             ("piabort", &[Char(' '), Char(' '), Char('a')]),
@@ -534,6 +520,7 @@ mod tests {
             "pi abc123",
             "piname test session",
             "piattach screenshot.png",
+            "pihistory",
             "pihistory older",
             "pihistory newer",
             "pihistory live",

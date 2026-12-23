@@ -1,5 +1,5 @@
 //! Choose the whitespace to insert on a new line, independent of presentation.
-use crate::document::Document;
+use crate::{document::Document, syntax::CodeSyntax};
 use std::time::{Duration, Instant};
 use tree_sitter::{ParseOptions, ParseState, Parser};
 
@@ -80,7 +80,7 @@ pub(super) fn after_break(
     let unit = document.indent_unit();
     if indent.len() + unit.len() <= MAX_AUTO_INDENT
         && document.len() <= MAX_PARSE_BYTES
-        && let Some(syntax) = BlockSyntax::for_document(document)
+        && let Some(syntax) = document.path().and_then(CodeSyntax::for_path)
         && opens_block(document, start, end, syntax, budget)
     {
         indent.push_str(unit);
@@ -88,38 +88,17 @@ pub(super) fn after_break(
     indent
 }
 
-#[derive(Clone, Copy)]
-enum BlockSyntax {
-    Rust,
-    Python,
-}
-
-impl BlockSyntax {
-    fn for_document(document: &Document) -> Option<Self> {
-        match document.path()?.extension()?.to_str()? {
-            "rs" => Some(Self::Rust),
-            "py" | "pyi" => Some(Self::Python),
-            _ => None,
-        }
-    }
-
-    fn grammar(self) -> tree_sitter::Language {
-        match self {
-            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-        }
-    }
-
+impl CodeSyntax {
     fn opener(self) -> u8 {
         match self {
-            Self::Rust => b'{',
+            Self::Rust | Self::JavaScript | Self::TypeScript | Self::Tsx => b'{',
             Self::Python => b':',
         }
     }
 
     fn is_opener(self, token: tree_sitter::Node<'_>) -> bool {
         match self {
-            Self::Rust => token.kind() == "{",
+            Self::Rust | Self::JavaScript | Self::TypeScript | Self::Tsx => token.kind() == "{",
             Self::Python => {
                 token.kind() == ":"
                     && token.parent().is_some_and(|parent| {
@@ -149,7 +128,7 @@ fn opens_block(
     document: &Document,
     start: usize,
     end: usize,
-    syntax: BlockSyntax,
+    syntax: CodeSyntax,
     budget: &mut SyntaxBudget,
 ) -> bool {
     // Most lines cannot add an indent, regardless of syntax.
@@ -219,14 +198,8 @@ mod tests {
         budget.deadline = Instant::now();
         let end = source.line_end(0);
         for _ in 0..2 {
-            assert!(opens_block(&source, 0, end, BlockSyntax::Rust, &mut budget));
+            assert!(opens_block(&source, 0, end, CodeSyntax::Rust, &mut budget));
         }
-        assert!(!opens_block(
-            &source,
-            0,
-            end,
-            BlockSyntax::Rust,
-            &mut budget
-        ));
+        assert!(!opens_block(&source, 0, end, CodeSyntax::Rust, &mut budget));
     }
 }

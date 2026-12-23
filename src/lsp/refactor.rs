@@ -1,6 +1,7 @@
-//! Explicit Rust refactor requests. Decode a whole workspace edit or reject it.
+//! Explicit refactor requests. Decode a whole workspace edit or reject it.
 use super::{
-    Client, Encoding, MAX_SOURCE, MAX_SYNC_BYTES, Position, Source, file_uri, line_text, uri_path,
+    Client, Encoding, Language, MAX_SOURCE, MAX_SYNC_BYTES, Position, Source, file_uri, js_ts_root,
+    line_text, python_root, uri_path,
 };
 use crate::document::{Edit, Transaction};
 use crop::Rope;
@@ -8,7 +9,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::MetadataExt,
@@ -42,7 +42,35 @@ pub struct RefactorRequest {
     pub(crate) started: SystemTime,
 }
 
+impl Language {
+    pub(crate) fn for_refactor(path: &Path) -> Option<Self> {
+        match Self::for_path(path)? {
+            language @ (Self::Rust | Self::Python | Self::JsTs) => Some(language),
+            _ => None,
+        }
+    }
+}
+
 impl RefactorRequest {
+    // Resolve markers off the editor thread. A subdirectory can belong to a
+    // different server even when the language and path prefix both match.
+    fn in_project(mut self, root: &Path) -> io::Result<Self> {
+        let origin = self.sources[0].source.path.clone();
+        let language = Language::for_refactor(&origin);
+        self.sources.retain(|item| {
+            Language::for_path(&item.source.path) == language
+                && supported_path(root, &item.source.path)
+        });
+        if self
+            .sources
+            .first()
+            .is_none_or(|item| item.source.path != origin)
+        {
+            return Err(invalid("buffer is outside the language server project"));
+        }
+        Ok(self)
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -111,23 +139,18 @@ impl Client {
         }) {
             return Err(invalid("language server does not support this operation"));
         }
-        if !source.path.starts_with(&server.root) {
-            return Err(invalid("Rust buffer is outside the Cargo workspace"));
-        }
+        let root = server.root.clone();
+        let request = tokio::task::spawn_blocking(move || request.in_project(&root))
+            .await
+            .map_err(io::Error::other)??;
+        let source = &request.sources[0].source;
         if server.indexing {
             server.connection.ready().await?;
             server.indexing = false;
         }
         // Do not fall back to disk for a loaded buffer excluded by the sync budget.
-        let root = server.root.clone();
         server
-            .sync(
-                request
-                    .sources
-                    .iter()
-                    .map(|item| &item.source)
-                    .filter(|source| source.path.starts_with(&root)),
-            )
+            .sync(request.sources.iter().map(|item| &item.source))
             .await?;
         let encoding = server.encoding;
         let mut params = json!({"textDocument": {"uri": file_uri(&source.path)}});
@@ -242,6 +265,7 @@ fn decode_plan(
     if edits.len() > MAX_FILES {
         return Err(invalid("too many buffers in workspace edit"));
     }
+    let origin = &request.sources[0].source.path;
     let mut seen = BTreeSet::new();
     let mut files = Vec::new();
     let (mut count, mut source_bytes, mut replacement_bytes) = (0, 0, 0);
@@ -258,8 +282,11 @@ fn decode_plan(
         let path = (uri.len() <= 16 * 1024)
             .then(|| uri_path(uri))
             .flatten()
-            .filter(|path| supported_path(root, path))
-            .ok_or_else(|| invalid("edit target is not a Rust file inside the Cargo workspace"))?;
+            .filter(|path| {
+                Language::for_refactor(path) == Language::for_refactor(origin)
+                    && supported_path(root, path)
+            })
+            .ok_or_else(|| invalid("edit target is outside this language server project"))?;
         if only.is_some_and(|only| only != path) {
             return Err(invalid("quick fix touches another buffer"));
         }
@@ -355,6 +382,31 @@ fn decode_plan(
     })
 }
 
+// typescript-language-server 6 wraps even plain spelling fixes in this
+// follow-up. Its handler only runs action.commands. Ignore the wrapper only
+// when there is nothing to run; edits always come from CodeAction.edit.
+fn inert_ts_wrapper(command: &Value, path: &Path) -> bool {
+    let Some([argument]) = command["arguments"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let action = &argument["action"];
+    let Some([change]) = action["changes"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    Language::for_path(path) == Some(Language::JsTs)
+        && command["command"] == "_typescript.applyCodeActionCommand"
+        && argument["documentUri"]
+            .as_str()
+            .and_then(uri_path)
+            .as_deref()
+            == Some(path)
+        && change["fileName"].as_str().map(Path::new) == Some(path)
+        && change.get("isNewFile").is_none_or(|flag| flag == false)
+        && action
+            .get("commands")
+            .is_none_or(|items| items.as_array().is_some_and(Vec::is_empty))
+}
+
 fn decode_actions(
     root: &Path,
     encoding: Encoding,
@@ -369,7 +421,8 @@ fn decode_actions(
     };
     let mut result = Vec::new();
     for mut action in actions.into_iter().take(MAX_ACTIONS) {
-        if !action["command"].is_null()
+        let command = &action["command"];
+        if (!command.is_null() && !inert_ts_wrapper(command, &request.sources[0].source.path))
             || !action["disabled"].is_null()
             || !action["kind"]
                 .as_str()
@@ -421,15 +474,26 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 fn supported_path(root: &Path, path: &Path) -> bool {
-    path.is_absolute()
-        && path.starts_with(root)
-        && path.extension() == Some(OsStr::new("rs"))
-        && path
+    if !path.is_absolute()
+        || !path.starts_with(root)
+        || !path
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    {
+        return false;
+    }
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    match Language::for_path(path) {
+        Some(Language::Rust) => true, // Cargo workspaces include nested crates.
+        Some(Language::Python) => python_root(directory) == root,
+        Some(Language::JsTs) => js_ts_root(directory).as_deref() == Some(root),
+        _ => false,
+    }
 }
 
-/// Read only regular, canonical Rust targets, bounded even if the file grows.
+/// Read only regular, canonical project targets, bounded even if the file grows.
 /// Unopened files have no server version: check mtime and ctime against the
 /// request start before interpreting their positions in the disk snapshot.
 pub(crate) fn read_refactor_disk(
@@ -586,6 +650,95 @@ mod tests {
         let fixes = decode_actions(root, Encoding::Utf16, &request, actions).unwrap();
         assert_eq!(fixes.len(), 1);
         assert_eq!(fixes[0].0, "valid");
+    }
+
+    #[test]
+    fn direct_ty_import_and_ts_spelling_fixes_but_no_follow_up_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let mut request = request(&root, "Path('.')\r\n");
+        request.kind = RefactorKind::QuickFix;
+        let source = &mut request.sources[0].source;
+        source.path = root.join("main.py");
+        let uri = file_uri(&source.path);
+        let actions = json!([{"kind":"quickfix", "title":"import pathlib.Path",
+            "edit":{"changes":{uri:[edit(0,0,"from pathlib import Path\n")]}}}]);
+        let fixes = decode_actions(&root, Encoding::Utf16, &request, actions).unwrap();
+        assert_eq!(
+            fixes[0].1.files[0].transaction.edits[0].text,
+            "from pathlib import Path\r\n"
+        );
+
+        let source = &mut request.sources[0].source;
+        source.path = root.join("main.tsx");
+        source.text = Rope::from("abcc");
+        let uri = file_uri(&source.path);
+        let fix = json!({"kind":"quickfix", "title":"Change spelling to 'abc'",
+            "command":{"command":"_typescript.applyCodeActionCommand", "arguments":[{
+                "documentUri":uri, "action":{"fixName":"spelling","changes":[{"fileName":source.path}]}
+            }]},
+            "edit":{"documentChanges":[{"textDocument":{"uri":uri,"version":3},"edits":[edit(0,4,"abc")]}]}});
+        let mut with_command = fix.clone();
+        with_command["command"]["arguments"][0]["action"]["commands"] =
+            json!([{"type":"install package"}]);
+        let mut stale = fix.clone();
+        stale["edit"]["documentChanges"][0]["textDocument"]["version"] = json!(2);
+        let fixes = decode_actions(
+            &root,
+            Encoding::Utf16,
+            &request,
+            Value::Array(vec![fix, with_command, stale]),
+        )
+        .unwrap();
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0].1.files[0].transaction.edits[0].text, "abc");
+    }
+
+    #[test]
+    fn rename_uses_unsaved_companions_but_never_crosses_language_or_project() {
+        for (main, companion, nested_marker) in [
+            ("lib.py", "use.pyi", "pyproject.toml"),
+            ("lib.ts", "use.jsx", "package-lock.json"),
+            ("lib.js", "use.tsx", "deno.json"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fs::create_dir(root.join(".git")).unwrap();
+            let nested = root.join("nested");
+            fs::create_dir(&nested).unwrap();
+            fs::write(nested.join(nested_marker), "{}").unwrap();
+            let mut request = request(&root, "old");
+            let origin = root.join(main);
+            request.sources[0].source.path = origin.clone();
+            let other = root.join(companion);
+            for path in [other.clone(), nested.join(companion)] {
+                let mut item = request.sources[0].clone();
+                item.source.path = path;
+                item.source.text = Rope::from("use(old)");
+                request.sources.push(item);
+            }
+            for path in [nested.join(companion), root.join("lib.rs")] {
+                fs::write(path, "use(old)").unwrap();
+            }
+            request.started += Duration::from_secs(1);
+            let request = request.in_project(&root).unwrap();
+            assert_eq!(request.sources.len(), 2);
+            let rename = |path: &Path| {
+                decode_plan(
+                    &root,
+                    Encoding::Utf16,
+                    &request,
+                    None,
+                    json!({"changes":{file_uri(&origin):[edit(0,3,"new")],file_uri(path):[edit(4,7,"new")]}}),
+                )
+            };
+            let plan = rename(&other).unwrap();
+            assert_eq!(plan.files.len(), 2);
+            assert_eq!(plan.files[1].source.to_string(), "use(old)");
+            assert!(rename(&nested.join(companion)).is_err());
+            assert!(rename(&root.join("lib.rs")).is_err());
+        }
     }
 
     #[test]

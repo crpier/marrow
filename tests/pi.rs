@@ -149,60 +149,45 @@ fn refused_switch_keeps_pi_attached_and_a_new_draft_cancels_the_handoff() {
 }
 
 #[test]
-fn pi_queues_follow_ups_one_at_a_time_after_settlement_and_keeps_new_draft() {
+fn pi_sends_follow_ups_while_busy_and_only_clears_the_acknowledged_revision() {
     let (mut w, generation) = started();
     let event = |w: &mut Workspace, event| w.finish_pi(PiUpdate { generation, event });
     assert!(keys(&mut w, "ifirst\x13").is_none());
     assert!(w.message.contains("memory only"));
     event(&mut w, PiEvent::Busy);
-    assert!(keys(&mut w, " second\x19").is_none());
-    assert!(w.message.contains("queued in Den"));
-    assert!(w.document.is_empty());
-    assert!(keys(&mut w, "ithird").is_none());
-    assert!(w.handle(Input::Control('\r')).is_none());
-    assert!(keys(&mut w, "inot submitted\x1b").is_none());
+    let Some(Effect::Pi(PiRequest::Deliver(first))) = keys(&mut w, " second\x19") else {
+        panic!("expected an immediate follow-up");
+    };
+    assert_eq!(first.kind, PiDeliveryKind::FollowUp);
+    assert_eq!(first.message.text(), "first second");
+    assert_eq!(w.document.snapshot().to_string(), "first second");
+    assert!(keys(&mut w, "\x19").is_none());
     assert!(keys(&mut w, ":pi other\n").is_none());
     assert!(keys(&mut w, ":piclose\n").is_none());
-    assert!(matches!(
-        keys(&mut w, ":piabort\n"),
-        Some(Effect::Pi(PiRequest::Abort))
-    ));
-
-    let Some(PiRequest::Deliver(first)) = event(&mut w, PiEvent::Ready) else {
-        panic!("expected queued message");
-    };
-    assert!(
-        event(&mut w, PiEvent::Ready).is_none(),
-        "do not race an acknowledgment"
+    event(
+        &mut w,
+        PiEvent::Delivered {
+            id: first.id,
+            result: Ok(()),
+        },
     );
-    assert!(
-        event(
-            &mut w,
-            PiEvent::Delivered {
-                id: first.id,
-                result: Ok(())
-            }
-        )
-        .is_none()
-    );
-    let Some(PiRequest::Deliver(second)) = event(&mut w, PiEvent::Ready) else {
-        panic!("expected the second queued message");
+    assert!(w.document.is_empty());
+    keys(&mut w, "ithird");
+    let Some(Effect::Pi(PiRequest::Deliver(second))) = w.handle(Input::Control('\r')) else {
+        panic!("expected explicit modified Enter follow-up without waiting for idle");
     };
+    assert_eq!(second.kind, PiDeliveryKind::FollowUp);
     assert_ne!(first.id, second.id);
-    assert!(
-        event(
-            &mut w,
-            PiEvent::Delivered {
-                id: first.id,
-                result: Ok(())
-            }
-        )
-        .is_none()
+    event(
+        &mut w,
+        PiEvent::Delivered {
+            id: first.id,
+            result: Ok(()),
+        },
     );
-    assert!(
-        event(&mut w, PiEvent::Ready).is_none(),
-        "old ack must not release this slot"
-    );
+    assert_eq!(w.document.snapshot().to_string(), "third");
+    keys(&mut w, "ccnot submitted\x1b");
+    assert!(keys(&mut w, "\x19").is_none());
     event(
         &mut w,
         PiEvent::Delivered {
@@ -212,40 +197,25 @@ fn pi_queues_follow_ups_one_at_a_time_after_settlement_and_keeps_new_draft() {
     );
     assert!(event(&mut w, PiEvent::Ready).is_none());
     assert_eq!(w.document.snapshot().to_string(), "not submitted");
-    let Some(Effect::Pi(PiRequest::Deliver(submission))) = w.handle(Input::Control('\r')) else {
-        panic!("expected explicit modified Enter send");
-    };
-    assert_eq!(submission.kind, PiDeliveryKind::Prompt);
-    assert_eq!(submission.message.text(), "not submitted");
+    expect_send(&mut w, "\x19", "not submitted");
 }
 
 #[test]
-fn pi_defers_a_follow_up_only_if_the_busy_race_happened_before_sending() {
+fn pi_close_detaches_without_stopping_or_draining_remote_work() {
     let (mut w, generation) = started();
-    let event = |w: &mut Workspace, event| w.finish_pi(PiUpdate { generation, event });
-    event(&mut w, PiEvent::Busy);
-    assert!(keys(&mut w, "ifirst\x19").is_none());
-    assert!(keys(&mut w, "isecond\x19").is_none());
-    let Some(PiRequest::Deliver(first)) = event(&mut w, PiEvent::Ready) else {
-        panic!("expected first queued message");
-    };
-    event(&mut w, PiEvent::Busy);
-    assert!(event(&mut w, PiEvent::FollowUpDeferred(first.id)).is_none());
-    let Some(PiRequest::Deliver(released)) = event(&mut w, PiEvent::Ready) else {
-        panic!("expected the deferred message before the second");
-    };
-    assert_eq!(released.id, first.id);
-    event(
-        &mut w,
-        PiEvent::Delivered {
-            id: released.id,
-            result: Err("wire rejection".into()),
+    for event in [
+        PiEvent::Busy,
+        PiEvent::Queue {
+            steering: vec!["steer".into()],
+            follow_up: vec!["queued elsewhere".into()],
         },
-    );
-    let Some(PiRequest::Deliver(second)) = event(&mut w, PiEvent::Ready) else {
-        panic!("expected only the second message after the rejection");
-    };
-    assert_ne!(second.id, first.id);
+    ] {
+        assert!(w.finish_pi(PiUpdate { generation, event }).is_none());
+    }
+    assert!(matches!(
+        keys(&mut w, ":piclose\n"),
+        Some(Effect::Pi(PiRequest::Close))
+    ));
 }
 
 #[test]
@@ -258,7 +228,10 @@ fn pi_disconnected_work_never_dispatches_in_a_new_session() {
         })
     };
     old_event(&mut w, PiEvent::Busy);
-    assert!(keys(&mut w, "iold queue\x19").is_none());
+    assert!(matches!(
+        keys(&mut w, "iold queue\x19"),
+        Some(Effect::Pi(PiRequest::Deliver(_)))
+    ));
     assert!(old_event(&mut w, PiEvent::Ended(Some("disconnected".into()))).is_none());
     let Some(Effect::Pi(PiRequest::Open { generation, .. })) = keys(&mut w, ":pi new\n") else {
         panic!("expected a new native session");
@@ -313,16 +286,21 @@ fn pi_compaction_waits_for_new_arrivals_during_idle_preflight() {
         panic!("expected compaction preflight");
     };
     assert!(w.document.is_empty());
-    assert!(keys(&mut w, "ione more message\x19").is_none());
-    let Some(PiRequest::Deliver(message)) = event(
-        &mut w,
-        PiEvent::CompactChecked {
-            id,
-            result: Ok(false),
-        },
-    ) else {
+    let Some(Effect::Pi(PiRequest::Deliver(message))) = keys(&mut w, "ione more message\x19")
+    else {
         panic!("new follow-up must go first");
     };
+    assert_eq!(message.kind, PiDeliveryKind::FollowUp);
+    assert!(
+        event(
+            &mut w,
+            PiEvent::CompactChecked {
+                id,
+                result: Ok(false)
+            }
+        )
+        .is_none()
+    );
     event(
         &mut w,
         PiEvent::Delivered {
@@ -330,8 +308,16 @@ fn pi_compaction_waits_for_new_arrivals_during_idle_preflight() {
             result: Ok(()),
         },
     );
+    event(
+        &mut w,
+        PiEvent::Queue {
+            steering: vec![],
+            follow_up: vec!["one more message".into()],
+        },
+    );
+    assert!(event(&mut w, PiEvent::Ready).is_none());
     assert!(
-        matches!(event(&mut w, PiEvent::Ready), Some(PiRequest::CompactCheck { id: next, .. }) if next == id)
+        matches!(event(&mut w, PiEvent::Queue { steering: vec![], follow_up: vec![] }), Some(PiRequest::CompactCheck { id: next, .. }) if next == id)
     );
     let Some(PiRequest::Compact {
         id: next,
@@ -580,8 +566,12 @@ fn accepted_draft_clears_after_tab_close_but_does_not_clear_new_edits() {
 }
 
 #[test]
-fn ordinary_quit_waits_for_pi_and_rechecks_edits_after_shutdown() {
+fn ordinary_quit_detaches_even_when_busy_and_rechecks_edits_after_shutdown() {
     let (mut w, generation) = started();
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Busy,
+    });
     keys(&mut w, ":qa\n");
     assert!(!w.should_quit);
     assert!(matches!(w.take_pi_quit_request(), Some(PiRequest::Quit)));
@@ -589,16 +579,6 @@ fn ordinary_quit_waits_for_pi_and_rechecks_edits_after_shutdown() {
         generation,
         event: PiEvent::Busy,
     });
-    keys(&mut w, ":qa\n");
-    assert!(!w.should_quit);
-    assert!(w.take_pi_quit_request().is_none());
-
-    w.finish_pi(PiUpdate {
-        generation,
-        event: PiEvent::Ready,
-    });
-    keys(&mut w, ":qa\n");
-    assert!(matches!(w.take_pi_quit_request(), Some(PiRequest::Quit)));
     keys(&mut w, "gTi!\x1b");
     assert!(w.document.is_dirty());
     w.finish_pi(PiUpdate {

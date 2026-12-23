@@ -94,7 +94,7 @@ The terminal application that hosts Den's terminal frontend, such as Ghostty. It
 ### Pi
 
 **Pi session**:
-A native Pi conversation. Pi owns the on-disk history; Den displays a projection of one session at a time.
+A Pi Roam session, with a main conversation and possibly subagent conversations. Roam owns the history; Den displays one conversation at a time. Switching between the main agent and a subagent does not change sessions.
 
 **Turn**:
 A user prompt and Pi’s work on it, including any tool rounds. A **steer** changes the direction of work in progress; a **follow-up** requests work afterward.
@@ -102,11 +102,14 @@ A user prompt and Pi’s work on it, including any tool rounds. A **steer** chan
 **Draft**:
 An editable prompt with no scheduled delivery. It may include **annotations** and **image references**.
 
+**Review thread**:
+A line comment and its replies in a Pi Roam session’s Changes pane. A **review draft** is stored on Roam for the signed-in person, unlike the local agent **draft**. A Quickfix entry points to the thread; removing the entry does not resolve or delete the thread.
+
 **Stashed draft**:
 The contents of a **draft**, including **annotations** and images, set aside in a register for later use in the same Den instance, independent of the **Pi session**.
 
 **Queued message**:
-A **steer** or **follow-up** awaiting delivery to the agent without further user action. A follow-up waiting in Den can be retracted; a steer already submitted to Pi cannot.
+A **steer** or **follow-up** awaiting delivery to the agent without further user action. Roam owns submitted messages. Den shows pending items; the sender can withdraw a still-queued message in Roam.
 
 ### Workspace and editing
 
@@ -118,6 +121,12 @@ _Avoid_: Client (which suggests a client–server relationship)
 The directory that defines the scope of project tools such as project search. It can differ from the process working directory and a language server's root.
 _Avoid_: Working directory (when referring to project scope)
 
+**Project bookmark**:
+A saved file destination within a project. Visiting it resumes the file at its last cursor position.
+
+**Named mark**:
+A position in a file, named within a project. It identifies a specific line and column independently of where the cursor was last left.
+
 **Jump**:
 A deliberate departure from one document location to another, as distinct from routine cursor movement.
 
@@ -126,7 +135,7 @@ The sequence of buffer locations a window can revisit by going backward and forw
 _Avoid_: Undo history (which records text changes)
 
 **Symbol occurrence**:
-A location in the current buffer that language tooling identifies as the same symbol as the one at the caret. In Rust, the validated occurrences form the `Ctrl-n` / `Ctrl-p` cycle and are the only locations eligible for idle occurrence highlighting.
+A location in the current buffer that language tooling identifies as the same symbol as the one at the caret. The validated occurrences form the `Ctrl-n` / `Ctrl-p` cycle and are the only locations eligible for idle occurrence highlighting.
 _Avoid_: Text match (which need not refer to the same symbol)
 
 **Symbol breadcrumbs**:

@@ -91,7 +91,11 @@ pub(crate) fn report(tool: Option<&str>) -> Vec<String> {
         "Move explorer deletions to Trash",
         "Explorer browsing and renames still work",
     );
-    add("pi", "Pi conversations", "Install pi and retry :pi");
+    add(
+        "node",
+        "Pi Roam client",
+        "See docs/roam.md for sign-in and setup",
+    );
     if tool.is_none() {
         rows.push("OSC 5522: text copy via outer terminal (support not probed)".into());
     } else if rows.len() == 2 {

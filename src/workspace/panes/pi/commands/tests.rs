@@ -352,6 +352,7 @@ fn pi_command_menu_can_accept_absolute_paths_without_replacing_the_slash() {
             call: None,
             documentation: None,
             import: None,
+            resolve_call: None,
         }],
     });
     let menu = w.completion_view().unwrap();

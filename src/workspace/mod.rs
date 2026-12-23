@@ -42,10 +42,8 @@ mod macros;
 pub(crate) mod modal_target;
 use modal_target::EditorState;
 mod markdown;
-mod nest;
 mod numbers;
 mod panes;
-pub use nest::{NestReply, NestRequest};
 use panes::{
     buffers::SaveTarget,
     open_item::{Editing, WriteDestination},
@@ -53,9 +51,9 @@ use panes::{
 mod pi;
 pub(crate) use pi::PiCommandKind;
 pub use pi::{
-    PiAction, PiAnswer, PiControl, PiDelivery, PiDeliveryKind, PiEvent, PiModel, PiNoticeLevel,
-    PiQuestion, PiQuestionKind, PiReply, PiRequest, PiResume, PiSavedSession, PiSessionStats,
-    PiThinkingLevels, PiUpdate, run_pi,
+    PiAction, PiAgent, PiControl, PiDelivery, PiDeliveryKind, PiEvent, PiModel, PiNoticeLevel,
+    PiRequest, PiResume, PiReview, PiSavedSession, PiSessionStats, PiThinkingLevels, PiUpdate,
+    run_pi,
 };
 mod picker;
 mod preview;
@@ -68,7 +66,6 @@ mod search;
 mod spell;
 mod subprocess;
 mod terminals;
-mod tool_rows;
 mod tree_listing;
 mod usage;
 mod viewport;
@@ -94,6 +91,7 @@ pub use git::{
     GitStage, GitStageOutcome,
 };
 pub use jumps::{MAX_SHARED_JUMPS, SavedJump};
+pub use panes::SavedMark;
 pub use panes::explorer::{ExplorerReply, ExplorerRequest};
 pub(crate) use panes::explorer::{GitMark, RowKind};
 pub(crate) use panes::git_diff::{
@@ -101,11 +99,8 @@ pub(crate) use panes::git_diff::{
 };
 pub use panes::live_markdown::{MarkdownUpdate, MarkdownUpdateResult};
 pub use panes::refactor::RefactorCheck;
-pub use panes::{
-    DocumentId, OpenDocument, OpenedDocument, PaneArea, PaneId, PiHistoryReply, PiHistoryRequest,
-    ProjectWorkspace,
-};
-pub(crate) use panes::{PiQuestionView, PiQueueKind, PiQueuePanel, PiQueueRowLabel};
+pub use panes::{DocumentId, OpenDocument, OpenedDocument, PaneArea, PaneId, ProjectWorkspace};
+pub(crate) use panes::{PiQueueKind, PiQueuePanel, PiQueueRowLabel};
 pub use picker::{
     BranchSwitch, Picker, PickerPreviewRequest, PickerPreviewResponse, PickerRequest,
     PickerResponse,
@@ -192,9 +187,7 @@ pub enum Effect {
     SwitchBranch(BranchSwitch),
     GitRead(GitRead),
     GitDiff(DiffRequest),
-    Nest(NestRequest),
     Pi(PiRequest),
-    PiHistory(PiHistoryRequest),
     Terminal {
         document: DocumentId,
         keys: Vec<Input>,
@@ -279,7 +272,6 @@ pub struct Workspace {
     bookmarks: resume::Bookmarks,
     terminals: terminals::TerminalBuffers,
     agent_choice: Option<panes::AgentChoice>,
-    nest: panes::Nest,
     pi: panes::Pi,
     project_root: Option<std::path::PathBuf>,
     launch_directory: Option<std::path::PathBuf>,
@@ -334,7 +326,6 @@ impl Workspace {
             bookmarks: resume::Bookmarks::default(),
             terminals: terminals::TerminalBuffers::default(),
             agent_choice: None,
-            nest: panes::Nest::default(),
             pi: panes::Pi::default(),
             project_root: None,
             launch_directory: std::env::current_dir().ok(),
@@ -359,9 +350,6 @@ impl Workspace {
     }
 
     pub fn handle(&mut self, input: Input) -> Option<Effect> {
-        if !matches!(input, Input::Escape | Input::Control('c')) {
-            self.cancel_pi_prompt_read();
-        }
         self.track_coverage_input(|workspace| workspace.handle_input(input))
     }
 
@@ -371,6 +359,7 @@ impl Workspace {
         // A reply must never consume a newer key or land after a context
         // changed and then returned to the same cursor and mode.
         self.git.review_allowed = false;
+        self.cancel_review_pin();
         let mut owner = self.input_owner();
         if owner == InputOwner::Editor
             && matches!(input, Input::Control('y' | '\r' | 'g'))
@@ -380,9 +369,6 @@ impl Workspace {
             return None;
         }
         self.cancel_image_read();
-        if owner == InputOwner::PiQuestion {
-            return self.pi_question_input(input);
-        }
         if owner == InputOwner::PiAnnotation {
             return self.pi_annotation_input(input);
         }
@@ -395,9 +381,6 @@ impl Workspace {
         }
         self.fence_occurrences(&input);
         self.cancel_clipboard_paste();
-        if self.release_nest_navigation(&input) {
-            return None;
-        }
         let cancel = matches!(input, Input::Escape | Input::Control('c'));
         match owner {
             InputOwner::RejectedInsert => {
@@ -540,22 +523,6 @@ impl Workspace {
             self.retain_agent_draft();
             return None;
         }
-        match self.nest_draft_input(&input) {
-            Routing::PassThrough => {}
-            Routing::Handled => return None,
-            Routing::Effect(effect) => return Some(effect),
-        }
-        if input == Input::Enter
-            && self.modal.mode() == Mode::Normal
-            && self.is_nest_conversation_pane(self.active_pane())
-        {
-            return self.execute(Command::Pane(crate::editing::panes::PaneCommand::Nest(
-                crate::editing::panes::NestCommand::Prompt,
-            )));
-        }
-        if matches!(input, Input::Escape | Input::Control('c')) && self.cancel_pi_history_read() {
-            return None;
-        }
         match self.pi_draft_input(&input) {
             Routing::PassThrough => {}
             Routing::Handled => return None,
@@ -567,9 +534,6 @@ impl Workspace {
         {
             if let Some(key) = self.pi_fold_key_at_caret() {
                 return self.change_pi_tools(Some(key));
-            }
-            if self.pi_history_focused() {
-                return None;
             }
             return self.execute(Command::Pane(crate::editing::panes::PaneCommand::Pi(
                 crate::editing::panes::PiCommand::Prompt,
@@ -625,7 +589,7 @@ impl Workspace {
     }
 
     fn take_selection(&mut self) -> Option<Selection> {
-        modal_target::take_selection(&mut self.view, &mut self.modal)
+        self.editor().take_selection()
     }
 
     fn finish_visual_change(&mut self) {
@@ -939,16 +903,14 @@ impl Workspace {
             QuickfixJump { backward, count } => return self.jump_quickfix(backward, count),
             QuickfixEdge { last } => return self.jump_quickfix_edge(last),
             TodoJump { backward, count } if self.document.is_pi() => {
-                return self.jump_pi_tool(backward, count);
+                self.jump_pi_tool(backward, count);
             }
             TodoJump { backward, count } => self.jump_to_todo(backward, count),
             PiJump {
                 kind,
                 backward,
                 count,
-            } => {
-                return self.jump_pi_message(kind, backward, count);
-            }
+            } => self.jump_pi_message(kind, backward, count),
             HeadingJump {
                 backward,
                 count,
@@ -1001,6 +963,8 @@ impl Workspace {
             ToggleBottomTerminal => self.toggle_bottom_terminal(),
             LazyGit => return self.start_lazygit(),
             VisitBookmark(slot) => return self.visit_bookmark(slot),
+            SetMark(name) => self.set_mark(name),
+            JumpMark(name) => return self.jump_mark(name),
             PickGitFiles { query } => return self.start_picker(Some(query)),
             PickDocuments => return self.start_picker(None),
             VisitHistory(id) => {
@@ -1149,6 +1113,7 @@ impl Workspace {
             Ok(ExternalChange::Unchanged) => {}
             Ok(ExternalChange::Stale) => self.message = "Reload canceled (document changed)".into(),
             Ok(ExternalChange::Reloaded) => {
+                self.panes.reload_marks(&self.document);
                 self.reset_search_preview_after_reload();
                 self.panes.normalize_views(&self.document, true);
                 if self.view.selection.take().is_some() {

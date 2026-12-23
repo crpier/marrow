@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 pub(super) enum Kind {
     Coaching,
     Feedback,
-    PiQuestion { generation: u64, sequence: u64 },
 }
 
 pub(super) struct Toast {

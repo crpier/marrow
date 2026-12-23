@@ -131,6 +131,40 @@ enum Language {
     AngularHtml,
 }
 
+/// Grammars shared by live structural editing and LSP identifier validation.
+/// A highlighting query alone does not imply support for editing a language.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodeSyntax {
+    Rust,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    Python,
+}
+
+impl CodeSyntax {
+    pub(crate) fn for_path(path: &Path) -> Option<Self> {
+        Some(match Language::for_path(path)? {
+            Language::Rust => Self::Rust,
+            Language::Python => Self::Python,
+            Language::JavaScript => Self::JavaScript,
+            Language::TypeScript => Self::TypeScript,
+            Language::Tsx => Self::Tsx,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn grammar(self) -> tree_sitter::Language {
+        match self {
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FenceLanguage(Language);
 

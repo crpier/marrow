@@ -5,7 +5,7 @@ use crate::{
         generated_text::GeneratedText,
         rendered_markdown::{PiBlock, PiEntryKind, PiTone, PiToolDetail},
     },
-    editing::{PiJumpKind, panes::PiHistoryAction},
+    editing::PiJumpKind,
     workspace::picker::{Picker, pi_conversation::Passage},
 };
 
@@ -15,9 +15,9 @@ impl Workspace {
         kind: PiJumpKind,
         backward: bool,
         count: usize,
-    ) -> Option<Effect> {
+    ) {
         if !self.document.is_pi() {
-            return None;
+            return;
         }
         let kind = match kind {
             PiJumpKind::Prompt => PiEntryKind::User,
@@ -27,37 +27,34 @@ impl Workspace {
         self.jump_pi_entry(kind, backward, count)
     }
 
-    pub(in crate::workspace) fn jump_pi_tool(
-        &mut self,
-        backward: bool,
-        count: usize,
-    ) -> Option<Effect> {
+    pub(in crate::workspace) fn jump_pi_tool(&mut self, backward: bool, count: usize) {
         self.jump_pi_entry(PiEntryKind::Tool, backward, count)
     }
 
-    fn jump_pi_entry(&mut self, kind: PiEntryKind, backward: bool, count: usize) -> Option<Effect> {
-        let entries = &self.document.rendered_markdown()?.pi_entries;
+    fn jump_pi_entry(&mut self, kind: PiEntryKind, backward: bool, count: usize) {
+        let Some(rendered) = self.document.rendered_markdown() else {
+            return;
+        };
+        let entries = &rendered.pi_entries;
         // A caret anywhere on the label is already at that stop.
         let line = self.document.line_start(self.cursor_line());
-        let mut remaining = count.max(1);
-        let mut visit = |entry: &crate::document::rendered_markdown::PiEntry| {
-            if entry.kind != kind {
-                return None;
-            }
-            remaining -= 1;
-            (remaining == 0).then_some(entry.offset)
-        };
+        let index = count.saturating_sub(1);
         let target = if backward {
             let end = entries.partition_point(|entry| entry.offset < line);
-            entries[..end].iter().rev().find_map(&mut visit)
+            entries[..end]
+                .iter()
+                .rev()
+                .filter(|entry| entry.kind == kind)
+                .nth(index)
         } else {
             let start = entries.partition_point(|entry| entry.offset <= line);
-            entries[start..].iter().find_map(&mut visit)
+            entries[start..]
+                .iter()
+                .filter(|entry| entry.kind == kind)
+                .nth(index)
         };
-        if let Some(offset) = target {
-            self.land_on_pi_entry(offset);
-        } else if kind == PiEntryKind::User {
-            return self.jump_pi_prompt_boundary(backward, remaining);
+        if let Some(entry) = target {
+            self.land_on_pi_entry(entry.offset);
         } else {
             let direction = if backward { "previous" } else { "next" };
             let label = match kind {
@@ -69,7 +66,6 @@ impl Workspace {
             };
             self.message = format!("No {direction} {label}");
         }
-        None
     }
 
     fn land_on_pi_entry(&mut self, offset: usize) {
@@ -81,12 +77,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn go_to_pi_tail(&mut self) {
-        if self.pi_history_focused() {
-            self.pi_history_command(PiHistoryAction::Live);
-        } else {
-            self.cancel_pi_history_read();
-        }
-        if self.document.is_pi() && !self.pi_history_focused() {
+        if self.document.is_pi() {
             self.message.clear();
             self.view.pi_reading = false;
             self.land_at(self.document.line_end(self.document.line_count() - 1));
@@ -144,12 +135,6 @@ impl Workspace {
     }
 
     pub(super) fn toggle_pi_thinking(&mut self) -> Option<Effect> {
-        if self.pi_history_focused() {
-            self.change_pi_history_display(
-                crate::workspace::pi::transcript::SavedDisplay::Thinking,
-            );
-            return None;
-        }
         if matches!(
             self.pi.state,
             State::Disconnected | State::Closing | State::Switching

@@ -23,43 +23,38 @@ fn refuse_substitution(w: &mut Workspace) {
 }
 
 #[test]
-fn editable_agent_drafts_cannot_be_substituted_exported_or_written_with_quit() {
+fn editable_pi_draft_cannot_be_substituted_exported_or_written_with_quit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("not-a-draft.txt");
-    for (doc, label) in [
-        (Document::from_pi_draft("old"), "Pi prompt"),
-        (Document::from_nest_draft("old"), "Nest prompt"),
-    ] {
-        let mut w = Workspace::new(doc);
-        let id = w.active_document_id();
-        w.layout_panes(80, 20);
-        for input in [Input::Char('i'), Input::Char('X'), Input::Escape] {
-            assert!(w.handle(input).is_none());
-        }
-        assert_eq!(w.document.snapshot().to_string(), "Xold");
-        assert_eq!(w.item_label(id).as_deref(), Some(label));
-        refuse_substitution(&mut w);
-        for command in ["w", "wq"] {
-            assert!(ex(&mut w, command).is_none());
-            assert_eq!(w.message, "Draft kept in memory only; nothing sent");
-            assert!(w.prompt().is_none() && !w.should_quit);
-        }
-        assert!(ex(&mut w, &format!("w {}", path.display())).is_none());
-        assert_eq!(w.message, "Focus a writable document to save");
-        assert_eq!(w.document.snapshot().to_string(), "Xold");
-        assert!(w.prompt().is_none() && !path.exists());
-
-        // The draft stays an editable, non-writable item even with a normal
-        // scratch window focused elsewhere.
-        assert!(ex(&mut w, "new").is_none());
-        assert_ne!(w.active_document_id(), id);
-        let draft = w.open_item(id).unwrap();
-        assert_eq!(draft.label(), label);
-        assert!(matches!(draft.editing(), Editing::Ordinary));
-        assert!(draft.write_destination().is_none());
-        assert!(ex(&mut w, "w").is_none());
-        assert!(w.choosing_save_path());
+    let mut w = Workspace::new(Document::from_pi_draft("old"));
+    let id = w.active_document_id();
+    w.layout_panes(80, 20);
+    for input in [Input::Char('i'), Input::Char('X'), Input::Escape] {
+        assert!(w.handle(input).is_none());
     }
+    assert_eq!(w.document.snapshot().to_string(), "Xold");
+    assert_eq!(w.item_label(id).as_deref(), Some("Pi prompt"));
+    refuse_substitution(&mut w);
+    for command in ["w", "wq"] {
+        assert!(ex(&mut w, command).is_none());
+        assert_eq!(w.message, "Draft kept in memory only; nothing sent");
+        assert!(w.prompt().is_none() && !w.should_quit);
+    }
+    assert!(ex(&mut w, &format!("w {}", path.display())).is_none());
+    assert_eq!(w.message, "Focus a writable document to save");
+    assert_eq!(w.document.snapshot().to_string(), "Xold");
+    assert!(w.prompt().is_none() && !path.exists());
+
+    // The draft stays an editable, non-writable item even with a normal
+    // scratch window focused elsewhere.
+    assert!(ex(&mut w, "new").is_none());
+    assert_ne!(w.active_document_id(), id);
+    let draft = w.open_item(id).unwrap();
+    assert_eq!(draft.label(), "Pi prompt");
+    assert!(matches!(draft.editing(), Editing::Ordinary));
+    assert!(draft.write_destination().is_none());
+    assert!(ex(&mut w, "w").is_none());
+    assert!(w.choosing_save_path());
 }
 
 #[test]

@@ -1,10 +1,13 @@
 use crate::workspace::pi::{self, PiControl, PiModel, PiRequest, PiThinkingLevels};
 
-use super::{DraftAttachment, Effect, State, Workspace, questions};
+use super::{DraftAttachment, Effect, State, Workspace};
 
 impl Workspace {
     pub(super) fn pi_can_change_settings(&self) -> bool {
-        self.pi_can_close() && !self.pi.models_pending && !self.pi.thinking_pending
+        self.pi.state == State::Idle
+            && !self.pi_busy_delivery()
+            && !self.pi.models_pending
+            && !self.pi.thinking_pending
     }
 
     pub(super) fn pi_control(&mut self, control: PiControl) -> Option<Effect> {
@@ -18,7 +21,7 @@ impl Workspace {
                 self.pi.thinking_pending = true;
             }
             PiControl::New => {
-                // Reserve room even for an empty draft: edits can arrive during the RPC.
+                // Reserve room even for an empty draft: edits can arrive while waiting for Roam.
                 if !self.pi_draft_slot_available() {
                     return None;
                 }
@@ -58,6 +61,16 @@ impl Workspace {
 
     pub(super) fn pi_control_dispatch_failed(&mut self, control: PiControl) {
         match control {
+            PiControl::Review => self.review_failed("Could not request Pi reviews".into()),
+            PiControl::ReviewReply { .. } | PiControl::ReviewResolve { .. } => {
+                self.message = "Review change not sent; check Roam".into()
+            }
+            PiControl::SelectAgent(_) => {
+                if let Some(state) = self.pi.agents.switching_from.take() {
+                    self.pi.state = state;
+                }
+                self.message = "Pi Roam did not receive the conversation switch; draft kept".into();
+            }
             PiControl::ListThinking => {
                 self.finish_pi_thinking(Err("Could not request the Pi thinking levels".into()))
             }
@@ -74,12 +87,19 @@ impl Workspace {
             return;
         }
         self.retire_pi_session_views();
-        self.clear_pi_question();
-        self.pi.interaction = questions::Interaction::default();
+        self.pi.feedback = Default::default();
+        self.pi.review = Default::default();
         self.disconnect_pi_delivery();
-        let retained = self.rotate_pi_draft(DraftAttachment::Fresh);
-        // Pi's new_session stays in the attached session's logical cwd, even
-        // before the new JSONL exists.
+        let switching_agent = self.pi.agents.switching_from.take().is_some();
+        let retained = self.rotate_pi_draft(if switching_agent {
+            DraftAttachment::Resume
+        } else {
+            DraftAttachment::Fresh
+        });
+        if !switching_agent {
+            self.pi.agents = Default::default();
+        }
+        // Create the new Roam session in the current agent directory.
         self.pi.session_file = None;
         self.pi.session_id = None;
         self.pi.session_name = None;
@@ -91,7 +111,9 @@ impl Workspace {
         self.pi.cached = pi::starting().ok().map(Box::new);
         self.pi.reset_transcript = true;
         self.flush_pi_view();
-        self.message = if retained {
+        self.message = if switching_agent {
+            "Switched Pi conversation; nothing sent"
+        } else if retained {
             "Fresh Pi session; old draft kept, recover via :piqueue"
         } else {
             "Fresh Pi session; nothing sent"

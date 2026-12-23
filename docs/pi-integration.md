@@ -1,4 +1,6 @@
-# Pi integration: decisions and delivery
+# Standalone Pi integration: historical decisions and delivery
+
+**Retired.** This is the record of the old RPC implementation. See [Pi Roam](roam.md) for current behavior.
 
 **Implemented scope.** All six approved stages are in the working tree, including the shared supporting editor features. [Pi decisions](design.md#pi-integration) distinguish agreed targets from proposals. Keep explicit submission, one attached session and Pi-owned history.
 
@@ -184,7 +186,7 @@ Inactive drafts appear as `Draft · not queued` in `:piqueue`. Check the selecte
 
 ## Evidence and limits
 
-Compared Den's [RPC loop](../src/workspace/pi.rs), [draft and session handling](../src/workspace/panes/pi.rs), [transcript](../src/workspace/pi/transcript.rs), [tool display](../src/workspace/pi/tools.rs), [file references](../src/workspace/panes/file_reference.rs) and [PTY tests](../scripts/pi-pty.py) with installed Pi 1.10.0's `usage.md`, `slash-commands.md`, `keybindings.md`, `sessions.md`, `rpc-commands.md`, `rpc-extension-ui.md` and `json.md`. See [visual checks](testing.md#pi-visual-checks) and [native RPC tests](testing.md#pi-conversation). This is a workflow comparison, not a guarantee about older Pi versions or every installed extension.
+Compared Den's [RPC loop](../src/workspace/pi.rs), [draft and session handling](../src/workspace/panes/pi.rs), [transcript](../src/workspace/pi/transcript.rs), [tool display](../src/workspace/pi/tools.rs), [file references](../src/workspace/panes/file_reference.rs) and former standalone PTY tests with installed Pi 1.10.0's `usage.md`, `slash-commands.md`, `keybindings.md`, `sessions.md`, `rpc-commands.md`, `rpc-extension-ui.md` and `json.md`. See [visual checks](testing.md#pi-visual-checks) and [current Roam checks](testing.md#pi-conversation). This is a workflow comparison, not a guarantee about older Pi versions or every installed extension.
 
 - An isolated, credential-free Pi 1.10.0 RPC run with just the code-review skill and one extension command returned both in `get_commands`, not built-in terminal actions. `get_available_thinking_levels`, `get_entries` and `get_tree` worked; `navigate_tree` returned “Unknown command”. `get_entries` supports a cursor for *newer* entries, not backward paging. A large initial response can still exceed Den's 16 MiB record limit.
 - In a disposable session, an extension command emitted a warning about missing prerequisites, then returned success with disposition `handled`. In the pre-change Den terminal session with the same extension, the draft cleared with no visible explanation. That version canceled the four supported dialogs and ignored `notify`. Pi's RPC UI does not reproduce arbitrary terminal widgets or TUI key handlers.

@@ -1,19 +1,13 @@
 //! Shared draft limits and explicit, non-sending choices for agent prompts.
 use crate::{
     editing::{Input, selection::SelectionKind},
-    workspace::{Effect, Workspace, nest, pi},
+    workspace::{Effect, Workspace, pi},
 };
-
-#[derive(Clone, Copy)]
-pub(in crate::workspace) enum Destination {
-    Pi { generation: u64 },
-    Nest { id: u64, fork: bool },
-}
 
 pub(in crate::workspace) enum AgentChoice {
     ClosePi,
     Annotation {
-        destination: Destination,
+        generation: u64,
         excerpt: Option<String>,
         reference: Option<String>,
         unsaved: bool,
@@ -36,13 +30,6 @@ impl DraftBudget {
         }
     }
 
-    pub(super) fn for_nest(used: usize) -> Self {
-        Self {
-            used,
-            limit: nest::MAX_DRAFT_BYTES,
-        }
-    }
-
     pub(super) fn bytes_left(self) -> usize {
         self.limit.saturating_sub(self.used)
     }
@@ -60,7 +47,7 @@ impl DraftBudget {
     }
 
     /// Produce only the suffix, so Pi can insert one rich undo transaction
-    /// without rebuilding the existing draft and Nest can keep plain text.
+    /// without rebuilding the existing draft.
     pub(super) fn append_text(self, text: &str) -> Option<String> {
         self.fits_append(text)
             .then(|| [self.separator(), text].concat())
@@ -69,21 +56,12 @@ impl DraftBudget {
 
 impl Workspace {
     pub(crate) fn draft_capacity(&self) -> Option<usize> {
-        let used = self.document.len();
-        let budget = if self.document.is_pi_draft() {
-            DraftBudget::for_pi(used)
-        } else if self.document.is_nest_draft() {
-            DraftBudget::for_nest(used)
-        } else {
-            return None;
-        };
-        Some(budget.bytes_left())
+        self.document
+            .is_pi_draft()
+            .then(|| DraftBudget::for_pi(self.document.len()).bytes_left())
     }
 
     pub(in crate::workspace) fn retain_agent_draft(&mut self) {
-        if self.document.is_nest_draft() {
-            self.park_nest_draft();
-        }
         self.message = "Draft kept in memory only; nothing sent".into();
     }
 
@@ -95,15 +73,12 @@ impl Workspace {
                 "d Discard draft",
             ],
             AgentChoice::Annotation {
-                destination,
                 excerpt,
                 reference,
                 unsaved,
+                ..
             } => {
-                let mut rows = vec![match destination {
-                    Destination::Pi { .. } => "Pi quote won't fit",
-                    Destination::Nest { .. } => "Nest quote won't fit",
-                }];
+                let mut rows = vec!["Pi quote won't fit"];
                 if excerpt.is_some() {
                     rows.push("e Excerpt from start");
                 }
@@ -135,7 +110,7 @@ impl Workspace {
             }
             (
                 AgentChoice::Annotation {
-                    destination,
+                    generation,
                     excerpt,
                     reference,
                     ..
@@ -143,45 +118,36 @@ impl Workspace {
                 Input::Char(key @ ('e' | 'r')),
             ) => {
                 let quote = if key == 'e' { excerpt } else { reference }.clone()?;
-                let destination = *destination;
+                let generation = *generation;
                 self.agent_choice = None;
-                self.apply_annotation(destination, quote)
+                self.append_pi_annotation(generation, &quote);
+                None
             }
             _ => None,
         }
     }
 
-    pub(super) fn quote_selection(
-        &mut self,
-        destination: Destination,
-        used: usize,
-    ) -> Option<Effect> {
-        let selection = self.view.selection?;
+    pub(super) fn quote_selection(&mut self, generation: u64, used: usize) {
+        let Some(selection) = self.view.selection else {
+            return;
+        };
         if selection.kind == SelectionKind::Blockwise {
             self.message = "Use a characterwise or linewise selection for an annotation".into();
-            return None;
+            return;
         }
         let range = selection.range(&self.document, self.view.cursor);
         if range.is_empty() {
             self.message = "Select nonempty text for an annotation".into();
-            return None;
+            return;
         }
-        let budget = match destination {
-            Destination::Pi { .. } => DraftBudget::for_pi(used),
-            Destination::Nest { .. } => DraftBudget::for_nest(used),
-        };
+        let budget = DraftBudget::for_pi(used);
         let room = budget.append_room().unwrap_or_default();
         let lines = self.document.lines_touched(range.clone());
         let line = *lines.start() + 1;
-        let source = match destination {
-            Destination::Nest { id, .. } if self.document.is_nest() => {
-                format!("Nest branch #{id} · rendered transcript line {line}")
-            }
-            _ => self.document.local_source_path().map_or_else(
-                || format!("Selected text:{line}"),
-                |path| format!("{}:{line}", path.display()),
-            ),
-        };
+        let source = self.document.local_source_path().map_or_else(
+            || format!("Selected text:{line}"),
+            |path| format!("{}:{line}", path.display()),
+        );
         let source = source.replace(char::is_control, " ");
         // Never materialize the whole selection when quoting a large buffer.
         let mut end = range.end.min(range.start + room);
@@ -194,17 +160,13 @@ impl Workspace {
             let fence = tilde_fence(text);
             let newline = if text.ends_with('\n') { "" } else { "\n" };
             let note = if clipped { " (excerpt)" } else { "" };
-            let mut quote =
-                format!("Annotation from {source}{note}:\n\n{fence}\n{text}{newline}{fence}\n");
-            if matches!(destination, Destination::Nest { .. }) {
-                quote.push('\n');
-            }
-            quote
+            format!("Annotation from {source}{note}:\n\n{fence}\n{text}{newline}{fence}\n")
         };
         if end == range.end {
             let full = quote(&text, false);
             if budget.fits_append(&full) {
-                return self.apply_annotation(destination, full);
+                self.append_pi_annotation(generation, &full);
+                return;
             }
         }
         // Account for Markdown fence growth as well as UTF-8 and the header.
@@ -240,22 +202,11 @@ impl Workspace {
         } else {
             self.renew_confirmation();
             self.agent_choice = Some(AgentChoice::Annotation {
-                destination,
+                generation,
                 excerpt,
                 reference,
                 unsaved: self.document.is_dirty(),
             });
-        }
-        None
-    }
-
-    fn apply_annotation(&mut self, destination: Destination, quote: String) -> Option<Effect> {
-        match destination {
-            Destination::Pi { generation } => {
-                self.append_pi_annotation(generation, &quote);
-                None
-            }
-            Destination::Nest { id, fork } => self.apply_nest_annotation(id, fork, quote),
         }
     }
 }

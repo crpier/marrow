@@ -9,13 +9,14 @@ mod history_preview;
 mod indentation;
 mod persistence;
 mod rich_text;
+mod special_marks;
 mod virtual_text;
 pub(crate) use diagnostics::DiagnosticBatch;
 pub use diagnostics::{Diagnostic, Severity};
 pub(crate) use rich_text::PLAIN_DESTINATION;
 pub use rich_text::{ImageReference, RichPart, RichSpan, RichText};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs,
     io::{self, Write},
     ops::{Range, RangeInclusive},
@@ -135,7 +136,6 @@ pub struct Document {
     web_url: Option<url::Url>,
     web_fetched_at: Option<std::time::SystemTime>,
     generated: Option<Box<generated_text::GeneratedStyle>>,
-    nest_draft: bool,
     pi_draft: bool,
     rendered_markdown: Option<rendered_markdown::RenderedMarkdown>,
     markdown_outline: Option<MarkdownOutline>,
@@ -146,6 +146,7 @@ pub struct Document {
     saved: Option<usize>,
     revision: u64,
     recent_edits: RecentEdits,
+    special_marks: special_marks::SpecialMarks,
     virtual_text: virtual_text::VirtualText,
     diagnostics: Arc<[Diagnostic]>,
     diagnostic_display: diagnostics::DiagnosticDisplay,
@@ -384,7 +385,6 @@ impl Document {
             web_url: None,
             web_fetched_at: None,
             generated: None,
-            nest_draft: false,
             pi_draft: false,
             rendered_markdown: None,
             markdown_outline: None,
@@ -395,6 +395,7 @@ impl Document {
             saved: Some(0),
             revision: 0,
             recent_edits: RecentEdits::default(),
+            special_marks: special_marks::SpecialMarks::default(),
             virtual_text: virtual_text::VirtualText::default(),
             diagnostics: Arc::default(),
             diagnostic_display: diagnostics::DiagnosticDisplay::default(),
@@ -577,14 +578,6 @@ impl Document {
         self.rendered_markdown.as_ref()
     }
 
-    pub(crate) fn set_pi_prompt_fingerprints(&mut self, fingerprints: &HashMap<u64, [u8; 32]>) {
-        if let Some(rendered) = &mut self.rendered_markdown {
-            for entry in &mut rendered.pi_entries {
-                entry.prompt_fingerprint = fingerprints.get(&entry.key).copied();
-            }
-        }
-    }
-
     pub(crate) fn from_generated_text(
         label: &'static str,
         generated_text::GeneratedText { text, tones }: generated_text::GeneratedText,
@@ -615,8 +608,6 @@ impl Document {
     pub(crate) fn read_only_reason(&self) -> Option<&'static str> {
         if self.generated.is_some() {
             Some("Generated buffer is read-only")
-        } else if self.is_nest() {
-            Some("Nest transcript is read-only")
         } else if self.is_pi() {
             Some("Pi transcript is read-only")
         } else if self.rendered_markdown.is_some() {
@@ -624,22 +615,6 @@ impl Document {
         } else {
             self.web_url.as_ref().map(|_| "Web documents are read-only")
         }
-    }
-
-    pub(crate) fn from_nest_draft(text: &str) -> Self {
-        let mut document = Self::from_text(text);
-        document.nest_draft = true;
-        document
-    }
-
-    pub(crate) fn is_nest_draft(&self) -> bool {
-        self.nest_draft
-    }
-
-    pub(crate) fn is_nest(&self) -> bool {
-        self.rendered_markdown
-            .as_ref()
-            .is_some_and(|rendered| rendered.source == rendered_markdown::Source::Nest)
     }
 
     #[cfg(test)]
@@ -692,7 +667,6 @@ impl Document {
         let label = match &self.rendered_markdown()?.source {
             rendered_markdown::Source::Local(path) => path.to_string_lossy(),
             rendered_markdown::Source::Web(url) => (&url[..url::Position::AfterPath]).into(),
-            rendered_markdown::Source::Nest => return Some("Nest".into()),
             rendered_markdown::Source::Pi => return Some("Pi".into()),
         };
         Some(format!("{label} [Rendered]"))
@@ -749,7 +723,7 @@ impl Document {
         Some(changes.range(index..).map(|(_, splice)| *splice))
     }
     pub fn is_dirty(&self) -> bool {
-        !self.nest_draft && !self.pi_draft && self.saved != Some(self.current)
+        !self.pi_draft && self.saved != Some(self.current)
     }
     pub fn len(&self) -> usize {
         self.text.byte_len()
@@ -1043,20 +1017,21 @@ impl Document {
             id
         };
         let first_change = self.history[id].changes.len();
+        let mut continuing = first_change != 0;
         for (index, (change, following)) in changes.iter().enumerate() {
             if change.removed == change.inserted {
                 continue;
             }
             let (removed, inserted) = (change.removed.len(), change.inserted.len());
-            self.diagnostic_display.splice(
-                (id, first_change + index),
-                false,
-                Splice {
-                    start: change.start,
-                    removed,
-                    inserted,
-                },
-            );
+            let splice = Splice {
+                start: change.start,
+                removed,
+                inserted,
+            };
+            self.special_marks.splice(splice, continuing);
+            continuing = true;
+            self.diagnostic_display
+                .splice((id, first_change + index), false, splice);
             self.recent_edits
                 .push(self.revision + 1, change.start, removed, inserted);
             changed(change.start, removed, inserted, *following);
@@ -1125,20 +1100,21 @@ impl Document {
             return None;
         }
         let node = &self.history[self.current];
+        let mut continuing = false;
         for (index, change) in node.changes.iter().enumerate().rev() {
             if change.removed == change.inserted {
                 continue;
             }
             let (removed, inserted) = (change.inserted.len(), change.removed.len());
-            self.diagnostic_display.splice(
-                (self.current, index),
-                true,
-                Splice {
-                    start: change.start,
-                    removed,
-                    inserted,
-                },
-            );
+            let splice = Splice {
+                start: change.start,
+                removed,
+                inserted,
+            };
+            self.special_marks.splice(splice, continuing);
+            continuing = true;
+            self.diagnostic_display
+                .splice((self.current, index), true, splice);
             self.recent_edits
                 .push(self.revision + 1, change.start, removed, inserted);
             changed(change.start, removed, inserted);
@@ -1162,20 +1138,20 @@ impl Document {
     ) -> Option<usize> {
         self.end_group(self.history[self.current].cursor_after);
         let id = self.history[self.current].preferred_child?;
+        let mut continuing = false;
         for (index, change) in self.history[id].changes.iter().enumerate() {
             if change.removed == change.inserted {
                 continue;
             }
             let (removed, inserted) = (change.removed.len(), change.inserted.len());
-            self.diagnostic_display.splice(
-                (id, index),
-                false,
-                Splice {
-                    start: change.start,
-                    removed,
-                    inserted,
-                },
-            );
+            let splice = Splice {
+                start: change.start,
+                removed,
+                inserted,
+            };
+            self.special_marks.splice(splice, continuing);
+            continuing = true;
+            self.diagnostic_display.splice((id, index), false, splice);
             self.recent_edits
                 .push(self.revision + 1, change.start, removed, inserted);
             changed(change.start, removed, inserted);

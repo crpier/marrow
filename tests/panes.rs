@@ -447,17 +447,23 @@ fn jumplist_can_reopen_a_clean_closed_buffer() {
 }
 
 #[test]
-fn reopening_a_closed_rust_buffer_has_a_new_revision_and_loads_disk_text() {
+fn reopening_an_lsp_buffer_never_reuses_a_revision_even_if_the_close_was_not_synced() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("a.rs");
-    fs::write(&path, "fn old() {}\n").unwrap();
-    let mut w = Workspace::open(&path).unwrap();
-    keys(&mut w, "\x1bi// unsaved \x1b");
-    let prior = w.document.revision();
-    keys(&mut w, ":bd!\n");
-    open(&mut w, "e", &path);
-    assert_eq!(text(&w), "fn old() {}\n");
-    assert!(w.document.revision() > prior);
+    for extension in ["rs", "py", "pyi", "js", "jsx", "ts", "tsx", "html"] {
+        let path = dir.path().join(format!("a.{extension}"));
+        fs::write(&path, "old\n").unwrap();
+        let mut w = Workspace::open(&path).unwrap();
+        for (edit, disk) in [("", "changed\n"), ("iunsaved \x1b", "fresh\n")] {
+            keys(&mut w, edit);
+            let prior = w.document.revision();
+            keys(&mut w, ":bd!\n");
+            fs::write(&path, disk).unwrap();
+            open(&mut w, "e", &path);
+            assert_eq!(text(&w), disk);
+            assert!(!w.document.is_dirty());
+            assert!(w.document.revision() > prior, "{extension}: {prior}");
+        }
+    }
 }
 
 #[test]

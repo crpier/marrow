@@ -244,6 +244,39 @@ fn text(value: &Value, limit: usize) -> Option<&str> {
     })
 }
 
+// A restarted TypeScript server can reuse a numeric cache ID. The echoed
+// item label alone doesn't identify the entry looked up by that server.
+fn matches_ts_resolution(path: &Path, original: &Value, reply: &Value) -> bool {
+    let data = &reply["data"];
+    if data["file"]
+        .as_str()
+        .is_some_and(|file| Path::new(file) != path)
+    {
+        return false;
+    }
+    let source = original["detail"].as_str();
+    if !data["entryNames"].is_null() {
+        let entry = &data["entryNames"][0];
+        let name = if source.is_some() {
+            &entry["name"]
+        } else {
+            entry
+        };
+        if *name != original["label"] {
+            return false;
+        }
+    }
+    if let Some(line) = reply["detail"].as_str().and_then(|s| s.lines().next())
+        && line.starts_with("Auto import from ")
+    {
+        return source.is_some_and(|source| {
+            line == format!("Auto import from '{source}'")
+                || line == format!("Auto import from \"{source}\"")
+        });
+    }
+    true
+}
+
 fn decode_resolved(
     request: &CompletionRequest,
     encoding: Encoding,
@@ -253,11 +286,38 @@ fn decode_resolved(
     if reply["label"] != original["label"] || !reply["command"].is_null() {
         return Vec::new();
     }
+    let js = Language::for_path(request.path()) == Some(Language::JsTs);
+    if js && !matches_ts_resolution(request.path(), original, &reply) {
+        return Vec::new();
+    }
     // Resolve may supply the import edits, but may not replace the caret edit
     // or change which symbol the user chose.
     let mut item = original.clone();
     item["additionalTextEdits"] = reply["additionalTextEdits"].take();
-    decode(request, encoding, &Value::Array(vec![item]), false)
+    // Keep TypeScript's module detail for import validation. Only the resolved
+    // declaration is eligible for call synthesis, under the same context checks
+    // as a signature supplied with the initial list.
+    let signature = reply["detail"]
+        .as_str()
+        .filter(|value| js && value.len() <= 512)
+        .and_then(|detail| {
+            if original["detail"].is_null() {
+                Some(detail)
+            } else {
+                detail
+                    .strip_prefix("Auto import from ")?
+                    .split_once('\n')
+                    .map(|(_, signature)| signature)
+            }
+        })
+        .filter(|signature| !signature.chars().any(char::is_control));
+    decode_items(
+        request,
+        encoding,
+        &Value::Array(vec![item]),
+        false,
+        signature,
+    )
 }
 
 fn import_edits(
@@ -295,7 +355,11 @@ fn import_edits(
         budget = budget
             .checked_sub(hi.checked_sub(lo)?)?
             .checked_sub(text.len())?;
-        if (hi >= start && lo <= request.cursor)
+        // At byte zero both servers prepend import lines before replacing the
+        // first word. Only a nonempty prefix gives these edits a clear order.
+        let prepend =
+            start == 0 && request.cursor > 0 && lo == 0 && hi == 0 && text.ends_with('\n');
+        if (!prepend && hi >= start && lo <= request.cursor)
             || (lo == hi && text.is_empty())
             || text
                 .chars()
@@ -318,11 +382,58 @@ fn import_edits(
     Some(edits)
 }
 
+/// Outer None rejects a malformed import signal. Never downgrade one to a bare name.
+fn import_hint(language: Option<Language>, item: &Value) -> Option<Option<String>> {
+    // typescript-language-server caches *every* item. Source display goes in
+    // detail (except file extensions); external actions carry a U+FFFF sort prefix.
+    if language == Some(Language::JsTs)
+        && (item["sortText"]
+            .as_str()
+            .is_some_and(|s| s.starts_with('\u{ffff}'))
+            || (item["kind"] != 17 && !item["detail"].is_null()))
+    {
+        let source = text(&item["detail"], 256)?.trim();
+        if source.is_empty() {
+            return None;
+        }
+        return Some(Some(format!("(import {source})")));
+    }
+    let detail = &item["labelDetails"]["detail"];
+    let raw = detail.as_str().unwrap_or_default().trim();
+    let prefix = match language {
+        Some(Language::Rust) => "(use ",
+        Some(Language::Python) => "(import ",
+        _ => "",
+    };
+    if !prefix.is_empty() && raw.starts_with(prefix) {
+        let hint = text(detail, 512)?.trim();
+        let module = hint.strip_prefix(prefix)?.strip_suffix(')')?;
+        return (!module.trim().is_empty()).then(|| Some(hint.to_owned()));
+    }
+    if item["data"]["imports"]
+        .as_array()
+        .is_some_and(|imports| !imports.is_empty())
+    {
+        return None;
+    }
+    Some(None)
+}
+
 fn decode(
     request: &CompletionRequest,
     encoding: Encoding,
     reply: &Value,
     resolves: bool,
+) -> Vec<Candidate> {
+    decode_items(request, encoding, reply, resolves, None)
+}
+
+fn decode_items(
+    request: &CompletionRequest,
+    encoding: Encoding,
+    reply: &Value,
+    resolves: bool,
+    resolved_signature: Option<&str>,
 ) -> Vec<Candidate> {
     let defaults = &reply["itemDefaults"];
     // We don't advertise list defaults. Never silently reinterpret a response
@@ -356,6 +467,16 @@ fn decode(
         let column = usize::try_from(pos["character"].as_u64()?).ok()?;
         Some(line_start + encoding.exact_byte_column(content, column)?)
     };
+    let language = Language::for_path(request.path());
+    let line = content.to_string();
+    let Some((before, after)) = line.split_at_checked(request.cursor - line_start) else {
+        return Vec::new();
+    };
+    let allow_call = !after.trim_start().starts_with('(')
+        && !["from ", "import "]
+            .iter()
+            .any(|prefix| before.trim_start().starts_with(prefix));
+    let mut call_budget: usize = 256 * 1024;
     let mut doc_budget = 512 * 1024;
     let mut resolve_budget: usize = 256 * 1024;
     let mut decoded: Vec<_> = items
@@ -369,22 +490,13 @@ fn decode(
                 return None;
             }
             let label = text(&item["label"], 256)?;
-            let suffix = text(&item["labelDetails"]["detail"], 512);
-            let import_label =
-                suffix.filter(|hint| hint.starts_with("(use ") && hint.ends_with(')'));
-            // If the server signals an import, never silently turn it into a bare name.
-            if import_label.is_none()
-                && (item["labelDetails"]["detail"]
-                    .as_str()
-                    .is_some_and(|hint| hint.starts_with("(use "))
-                    || item["data"]["imports"]
-                        .as_array()
-                        .is_some_and(|imports| !imports.is_empty()))
-            {
-                return None;
-            }
-            let detail = text(&item["labelDetails"]["description"], 256)
-                .or_else(|| text(&item["detail"], 256));
+            let hint = import_hint(language, item)?;
+            let import_label = hint.as_deref();
+            let suffix = import_label.or_else(|| text(&item["labelDetails"]["detail"], 512));
+            let detail = text(&item["labelDetails"]["description"], 256).or_else(|| {
+                text(&item["detail"], 256)
+                    .filter(|_| !(language == Some(Language::JsTs) && import_label.is_some()))
+            });
             let edit = &item["textEdit"];
             let (start, replacement) = if edit.is_null() {
                 let insertion = &item["insertText"];
@@ -416,7 +528,10 @@ fn decode(
                     Some(Import::Edits(import_edits(
                         request, encoding, start, extras,
                     )?))
-                } else if resolves && !item["data"].is_null() {
+                } else if resolves
+                    && !item["data"].is_null()
+                    && (language != Some(Language::JsTs) || item["data"]["cacheId"].is_u64())
+                {
                     let bytes = serde_json::to_vec(item).ok()?.len();
                     if bytes > 32 * 1024 {
                         return None;
@@ -434,6 +549,29 @@ fn decode(
             let filter = text(&item["filterText"], 256).unwrap_or(label);
             let sort = text(&item["sortText"], 256).unwrap_or(label);
             let kind = kind(item["kind"].as_u64());
+            let plain_callable = allow_call
+                && !snippet
+                && label == replacement
+                && matches!(kind, Kind::Method | Kind::Function);
+            let resolve_call = if plain_callable
+                && language == Some(Language::JsTs)
+                && import.is_none()
+                && resolves
+                && item["data"]["cacheId"].is_u64()
+            {
+                let bytes = serde_json::to_vec(item).ok()?.len();
+                (bytes <= 32 * 1024 && bytes <= call_budget).then(|| {
+                    call_budget -= bytes;
+                    Box::new(item.clone())
+                })
+            } else {
+                None
+            };
+            let signature = match language {
+                Some(Language::Python) => detail,
+                Some(Language::JsTs) => resolved_signature,
+                _ => None,
+            };
             let (replacement, call) = if snippet {
                 if !matches!(kind, Kind::Method | Kind::Function | Kind::Constructor) {
                     return None;
@@ -443,6 +581,11 @@ fn decode(
                     .filter(|text| text.contains("fn("))
                     .map(|signature| format!("{filter}  {signature}"));
                 let (text, call) = super::call::expand(replacement, signature)?;
+                (text, Some(call))
+            } else if plain_callable
+                && let (Some(language), Some(signature)) = (language, signature)
+                && let Some((text, call)) = super::call::from_signature(language, label, signature)
+            {
                 (text, Some(call))
             } else {
                 (replacement.to_owned(), None)
@@ -467,6 +610,7 @@ fn decode(
                 replacement,
                 call,
                 documentation,
+                resolve_call,
                 import,
             };
             Some((sort, candidate))
@@ -541,6 +685,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn callable_resolution_rejects_stale_entries_edits_and_replies_after_typing() {
+        use crate::{
+            editing::Input,
+            workspace::{Effect, Workspace},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("app.ts");
+        std::fs::write(&path, "").unwrap();
+        let mut editor = Workspace::open(&path).unwrap();
+        editor.handle(Input::Char('i'));
+        let Some(Effect::Completion(fetch)) = editor.handle(Input::Char('d')) else {
+            panic!("expected completion")
+        };
+        let item = json!({"label":"double","kind":3,"data":{"cacheId":9}});
+        let items = decode(&fetch, Encoding::Utf16, &json!([item]), true);
+        editor.finish_completion(CompletionResponse {
+            id: fetch.id(),
+            items,
+            startup_retry: None,
+        });
+        let Some(Effect::Completion(resolve)) = editor.handle(Input::Tab) else {
+            panic!("expected resolve")
+        };
+        assert_eq!(resolve.resolve.as_deref(), Some(&item));
+        assert_eq!(editor.completion_view().unwrap().tab_hint, "Call pending…");
+        assert!(editor.handle(Input::Tab).is_none());
+        for invalid in [
+            json!({"label":"double", "data":{"entryNames":["wrong"]}}),
+            json!({"label":"double", "command":{}}),
+            json!({"label":"double", "additionalTextEdits":[{}]}),
+            json!({"label":"double", "detail":"Auto import from './lib'"}),
+        ] {
+            assert!(decode_resolved(&resolve, Encoding::Utf16, &item, invalid).is_empty());
+        }
+        let reply = json!({"label":"double", "insertText":"unexpected", "detail":"function double(n: number): number"});
+        let items = decode_resolved(&resolve, Encoding::Utf16, &item, reply);
+        assert_eq!(items[0].replacement, "double(n)");
+        editor.handle(Input::Char('o'));
+        assert!(!editor.completion_pending(resolve.id()));
+        editor.finish_completion(CompletionResponse {
+            id: resolve.id(),
+            items,
+            startup_retry: None,
+        });
+        assert_eq!(editor.document.line(0), "do");
+    }
+
+    #[test]
+    fn python_callable_preserves_explicit_calls_and_import_statements() {
+        let item = json!({"label":"double", "kind":3, "detail":"def double(value: int) -> int"});
+        for (content, expected) in [
+            ("dou", "double(value)"),
+            ("dou (3)", "double"),
+            ("from lib import dou", "double"),
+        ] {
+            let start = content.find("dou").unwrap();
+            let request = CompletionRequest {
+                id: 1,
+                source: Source {
+                    path: "/tmp/demo.py".into(),
+                    text: Rope::from(content),
+                    revision: 1,
+                    dirty: true,
+                },
+                start,
+                cursor: start + 3,
+                trigger: None,
+                retry_for: None,
+                resolve: None,
+            };
+            let items = decode(&request, Encoding::Utf16, &json!([item]), false);
+            assert_eq!(items[0].replacement, expected);
+        }
+    }
+
+    #[test]
     fn completion_validates_negotiated_ranges_and_uses_only_the_insert_range() {
         let content = "// first\r\n😀e\u{301}.puZZ\r\n";
         let request = CompletionRequest {
@@ -575,6 +795,116 @@ mod tests {
         assert_eq!(item.replacement, "push");
         assert_eq!(item.detail.as_deref(), Some("fn(T)"));
         assert_eq!(item.suffix.as_deref(), Some("(…)"));
+    }
+
+    #[test]
+    fn ty_and_typescript_imports_accept_and_undo_both_edits_or_neither() {
+        use crate::{
+            document::Document,
+            editing::Input,
+            workspace::{Effect, Workspace},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let range = |line, end| json!({"start":{"line":line,"character":0},"end":{"line":line,"character":end}});
+        let name = "uniquely_named_helper";
+        let original = "uniquely_na";
+        for (ext, import) in [
+            ("py", "from lib import uniquely_named_helper\n"),
+            ("ts", "import { uniquely_named_helper } from \"./lib\";\n\n"),
+        ] {
+            let path = dir.path().join(format!("demo.{ext}"));
+            std::fs::write(&path, original).unwrap();
+            let mut editor = Workspace::new(Document::open(&path).unwrap());
+            editor.handle(Input::Char('G'));
+            editor.handle(Input::Char('A'));
+            let Some(Effect::Completion(fetch)) = editor.handle(Input::Char('m')) else {
+                panic!("expected completion request");
+            };
+            let edit = json!({"range":range(0,0),"newText":import});
+            let mut item = if ext == "py" {
+                json!({"label":name,"kind":3,"insertText":name,"labelDetails":{"detail":" (import lib)"},"additionalTextEdits":[edit]})
+            } else {
+                json!({"label":name,"kind":3,"detail":"./lib","sortText":"\u{ffff}16","data":{"cacheId":1031},
+                    "textEdit":{"insert":range(0,12),"replace":range(0,12),"newText":name}})
+            };
+            let items = decode(&fetch, Encoding::Utf16, &json!([item]), true);
+            assert_eq!(items.len(), 1);
+            assert!(items[0].import.is_some());
+            editor.finish_completion(CompletionResponse {
+                id: fetch.id(),
+                items,
+                startup_retry: None,
+            });
+            let effect = editor.handle(Input::Tab);
+            if ext == "ts" {
+                let Some(Effect::Completion(resolve)) = effect else {
+                    panic!("expected resolve")
+                };
+                assert_eq!(resolve.resolve.as_deref(), Some(&item));
+                assert!(decode(&fetch, Encoding::Utf16, &json!([item]), false).is_empty());
+                let reply = json!({"label":name,"detail":"Auto import from './lib'\nfunction uniquely_named_helper(): void", "additionalTextEdits":[edit]});
+                for invalid in [
+                    json!({"label":name}),
+                    json!({"label":name,"detail":"Auto import from './other'","additionalTextEdits":[edit]}),
+                    json!({"label":name,"data":{"entryNames":[{"name":"wrong"}]},"additionalTextEdits":[edit]}),
+                    json!({"label":name,"data":{"file":"/other.ts"},"additionalTextEdits":[edit]}),
+                    json!({"label":name,"additionalTextEdits":[{"range":range(0,1),"newText":"bad"}]}),
+                    json!({"label":name,"additionalTextEdits":[{"range":range(0,0),"newText":"bad"}]}),
+                    json!({"label":name,"additionalTextEdits":[edit],"command":{}}),
+                ] {
+                    assert!(decode_resolved(&resolve, Encoding::Utf16, &item, invalid).is_empty());
+                }
+                let items = decode_resolved(&resolve, Encoding::Utf16, &item, reply);
+                editor.finish_completion(CompletionResponse {
+                    id: resolve.id(),
+                    items,
+                    startup_retry: None,
+                });
+                item["detail"] = Value::Null;
+            } else {
+                item["additionalTextEdits"] = Value::Null;
+            }
+            assert!(decode(&fetch, Encoding::Utf16, &json!([item]), true).is_empty());
+            editor.handle(Input::Escape);
+            let call = if ext == "ts" { "()" } else { "" };
+            assert_eq!(
+                editor.document.snapshot().to_string(),
+                format!("{import}{name}{call}")
+            );
+            editor.handle(Input::Char('u'));
+            assert_eq!(editor.document.snapshot().to_string(), original);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn ts_package_subpath_import_preserves_existing_parentheses() {
+        let request = CompletionRequest {
+            id: 1,
+            source: Source {
+                path: "/tmp/app.tsx".into(),
+                text: Rope::from("const x = hel()"),
+                revision: 1,
+                dirty: true,
+            },
+            start: 10,
+            cursor: 13,
+            trigger: None,
+            retry_for: None,
+            resolve: None,
+        };
+        let item = json!({"label":"helper","kind":3,"detail":"@org/pkg/util","data":{"cacheId":9}});
+        let reply = json!({
+            "label":"helper",
+            "detail":"Auto import from \"@org/pkg/util\"\nfunction helper(n: number): void",
+            "data":{"entryNames":[{"name":"helper","source":"/root/node_modules/@org/pkg/util/index"}]},
+            "additionalTextEdits":[{"newText":"import { helper } from '@org/pkg/util';\n",
+                "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}}]
+        });
+        let resolved = decode_resolved(&request, Encoding::Utf16, &item, reply);
+        assert_eq!(resolved[0].replacement, "helper");
+        assert!(resolved[0].call.is_none());
+        assert!(matches!(resolved[0].import, Some(Import::Edits(_))));
     }
 
     #[test]

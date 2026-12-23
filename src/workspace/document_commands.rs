@@ -120,6 +120,7 @@ impl Workspace {
             | PickBookmarks
             | PickRegisters
             | VisitBookmark(_)
+            | JumpMark(_)
             | PickFilesystem
             | PickChangedFiles
             | PickBranches

@@ -36,7 +36,7 @@ fn transcript() -> Document {
             turn: 32,
             foldable: true,
         }),
-        entries: vec![(33, PiEntryKind::Tool, None)],
+        entries: vec![(33, PiEntryKind::Tool)],
         detail: Some(PiToolDetail {
             path: None,
             result: Some(PiToolResult {
@@ -54,7 +54,7 @@ fn transcript() -> Document {
     tool.line("▸ Tool: read · done", PiTone::Success);
     let mut reply = PiSection {
         block: Some(PiBlock::Message(64)),
-        entries: vec![(64, PiEntryKind::Assistant, None)],
+        entries: vec![(64, PiEntryKind::Assistant)],
         ..PiSection::default()
     };
     for _ in 0..30 {
@@ -86,6 +86,25 @@ fn started(path: &Path, width: u16, height: u16) -> (Workspace, u64) {
     update(&mut w, generation, PiEvent::View(Box::new(transcript())));
     update(&mut w, generation, PiEvent::Ready);
     (w, generation)
+}
+
+#[test]
+fn older_history_actions_point_to_roam_without_leaving_the_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut w, _) = started(&root.path().join("session"), 65, 17);
+    let draft = w.active_document_id();
+    keys(&mut w, "iUnsent draft\x1b");
+    for action in [
+        "  B",
+        ":pihistory\n",
+        ":pihistory older\n",
+        ":pihistory newer\n",
+    ] {
+        assert!(keys(&mut w, action).is_none());
+        assert_eq!(w.message, "Open older history in Pi Roam");
+        assert_eq!(w.active_document_id(), draft);
+        assert_eq!(text(&w), "Unsent draft");
+    }
 }
 
 #[test]
@@ -226,58 +245,34 @@ fn pi_switch_from_result_replaces_the_reading_pane_and_restores_the_target_draft
     assert_eq!(w.pane_count(), 2);
 }
 
-fn open_history(w: &mut Workspace, generation: u64) {
-    let Some(Effect::PiHistory(read)) = keys(w, "  B") else {
-        panic!("expected history request: {}", w.message);
-    };
-    let Some(PiRequest::HistoryLeaf { request, .. }) = w.finish_pi_history(read.run()) else {
-        panic!("expected Pi leaf probe: {}", w.message);
-    };
-    update(
-        w,
-        generation,
-        PiEvent::HistoryLeaf {
-            request,
-            result: Ok(Some("leaf".into())),
-        },
-    );
-    let read = w.next_pi_history_page().unwrap();
-    w.finish_pi_history(read.run());
-    assert!(w.pi_history_focused());
-    assert!(text(w).contains("A ONLY"));
-}
-
 #[test]
 fn pi_parked_reading_pane_rebinds_without_moving_focus_on_switch_or_fresh_session() {
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("a.jsonl");
-    std::fs::write(&a, concat!(
-        "{\"type\":\"session\",\"version\":3,\"id\":\"session-a\"}\n",
-        "{\"type\":\"message\",\"id\":\"leaf\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"A ONLY\"}}\n",
-    )).unwrap();
     enum Handoff {
-        SwitchFromHistory,
+        SwitchFromResult,
         SwitchFromSource,
-        FreshFromHistory,
+        FreshFromResult,
     }
     let b = root.path().join("b.jsonl");
     for handoff in [
-        Handoff::SwitchFromHistory,
+        Handoff::SwitchFromResult,
         Handoff::SwitchFromSource,
-        Handoff::FreshFromHistory,
+        Handoff::FreshFromResult,
     ] {
         let (mut w, generation) = started(&a, 65, 17);
         let draft = w.active_document_id();
         let live = w.pi.transcript.unwrap();
         keys(&mut w, "iA unsent draft\x1b");
-        open_history(&mut w, generation);
+        keys(&mut w, "\x03ggK");
+        assert!(text(&w).contains("A ONLY"));
         let obsolete = w.active_document_id();
         let reader = w.active_pane();
         let pi_tab = w.active_tab_id();
         let mut target = match handoff {
-            Handoff::SwitchFromHistory => Some(switch(&mut w, &b)),
+            Handoff::SwitchFromResult => Some(switch(&mut w, &b)),
             Handoff::SwitchFromSource => None,
-            Handoff::FreshFromHistory => {
+            Handoff::FreshFromResult => {
                 assert!(matches!(
                     keys(&mut w, "  n"),
                     Some(Effect::Pi(PiRequest::Control(pi::PiControl::New)))
@@ -312,7 +307,7 @@ fn pi_parked_reading_pane_rebinds_without_moving_focus_on_switch_or_fresh_sessio
         );
         keys(&mut w, "\x03");
         assert!(w.focus_tab(pi_tab));
-        if matches!(handoff, Handoff::SwitchFromHistory) {
+        if matches!(handoff, Handoff::SwitchFromResult) {
             keys(&mut w, "\x03");
         }
         assert_eq!(w.active_pane(), reader);
@@ -695,10 +690,24 @@ fn unsent_recoveries_use_their_own_budget_and_survive_delivery_failure() {
     // Delivery still has its own hard limit and no implicit resend on recovery.
     update(&mut w, generation, PiEvent::Busy);
     keys(&mut w, "dd");
-    for n in 1..=17 {
-        assert!(keys(&mut w, &format!("ifollow-up {n}\x19")).is_none());
-        assert_eq!(w.pi.delivery.len(), n.min(16));
+    for n in 1..=16 {
+        let Some(Effect::Pi(PiRequest::Deliver(submission))) =
+            keys(&mut w, &format!("ifollow-up {n}\x19"))
+        else {
+            panic!("expected a follow-up");
+        };
+        keys(&mut w, "dd");
+        update(
+            &mut w,
+            generation,
+            PiEvent::Delivered {
+                id: submission.id,
+                result: Err("refused".into()),
+            },
+        );
+        assert_eq!(w.pi.delivery.len(), n);
     }
+    assert!(keys(&mut w, "ifollow-up 17\x19").is_none());
     assert_eq!(text(&w), "follow-up 17");
     assert!(w.message.contains("delivery storage is full"));
 }
@@ -875,17 +884,20 @@ fn buffer_opens_restore_the_two_pi_windows_without_duplicating_them() {
 fn pi_queue_uses_the_current_reader_and_reports_why_it_cannot_fit() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("a.jsonl");
-    std::fs::write(&path, concat!(
-        "{\"type\":\"session\",\"version\":3,\"id\":\"session-a\"}\n",
-        "{\"type\":\"message\",\"id\":\"leaf\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"A ONLY\"}}\n",
-    )).unwrap();
     let (mut w, generation) = started(&path, 108, 30);
     update(&mut w, generation, PiEvent::Busy);
-    assert!(keys(&mut w, "iqueued message\x19").is_none());
+    update(
+        &mut w,
+        generation,
+        PiEvent::Queue {
+            steering: vec![],
+            follow_up: vec!["queued message".into()],
+        },
+    );
     assert_eq!(w.pi_queue_count(), 1);
     keys(&mut w, "\x03");
     let reader = w.active_pane();
-    for view in ["live", "info", "tool", "saved"] {
+    for view in ["live", "info", "tool"] {
         keys(&mut w, ":pihistory live\ngg");
         match view {
             "info" => {
@@ -894,12 +906,10 @@ fn pi_queue_uses_the_current_reader_and_reports_why_it_cannot_fit() {
             "tool" => {
                 keys(&mut w, "K");
             }
-            "saved" => open_history(&mut w, generation),
             _ => {}
         }
         w.layout_panes(108, 30);
-        // G returns from saved history, so use ordinary movement there.
-        keys(&mut w, if view == "saved" { "jl" } else { "G0l" });
+        keys(&mut w, "G0l");
         let document = w.active_document_id();
         let position = (w.view.cursor, w.view.top_line, w.view.wrap_top);
         assert_eq!(w.active_pane(), reader);
@@ -988,4 +998,248 @@ fn working_files_and_pi_snapshots_keep_their_ordinary_open_behavior() {
     assert!(w.document_by_id(info).is_none());
     assert!(w.focus_tab(pi_tab));
     assert_eq!(w.pane_document_id(reader), w.pi.transcript);
+}
+
+#[test]
+fn notification_history_and_keyed_status_are_independent_and_tab_local() {
+    use crate::workspace::PiNoticeLevel;
+    let root = tempfile::tempdir().unwrap();
+    let (mut w, generation) = started(&root.path().join("session"), 90, 30);
+    keys(&mut w, "gT");
+    update(
+        &mut w,
+        generation,
+        PiEvent::Feedback {
+            level: PiNoticeLevel::Error,
+            message: "Extension failed".into(),
+        },
+    );
+    update(
+        &mut w,
+        generation,
+        PiEvent::ExtensionStatus {
+            key: "one".into(),
+            text: Some("first".into()),
+        },
+    );
+    update(
+        &mut w,
+        generation,
+        PiEvent::ExtensionStatus {
+            key: "two".into(),
+            text: Some("second".into()),
+        },
+    );
+    update(
+        &mut w,
+        generation,
+        PiEvent::ExtensionStatus {
+            key: "one".into(),
+            text: None,
+        },
+    );
+    assert!(
+        w.take_feedback().is_empty(),
+        "ordinary Pi feedback does not make a global toast"
+    );
+    assert!(w.pi_status_entries().next().is_none());
+    keys(&mut w, ":messages\n");
+    let (_, entries, _) = w.active_report().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|text| text == "Pi error: Extension failed")
+    );
+    keys(&mut w, "\x1b  p");
+    assert!(w.pi_status_entries().any(|(_, text)| text == "second"));
+    assert!(!w.pi_status_entries().any(|(_, text)| text == "first"));
+    update(
+        &mut w,
+        generation,
+        PiEvent::ExtensionStatus {
+            key: "two".into(),
+            text: None,
+        },
+    );
+    assert!(!w.pi_status_entries().any(|(_, text)| text == "second"));
+}
+
+#[test]
+fn switching_busy_agents_keeps_late_edits_and_rejects_stale_or_unacknowledged_switches() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("main");
+    let (mut w, generation) = started(&path, 100, 25);
+    let agent = |key: &str| pi::PiAgent {
+        key: key.into(),
+        name: key.into(),
+        status: "Working".into(),
+        main: key == "main",
+        local: true,
+    };
+    let target = |key: &str| PiEvent::AgentTarget {
+        key: key.into(),
+        name: (key != "main").then(|| key.into()),
+    };
+    update(&mut w, generation, target("main"));
+    update(
+        &mut w,
+        generation,
+        PiEvent::Agents(vec![agent("main"), agent("review")]),
+    );
+    update(&mut w, generation, PiEvent::Busy);
+    let epoch = w.pi.selection_epoch;
+    keys(&mut w, "iplan\x1b");
+    assert!(w.select_pi_agent(epoch, "review").is_some());
+    keys(&mut w, "A later\x1b");
+    assert!(keys(&mut w, "\x19").is_none());
+    update(
+        &mut w,
+        generation,
+        PiEvent::SwitchRefused {
+            reason: "refused".into(),
+            busy: true,
+        },
+    );
+    assert!(w.pi.state == State::Running);
+    assert_eq!(text(&w), "plan later");
+    assert!(w.select_pi_agent(epoch, "review").is_some());
+    keys(&mut w, "A still");
+    let attach = |w: &mut Workspace, key: &str| {
+        update(w, generation, PiEvent::FreshSession);
+        update(w, generation, target(key));
+        update(w, generation, PiEvent::SessionFile(path.clone()));
+        update(
+            w,
+            generation,
+            PiEvent::SessionSaved(pi::PiSavedSession {
+                path: path.clone(),
+                id: key.into(),
+            }),
+        );
+        update(w, generation, PiEvent::Ready);
+    };
+    attach(&mut w, "review");
+    assert_eq!(text(&w), "");
+    assert_eq!(w.pi_agent_name(), Some("review"));
+    assert!(w.select_pi_agent(epoch, "main").is_none());
+    keys(&mut w, "iquestion\x1b");
+    assert!(keys(&mut w, "  b").is_some());
+    attach(&mut w, "main");
+    assert_eq!(text(&w), "plan later still");
+    assert!(w.select_pi_agent(w.pi.selection_epoch, "review").is_some());
+    attach(&mut w, "review");
+    assert_eq!(text(&w), "question");
+    assert!(keys(&mut w, "\x19").is_some());
+    assert!(keys(&mut w, "  b").is_none());
+    assert_eq!(w.pi_agent_name(), Some("review"));
+}
+
+#[test]
+fn review_pins_are_explicit_and_follow_the_thread_not_its_row() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut w, generation) = started(&root.path().join("session"), 100, 24);
+    w.pi.session_id = Some("session".into());
+    let thread = |id: &str| pi::PiReview {
+        id: id.into(),
+        root: root.path().into(),
+        path: "review.txt".into(),
+        side: "new".into(),
+        line: 2,
+        end_line: 2,
+        quote: "quoted code".into(),
+        body: format!("finding {id}"),
+        resolved: false,
+        draft: false,
+        local: true,
+    };
+    let snapshot = |threads| PiEvent::Reviews {
+        session: "session".into(),
+        repository: Some(root.path().into()),
+        threads,
+    };
+    let mut resolved = thread("closed");
+    resolved.resolved = true;
+    let mut draft = thread("draft");
+    draft.draft = true;
+    let mut other = thread("other");
+    other.root = root.path().join("other");
+    let mut escape = thread("escape");
+    escape.path = "../file".into();
+    assert!(matches!(
+        keys(&mut w, "  r"),
+        Some(Effect::Pi(PiRequest::Control(pi::PiControl::Review)))
+    ));
+    update(
+        &mut w,
+        generation,
+        snapshot(vec![draft, other, thread("first"), escape, resolved]),
+    );
+    assert_eq!(w.pi_open_reviews(), Some(1));
+    assert!(w.quickfix_focused(), "{}", w.message);
+    assert!(w.pi_review_at(Some(1)).is_none());
+    let mut first = thread("first");
+    first.body.push_str("\nYou (draft): private answer");
+    update(&mut w, generation, snapshot(vec![thread("new"), first]));
+    assert_eq!(w.pi_open_reviews(), Some(2));
+    assert_eq!(w.pi_review_at(Some(0)).unwrap().2, "first");
+    keys(&mut w, ":pithread\n");
+    let (_, rows, _) = w.active_report().unwrap();
+    assert!(rows.iter().any(|r| r.contains("private answer")));
+    assert!(rows.iter().any(|r| r.contains("quoted code")));
+    keys(&mut w, "q");
+    assert!(
+        matches!(keys(&mut w,":pireply try this\n"),Some(Effect::Pi(PiRequest::Control(pi::PiControl::ReviewReply {comment,body}))) if comment=="first" && body=="try this")
+    );
+    assert!(
+        !w.take_command_history_delta()
+            .iter()
+            .any(|s| s.contains("try this"))
+    );
+    assert!(
+        matches!(keys(&mut w,":piresolve\n"),Some(Effect::Pi(PiRequest::Control(pi::PiControl::ReviewResolve {comment,resolved:true}))) if comment=="first")
+    );
+    assert!(keys(&mut w, ":piask\n").is_none());
+    assert!(w.pi_draft_text().contains("thread first"));
+    assert!(!w.pi_draft_text().contains("private answer"));
+    let draft = w.pi_draft_text();
+    keys(&mut w, ":pireview all\n");
+    update(&mut w, generation, snapshot(vec![thread("new")]));
+    assert!(keys(&mut w, ":piask\n").is_none());
+    assert_eq!(w.pi_draft_text(), draft);
+    update(&mut w, generation, snapshot(vec![]));
+    assert!(keys(&mut w, ":piresolve\n").is_none());
+}
+
+#[test]
+fn delayed_review_never_takes_focus_after_new_input() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut w, generation) = started(&root.path().join("session"), 100, 24);
+    w.pi.session_id = Some("session".into());
+    keys(&mut w, ":pireview\n");
+    keys(&mut w, "iworking\x1b");
+    let thread = pi::PiReview {
+        id: "a".into(),
+        root: root.path().into(),
+        path: "review.txt".into(),
+        side: "new".into(),
+        line: 2,
+        end_line: 2,
+        quote: "code".into(),
+        body: "finding".into(),
+        resolved: false,
+        draft: false,
+        local: true,
+    };
+    update(
+        &mut w,
+        generation,
+        PiEvent::Reviews {
+            session: "session".into(),
+            repository: Some(root.path().into()),
+            threads: vec![thread],
+        },
+    );
+    assert_eq!(w.pi_open_reviews(), Some(1));
+    assert!(!w.quickfix_focused());
+    assert_eq!(text(&w), "working");
 }

@@ -508,6 +508,7 @@ fn occurrence_background_marks_only_the_motion_ring_and_never_uses_a_stale_reply
 
 #[test]
 fn active_guide_waits_for_a_stable_block_without_holding_the_caret() {
+    use std::time::Duration;
     let mut workspace = Workspace::new(Document::from_text(
         "root\n  outer\n    transient\n  shallow\n    deep\n    same block\nroot",
     ));
@@ -878,9 +879,10 @@ fn rendered_prose_wraps_at_words_but_source_and_code_keep_cell_wrapping() {
     };
     workspace.finish_open(request.read(None));
     draw(&mut terminal, &mut workspace, &mut syntax);
-    assert_eq!(terminal.backend().buffer()[(11, 1)].symbol(), " ");
-    assert_eq!(terminal.backend().buffer()[(2, 2)].symbol(), "t");
-    assert_eq!(terminal.backend().buffer()[(11, 4)].symbol(), "h");
+    // A single Markdown file still starts at row zero after toggling.
+    assert_eq!(terminal.backend().buffer()[(11, 0)].symbol(), " ");
+    assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "t");
+    assert_eq!(terminal.backend().buffer()[(11, 3)].symbol(), "h");
     for key in "vjy".chars() {
         workspace.handle(Input::Char(key));
     }
@@ -915,26 +917,26 @@ fn full_width_reader_aligns_prose_code_caret_and_selection_with_the_gutter() {
     let origin = 2;
     assert_eq!(
         terminal.get_cursor_position().unwrap(),
-        Position::new(origin, 1)
+        Position::new(origin, 0)
     );
-    assert_eq!(terminal.backend().buffer()[(origin, 1)].symbol(), "a");
-    assert_eq!(terminal.backend().buffer()[(origin + 110, 1)].symbol(), "a");
-    assert_eq!(terminal.backend().buffer()[(origin + 2, 4)].symbol(), "i");
+    assert_eq!(terminal.backend().buffer()[(origin, 0)].symbol(), "a");
+    assert_eq!(terminal.backend().buffer()[(origin + 110, 0)].symbol(), "a");
+    assert_eq!(terminal.backend().buffer()[(origin + 2, 3)].symbol(), "i");
     for key in "vj".chars() {
         workspace.handle(Input::Char(key));
     }
     draw(&mut terminal, &mut workspace, &mut syntax);
     assert_eq!(
         terminal.get_cursor_position().unwrap(),
-        Position::new(origin, 2)
+        Position::new(origin, 1)
     );
     let buffer = terminal.backend().buffer();
     assert_eq!(
-        buffer[(origin, 1)].bg,
+        buffer[(origin, 0)].bg,
         Color::from(Theme::default().selection)
     );
     assert_eq!(
-        buffer[(origin - 1, 1)].bg,
+        buffer[(origin - 1, 0)].bg,
         Color::from(Theme::default().background)
     );
     workspace.handle(Input::Char('y'));
@@ -944,7 +946,7 @@ fn full_width_reader_aligns_prose_code_caret_and_selection_with_the_gutter() {
     draw(&mut terminal, &mut workspace, &mut syntax);
     assert_eq!(
         terminal.get_cursor_position().unwrap(),
-        Position::new(origin + 2, 4)
+        Position::new(origin + 2, 3)
     );
     for key in "Vy".chars() {
         workspace.handle(Input::Char(key));
@@ -957,13 +959,13 @@ fn full_width_reader_aligns_prose_code_caret_and_selection_with_the_gutter() {
         workspace.handle(Input::Char(key));
     }
     draw(&mut terminal, &mut workspace, &mut syntax);
-    assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(2, 1));
+    assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(2, 0));
     for key in "]ow".chars() {
         workspace.handle(Input::Char(key));
     }
     let mut narrow = Terminal::new(TestBackend::new(62, 14)).unwrap();
     draw(&mut narrow, &mut workspace, &mut syntax);
-    assert_eq!(narrow.get_cursor_position().unwrap(), Position::new(2, 1));
+    assert_eq!(narrow.get_cursor_position().unwrap(), Position::new(2, 0));
 }
 
 #[test]
@@ -1057,19 +1059,19 @@ fn wide_markdown_table_cells_reflow_without_changing_caret_links_or_yanks() {
             .map(|x| terminal.backend().buffer()[(x, y)].symbol())
             .collect::<String>()
     };
-    let header = row(&terminal, 1);
+    let header = row(&terminal, 0);
     assert!(
         header.contains("Explanation") && header.contains("Outcome"),
         "{header}"
     );
-    let body = row(&terminal, 3);
+    let body = row(&terminal, 2);
     assert!(
         body.contains("alpha bravo") && body.contains("one two three"),
         "{body}"
     );
-    assert!(row(&terminal, 4).contains("charlie") && row(&terminal, 4).contains("more"));
-    assert!(row(&terminal, 6).trim().is_empty());
-    assert!(row(&terminal, 7).contains("After"));
+    assert!(row(&terminal, 3).contains("charlie") && row(&terminal, 3).contains("more"));
+    assert!(row(&terminal, 5).trim().is_empty());
+    assert!(row(&terminal, 6).contains("After"));
     let send = |workspace: &mut Workspace, keys: &str| {
         for key in keys.chars() {
             assert!(workspace.handle(Input::Char(key)).is_none());
@@ -1080,7 +1082,7 @@ fn wide_markdown_table_cells_reflow_without_changing_caret_links_or_yanks() {
     send(&mut workspace, "fm");
     draw(&mut terminal, &mut workspace, &mut syntax);
     let caret = terminal.get_cursor_position().unwrap();
-    assert_eq!(caret.y, 4);
+    assert_eq!(caret.y, 3);
     let cell = &terminal.backend().buffer()[(caret.x, caret.y)];
     assert_eq!(cell.symbol(), "m");
     assert!(cell.modifier.contains(Modifier::UNDERLINED));
@@ -1096,7 +1098,7 @@ fn wide_markdown_table_cells_reflow_without_changing_caret_links_or_yanks() {
     assert_eq!(workspace.registers.get(None).unwrap().text(), "mo");
     draw(&mut terminal, &mut workspace, &mut syntax);
     let unwrapped_caret = terminal.get_cursor_position().unwrap();
-    assert_eq!(unwrapped_caret.y, 3);
+    assert_eq!(unwrapped_caret.y, 2);
     assert_eq!(
         terminal.backend().buffer()[(unwrapped_caret.x, unwrapped_caret.y)].symbol(),
         "m"
@@ -1136,11 +1138,11 @@ fn a_table_too_narrow_to_reflow_scrolls_all_its_rows_together() {
             .map(|x| terminal.backend().buffer()[(x, y)].symbol())
             .collect::<String>()
     };
-    assert!(row(1).ends_with("│ Label"));
-    assert!(row(3).ends_with("│ click"));
+    assert!(row(0).ends_with("│ Label"));
+    assert!(row(2).ends_with("│ click"));
     assert_eq!(
         terminal.get_cursor_position().unwrap(),
-        Position::new(15, 1)
+        Position::new(15, 0)
     );
     for key in "2j".chars() {
         workspace.handle(Input::Char(key));
@@ -1148,7 +1150,7 @@ fn a_table_too_narrow_to_reflow_scrolls_all_its_rows_together() {
     draw(&mut terminal, &mut workspace, &mut syntax);
     assert_eq!(
         terminal.get_cursor_position().unwrap(),
-        Position::new(15, 3)
+        Position::new(15, 2)
     );
     workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('f')) else {
@@ -1608,6 +1610,24 @@ async fn git_gutter_extends_vertical_signs_through_wrapped_source_rows() {
     .enumerate()
     {
         assert_gutter(&terminal, row as u16, number, sign);
+    }
+
+    for key in "]ow".chars() {
+        workspace.handle(Input::Char(key));
+    }
+    for (keys, letter) in [("mz", "z"), ("mt", "t")] {
+        for key in keys.chars() {
+            workspace.handle(Input::Char(key));
+        }
+        draw(&mut terminal, &mut workspace, &mut syntax);
+        assert_gutter(
+            &terminal,
+            0,
+            "1",
+            (letter, Some(Theme::MACCHIATO.current_line_number)),
+        );
+        assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "c");
+        assert_gutter(&terminal, 1, " ", changed);
     }
 }
 

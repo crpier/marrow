@@ -1,7 +1,11 @@
-//! Den owns focus and drafts; the Pi subprocess owns the conversation.
+//! Den owns focus and drafts; Pi Roam owns the conversation.
 use crate::{
     document::{Document, rendered_markdown::PiBlock},
-    editing::{Command, Input, Mode, Placement, panes::PiCommand, registers::RegisterValue},
+    editing::{
+        Command, Input, Mode, Placement,
+        panes::{PiCommand, PiHistoryAction},
+        registers::RegisterValue,
+    },
     workspace::{
         DocumentId, DocumentView, Effect, Routing, Workspace,
         pi::{self, PiEvent, PiRequest, PiResume, PiUpdate},
@@ -9,23 +13,22 @@ use crate::{
 };
 
 use super::{
-    MarkdownPosition, PaneId, Position,
-    agent_draft::{AgentChoice, Destination},
-    position_after_render,
+    MarkdownPosition, PaneId, Position, agent_draft::AgentChoice, position_after_render,
     tabs::TabId,
 };
 use std::path::{Path, PathBuf};
 
+mod agents;
 mod annotations;
 mod commands;
 mod controls;
 mod delivery;
 mod drafts;
+mod feedback;
 pub(super) mod file_reference;
-pub(in crate::workspace) mod history;
 mod navigation;
-mod questions;
 mod queue;
+mod review;
 mod session_info;
 mod stash;
 mod windows;
@@ -36,11 +39,12 @@ pub(crate) use delivery::PiQueueKind;
 use delivery::{Delivery, DraftOrigin, PiQueueRow, draft_document, draft_snapshot, empty_draft};
 use drafts::DraftAttachment;
 
-pub(crate) use questions::PiQuestionView;
 pub(crate) use queue::{PiQueuePanel, PiQueueRowLabel};
 
 #[derive(Default)]
 pub(in crate::workspace) struct Pi {
+    agents: agents::Agents,
+    review: review::Inbox,
     generation: u64,
     state: State,
     directory: Option<PathBuf>,
@@ -49,7 +53,7 @@ pub(in crate::workspace) struct Pi {
     tab: Option<TabId>,
     reading_pane: Option<PaneId>,
     draft_pane: Option<PaneId>,
-    interaction: questions::Interaction,
+    feedback: feedback::Feedback,
     commands: commands::Catalog,
     annotation: Option<Box<annotations::AnnotationOverlay>>,
     reset_transcript: bool,
@@ -59,7 +63,6 @@ pub(in crate::workspace) struct Pi {
     drafts: drafts::Drafts,
     switch_draft: Option<RegisterValue>,
     session_file: Option<PathBuf>,
-    history: history::History,
     delivery: Delivery,
     queue: queue::Queue,
     quit: Option<Quit>,
@@ -120,15 +123,24 @@ impl Workspace {
                 self.toggle_pi_queue();
                 return None;
             }
-            PiCommand::History(action) => return self.pi_history_command(action),
-            PiCommand::Question => {
-                self.show_pi_question();
+            PiCommand::History(action) => {
+                if action == PiHistoryAction::Live {
+                    self.show_pi_transcript();
+                } else {
+                    self.message = "Open older history in Pi Roam".into();
+                }
                 return None;
             }
             PiCommand::SessionInfo => {
                 self.show_pi_session_info();
                 return None;
             }
+            PiCommand::Review(command) => return self.pi_review(command),
+            PiCommand::Agents => {
+                self.open_pi_agents();
+                return None;
+            }
+            PiCommand::MainAgent => return self.return_to_main_agent(),
             PiCommand::Sessions => {
                 let directory = self.pi_directory()?;
                 return self.start_pi_sessions_picker(directory);
@@ -217,10 +229,6 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn change_pi_tools(&mut self, key: Option<u64>) -> Option<Effect> {
-        if self.pi_history_focused() {
-            self.change_pi_history_display(pi::transcript::SavedDisplay::Tools(key));
-            return None;
-        }
         if matches!(
             self.pi.state,
             State::Disconnected | State::Closing | State::Switching
@@ -307,7 +315,7 @@ impl Workspace {
             DraftAttachment::Resume
         };
         let retained = self.rotate_pi_draft(attachment);
-        // On resume Pi resolves IDs and uses the saved cwd, not the spawn cwd.
+        // Wait for Roam to confirm the session’s actual working directory.
         self.pi.directory = fresh.then(|| directory.clone());
         self.pi.session_file = None;
         if retained {
@@ -346,7 +354,7 @@ impl Workspace {
 
     pub(super) fn resume_pi_session(&mut self, path: &std::path::Path) -> Option<Effect> {
         let Some(path) = path.to_str() else {
-            self.message = "Pi session path is not valid UTF-8".into();
+            self.message = "Pi Roam session ID is not valid UTF-8".into();
             return None;
         };
         self.open_pi(Some(path.to_owned()))
@@ -479,12 +487,7 @@ impl Workspace {
             self.message = "Open :pi and select text outside its draft".into();
             return;
         }
-        self.quote_selection(
-            Destination::Pi {
-                generation: self.pi.generation,
-            },
-            self.pi_draft_len(),
-        );
+        self.quote_selection(self.pi.generation, self.pi_draft_len());
     }
 
     pub fn finish_pi(&mut self, update: PiUpdate) -> Option<PiRequest> {
@@ -498,21 +501,26 @@ impl Workspace {
             }
             PiEvent::Ready => {
                 self.pi_ready();
-                self.pi.interaction.retry = None;
+                self.pi.feedback.retry = None;
                 return self.next_pi_delivery();
             }
-            PiEvent::Busy if self.pi.state != State::Switching => {
+            PiEvent::Busy if !matches!(self.pi.state, State::Switching | State::Closing) => {
                 self.pi.state = State::Running;
                 self.pi.quit = None;
             }
             PiEvent::Busy => {}
+            PiEvent::AgentTarget { key, name } => self.pi.agents.set_target(key, name),
+            PiEvent::Reviews {
+                session,
+                repository,
+                threads,
+            } => self.receive_reviews(session, repository, threads),
+            PiEvent::ReviewFailed(error) => self.review_failed(error),
+            PiEvent::Agents(agents) => self.receive_pi_agents(agents),
             PiEvent::Model(model) => self.pi.model = model,
             PiEvent::SessionFile(path) => self.report_pi_session_file(path),
             PiEvent::SessionSaved(session) => self.confirm_pi_draft_home(session),
             PiEvent::SessionWorkingDirectory(path) => self.pi.directory = Some(path),
-            PiEvent::HistoryLeaf { request, result } => {
-                self.finish_pi_history_leaf(request, result)
-            }
             PiEvent::SessionInfo { id, name, thinking } => {
                 self.pi.session_id = id;
                 self.pi.session_name = name;
@@ -535,11 +543,13 @@ impl Workspace {
             PiEvent::Queue {
                 steering,
                 follow_up,
-            } => self.pi.delivery.remote(steering, follow_up),
+            } => {
+                self.pi.delivery.remote(steering, follow_up);
+                return self.next_pi_delivery();
+            }
             PiEvent::Delivered { id, result } => {
                 self.complete_pi_submission(id, result);
             }
-            PiEvent::FollowUpDeferred(id) => self.pi_follow_up_deferred(id),
             PiEvent::CompactChecked { id, result } => {
                 return self
                     .pi_compact_checked(id, result)
@@ -559,7 +569,7 @@ impl Workspace {
                             delivery.id,
                             Err("Pi could not receive the request".into()),
                         )?;
-                        if kind != pi::PiDeliveryKind::Steer {
+                        if kind == pi::PiDeliveryKind::Prompt {
                             self.pi_ready();
                         }
                         return self.next_pi_delivery();
@@ -606,20 +616,9 @@ impl Workspace {
                         );
                         return None;
                     }
-                    pi::PiAction::HistoryLeaf { request, .. } => {
-                        self.finish_pi_history_leaf(
-                            request,
-                            Err("Pi could not receive the request".into()),
-                        );
-                        return None;
-                    }
                     pi::PiAction::Tools(_) | pi::PiAction::ToggleThinking => {
                         self.message =
                             "Pi transcript display could not be changed; try again".into();
-                        return None;
-                    }
-                    pi::PiAction::Reply(reply) => {
-                        self.pi_reply_dispatch_failed(reply);
                         return None;
                     }
                     pi::PiAction::SetModel(_) | pi::PiAction::Abort | pi::PiAction::Shutdown => {}
@@ -628,40 +627,33 @@ impl Workspace {
             }
             PiEvent::Notice(message) => self.message = message,
             PiEvent::Feedback { level, message } => self.pi_feedback(level, message),
-            PiEvent::ExtensionStatus { key, text } => self.pi.interaction.set_status(key, text),
+            PiEvent::ExtensionStatus { key, text } => self.pi.feedback.set_status(key, text),
             PiEvent::Retry {
                 active,
                 level,
                 message,
             } => {
                 let retrying = active.is_some();
-                self.pi.interaction.retry = active;
+                self.pi.feedback.retry = active;
                 if retrying {
                     self.record_pi_feedback(level, &message);
                 } else {
                     self.pi_feedback(level, message);
                 }
             }
-            PiEvent::Question(question) if self.pi.state != State::Disconnected => {
-                self.receive_pi_question(question)
-            }
-            PiEvent::Question(_) => {}
-            PiEvent::QuestionClosed {
-                sequence,
-                timed_out,
-            } => self.close_pi_question(sequence, timed_out),
             PiEvent::CloseRefused { reason, busy } => {
                 self.pi.state = if busy { State::Running } else { State::Idle };
                 self.pi.quit = None;
                 self.message = reason;
             }
             PiEvent::SwitchRefused { reason, busy } => {
+                self.pi.agents.switching_from = None;
                 self.pi.switch_draft = None;
                 self.pi.state = if busy { State::Running } else { State::Idle };
                 self.message = reason;
             }
             PiEvent::SwitchClosed(target) => {
-                // The user can keep editing while the old process runs shutdown hooks.
+                // The user can keep editing while the old client disconnects.
                 let unchanged = self.pi.switch_draft.as_ref() == Some(&self.pi_draft_value());
                 self.disconnect_pi();
                 if !unchanged {
@@ -674,7 +666,7 @@ impl Workspace {
                 let quit = self.pi.quit.is_some() && error.is_none();
                 self.disconnect_pi();
                 self.message =
-                    error.unwrap_or_else(|| "Pi session closed; history stays in Pi".into());
+                    error.unwrap_or_else(|| "Detached; work continues in Pi Roam".into());
                 if quit {
                     self.quit_panes(false, true);
                 }
@@ -684,7 +676,6 @@ impl Workspace {
     }
 
     fn retire_pi_session_views(&mut self) {
-        self.retire_pi_history();
         if let Some(id) = self.pi.result.take() {
             self.retire_pi_snapshot(id);
         }
@@ -723,9 +714,10 @@ impl Workspace {
     fn disconnect_pi(&mut self) {
         self.remember_disconnected_pi_draft();
         self.retire_pi_session_views();
-        self.clear_pi_question();
-        self.pi.interaction = questions::Interaction::default();
+        self.pi.feedback = feedback::Feedback::default();
         self.pi.state = State::Disconnected;
+        self.pi.agents = Default::default();
+        self.pi.review = Default::default();
         self.pi.commands = commands::Catalog::default();
         self.update_pi_commands_picker();
         self.pi.switch_draft = None;
@@ -752,8 +744,6 @@ impl Workspace {
             && (!self.modal.is_idle_normal()
                 || self.picker.is_some()
                 || self.prompt.is_some()
-                || self.pi_question_input_sequence().is_some()
-                || self.pi_history_waiting_here()
                 || self.quickfix_focused())
         {
             return;
@@ -988,8 +978,8 @@ impl Workspace {
     pub(super) fn pi_running(&self) -> bool {
         matches!(
             self.pi.state,
-            State::Starting | State::Running | State::Closing | State::Switching
-        ) || (self.pi.state == State::Idle && self.pi_busy_delivery())
+            State::Starting | State::Closing | State::Switching
+        ) || (self.pi.state != State::Disconnected && !self.pi_can_close())
     }
 
     pub(super) fn begin_pi_quit(&mut self) -> bool {

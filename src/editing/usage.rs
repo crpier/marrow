@@ -26,16 +26,6 @@ pub(crate) const EX_NAMES: &[&str] = &[
     "qnewer",
     "compare",
     "recreate",
-    "nest",
-    "nestnew",
-    "nestprompt",
-    "nestedit",
-    "nestcancel",
-    "nestbranches",
-    "nestfork",
-    "nestforkcancel",
-    "nestforkretry",
-    "nestforkquote",
     "pi",
     "piprompt",
     "picommands",
@@ -52,6 +42,14 @@ pub(crate) const EX_NAMES: &[&str] = &[
     "pithinking",
     "pithinkingnext",
     "pinew",
+    "pireview",
+    "pithread",
+    "piask",
+    "pireply",
+    "piresolve",
+    "pireopen",
+    "piagents",
+    "pimain",
     "pisessions",
     "pisession",
     "piname",
@@ -187,6 +185,11 @@ impl Modal {
             {
                 Some("{pair}".into())
             }
+            Input::Char(_)
+                if matches!(self.pending_picker, Some(super::PickerPrefix::MarkJump)) =>
+            {
+                Some("{mark}".into())
+            }
             Input::Char(digit @ '0'..='9')
                 if self.mode != Mode::Insert
                     && (self.pending_pane.is_some() || *digit != '0' || self.count.is_some()) =>
@@ -305,19 +308,15 @@ mod tests {
     fn leader_inventory_contains_only_current_bindings() {
         let mut expected = BTreeSet::new();
         expected.extend(
-            [
-                "d", "e", "E", "lg", "xs", "xp", "xe", "xr", "xv", "xu", "nb", "nf",
-            ]
-            .map(|tail| format!("Normal <Space>{tail}")),
+            ["d", "e", "E", "lg", "xs", "xp", "xe", "xr", "xv", "xu"]
+                .map(|tail| format!("Normal <Space>{tail}")),
         );
         expected.extend(
-            "pi/tTfmMhHnNsSquacCzvoB"
+            "pi/tTfmMhHnNsSuacCzvoBgbr"
                 .chars()
                 .map(|tail| format!("Normal <Space><Space>{tail}")),
         );
-        expected.extend(
-            ["xv", "xu", "na", "nf", "y", "<Space>a"].map(|tail| format!("Visual <Space>{tail}")),
-        );
+        expected.extend(["xv", "xu", "y", "<Space>a"].map(|tail| format!("Visual <Space>{tail}")));
         let available = inventory();
         let leader_keys = available
             .iter()

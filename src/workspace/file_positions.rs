@@ -23,6 +23,9 @@ pub(super) struct FilePositions {
 }
 
 impl FilePositions {
+    pub(super) fn last(&self, path: &std::ffi::OsStr) -> Option<&SavedFilePosition> {
+        self.restored.get(path)
+    }
     pub(super) fn cursor_for(&self, document: &Document) -> usize {
         if !document.has_saved_content() {
             return 0;

@@ -100,8 +100,7 @@ impl Actions {
     pub(super) fn supports(self, action: Action) -> bool {
         match action {
             Previous | Next | Close | QueryEnd => true,
-            Accept => self.source != Source::Keybindings,
-            Help => !matches!(self.source, Source::Keybindings | Source::PiQuestion),
+            Accept | Help => self.source != Source::Keybindings,
             Example | ToggleScope => self.source == Source::Keybindings,
             CycleFilter => !matches!(self.source, Source::LiveGrep | Source::Exploration(_)),
             // These sources accept file or location targets, including the contents
@@ -120,15 +119,12 @@ impl Actions {
                 | Source::Lookup(_) => true,
                 Source::Quickfix => action != Pin,
                 Source::Branches
+                | Source::PiAgents
                 | Source::PiModels
                 | Source::PiThinking
                 | Source::PiSessions
                 | Source::PiCommands
                 | Source::PiConversation
-                | Source::PiQuestion
-                | Source::NestSessions
-                | Source::NestBranches
-                | Source::NestFork
                 | Source::Keybindings
                 | Source::Registers
                 | Source::Projects
@@ -166,14 +162,12 @@ impl Actions {
             Source::Projects => Context::Projects,
             Source::MarkdownHeadings => Context::MarkdownHeadings,
             Source::Keybindings => Context::Keymaps,
+            Source::PiAgents => Context::PiAgents,
             Source::PiModels => Context::PiModels,
             Source::PiThinking => Context::PiThinking,
             Source::PiSessions => Context::PiSessions,
             Source::PiCommands => Context::PiCommands,
             Source::PiConversation => Context::PiConversation,
-            Source::NestSessions => Context::NestSessions,
-            Source::NestBranches => Context::NestBranches,
-            Source::NestFork => Context::NestFork,
             Source::Exploration(List::Sets) => Context::Explorations,
             Source::Exploration(List::Files { exclude: true, .. }) => Context::ExplorationExclude,
             Source::Exploration(List::Files { exclude: false, .. }) => Context::ExplorationFiles,
@@ -183,10 +177,6 @@ impl Actions {
 
     fn accepts_escape_immediately(self) -> bool {
         matches!(self.source, Source::Lookup(kind) if kind != LookupKind::Definition)
-            || matches!(
-                self.source,
-                Source::PiQuestion | Source::NestSessions | Source::NestBranches | Source::NestFork
-            )
     }
 
     fn bindings(self) -> impl Iterator<Item = &'static Binding> {
@@ -522,12 +512,10 @@ mod tests {
         for (source, expected) in [
             (Git, file),
             (Branches, chooser),
+            (PiAgents, chooser),
             (PiModels, chooser),
             (PiThinking, chooser),
             (PiSessions, &["Ctrl-t", "Ctrl-f"]),
-            (NestSessions, chooser),
-            (NestBranches, chooser),
-            (NestFork, chooser),
             (Keybindings, chooser),
             (Quickfix, &["Ctrl-s", "Ctrl-v", "Tab", "Ctrl-t"]),
             (

@@ -140,6 +140,74 @@ fn python_suite_indentation_distinguishes_headers_from_other_colons() {
 }
 
 #[test]
+fn js_ts_open_line_uses_the_detected_unit_after_braces_not_literal_text() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source, keys, expected) in [
+        (
+            "demo.js",
+            "function run() {\r\n\tif (ok) { // ready\r\n\t}\r\n}",
+            "j",
+            "\t\tx",
+        ),
+        (
+            "demo.jsx",
+            "const view = <Button onClick={() => {\n}} />;",
+            "",
+            "  x",
+        ),
+        (
+            "demo.ts",
+            "@sealed\nclass View {\n    render(): void { /* ready */\n    }\n}",
+            "2j",
+            "        x",
+        ),
+        (
+            "demo.tsx",
+            "const View = (): JSX.Element => {\n  return <div />;\n};",
+            "",
+            "  x",
+        ),
+        ("demo.js", "  // {", "", "  x"),
+        ("demo.ts", "const message = `\n  {\n`;", "j", "  x"),
+        (
+            "demo.tsx",
+            "const view = <div title=\"{\nmore\" />;",
+            "",
+            "x",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        let mut w = Workspace::new(Document::open(&path).unwrap());
+        send(&mut w, keys);
+        send(&mut w, "ox\u{1b}");
+        assert_eq!(
+            text(&w).lines().find(|line| line.trim() == "x"),
+            Some(expected),
+            "{source}"
+        );
+        send(&mut w, "u");
+        assert_eq!(text(&w), source);
+    }
+}
+
+#[test]
+fn js_ts_enter_indents_an_unclosed_block_typed_in_insert_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["demo.js", "demo.jsx", "demo.ts", "demo.tsx"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "const run = () => ").unwrap();
+        let mut w = Workspace::new(Document::open(&path).unwrap());
+        send(&mut w, "A{");
+        w.handle(Input::Enter);
+        send(&mut w, "x\u{1b}");
+        assert_eq!(text(&w), "const run = () => {\n  x", "{name}");
+        send(&mut w, "u");
+        assert_eq!(text(&w), "const run = () => ");
+    }
+}
+
+#[test]
 fn new_line_falls_back_to_plain_indent_in_large_rust_documents() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("large.rs");

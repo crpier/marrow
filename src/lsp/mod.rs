@@ -742,7 +742,8 @@ impl Server {
 
     async fn bounded_sources<'a>(&mut self, sources: &'a [Source]) -> Vec<&'a Source> {
         let mut wanted = bounded_sources(self, sources);
-        let resolve = match self.language {
+        let resolve: fn(&Path) -> Option<PathBuf> = match self.language {
+            Language::Python => |dir| Some(python_root(dir)),
             Language::JsTs => js_ts_root,
             Language::Angular => |dir: &Path| angular::workspace_root(dir).map(Path::to_owned),
             _ => return wanted,
@@ -884,6 +885,7 @@ impl Server {
             .map(Arc::new);
         let completion = completion::Provider::parse(&capabilities["completionProvider"]);
         connection.notify("initialized", json!({})).await?;
+        connection.enable_diagnostics(language, &root, capabilities, encoding);
         Ok(Self {
             language,
             directory: root.clone(),
@@ -919,6 +921,7 @@ impl Server {
             bytes += size;
             wanted.insert(source.path.as_path(), source);
         }
+        let generation = self.connection.events.borrow().diagnostics.generation;
         let closing: Vec<_> = self
             .synced
             .keys()
@@ -987,6 +990,7 @@ impl Server {
                 );
             }
         }
+        self.connection.diagnostics_synced(generation);
         Ok(())
     }
 }

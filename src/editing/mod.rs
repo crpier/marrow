@@ -362,6 +362,8 @@ pub enum Command {
     ToggleBottomTerminal,
     LazyGit,
     VisitBookmark(usize),
+    SetMark(char),
+    JumpMark(char),
     PickGitFiles {
         query: &'static str,
     },
@@ -507,11 +509,11 @@ enum PickerPrefix {
     VisualSearch,
     LazyGit,
     Bookmark,
+    MarkJump,
     Search,
     FileType,
     Git,
     CoverageLeader,
-    NestLeader,
     PiLeader,
     Swap,
     RetiredLeaderTail,
@@ -1009,7 +1011,6 @@ impl Modal {
             (_, Char('y')) => ClipboardYank,
             (Mode::Normal, Char('l')) => Prefix(PickerPrefix::LazyGit),
             (_, Char('x')) => Prefix(PickerPrefix::CoverageLeader),
-            (_, Char('n')) => Prefix(PickerPrefix::NestLeader),
             (_, Char(' ')) => Prefix(PickerPrefix::PiLeader),
             // Eat the rest of a retired chord without exposing its suffix
             // as a new edit (e.g. put, delete, or character find).
@@ -1064,7 +1065,10 @@ impl Modal {
                 (PickerPrefix::Bookmark, K::Char('m')) => Some(BookmarkCurrent),
                 (PickerPrefix::Bookmark, K::Char('q')) => Some(PickBookmarks),
                 (PickerPrefix::Bookmark, K::Char('g')) => Some(ProjectTerminal),
-                (PickerPrefix::Bookmark, K::Char(c)) => "asdf".find(c).map(VisitBookmark),
+                (PickerPrefix::Bookmark, K::Char(c @ 'a'..='z')) => {
+                    Some("asdf".find(c).map_or(SetMark(c), VisitBookmark))
+                }
+                (PickerPrefix::MarkJump, K::Char(c)) => Some(JumpMark(c)),
                 (PickerPrefix::Search, K::Char('r')) if self.mode == Mode::Normal => {
                     Some(ResumePicker)
                 }
@@ -1136,19 +1140,6 @@ impl Modal {
                     Some(Pane(PaneCommand::Coverage(command)))
                 }
                 (PickerPrefix::LazyGit, K::Char('g')) => Some(LazyGit),
-                (PickerPrefix::NestLeader, K::Char('b')) if self.mode == Mode::Normal => {
-                    Some(Pane(PaneCommand::Nest(panes::NestCommand::Branches)))
-                }
-                (PickerPrefix::NestLeader, K::Char('f')) if self.mode == Mode::Normal => {
-                    Some(Pane(PaneCommand::Nest(panes::NestCommand::Fork)))
-                }
-                (PickerPrefix::NestLeader, K::Char(key @ ('a' | 'f')))
-                    if matches!(self.mode, Mode::Visual(_)) =>
-                {
-                    Some(Pane(PaneCommand::Nest(panes::NestCommand::Annotate {
-                        fork: key == 'f',
-                    })))
-                }
                 (PickerPrefix::PiLeader, K::Char('a')) if matches!(self.mode, Mode::Visual(_)) => {
                     Some(Pane(PaneCommand::Pi(panes::PiCommand::Annotate)))
                 }
@@ -1168,8 +1159,10 @@ impl Modal {
                         'n' => New,
                         'N' => Rename,
                         's' => Sessions,
+                        'r' => Review(panes::ReviewCommand::Open { all: false }),
+                        'g' => Agents,
+                        'b' => MainAgent,
                         'S' => SessionInfo,
-                        'q' => Question,
                         'u' => Queue,
                         'a' => Abort,
                         'c' => Close,
@@ -1903,16 +1896,22 @@ impl Modal {
         let command = match input {
             K::Control('6' | '^') => Pane(PaneCommand::AlternateDocument),
             K::Control('t') => DefinitionBack,
-            K::Control(key @ ('n' | 'p')) => Lookup(LookupKind::Occurrences {
-                backward: key == 'p',
-                count: count.unwrap_or(1),
-            }),
+            K::Control(key @ ('n' | 'p')) => {
+                return Some(Lookup(LookupKind::Occurrences {
+                    backward: key == 'p',
+                    count: count.unwrap_or(1),
+                }));
+            }
             K::Char('K') => Lookup(LookupKind::Hover),
             K::Control(key @ ('o' | 'i')) => {
                 return Some(TraverseJumps {
                     backward: key == 'o',
                     count: count.unwrap_or(1),
                 });
+            }
+            K::Char('`') => {
+                self.pending_picker = Some(PickerPrefix::MarkJump);
+                return None;
             }
             K::Char('m') => {
                 self.pending_picker = Some(PickerPrefix::Bookmark);

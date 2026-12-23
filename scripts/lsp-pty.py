@@ -228,6 +228,17 @@ with TemporaryDirectory(prefix="den-js-ts-lsp-") as directory:
         opened("javascriptreact")
         edit(src / "util.js")
         opened("javascript")
+        # Reopening a clean path must advance its LSP version even without edits.
+        send_wait(b":bd\r", b"section")
+        (src / "util.js").write_text("export const REOPENED = 2;\n")
+        edit(src / "util.js", b"REOPENED")
+        session.wait_until((root / "js-reopened").exists, "server received new disk text and version")
+        send_wait(b"gg0ioops \x1b[27u", b"FRESH_CHECK")
+        assert b"STALE_PUSH" not in session.output
+        send_wait(b"gra", b"Repair typo")
+        send_wait(b"\r", b"FIXED")
+        send_wait(b"u", b"oops")
+        assert (src / "util.js").read_text() == "export const REOPENED = 2;\n"
         edit(deno / "main.ts")
         session.wait_for(b"DENO_ONLY")
         send_wait(b"gd", b"disabled in Deno projects")
@@ -283,10 +294,15 @@ with TemporaryDirectory(prefix="den-angular-lsp-") as directory:
         session.send(b"i// unsaved \x1b[27u")
         send_wait(f":e {template}\r".encode(), b"displayName")
         session.send(b"iUNSAVED_TEMPLATE \x1b[27u")
+        session.wait_until((project / "pending-check").exists, "isolated Angular snapshot")
+        send_wait(b"iREVISED \x1b[27u", b"LIVE-NG-CHECK")
+        session.wait_until((project / "check-stopped").exists, "Angular snapshot shutdown")
+        assert b"STALE-NG-PUSH" not in session.output
         send_wait(b"gd", b"BEHIND_TEMPLATE")
         session.send(b":qa!\r")
         session.finish()
-        assert (project / "ng-started").read_text() == "started\n"
+        # One warm interactive server and two immutable checks (one superseded).
+        assert (project / "ng-started").read_text() == "started\n" * 3
         assert (project / "ng-stopped").exists()
         assert template.read_text() == "<p>{{ displayName }}</p>\n"
         assert component.read_text() == "// Component source\nconst BEHIND_TEMPLATE = true;\n"

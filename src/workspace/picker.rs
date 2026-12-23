@@ -38,6 +38,7 @@ pub(super) mod grep;
 mod insert_path;
 use insert_path::PathOrigin;
 mod paths;
+mod pi_agents;
 mod pi_commands;
 mod pi_controls;
 pub(super) mod pi_conversation;
@@ -84,6 +85,11 @@ pub(super) enum Target {
         name: String,
         current: bool,
     },
+    PiAgent {
+        key: String,
+        current: bool,
+        epoch: u64,
+    },
     PiModel {
         model: super::pi::PiModel,
         current: bool,
@@ -101,21 +107,13 @@ pub(super) enum Target {
         kind: super::pi::PiCommandKind,
         detail: String,
     },
-    PiChoice(usize),
     PiExchange(pi_conversation::Passage),
     PiSession {
         path: PathBuf,
         title_bytes: usize,
         named: bool,
         attached: bool,
-        name_sampled: bool,
         outside_scope: bool,
-        last_message_age: Option<String>,
-        opening_prompt: Option<String>,
-    },
-    Nest {
-        source: Option<u64>,
-        choice: super::nest::NestChoice,
     },
     Project(PathBuf),
     Register(registers::Entry),
@@ -137,11 +135,8 @@ impl Target {
             Self::Pinned(location) => Some([label, &location.text]),
             Self::Register(entry) => Some([label, entry.value.text()]),
             Self::PiExchange(passage) => Some([label, &passage.text]),
-            Self::Nest { choice, .. } => Some([label, &choice.detail]),
             Self::PiCommand { detail, .. } => Some([label, detail]),
-            Self::PiSession { opening_prompt, .. } => {
-                Some([label, opening_prompt.as_deref().unwrap_or(label)])
-            }
+            Self::PiSession { path, .. } => Some([label, path.to_str()?]),
             Self::ChangedPath { status, .. } => Some([label, status]),
             Self::Diagnostic { detail, .. } | Self::Keybinding(_, detail) => Some([label, detail]),
             _ => None,
@@ -162,15 +157,12 @@ enum Source {
     Filesystem,
     ChangedFiles,
     Branches,
+    PiAgents,
     PiModels,
     PiThinking,
     PiSessions,
     PiCommands,
     PiConversation,
-    PiQuestion,
-    NestSessions,
-    NestBranches,
-    NestFork,
     Diagnostics,
     Todos,
     Keybindings,
@@ -315,10 +307,10 @@ pub struct Picker {
     modified_count: usize,
     offer_filesystem: bool,
     pi_sessions: Option<pi_sessions::Listing>,
+    pi_agents: Option<pi_agents::List>,
     pi_commands: Option<pi_commands::List>,
     pi_replies: bool,
     pi_search: Option<pi_conversation::Search>,
-    question_title: Option<String>,
     display_root: Option<String>,
     preview: preview::Selection,
     row_syntax: preview::RowSyntax,
@@ -361,10 +353,10 @@ impl Picker {
             modified_count: 0,
             offer_filesystem: false,
             pi_sessions: None,
+            pi_agents: None,
             pi_commands: None,
             pi_replies: false,
             pi_search: None,
-            question_title: None,
             display_root: std::env::current_dir()
                 .ok()
                 .map(|path| format!("{}/", path.display())),
@@ -379,31 +371,6 @@ impl Picker {
         picker.matches = (0..candidates.len()).collect();
         picker.candidates = Some(candidates);
         picker
-    }
-
-    pub(super) fn pi_question(title: &str, options: &[String]) -> Self {
-        let rows = options
-            .iter()
-            .enumerate()
-            .map(|(index, option)| Candidate {
-                label: if option.trim().is_empty() {
-                    "(empty option)".into()
-                } else {
-                    option
-                        .chars()
-                        .map(|ch| if ch.is_control() { ' ' } else { ch })
-                        .collect()
-                },
-                target: Target::PiChoice(index),
-            })
-            .collect();
-        let mut picker = Self::with_candidates(Source::PiQuestion, rows);
-        picker.question_title = Some(title.to_owned());
-        picker
-    }
-
-    pub(super) fn is_pi_question(&self) -> bool {
-        self.source == Source::PiQuestion
     }
 
     pub(super) fn exploration(list: List, candidates: Vec<Candidate>) -> Self {
@@ -455,48 +422,18 @@ impl Picker {
         )
     }
 
-    pub(super) fn nest_choices(
-        source: Option<u64>,
-        fork: bool,
-        choices: Vec<super::nest::NestChoice>,
-    ) -> Self {
-        let current = choices
-            .iter()
-            .position(|choice| choice.current)
-            .unwrap_or_default();
-        let mut picker = Self::with_candidates(
-            match (source, fork) {
-                (None, _) => Source::NestSessions,
-                (Some(_), true) => Source::NestFork,
-                (Some(_), false) => Source::NestBranches,
-            },
-            choices
-                .into_iter()
-                .map(|choice| Candidate {
-                    label: choice.label.clone(),
-                    target: Target::Nest { source, choice },
-                })
-                .collect(),
-        );
-        picker.selected = current;
-        picker
-    }
-
     pub fn title(&self) -> &'static str {
         match self.source {
             Source::Git => "Git files",
             Source::Filesystem => "Files",
             Source::ChangedFiles => "Changed files",
             Source::Branches => "Local branches",
+            Source::PiAgents => "Pi agents",
             Source::PiModels => "Pi models",
             Source::PiThinking => "Pi thinking",
             Source::PiSessions => "Pi sessions",
             Source::PiCommands => "Pi commands",
             Source::PiConversation => "Pi conversation",
-            Source::PiQuestion => "Pi question",
-            Source::NestSessions => "Nest sessions",
-            Source::NestBranches => "Nest branches",
-            Source::NestFork => "Fork Nest · recent completed turns",
             Source::Diagnostics => "Diagnostics",
             Source::Todos => "TODOs",
             Source::Keybindings => "Keybindings",
@@ -518,10 +455,6 @@ impl Picker {
             Source::Git => "Git Files".into(),
             Source::Filesystem => "Files · Filesystem".into(),
             Source::ChangedFiles => "Git Status".into(),
-            Source::PiQuestion => format!(
-                "Pi · {}",
-                self.question_title.as_deref().unwrap_or("Choose")
-            ),
             Source::Documents => "Buffers · Enter open · Ctrl-o focus".into(),
             Source::PiSessions if self.shows_all_pi_sessions() => "Pi sessions · All".into(),
             Source::PiSessions => "Pi sessions · Current".into(),
@@ -622,14 +555,18 @@ impl Picker {
     }
 
     pub(crate) fn shows_preview(&self) -> bool {
+        // Review paths must pass checkout checks before any file read.
+        if self.is_review_list() {
+            return false;
+        }
         !matches!(
             self.source,
             Source::Branches
+                | Source::PiAgents
                 | Source::PiModels
                 | Source::PiThinking
                 | Source::PiSessions
                 | Source::PiCommands
-                | Source::PiQuestion
                 | Source::Keybindings
                 | Source::Exploration(_)
         )
@@ -836,6 +773,9 @@ impl Picker {
             return Some("Opening when ready · Esc cancels");
         }
         self.error.as_deref().or_else(|| {
+            if self.pi_agents.as_ref().is_some_and(|list| list.reselect) {
+                return Some("Agent no longer listed · move or filter to select again");
+            }
             if self.review.is_some() {
                 return Some("Marked rows · Ctrl-g return · Ctrl-z clear");
             }
@@ -857,12 +797,6 @@ impl Picker {
                         "No saved Pi conversations found"
                     } else {
                         "No saved Pi conversations here · Ctrl-f: show all"
-                    })
-                } else if self.source == Source::PiSessions && self.pi_session_names_sampled() {
-                    Some(if self.is_empty() {
-                        "No matches · Names sampled; use :pi /absolute/session.jsonl"
-                    } else {
-                        "Name may be incomplete · :pi /absolute/session.jsonl"
                     })
                 } else if self.source == Source::PiConversation && self.is_empty() {
                     Some(if self.pi_replies {
@@ -888,7 +822,7 @@ impl Picker {
                     Source::Filesystem => "Listing files…",
                     Source::ChangedFiles => "Listing changed files…",
                     Source::Branches => "Listing local branches…",
-                    Source::PiSessions => "Reading native Pi sessions…",
+                    Source::PiSessions => "Listing Pi Roam sessions…",
                     Source::Projects => "Finding Git projects…",
                     Source::Recent => "Finding recent files…",
                     _ => "Listing Git files…",
@@ -1051,6 +985,9 @@ impl Picker {
 
     fn refresh(&mut self) -> Option<Effect> {
         let candidates = self.candidates.clone()?;
+        if let Some(list) = &mut self.pi_agents {
+            list.reselect = false;
+        }
         self.preview.clear();
         self.selected = 0;
         self.first_visible = 0;
@@ -1729,7 +1666,6 @@ impl Workspace {
             if self.document.is_pi() {
                 origin.context = Context::PiTranscript;
                 origin.file_references = true;
-                origin.saved_pi_history = self.pi_history_focused();
             }
         } else {
             origin.file_references = self.file_reference_available();
@@ -1751,6 +1687,7 @@ impl Workspace {
                 {
                     Some("angular")
                 }
+                Some("html") => Some("html"),
                 _ => None,
             };
         }
@@ -2004,11 +1941,11 @@ impl Workspace {
                 | Target::Project(_)
                 | Target::Register(_)
                 | Target::Branch { .. }
+                | Target::PiAgent { .. }
                 | Target::PiModel { .. }
                 | Target::PiThinking { .. }
                 | Target::PiSession { .. }
                 | Target::PiCommand { .. }
-                | Target::Nest { .. }
                 | Target::MarkdownHeading { .. }
                 | Target::PiExchange(_)
                 // An exploration visit can move within this file, open
@@ -2054,10 +1991,6 @@ impl Workspace {
             return None;
         }
         if action == Some(Action::Close) {
-            if picker.is_pi_question() {
-                self.picker = None;
-                return self.cancel_pi_choice();
-            }
             if let Some(last) = LastPicker::capture(picker) {
                 self.last_picker = Some(last);
             }
@@ -2284,6 +2217,10 @@ impl Workspace {
                 None
             }
             Mark => {
+                if picker.is_review_list() {
+                    picker.error = Some("Visit Pi reviews one at a time".into());
+                    return None;
+                }
                 if picker.is_empty() {
                     return None;
                 }
@@ -2384,6 +2321,9 @@ impl Workspace {
                 effect
             }
             Previous | Next => {
+                if let Some(list) = &mut picker.pi_agents {
+                    list.reselect = false;
+                }
                 let selected = picker.selected;
                 picker.selected = if action == Previous {
                     picker
@@ -2423,6 +2363,12 @@ impl Workspace {
             self.last_picker = Some(last);
         }
         if !picker.marked.is_empty() {
+            // A resumed picker can restore marks. Batch opens validate only
+            // their primary location, never the other marked files.
+            if picker.is_review_list() {
+                self.message = "Clear marks and visit Pi reviews one at a time".into();
+                return None;
+            }
             let picker = self.picker.take()?;
             let effect = picker.candidates.as_ref().and_then(|candidates| {
                 let rows = picker
@@ -2434,6 +2380,9 @@ impl Workspace {
             });
             self.picker = Some(picker);
             return effect;
+        }
+        if picker.pi_agents.as_ref().is_some_and(|list| list.reselect) {
+            return None;
         }
         let &index = picker.matches.get(picker.selected)?;
         let picker = self.picker.take()?;

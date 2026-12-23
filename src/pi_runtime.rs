@@ -1,4 +1,4 @@
-//! Lifetime of Den's Pi RPC process; the workspace never owns subprocess handles.
+//! Lifetime of Den’s Pi Roam client; the workspace never owns subprocess handles.
 use den::workspace::{PiAction, PiEvent, PiRequest, PiUpdate, Workspace, run_pi};
 use tokio::{sync::mpsc, task::JoinHandle};
 
@@ -52,7 +52,7 @@ impl PiRuntime {
             }
         })
         .await
-        .unwrap_or_else(|_| Some("Pi shutdown timed out; the subprocess was terminated".into()))
+        .unwrap_or_else(|_| Some("Pi Roam detachment timed out; the client was terminated".into()))
     }
 
     pub(crate) fn request(
@@ -93,19 +93,8 @@ impl PiRuntime {
             PiRequest::ListModels => PiAction::ListModels,
             PiRequest::SetModel(model) => PiAction::SetModel(model),
             PiRequest::Name(name) => PiAction::Name(name),
-            PiRequest::HistoryLeaf { request, since } => PiAction::HistoryLeaf { request, since },
             PiRequest::Tools(key) => PiAction::Tools(key),
             PiRequest::ToggleThinking => PiAction::ToggleThinking,
-            PiRequest::Reply(reply) => {
-                if !self
-                    .child
-                    .as_ref()
-                    .is_some_and(|child| child.generation == reply.generation)
-                {
-                    return;
-                }
-                PiAction::Reply(reply)
-            }
             PiRequest::Abort => PiAction::Abort,
             PiRequest::Close => PiAction::Close,
             PiRequest::Switch(target) => PiAction::Switch(target),

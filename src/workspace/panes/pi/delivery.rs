@@ -1,6 +1,4 @@
-//! Den owns follow-ups only until dispatch; Pi owns its independent wire queues.
-use std::collections::VecDeque;
-
+//! Roam owns queued work. Den retains the submitted revision until acknowledgement.
 use crate::{
     document::{Document, RichPart},
     editing::registers::{RegisterKind, RegisterValue},
@@ -18,7 +16,6 @@ mod tests;
 pub(crate) enum PiQueueKind {
     Steer,
     RemoteFollowUp,
-    FollowUp,
     Recovery,
     UnsentDraft,
     Compact,
@@ -36,7 +33,6 @@ impl PiQueueRow {
         match self.kind {
             PiQueueKind::Steer => "Steer · Pi",
             PiQueueKind::RemoteFollowUp => "Follow up · Pi",
-            PiQueueKind::FollowUp => "Follow up",
             PiQueueKind::Recovery => "Recover · not queued",
             PiQueueKind::UnsentDraft => "Draft · not queued",
             PiQueueKind::Compact => "Compact when idle",
@@ -46,10 +42,7 @@ impl PiQueueRow {
     pub(crate) fn retractable(&self) -> bool {
         matches!(
             self.kind,
-            PiQueueKind::FollowUp
-                | PiQueueKind::Recovery
-                | PiQueueKind::UnsentDraft
-                | PiQueueKind::Compact
+            PiQueueKind::Recovery | PiQueueKind::UnsentDraft | PiQueueKind::Compact
         )
     }
 }
@@ -64,43 +57,12 @@ pub(super) enum DraftOrigin {
 
 struct Submission {
     row: PiQueueRow,
-    intent: Intent,
-}
-
-#[derive(Clone, Copy)]
-enum Intent {
-    Prompt(DraftOrigin),
-    Steer(DraftOrigin),
-    FollowUp,
-}
-
-impl Intent {
-    fn kind(self) -> PiDeliveryKind {
-        match self {
-            Self::Prompt(_) => PiDeliveryKind::Prompt,
-            Self::Steer(_) => PiDeliveryKind::Steer,
-            Self::FollowUp => PiDeliveryKind::FollowUp,
-        }
-    }
-
-    fn origin_mut(&mut self) -> Option<&mut DraftOrigin> {
-        match self {
-            Self::Prompt(origin) | Self::Steer(origin) => Some(origin),
-            Self::FollowUp => None,
-        }
-    }
-
-    fn origin(self) -> Option<DraftOrigin> {
-        match self {
-            Self::Prompt(origin) | Self::Steer(origin) => Some(origin),
-            Self::FollowUp => None,
-        }
-    }
+    kind: PiDeliveryKind,
+    origin: DraftOrigin,
 }
 
 #[derive(Default)]
 pub(super) struct Delivery {
-    pub(super) follow_ups: VecDeque<PiQueueRow>,
     in_flight: Option<Submission>,
     pub(super) compact: Option<PiQueueRow>,
     pub(super) compact_probe: Option<u64>,
@@ -123,15 +85,17 @@ impl Delivery {
         }
     }
 
-    fn dispatch(&mut self, row: PiQueueRow, intent: Intent, message: PiMessage) -> PiRequest {
+    fn dispatch(
+        &mut self,
+        row: PiQueueRow,
+        kind: PiDeliveryKind,
+        origin: DraftOrigin,
+        message: PiMessage,
+    ) -> PiRequest {
         debug_assert!(self.in_flight.is_none(), "Pi delivery is serial");
         let id = row.id;
-        self.in_flight = Some(Submission { row, intent });
-        PiRequest::Deliver(PiDelivery {
-            id,
-            kind: intent.kind(),
-            message,
-        })
+        self.in_flight = Some(Submission { row, kind, origin });
+        PiRequest::Deliver(PiDelivery { id, kind, message })
     }
 
     fn take_submission(&mut self, id: u64) -> Option<Submission> {
@@ -146,37 +110,31 @@ impl Delivery {
     }
 
     pub(super) fn draft_origin(&self) -> Option<DraftOrigin> {
-        self.in_flight.as_ref()?.intent.origin()
+        Some(self.in_flight.as_ref()?.origin)
     }
 
     pub(super) fn move_draft_origin(&mut self, from: DraftOrigin, to: DraftOrigin) {
-        if let Some(origin) = self
-            .in_flight
-            .as_mut()
-            .and_then(|item| item.intent.origin_mut())
-            && *origin == from
+        if let Some(item) = &mut self.in_flight
+            && item.origin == from
         {
-            *origin = to;
+            item.origin = to;
         }
     }
 
-    pub(super) fn pending(&self) -> bool {
+    fn local_pending(&self) -> bool {
         self.has_in_flight()
             || self.compact.is_some()
             || self.compact_probe.is_some()
             || self.compact_active.is_some()
-            || !self.follow_ups.is_empty()
-            || !self.remote.is_empty()
     }
 
     pub(super) fn len(&self) -> usize {
-        self.follow_ups.len() + self.recovery.len() + usize::from(self.has_in_flight())
+        self.recovery.len() + usize::from(self.has_in_flight())
     }
 
     pub(super) fn rows(&self) -> impl Iterator<Item = &PiQueueRow> {
         self.remote
             .iter()
-            .chain(&self.follow_ups)
             .chain(&self.recovery)
             .chain(&self.compact)
     }
@@ -188,13 +146,6 @@ impl Delivery {
                 .take()
                 .map(|row| row.value)
                 .ok_or("Compaction already started");
-        }
-        if let Some(position) = self.follow_ups.iter().position(|row| row.id == id) {
-            return self
-                .follow_ups
-                .remove(position)
-                .map(|row| row.value)
-                .ok_or("Pi delivery already started");
         }
         if let Some(position) = self.recovery.iter().position(|row| row.id == id) {
             return Ok(self.recovery.remove(position).value);
@@ -214,9 +165,6 @@ impl Delivery {
         self.compact_active = None;
         self.compact_since = 0;
         self.automatic_compaction = 0;
-        while let Some(row) = self.follow_ups.pop_front() {
-            self.recover(row);
-        }
     }
 
     pub(super) fn remote(&mut self, steering: Vec<String>, follow_up: Vec<String>) {
@@ -286,11 +234,11 @@ impl Workspace {
     }
 
     pub(super) fn pi_can_close(&self) -> bool {
-        self.pi.state == State::Idle && !self.pi_busy_delivery()
+        matches!(self.pi.state, State::Idle | State::Running) && !self.pi.delivery.local_pending()
     }
 
     pub(super) fn pi_busy_delivery(&self) -> bool {
-        self.pi.interaction.waiting() || self.pi.delivery.pending()
+        self.pi.delivery.local_pending() || !self.pi.delivery.remote.is_empty()
     }
 
     pub(super) fn send_pi_prompt(&mut self, steer: bool) -> Option<Effect> {
@@ -301,6 +249,16 @@ impl Workspace {
                 "Pi is not accepting drafts yet; the draft was kept"
             }
             .into();
+            return None;
+        }
+        if self.pi.agents.unavailable() {
+            self.message =
+                "Agent archived or moved; choose a conversation with :piagents. Draft kept".into();
+            return None;
+        }
+        if self.pi.delivery.has_in_flight() {
+            self.message =
+                "Waiting for Pi to acknowledge the previous submission; nothing was resent".into();
             return None;
         }
         // Counted Insert can still change the text on exit. Finish it before
@@ -314,16 +272,8 @@ impl Workspace {
             super::Routing::Handled => return None,
             super::Routing::Effect(effect) => return Some(effect),
         }
-        if steer
-            && (self.pi.state != State::Running
-                || self.pi.delivery.has_in_flight()
-                || self.pi.delivery.compact_active.is_some())
-        {
+        if steer && (self.pi.state != State::Running || self.pi.delivery.compact_active.is_some()) {
             self.message = "No active Pi turn can accept this steer; draft kept".into();
-            return None;
-        }
-        if self.pi_delivering_current_draft() {
-            self.message = "Waiting for Pi to acknowledge this draft; nothing was resent".into();
             return None;
         }
         let origin = self.active_pi_draft_origin();
@@ -358,23 +308,20 @@ impl Workspace {
             return None;
         }
         self.finish_agent_draft_edit().ok()?;
-        if !steer && (self.pi.state == State::Running || self.pi_busy_delivery()) {
-            let row = self.pi.delivery.row(PiQueueKind::FollowUp, value);
-            self.pi.delivery.follow_ups.push_back(row);
-            self.replace_pi_draft(empty_draft());
-            self.message = "Pi follow-up queued in Den".into();
-            return self.next_pi_delivery().map(Effect::Pi);
-        }
-        let intent = if steer {
-            Intent::Steer(origin)
+        let kind = if steer {
+            PiDeliveryKind::Steer
+        } else if self.pi.state == State::Running || self.pi_busy_delivery() {
+            PiDeliveryKind::FollowUp
         } else {
-            Intent::Prompt(origin)
+            PiDeliveryKind::Prompt
         };
         let row = self.pi.delivery.row(PiQueueKind::Recovery, value);
-        let request = self.pi.delivery.dispatch(row, intent, message);
-        self.pi.state = State::Running;
-        if let Some(id) = self.pi.transcript {
-            self.focus_pi_window(id);
+        let request = self.pi.delivery.dispatch(row, kind, origin, message);
+        if kind != PiDeliveryKind::FollowUp {
+            self.pi.state = State::Running;
+            if let Some(id) = self.pi.transcript {
+                self.focus_pi_window(id);
+            }
         }
         Some(Effect::Pi(request))
     }
@@ -402,31 +349,13 @@ impl Workspace {
     pub(super) fn next_pi_delivery(&mut self) -> Option<PiRequest> {
         let delivery = &self.pi.delivery;
         if self.pi.state != State::Idle
-            || self.pi.interaction.waiting()
             || self.pi.models_pending
+            || !delivery.remote.is_empty()
             || delivery.has_in_flight()
             || delivery.compact_active.is_some()
             || delivery.compact_probe.is_some()
         {
             return None;
-        }
-        while let Some(row) = self.pi.delivery.follow_ups.pop_front() {
-            match draft_message(&row.value).and_then(|message| {
-                message.validate_model(self.pi.model.as_ref())?;
-                Ok(message)
-            }) {
-                Ok(message) => {
-                    self.pi.state = State::Running;
-                    return Some(self.pi.delivery.dispatch(row, Intent::FollowUp, message));
-                }
-                Err(error) => {
-                    self.pi.delivery.recover(row);
-                    self.pi_delivery_feedback(
-                        PiNoticeLevel::Error,
-                        format!("Pi follow-up was not sent: {error}. Kept for recovery."),
-                    );
-                }
-            }
         }
         let delivery = &mut self.pi.delivery;
         let id = delivery.compact.as_ref()?.id;
@@ -446,18 +375,6 @@ impl Workspace {
         {
             self.pi.state = State::Idle;
             self.pi.quit = None;
-        }
-    }
-
-    pub(super) fn pi_follow_up_deferred(&mut self, id: u64) {
-        let delivery = &mut self.pi.delivery;
-        if delivery
-            .in_flight
-            .as_ref()
-            .is_some_and(|item| matches!(item.intent, Intent::FollowUp))
-            && let Some(item) = delivery.take_submission(id)
-        {
-            delivery.follow_ups.push_front(item.row);
         }
     }
 
@@ -482,7 +399,10 @@ impl Workspace {
                     format!("Compaction not started: {error}"),
                 );
             }
-            Ok(_) if self.pi.state != State::Idle || !delivery.follow_ups.is_empty() => {}
+            Ok(_)
+                if self.pi.state != State::Idle
+                    || delivery.has_in_flight()
+                    || !delivery.remote.is_empty() => {}
             Ok(true) => {
                 delivery.compact = None;
                 self.pi_compaction_feedback(
@@ -564,15 +484,14 @@ impl Workspace {
     }
 
     fn submission_still_in_draft(&self, item: &Submission) -> bool {
-        match item.intent.origin() {
-            Some(DraftOrigin::Parked) => self.pi.draft.is_none(),
-            Some(DraftOrigin::Buffer(id, revision)) => {
+        match item.origin {
+            DraftOrigin::Parked => self.pi.draft.is_none(),
+            DraftOrigin::Buffer(id, revision) => {
                 self.pi.draft == Some(id)
                     && self
                         .document_by_id(id)
                         .is_some_and(|doc| doc.revision() == revision)
             }
-            None => false,
         }
     }
 
@@ -582,7 +501,7 @@ impl Workspace {
         result: Result<(), String>,
     ) -> Option<PiDeliveryKind> {
         let item = self.pi.delivery.take_submission(id)?;
-        let kind = item.intent.kind();
+        let kind = item.kind;
         let still_in_draft = self.submission_still_in_draft(&item);
         match result {
             Ok(()) => {
@@ -592,14 +511,13 @@ impl Workspace {
                 self.pi.drafts.invalidate_fresh_return();
             }
             Err(error) => {
-                if !still_in_draft {
-                    self.pi.delivery.recover(item.row);
-                }
-                let message = if kind == PiDeliveryKind::FollowUp {
-                    format!("Pi rejected the follow-up: {error}. Kept for recovery.")
+                let retained = if still_in_draft {
+                    "Draft kept."
                 } else {
-                    format!("Pi submission not confirmed: {error}. Draft kept.")
+                    self.pi.delivery.recover(item.row);
+                    "Original kept for recovery."
                 };
+                let message = format!("Pi submission not confirmed: {error}. {retained}");
                 self.pi_delivery_feedback(PiNoticeLevel::Error, message);
             }
         }

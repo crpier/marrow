@@ -25,13 +25,11 @@ pub enum Context {
     PiCommands,
     PiModels,
     PiThinking,
+    PiAgents,
     PiSessions,
     PiDraft,
     PiTranscript,
     PiConversation,
-    NestSessions,
-    NestBranches,
-    NestFork,
     Explorations,
     ExplorationFiles,
     ExplorationExclude,
@@ -62,14 +60,12 @@ impl Context {
             Self::Todos => "TODOs",
             Self::PiCommands => "Pi commands",
             Self::PiModels => "Pi models",
+            Self::PiAgents => "Pi agents",
             Self::PiThinking => "Pi thinking",
             Self::PiSessions => "Pi sessions",
             Self::PiDraft => "Pi draft",
             Self::PiTranscript => "Pi transcript",
             Self::PiConversation => "Pi conversation",
-            Self::NestSessions => "Nest sessions",
-            Self::NestBranches => "Nest branches",
-            Self::NestFork => "Fork Nest",
             Self::Explorations => "Explorations",
             Self::ExplorationFiles => "Exploration files",
             Self::ExplorationExclude => "Exclude from exploration",
@@ -83,7 +79,6 @@ pub(super) struct Scope {
     pub(super) shell_focus: bool,
     pub(super) file_references: bool,
     pub(super) markdown_outline: bool,
-    pub(super) saved_pi_history: bool,
     pub(super) language: Option<&'static str>,
     picker: Option<super::picker::actions::Actions>,
 }
@@ -95,7 +90,6 @@ impl Scope {
             shell_focus: true,
             file_references: false,
             markdown_outline: false,
-            saved_pi_history: false,
             language: None,
             picker: None,
         }
@@ -111,6 +105,12 @@ impl Scope {
     fn includes(self, binding: &Keymap) -> bool {
         use Context::*;
         let context = self.context;
+        if binding.language == Some("code") {
+            return context == File && matches!(self.language, Some("rust" | "python" | "js-ts"));
+        }
+        if binding.language == Some("html") {
+            return context == File && matches!(self.language, Some("html" | "angular"));
+        }
         if binding.language.is_some() && binding.language != self.language {
             return false;
         }
@@ -122,9 +122,6 @@ impl Scope {
             return false;
         }
         match binding.context {
-            PiTranscript if context == PiTranscript && self.saved_pi_history => {
-                !matches!(binding.mapping, "Space Space /" | ":picommands")
-            }
             File if context == PiTranscript
                 && (binding.mode == "i"
                     || matches!(binding.mapping, "[t" | "]t" | "G" | "K" | "Enter")) =>
@@ -208,7 +205,6 @@ impl Keymap {
             "\"_" => "\"_dd".into(),
             "\"+y" | "\"+d" | "\"+c" => format!("{}w", self.mapping),
             "/" | "?" | "s/" | "s?" => format!("{}TODO Enter", self.mapping),
-            ":nestedit" | ":nestcancel" => format!("{} 1 Enter", self.mapping),
             "f" | "t" | "F" | "T" | "r" if self.mode != "ov" => format!("{}x", self.mapping),
             ":piname" => ":piname Review Enter".into(),
             ":health" => ":health git Enter".into(),
@@ -309,7 +305,6 @@ const GROUPS: &[Group] = &[
     group!([Terminal] "v"; "y": "Yank selection", "o": "Swap selection ends"),
     group!([File] "nv"; ":s": "Substitute on a line; :%s for buffer, Visual :s for selected lines; g all per line, c confirm"),
     group!([File, Terminal] "v"; "//": "Find next Exact match for selection", "Space y": "Copy selection to system clipboard"),
-    group!([File] "v"; "Space na": "Add selection to the current Nest draft", "Space nf": "Fork the current Nest branch with this annotation"),
     group!([File] "v"; "Space Space a": "Add selection to the Pi draft without sending"),
     group!([File, Terminal] "ov";
         "iw": "Inner word", "aw": "A word", "iW": "Inner WORD", "aW": "A WORD",
@@ -331,6 +326,10 @@ const GROUPS: &[Group] = &[
         "sto": "Find project TODO tags, including modified buffers", "sgc": "Find changed files", "sgb": "Find local branches",
         "mm": "Add project bookmark", "ma": "Visit bookmark 1", "ms": "Visit bookmark 2", "md": "Visit bookmark 3",
         "mf": "Visit bookmark 4", "mq": "Manage project bookmarks",
+        "m{letter}": "Set project mark (lowercase except a s d f g m q)",
+        "`{letter}": "Jump to exact project mark", "`0…`9": "Jump to a previous exit (0 newest)",
+        "``": "Previous jump position", "`\"": "Last position in file", "`.": "Last change", "`^": "Last insert end",
+        "`<": "Last selection start", "`>": "Last selection end", "`[": "Last change or yank start", "`]": "Last change or yank end",
         "Space y": "Copy a motion to the system clipboard", "Space yy": "Copy a line to the system clipboard",
         "Space yf{char}": "Copy through the next occurrence of the character",
         "Space d": "Close buffer", ":bd" => "Space d": "Close buffer", ":bdelete" => ":bd": "Close buffer",
@@ -352,21 +351,12 @@ const GROUPS: &[Group] = &[
         "]b": "Switch to next buffer", "[b": "Switch to previous buffer", "Ctrl-6": "Switch to this window's alternate buffer",
         ":bn" => "]b": "Switch to next buffer", ":bp" => "[b": "Switch to previous buffer", ":only": "Close other windows",
         "gt": "Switch to next tab (count selects tab)", "gT": "Switch to previous tab",
-        "gm": "Toggle live Markdown rendering", ":render" => "gm": "Toggle live Markdown rendering",
-        ":nest": "List Nest sessions; :nest ID attaches one",
-        ":nestnew": "Start a Nest conversation in a Git checkout",
-        ":nestprompt": "Open or focus the Nest prompt window",
-        ":nestedit": "Withdraw Nest queue item N into the draft",
-        ":nestcancel": "Cancel Nest queue item N before placement",
-        "Space nb" => ":nestbranches": "Choose a branch in the attached Nest session",
-        "Space nf" => ":nestfork": "Choose a boundary for a new Nest branch",
-        ":nestforkcancel": "Cancel a pending Nest fork", ":nestforkretry": "Recover or retry a pending Nest fork",
-        ":nestforkquote": "Recover an annotation from a canceled Nest fork",
+        "gm": "Switch between Markdown source and reader in one buffer slot", ":render" => "gm": "Toggle live Markdown rendering",
         // These first Pi chords also fit in the capped Space Space prefix hint.
         "Space Space p": "Start Pi or focus its prompt",
         "Space Space i": "Start editing the Pi draft",
         "Space Space C": "Compact the Pi conversation after pending work",
-        "Space Space B": "Read saved Pi history; repeat for an older page",
+        "Space Space B": "Show where to open older history in Pi Roam",
         "Space Space t": "Cycle collapsed calls, turn summaries, and expanded Pi tools",
         "Space Space T": "Show or hide Pi thinking independently of effort and tools",
         "Space Space f": "Find an exchange in the current Pi transcript",
@@ -376,14 +366,15 @@ const GROUPS: &[Group] = &[
         "Space Space H": "Cycle the Pi thinking level",
         "Space Space n": "Start a fresh Pi session without sending",
         "Space Space N": "Open :piname to name or rename the attached idle Pi session",
-        "Space Space s": "Find and resume a native Pi conversation",
+        "Space Space g": "Choose the main agent or a subagent in this session",
+        "Space Space b": "Return to the main agent in this session",
+        "Space Space s": "Find and attach to a Pi Roam session",
         "Space Space S": "Read a snapshot of the attached Pi session and pending work",
-        "Space Space q": "Answer Pi’s pending question",
         "Space Space u": "Focus pending Pi messages and compaction",
         "Space Space a": "Abort the active Pi turn",
-        "Space Space c": "Close an idle Pi session",
-        ":pihistory" => "Space Space B": "Read saved Pi history; use older, newer, or live to navigate",
-        ":pi" => "Space Space p": "Start Pi or focus its prompt; :pi ID or :pi FILE resumes a saved session",
+        "Space Space c": "Detach without stopping Pi Roam",
+        ":pihistory" => "Space Space B": "Open older history in Pi Roam; use live to return to the transcript",
+        ":pi" => "Space Space p": "Start Pi Roam or focus its prompt; :pi ID attaches to a saved session",
         ":piprompt" => "Space Space i": "Start editing the Pi draft",
         ":piqueue" => "Space Space u": "Focus pending Pi messages and compaction",
         ":pitools" => "Space Space t": "Cycle Pi tool display (Enter toggles a fold)",
@@ -395,11 +386,13 @@ const GROUPS: &[Group] = &[
         ":pithinkingnext" => "Space Space H": "Cycle the Pi thinking level",
         ":pinew" => "Space Space n": "Start a fresh Pi session without sending",
         ":coverage": "Start fresh for this file; :coverage quickfix uses pinned files; :coverage status reports progress",
-        ":pisessions" => "Space Space s": "Find and resume a native Pi conversation",
-        ":pisession" => ":pisessions": "Find and resume a native Pi conversation",
+        ":piagents" => "Space Space g": "Choose the main agent or a subagent in this session",
+        ":pimain" => "Space Space b": "Return to the main agent in this session",
+        ":pisessions" => "Space Space s": "Find and attach to a Pi Roam session",
+        ":pisession" => ":pisessions": "Find and attach to a Pi Roam session",
         ":piname": "Name or rename the attached idle Pi session: :piname NAME",
         ":piabort" => "Space Space a": "Abort the active Pi turn",
-        ":piclose" => "Space Space c": "Close an idle Pi session",
+        ":piclose" => "Space Space c": "Detach without stopping Pi Roam",
         ":picompact" => "Space Space C": "Compact after pending work; optional instructions follow the command",
         "Space e": "Open or focus explorer at the left edge of this tab", ":exploreleft" => "Space e": "Open or focus explorer on the left",
         "Space E": "Open explorer here, or beside a comparison", ":explore": "Open project explorer in this window",
@@ -407,8 +400,6 @@ const GROUPS: &[Group] = &[
         ":split" => "Ctrl-w s": "Split below", ":vsplit" => "Ctrl-w v": "Split right",
     ),
     group!([File] "n";
-        "Ctrl-n": "Next same-symbol occurrence in this Rust buffer (rust-analyzer)",
-        "Ctrl-p": "Previous same-symbol occurrence in this Rust buffer (rust-analyzer)",
         "o": "Open line below in Insert", "O": "Open line above in Insert", "[Space": "Open blank line above", "]Space": "Open blank line below",
         "J": "Join lines", "gJ": "Join lines without adding space", ">>": "Indent line", "<<": "Unindent line",
         "Ctrl-a": "Increase number", "Ctrl-x": "Decrease number",
@@ -435,23 +426,22 @@ const GROUPS: &[Group] = &[
         "g Ctrl-a": "Progressive increment on selected rows", "g Ctrl-x": "Progressive decrement on selected rows",
     ),
     group!([File] "ov"; "ih": "Added or modified lines of current Git hunk"),
-    group!([File] "nov" @ "rust";
+    group!([File] "nov" @ "code";
         "[m": "Previous function start", "]m": "Next function start", "[M": "Previous function end", "]M": "Next function end",
     ),
-    group!([File] "n" @ "rust";
+    group!([File] "n" @ "code";
         "Sp": "Swap parameter or argument with next", "SP": "Swap parameter or argument with previous",
-        "Sf": "Swap function with next", "SF": "Swap function with previous",
-        "gd": "Go to definition", "grr": "Find references", "gri": "Find implementations", "grs": "Find workspace symbols",
-        "K": "Show symbol help", "grn": "Rename symbol", "gra": "Show code actions", "gq": "Format Rust buffer",
+        "Sf": "Swap function or method with next", "SF": "Swap function or method with previous",
     ),
-    group!([File] "n" @ "python";
+    group!([File] "n" @ "code";
+        "Ctrl-n": "Next same-symbol occurrence in this buffer",
+        "Ctrl-p": "Previous same-symbol occurrence in this buffer",
         "gd": "Go to definition", "grr": "Find references", "gri": "Find implementations if supported", "grs": "Find document symbols",
-        "K": "Show symbol help", "gq": "Apply safe Ruff fixes, sort imports, and format Python",
+        "K": "Show symbol help", "grn": "Preview symbol rename", "gra": "Show same-buffer quick fixes",
     ),
-    group!([File] "n" @ "js-ts";
-        "gd": "Go to definition", "grr": "Find references", "gri": "Find implementations if supported", "grs": "Find document symbols",
-        "K": "Show symbol help", "gq": "Format JavaScript or TypeScript with Prettier",
-    ),
+    group!([File] "n" @ "rust"; "gq": "Format Rust buffer with rustfmt"),
+    group!([File] "n" @ "python"; "gq": "Apply safe Ruff fixes, sort imports, and format Python"),
+    group!([File] "n" @ "js-ts"; "gq": "Format JavaScript or TypeScript with Prettier"),
     group!([PiDraft] "n";
         ":w" => "Ctrl-s": "Keep the Pi draft in memory without sending",
         "Enter": "Start editing the Pi draft",
@@ -470,7 +460,7 @@ const GROUPS: &[Group] = &[
         "Ctrl-g": "Steer the active Pi turn",
         "Ctrl-c": "Return to the transcript without sending"),
     group!([PiTranscript] "n";
-        "[p": "Previous user prompt or older history page", "]p": "Next user prompt or newer history page",
+        "[p": "Previous user prompt", "]p": "Next user prompt",
         "[a": "Previous assistant reply", "]a": "Next assistant reply",
         "[t": "Previous visible tool call", "]t": "Next visible tool call",
         "[e": "Previous visible error", "]e": "Next visible error",
@@ -487,12 +477,14 @@ const GROUPS: &[Group] = &[
         "sh": "Find Markdown headings",
         "]]": "Next Markdown heading", "[[": "Previous Markdown heading",
         "]{1–6}": "Next Markdown heading at exact level", "[{1–6}": "Previous Markdown heading at exact level"),
+    group!([File] "n" @ "html";
+        "gd": "Go to template definition in an Angular workspace", "K": "Show template symbol help in an Angular workspace",
+    ),
     group!([File] "n" @ "angular";
-        "gd": "Go to Angular template definition", "K": "Show Angular template symbol help",
         "gq": "Format Angular component template with Prettier",
     ),
-    group!([File] "ov" @ "rust"; "if": "Inner function", "af": "A function", "ia": "Inner parameter or argument", "aa": "A parameter or argument"),
-    group!([File] "ov" @ "python"; "if": "Inner function", "af": "A function", "ic": "Inner class", "ac": "A class", "iy": "Inner docstring", "ay": "A docstring"),
+    group!([File] "ov" @ "code"; "if": "Inner function", "af": "A function", "ia": "Inner parameter or argument", "aa": "A parameter or argument"),
+    group!([File] "ov" @ "python"; "ic": "Inner class", "ac": "A class", "iy": "Inner docstring", "ay": "A docstring"),
     group!([File, Picker, Search] "i"; "Esc": "Return to Normal mode"),
     group!([File, Picker, Search, Prompt] "i";
         "Backspace": "Delete previous character", "Delete": "Delete next character",
@@ -560,6 +552,14 @@ const GROUPS: &[Group] = &[
     ),
     group!([File, Terminal, QuickfixWindow] "n"; ":qswap": "Swap this tab's current and previous Quickfix lists",
         ":qolder": "Revisit an older Quickfix list", ":qnewer": "Return to a newer Quickfix list"),
+    group!([File, QuickfixWindow] "n";
+        "Space Space r": "Pin open Pi Roam review threads in Quickfix",
+        ":pireview" => "Space Space r": "Refresh review threads; :pireview all includes resolved threads and drafts",
+        ":pithread": "Read the selected review thread and its original quote",
+        ":piask": "Prepare a question about this thread in the selected agent’s empty draft",
+        ":pireply": "Draft a reply in Roam Changes with :pireply TEXT, without sending",
+        ":piresolve": "Resolve the selected review thread in Roam",
+        ":pireopen": "Reopen the selected review thread in Roam"),
     group!([QuickfixWindow] "n";
         "j": "Select next entry", "Down Arrow" => "j": "Select next entry",
         "k": "Select previous entry", "Up Arrow" => "k": "Select previous entry",
@@ -619,15 +619,6 @@ fn catalog(scope: Option<Scope>) -> impl Iterator<Item = Keymap> {
             })
         })
         .filter(move |row| scope.is_none_or(|scope| scope.includes(row)))
-        .map(move |mut row| {
-            if scope.is_some_and(|scope| scope.saved_pi_history)
-                && row.context == Context::PiTranscript
-                && row.mapping == "Enter"
-            {
-                row.description = "Toggle a fold under the caret";
-            }
-            row
-        })
         .chain(
             scope
                 .and_then(|scope| scope.picker)
@@ -721,6 +712,52 @@ mod tests {
             assert!(rows.iter().any(|row| row.mode == "n"
                 && row.mapping == ":coverage show"
                 && row.alias == "Space xs"));
+        }
+    }
+
+    #[test]
+    fn code_shortcuts_are_discoverable_only_in_supported_files() {
+        for language in [
+            Some("rust"),
+            Some("python"),
+            Some("js-ts"),
+            Some("markdown"),
+            Some("angular"),
+            Some("html"),
+            None,
+        ] {
+            let mut file = Scope::new(Context::File);
+            file.language = language;
+            let rows = bindings(Some(file));
+            let code = matches!(language, Some("rust" | "python" | "js-ts"));
+            for key in [
+                "Sf", "SF", "Sp", "SP", "grn", "gra", "grs", "[m", "]M", "ia", "aa", "if", "af",
+            ] {
+                assert_eq!(
+                    rows.iter().any(|row| row.mapping == key),
+                    code,
+                    "{language:?}: {key}"
+                );
+            }
+            for key in ["Ctrl-n", "Ctrl-p"] {
+                assert_eq!(
+                    rows.iter().any(|row| row.mode == "n" && row.mapping == key),
+                    code
+                );
+            }
+            assert_eq!(
+                rows.iter().any(|row| row.mapping == "gd"),
+                code || matches!(language, Some("angular" | "html"))
+            );
+            assert_eq!(
+                rows.iter().any(|row| row.mapping == "gq"),
+                code || language == Some("angular")
+            );
+            assert!(
+                rows.iter()
+                    .filter(|row| row.mapping == "grs")
+                    .all(|row| row.description == "Find document symbols")
+            );
         }
     }
 
@@ -822,33 +859,21 @@ mod tests {
         let mut transcript = Scope::new(Context::PiTranscript);
         transcript.language = Some("rendered-markdown");
         let live = bindings(Some(transcript));
-        transcript.saved_pi_history = true;
-        let saved = bindings(Some(transcript));
-        for (bindings, enter_description) in [
-            (
-                &live,
-                "Toggle a fold under the caret or start editing the draft",
-            ),
-            (&saved, "Toggle a fold under the caret"),
-        ] {
-            for key in ["Enter", "K", "G", "]t"] {
-                let rows: Vec<_> = bindings
-                    .iter()
-                    .filter(|row| row.mode.contains('n') && row.mapping == key)
-                    .collect();
-                assert_eq!(rows.len(), 1, "{key}");
-                assert_eq!(rows[0].context, Context::PiTranscript);
-                if key == "Enter" {
-                    assert_eq!(rows[0].description, enter_description);
-                }
+        for key in ["Enter", "K", "G", "]t"] {
+            let rows: Vec<_> = live
+                .iter()
+                .filter(|row| row.mode.contains('n') && row.mapping == key)
+                .collect();
+            assert_eq!(rows.len(), 1, "{key}");
+            assert_eq!(rows[0].context, Context::PiTranscript);
+            if key == "Enter" {
+                assert_eq!(
+                    rows[0].description,
+                    "Toggle a fold under the caret or start editing the draft"
+                );
             }
         }
-        assert!(
-            !saved
-                .iter()
-                .any(|row| matches!(row.mapping, "Space Space /" | ":picommands"))
-        );
-        assert!(saved.iter().any(|row| row.mapping == "Space Space B"));
+        assert!(live.iter().any(|row| row.mapping == "Space Space B"));
     }
 
     #[test]

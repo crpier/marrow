@@ -175,7 +175,9 @@ impl Workspace {
             .filter(|name| !name.is_empty());
         let file = self.pi.session_file.as_deref().and_then(Path::file_name);
         let cwd = self.pi.directory.as_deref().map(|path| path.display());
-        let source = name
+        let source = self
+            .pi_agent_name()
+            .or(name)
             .map(str::to_owned)
             .or_else(|| file.map(|file| file.to_string_lossy().into_owned()))
             .or_else(|| self.pi.session_id.clone());

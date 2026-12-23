@@ -34,7 +34,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -192,26 +192,7 @@ impl TerminalSession {
         if let Some(toast) = toast::command_feedback(feedback, tip, now) {
             self.toast = Some(toast);
         }
-        if let Some((generation, sequence)) = workspace.take_pi_question_toast() {
-            self.toast = Some(toast::Toast::new(
-                "Pi needs an answer · Space Space q".into(),
-                toast::Kind::PiQuestion {
-                    generation,
-                    sequence,
-                },
-                now,
-                Duration::from_secs(4),
-            ));
-        }
         if self.toast.as_ref().is_some_and(|toast| {
-            if let toast::Kind::PiQuestion {
-                generation,
-                sequence,
-            } = toast.kind
-                && !workspace.pi_question_toast_is_current(generation, sequence)
-            {
-                return true;
-            }
             toast.text_at(now).is_none_or(|text| {
                 toast.kind == toast::Kind::Feedback && workspace.coverage_feedback_stale(text)
             })
@@ -690,9 +671,11 @@ fn render_frame_with_decorations(
                     .then(|| workspace.substitution_projection())
                     .flatten();
                 substitution_target |= substitute_hit.is_some() || projection.is_some();
+                let marks = workspace.gutter_marks(document_id);
                 let colors = DocumentStyle {
                     theme,
                     highlights,
+                    marks: Some(&marks),
                     git: git.as_deref(),
                     coverage,
                     spelling: spelling.as_deref().unwrap_or_default(),
@@ -718,6 +701,7 @@ fn render_frame_with_decorations(
                         spelling: &[],
                         occurrences: &[],
                         coverage: None,
+                        marks: None,
                         guide: None,
                         substitution: Some(ranges),
                         ..colors
@@ -831,52 +815,39 @@ fn render_frame_with_decorations(
         let pi_context = pi_status::ContextLabel::new(workspace);
         let pi_draft = pi_context.is_some() && workspace.document.is_pi_draft();
         let pi_transcript = pi_context.is_some() && workspace.document.is_pi();
-        let capacity = workspace
-            .draft_capacity()
-            .filter(|&room| room <= 1024)
-            .map_or_else(String::new, |room| format!(" · {room} B left"));
-        let file_path = if workspace.document.is_nest_draft() {
-            format!(
-                "Nest {}{capacity} · Ctrl-y queue follow-up · Ctrl-g steer",
-                workspace.nest_identity()
-            )
-        } else if workspace.document.is_nest() && !workspace.nest_identity().is_empty() {
-            format!("Nest {}", workspace.nest_identity())
-        } else {
-            workspace.item_label(document).unwrap_or_else(|| {
-                let document = &workspace.document;
-                if let Some(url) = document.web_snapshot_url() {
-                    let url = &url[..url::Position::AfterPath];
-                    let reader = if document.rendered_markdown().is_some() {
-                        workspace.reader_label()
-                    } else {
-                        ""
-                    };
-                    let mut label = format!("{url}{reader}");
-                    if let Some(time) = document.web_fetched_at()
-                        && let Ok(elapsed) = time.duration_since(std::time::UNIX_EPOCH)
-                    {
-                        let seconds = elapsed.as_secs();
-                        label.push_str(&format!(
-                            " · fetched {:02}:{:02}:{:02} UTC",
-                            seconds / 3600 % 24,
-                            seconds / 60 % 60,
-                            seconds % 60
-                        ));
-                    }
-                    return label;
+        let file_path = workspace.item_label(document).unwrap_or_else(|| {
+            let document = &workspace.document;
+            if let Some(url) = document.web_snapshot_url() {
+                let url = &url[..url::Position::AfterPath];
+                let reader = if document.rendered_markdown().is_some() {
+                    workspace.reader_label()
+                } else {
+                    ""
+                };
+                let mut label = format!("{url}{reader}");
+                if let Some(time) = document.web_fetched_at()
+                    && let Ok(elapsed) = time.duration_since(std::time::UNIX_EPOCH)
+                {
+                    let seconds = elapsed.as_secs();
+                    label.push_str(&format!(
+                        " · fetched {:02}:{:02}:{:02} UTC",
+                        seconds / 3600 % 24,
+                        seconds / 60 % 60,
+                        seconds % 60
+                    ));
                 }
-                if let Some(mut path) = workspace.status_file_path() {
-                    if document.rendered_markdown().is_some() {
-                        path.push_str(workspace.reader_label());
-                    }
-                    return path;
+                return label;
+            }
+            if let Some(mut path) = workspace.status_file_path() {
+                if document.rendered_markdown().is_some() {
+                    path.push_str(workspace.reader_label());
                 }
-                document
-                    .rendered_label()
-                    .unwrap_or_else(|| "[No Name]".into())
-            })
-        };
+                return path;
+            }
+            document
+                .rendered_label()
+                .unwrap_or_else(|| "[No Name]".into())
+        });
         let pin = workspace
             .pinned_project()
             .map(|root| safe_text(&root.to_string_lossy()));
@@ -1035,8 +1006,6 @@ fn render_frame_with_decorations(
             format!(" {label}  [Quickfix List] [-]")
         } else if shell_input {
             format!(" {label}  {path}")
-        } else if owner == InputOwner::PiQuestion {
-            format!(" {label}  Pi reply")
         } else if owner == InputOwner::PiAnnotation {
             format!(" {label}  Source annotation")
         } else if queue_focused && !search_prompt {
@@ -1082,8 +1051,6 @@ fn render_frame_with_decorations(
             let width = usize::from(left.width.saturating_sub(context_width));
             let modified = if reading_diff { "" } else { modified };
             let occupied = display_width(&status, 0);
-            let nest = !workspace.nest_identity().is_empty()
-                && (workspace.document.is_nest() || workspace.document.is_nest_draft());
             let fixed = display_width(&format!(" {label}  {modified}"), 0);
             let coverage = if reading_diff && workspace.coverage_menu_open() {
                 None
@@ -1091,11 +1058,7 @@ fn render_frame_with_decorations(
                 // Prefer the full path over optional counts. If only a percentage
                 // fits, allow path clipping but leave room for its ending and [+].
                 let name = file_path.rsplit('/').next().unwrap_or(&file_path);
-                let minimum = if nest {
-                    occupied
-                } else {
-                    fixed + display_width(name, 0).min(8)
-                };
+                let minimum = fixed + display_width(name, 0).min(8);
                 coverage::status(workspace, width, occupied, minimum)
             };
             let path_width = width.saturating_sub(
@@ -1103,14 +1066,7 @@ fn render_frame_with_decorations(
                     .as_ref()
                     .map_or(0, |label| 2 + display_width(label, 0)),
             );
-            if occupied > path_width && nest {
-                let id = workspace
-                    .nest_identity()
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_default();
-                status = format!(" {id} {label}{capacity}");
-            } else if occupied > path_width {
+            if occupied > path_width {
                 status = if path_width <= fixed {
                     format!(" {label}{modified}")
                 } else {
@@ -1272,10 +1228,6 @@ fn render_frame_with_decorations(
         workspace.report_confirmation_drawn(decision.filter(|_| fits && !warming_up));
         protected = Some(rect);
         editing_caret = None;
-    } else if owner == InputOwner::PiQuestion {
-        let (rect, caret) = pi::paint_question(frame, overlay_area, workspace, theme);
-        protected = rect;
-        editing_caret = caret;
     } else if owner == InputOwner::PiAnnotation {
         let (rect, caret) = pi::paint_annotation(frame, overlay_area, workspace, theme);
         protected = rect;
@@ -1760,7 +1712,6 @@ fn render_frame_with_decorations(
             || workspace.command_opening())
             && kind == toast::Kind::Feedback)
         && (kind == toast::Kind::Feedback
-            || matches!(kind, toast::Kind::PiQuestion { .. }) && report_label.is_none()
             || (protected.is_none() && history.is_none() && report_label.is_none()))
     {
         let text = safe_text(text);
@@ -2478,7 +2429,6 @@ fn breadcrumbs_for_status(
 
     let document = &workspace.document;
     if !document.is_pi()
-        && !document.is_nest()
         && let Some(headings) = document
             .rendered_markdown()
             .map(|rendered| rendered.headings.as_slice())
@@ -2671,6 +2621,7 @@ struct DocumentStyle<'a> {
         indent_guides::GuideOwner,
     )>,
     bracket_mode: Option<Mode>,
+    marks: Option<&'a std::collections::BTreeMap<usize, char>>,
     git: Option<&'a GitChanges>,
     coverage: Option<&'a FileCoverage>,
     spelling: &'a [std::ops::Range<usize>],
@@ -2765,6 +2716,7 @@ fn paint_quickfix(
             explorer: None,
             guide: None,
             bracket_mode: None,
+            marks: None,
             git: None,
             coverage: None,
             spelling: &[],
@@ -2927,6 +2879,7 @@ fn paint_document(
         explorer,
         guide,
         bracket_mode,
+        marks,
         git,
         coverage,
         spelling,
@@ -3120,7 +3073,11 @@ fn paint_document(
             let sign = git
                 .and_then(|changes| changes.sign(line))
                 .filter(|sign| !continuation || matches!(sign, GitSign::Added | GitSign::Changed));
-            if let Some(sign) = sign {
+            if !continuation && let Some(mark) = marks.and_then(|marks| marks.get(&line)).copied() {
+                buffer[(x, y)]
+                    .set_char(mark)
+                    .set_style(current_number_style);
+            } else if let Some(sign) = sign {
                 let (glyph, color) = match sign {
                     GitSign::Added => ("┃", theme.git.added),
                     GitSign::Changed => ("┃", theme.git.changed),

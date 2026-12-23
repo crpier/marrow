@@ -1,18 +1,28 @@
 //! Validate pushed diagnostics against the exact text sent to this server instance.
+mod live;
+pub(super) use live::Live;
+
 use super::{Encoding, Source, line_text, uri_path};
 use crate::document::{Diagnostic, DiagnosticBatch, Severity};
 use crop::Rope;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 const MAX_DIAGNOSTICS: usize = 256;
+// Once this fills up, require verified results instead of evicting history.
+const MAX_CLOSED_PATHS: usize = 1024;
 
 #[derive(Clone, Default)]
-pub struct Diagnostics(HashMap<PathBuf, Tracked>);
+pub struct Diagnostics {
+    files: HashMap<PathBuf, Tracked>,
+    closed: Arc<HashSet<PathBuf>>,
+    changed_component: bool,
+    pub(super) generation: u64,
+}
 
 #[derive(Clone)]
 struct Tracked {
@@ -34,26 +44,49 @@ pub(super) struct Publication<'a> {
 pub(super) struct Decoded {
     path: PathBuf,
     version: u64,
+    unversioned_allowed: bool,
     issues: Vec<Diagnostic>,
     action_context: Vec<(usize, usize, Value)>,
 }
 
 impl Diagnostics {
     pub(crate) fn latest(&self, path: &Path) -> Option<&Arc<DiagnosticBatch>> {
-        self.0.get(path)?.latest.as_ref()
+        self.files.get(path)?.latest.as_ref()
+    }
+
+    fn invalidate_templates(&mut self, path: &Path) {
+        if path.extension().is_some_and(|ext| ext == "ts") {
+            self.changed_component = true;
+            for (path, file) in &mut self.files {
+                if path.extension().is_some_and(|ext| ext == "html") {
+                    file.unversioned = false;
+                }
+            }
+        }
     }
 
     pub(super) fn track(&mut self, source: &Source, version: u64, encoding: Encoding) {
         let latest = self.latest(&source.path).cloned();
-        self.0.insert(
+        self.generation += 1;
+        // A clean reopen can have a nonzero revision. Only trust a first snapshot on
+        // this connection: didClose cannot fence late pushes from a previous open.
+        let unversioned = !source.dirty
+            && !self.files.contains_key(&source.path)
+            && self.closed.len() < MAX_CLOSED_PATHS
+            && !self.closed.contains(&source.path)
+            && !(self.changed_component
+                && source.path.extension().is_some_and(|ext| ext == "html"));
+        if !unversioned {
+            self.invalidate_templates(&source.path);
+        }
+        self.files.insert(
             source.path.clone(),
             Tracked {
                 version,
                 revision: source.revision,
                 text: source.text.clone(),
                 encoding,
-                // Once edits have been made, only a version can distinguish a late publish.
-                unversioned: source.revision == 0 && !source.dirty,
+                unversioned,
                 latest,
                 action_context: Arc::default(),
             },
@@ -66,7 +99,7 @@ impl Diagnostics {
         revision: u64,
         line: usize,
     ) -> Vec<Value> {
-        self.0
+        self.files
             .get(path)
             .filter(|file| file.revision == revision)
             .map_or_else(Vec::new, |file| {
@@ -79,7 +112,12 @@ impl Diagnostics {
     }
 
     pub(super) fn close(&mut self, path: &Path) -> bool {
-        self.0
+        self.generation += 1;
+        self.invalidate_templates(path);
+        if self.closed.len() < MAX_CLOSED_PATHS {
+            Arc::make_mut(&mut self.closed).insert(path.to_owned());
+        }
+        self.files
             .remove(path)
             .is_some_and(|file| file.latest.is_some())
     }
@@ -89,7 +127,7 @@ impl Diagnostics {
             .as_str()
             .filter(|uri| uri.len() <= 16 * 1024)?;
         let path = uri_path(uri)?;
-        let file = self.0.get(&path)?;
+        let file = self.files.get(&path)?;
         if match &params["version"] {
             Value::Null => !file.unversioned,
             version => version.as_u64() != Some(file.version),
@@ -104,11 +142,9 @@ impl Diagnostics {
     }
 
     pub(super) fn publish(&mut self, decoded: Decoded) -> bool {
-        let Some(file) = self
-            .0
-            .get_mut(&decoded.path)
-            .filter(|file| file.version == decoded.version)
-        else {
+        let Some(file) = self.files.get_mut(&decoded.path).filter(|file| {
+            file.version == decoded.version && file.unversioned == decoded.unversioned_allowed
+        }) else {
             return false;
         };
         file.latest = Some(Arc::new(DiagnosticBatch {
@@ -149,6 +185,7 @@ impl Publication<'_> {
         Decoded {
             path: self.path,
             version: self.file.version,
+            unversioned_allowed: self.file.unversioned,
             issues,
             action_context,
         }
@@ -216,6 +253,54 @@ pub struct Events {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn first_clean_open_can_have_a_nonzero_revision_but_reuse_needs_a_version() {
+        let mut files = Diagnostics::default();
+        let mut source = Source {
+            path: PathBuf::from("/tmp/app.ts"),
+            text: Rope::from("a"),
+            revision: 6,
+            dirty: false,
+        };
+        let mut payload = json!({"uri":"file:///tmp/app.ts", "diagnostics":[]});
+        files.track(&source, 7, Encoding::Utf16);
+        let first = files.prepare(&payload).unwrap().decode();
+        files.close(&source.path);
+        source.revision += 1;
+        files.track(&source, 8, Encoding::Utf16);
+        assert!(!files.publish(first));
+        assert!(files.prepare(&payload).is_none());
+        payload["version"] = json!(8);
+        assert!(files.prepare(&payload).is_some());
+    }
+
+    #[test]
+    fn component_edits_also_invalidate_unversioned_template_publications() {
+        let mut files = Diagnostics::default();
+        let template = Source {
+            path: PathBuf::from("/tmp/app.html"),
+            text: Rope::from("{{ name }}"),
+            revision: 0,
+            dirty: false,
+        };
+        let component = Source {
+            path: PathBuf::from("/tmp/app.ts"),
+            text: Rope::from("const x = 1"),
+            revision: 1,
+            dirty: true,
+        };
+        let payload = json!({"uri":"file:///tmp/app.html", "diagnostics":[]});
+        files.track(&template, 1, Encoding::Utf16);
+        let stale = files.prepare(&payload).unwrap().decode();
+        files.track(&component, 2, Encoding::Utf16);
+        assert!(!files.publish(stale));
+        assert!(files.prepare(&payload).is_none());
+        let mut reversed = Diagnostics::default();
+        reversed.track(&component, 2, Encoding::Utf16);
+        reversed.track(&template, 1, Encoding::Utf16);
+        assert!(reversed.prepare(&payload).is_none());
+    }
 
     #[test]
     fn diagnostics_use_synced_positions_and_recheck_the_version_after_decode() {

@@ -29,10 +29,6 @@ fn folds(document: &Document) -> impl Iterator<Item = u64> + '_ {
         .map(|&(_, key)| key)
 }
 
-fn send(transcript: &mut Transcript, message: Value) {
-    transcript.observe(&json!({"type":"message_end", "message":message}));
-}
-
 #[test]
 fn empty_transcript_shows_only_its_title() {
     assert_eq!(text(&Transcript::default()), "Pi");
@@ -91,17 +87,17 @@ fn every_tool_starts_closed_and_summary_only_reveals_individual_folds() {
 }
 
 #[test]
-fn live_tool_updates_replace_partial_and_keep_key_through_final_and_recorded_results() {
+fn refreshing_a_partial_result_keeps_the_fold_and_replaces_the_output() {
     let mut t = Transcript::default();
-    send(
-        &mut t,
-        json!({"role":"assistant", "content":[{"type":"toolCall", "id":"r", "name":"read", "arguments":{"path":"dir/file.rs"}}]}),
-    );
+    let view = |partial: bool, output: &str| {
+        json!([
+            {"role":"assistant", "timestamp":2, "content":[{"type":"toolCall", "id":"r", "name":"read", "arguments":{"path":"dir/file.rs"}}]},
+            {"role":"toolResult", "toolCallId":"r", "toolName":"read", "partial":partial, "isError":!partial, "content":[{"type":"text","text":output}]}
+        ])
+    };
+    t.load(&view(true, "stale prefix")).unwrap();
     let key = entry(&t.render(true).unwrap(), PiEntryKind::Tool);
-    t.observe(&json!({"type":"tool_execution_start", "toolCallId":"r", "toolName":"read", "args":{"path":"dir/file.rs"}}));
-    for update in ["stale prefix", "literal `second`\n\nline"] {
-        t.observe(&json!({"type":"tool_execution_update", "toolCallId":"r", "toolName":"read", "partialResult":{"content":[{"type":"text", "text":update}]}}));
-    }
+    t.load(&view(true, "literal `second`\n\nline")).unwrap();
     let doc = t.render(true).unwrap();
     assert_eq!(entry(&doc, PiEntryKind::Tool), key);
     assert!(text(&t).contains("▸ Read dir/file.rs · running"));
@@ -117,78 +113,29 @@ fn live_tool_updates_replace_partial_and_keep_key_through_final_and_recorded_res
     let expanded = text(&t);
     assert!(expanded.contains("Live output\nliteral `second`\n\nline"));
     assert!(!expanded.contains("stale prefix"));
-    t.observe(&json!({"type":"tool_execution_end", "toolCallId":"r", "toolName":"read", "isError":true, "result":{"content":[{"type":"text", "text":"read failed"}]}}));
-    let doc = t.render(true).unwrap();
-    assert_eq!(entry(&doc, PiEntryKind::Error), key);
-    assert!(
-        doc.snapshot()
-            .to_string()
-            .contains("▾ Read dir/file.rs · error\nError output\nread failed")
-    );
-    send(
-        &mut t,
-        json!({"role":"toolResult", "toolCallId":"r", "toolName":"read", "isError":true, "content":"recorded error"}),
-    );
-    t.settled();
+    t.load(&view(false, "read failed")).unwrap();
     let doc = t.render(false).unwrap();
     assert_eq!(entry(&doc, PiEntryKind::Error), key);
-    assert_eq!(
-        doc.snapshot()
-            .to_string()
-            .matches("Read dir/file.rs")
-            .count(),
-        1
-    );
-    assert!(doc.snapshot().to_string().contains("recorded error"));
-    assert!(!doc.snapshot().to_string().contains("read failed"));
+    let recorded = doc.snapshot().to_string();
+    assert!(recorded.contains("▾ Read dir/file.rs · error\nError output\nread failed"));
+    assert_eq!(recorded.matches("Read dir/file.rs").count(), 1);
+    assert!(!recorded.contains("literal"));
 }
 
 #[test]
-fn failing_without_a_result_keeps_only_the_available_partial_output() {
+fn reused_tool_ids_keep_each_rounds_arguments_and_results() {
     let mut t = Transcript::default();
-    let start = json!({"type":"tool_execution_start", "toolName":"bash", "toolCallId":"b", "args":{"command":"false"}});
-    t.observe(&start);
-    let key = entry(&t.render(true).unwrap(), PiEntryKind::Tool);
-    t.observe(&json!({"type":"tool_execution_update", "toolCallId":"b", "partialResult":{"content":"available partial"}}));
-    t.observe(&json!({"type":"tool_execution_update", "toolCallId":"b", "partialResult":{}}));
-    t.observe(&json!({"type":"tool_execution_end", "toolCallId":"b", "isError":true}));
-    t.observe(&json!({"type":"tool_execution_update", "toolCallId":"b", "partialResult":{"content":"late update"}}));
-    let closed = t.render(false).unwrap();
-    assert!(
-        closed
-            .snapshot()
-            .to_string()
-            .contains("▸ Tool: bash · error")
-    );
-    let result = closed.rendered_markdown().unwrap().pi_details[&key]
-        .result
-        .as_ref()
-        .unwrap();
-    assert_eq!(&*result.text, "available partial");
-    assert!(result.partial && result.error);
-    assert!(result.notices().any(|notice| notice.contains("Partial")));
-    t.change_tools(Some(key));
-    assert!(text(&t).contains("available partial"));
-}
-
-#[test]
-fn standalone_execution_keeps_arguments_when_saved_result_arrives() {
-    let mut t = Transcript::default();
-    t.observe(&json!({"type":"tool_execution_start", "toolCallId":"b", "toolName":"bash", "args":{"command":"true"}}));
-    let key = entry(&t.render(true).unwrap(), PiEntryKind::Tool);
-    t.change_tools(Some(key));
-    t.observe(&json!({"type":"tool_execution_end", "toolCallId":"b", "toolName":"bash", "isError":false, "result":{"content":[]}}));
-    send(
-        &mut t,
-        json!({"role":"toolResult", "toolCallId":"b", "toolName":"bash", "isError":false, "content":[]}),
-    );
-    let doc = t.render(false).unwrap();
-    assert_eq!(entry(&doc, PiEntryKind::Tool), key);
-    assert!(
-        doc.snapshot()
-            .to_string()
-            .contains("Command\ntrue\nReported output\n(empty)")
-    );
+    t.load(&json!([
+        {"role":"assistant","content":[{"type":"toolCall","id":"b","name":"bash","arguments":{"command":"true"}}]},
+        {"role":"toolResult","toolCallId":"b","toolName":"bash","content":[]},
+        {"role":"assistant","content":[{"type":"toolCall","id":"b","name":"bash","arguments":{"command":"echo test"}}]},
+        {"role":"toolResult","toolCallId":"b","toolName":"bash","content":"test"}
+    ])).unwrap();
+    t.change_tools(None);
+    t.change_tools(None);
+    let rendered = text(&t);
+    assert!(rendered.contains("Command\ntrue\nReported output\n(empty)"));
+    assert!(rendered.contains("Command\necho test\nReported output\ntest"));
 }
 
 #[test]
@@ -247,32 +194,18 @@ fn write_read_edit_and_generic_output_have_literal_content_and_semantic_accents(
 #[test]
 fn closed_live_summary_keeps_meaningful_rows_and_omits_empty_reply_stops() {
     let mut t = Transcript::default();
-    send(&mut t, json!({"role":"user", "content":"Check both files"}));
-    for (id, failed) in [("ok", false), ("missing", true)] {
-        send(
-            &mut t,
-            json!({"role":"assistant", "content":[
-                {"type":"text", "text":" \n "},
-                {"type":"toolCall", "id":id, "name":"read", "arguments":{"path":id}}
-            ]}),
-        );
-        send(
-            &mut t,
-            json!({"role":"toolResult", "toolName":"read", "toolCallId":id, "isError":failed, "content":"Recorded text"}),
-        );
-    }
-    send(
-        &mut t,
-        json!({"role":"assistant", "errorMessage":"Retrying the answer"}),
-    );
-    send(
-        &mut t,
-        json!({"role":"assistant", "content":[
+    t.load(&json!([
+        {"role":"user", "content":"Check both files"},
+        {"role":"assistant", "content":[{"type":"text", "text":" \n "}, {"type":"toolCall", "id":"ok", "name":"read", "arguments":{"path":"ok"}}]},
+        {"role":"toolResult", "toolName":"read", "toolCallId":"ok", "content":"Recorded text"},
+        {"role":"assistant", "content":[{"type":"toolCall", "id":"missing", "name":"read", "arguments":{"path":"missing"}}]},
+        {"role":"toolResult", "toolName":"read", "toolCallId":"missing", "isError":true, "content":"Recorded text"},
+        {"role":"assistant", "errorMessage":"Retrying the answer"},
+        {"role":"assistant", "content":[
             {"type":"thinking", "thinking":"Checking the details"},
             {"type":"text", "text":"One file exists."}
-        ]}),
-    );
-    t.turn_stats(None, "*Turn metrics*".into());
+        ]}
+    ])).unwrap();
     let collapsed = t.render(false).unwrap();
     let replies = |doc: &Document| {
         doc.rendered_markdown()
@@ -295,7 +228,6 @@ fn closed_live_summary_keeps_meaningful_rows_and_omits_empty_reply_stops() {
         "━━ Pi",
         "▸ Pi thinking",
         "One file exists.",
-        "Turn metrics",
     ];
     let offsets = expected_rows.map(|row| snapshot.find(row).unwrap());
     assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
@@ -328,27 +260,12 @@ fn closed_live_summary_keeps_meaningful_rows_and_omits_empty_reply_stops() {
         .collect();
     assert_eq!(stops.len(), 2);
     assert!(!stops.contains(&summary));
-
-    send(&mut t, json!({"role":"user", "content":"Read one more"}));
-    t.observe(&json!({"type":"message_start", "message":{"role":"assistant", "content":[]}}));
-    t.observe(&json!({"type":"tool_execution_start", "toolName":"read", "toolCallId":"running", "args":{"path":"another.txt"}}));
-    let streaming = t.render(true).unwrap();
-    assert!(
-        streaming
-            .snapshot()
-            .to_string()
-            .contains("▸ Tools · 1 read · 1 running")
-    );
-    assert_eq!(replies(&streaming), ordinary_replies);
 }
 
 #[test]
 fn a_closed_turn_summary_still_has_an_error_stop() {
     let mut t = Transcript::default();
-    send(
-        &mut t,
-        json!({"role":"toolResult", "toolName":"read", "toolCallId":"r", "isError":true, "content":"not found"}),
-    );
+    t.load(&json!([{"role":"toolResult", "toolName":"read", "toolCallId":"r", "isError":true, "content":"not found"}])).unwrap();
     t.change_tools(None);
     let doc = t.render(false).unwrap();
     let summary = folds(&doc).next().unwrap();
@@ -406,8 +323,13 @@ fn bounded_results_are_available_without_expanding_and_distinguish_source_clippi
 #[test]
 fn live_thinking_has_its_own_fold_and_keeps_the_reply_and_continuation_keys() {
     let mut t = Transcript::default();
-    send(&mut t, json!({"role":"user", "content":"question"}));
-    t.observe(&json!({"type":"message_start", "message":{"role":"assistant", "content":[]}}));
+    let view = |content: Value| {
+        json!([
+            {"role":"user", "timestamp":1, "content":"question"},
+            {"role":"assistant", "timestamp":2, "content":content}
+        ])
+    };
+    t.load(&view(json!([]))).unwrap();
     let opening = t.render(true).unwrap();
     let key = entry(&opening, PiEntryKind::Assistant);
     let text = opening.snapshot().to_string();
@@ -416,13 +338,11 @@ fn live_thinking_has_its_own_fold_and_keeps_the_reply_and_continuation_keys() {
         assert_ne!(md.marks_at(text.find(heading).unwrap()) & mark as u8, 0);
     }
     assert_eq!(md.marks_at(text.find("question").unwrap()), 0);
-    for (kind, index, value) in [
-        ("thinking_delta", 0, "private workspace thought"),
-        ("text_delta", 1, "first"),
-        ("text_delta", 1, " + middle"),
-    ] {
-        t.observe(&json!({"type":"message_update", "assistantMessageEvent":{"type":kind, "contentIndex":index, "delta":value}}));
-    }
+    t.load(&view(json!([
+        {"type":"thinking", "thinking":"private workspace thought"},
+        {"type":"text", "text":"first + middle"}
+    ])))
+    .unwrap();
     let active = t.render(true).unwrap();
     let thinking = folds(&active).next().unwrap();
     assert!(active.snapshot().to_string().contains("▸ Pi thinking"));
@@ -437,13 +357,10 @@ fn live_thinking_has_its_own_fold_and_keeps_the_reply_and_continuation_keys() {
     assert!(self::text(&t).contains("private workspace thought"));
     t.change_tools(None);
     assert!(self::text(&t).contains("private workspace thought"));
-    send(
-        &mut t,
-        json!({"role":"assistant", "content":[
-            {"type":"thinking", "thinking":"final thought"}, {"type":"text", "text":"final answer"}
-        ]}),
-    );
-    t.settled();
+    t.load(&view(json!([
+        {"type":"thinking", "thinking":"final thought"}, {"type":"text", "text":"final answer"}
+    ])))
+    .unwrap();
     let final_doc = t.render(false).unwrap();
     let final_text = final_doc.snapshot().to_string();
     assert_eq!(entry(&final_doc, PiEntryKind::Assistant), key);
@@ -467,19 +384,7 @@ fn live_thinking_has_its_own_fold_and_keeps_the_reply_and_continuation_keys() {
 #[test]
 fn compaction_is_folded_and_only_reports_counts_that_pi_supplied() {
     let mut t = Transcript::default();
-    t.compaction_failed("provider rejected compaction");
-    let doc = t.render(false).unwrap();
-    let snapshot = doc.snapshot().to_string();
-    assert_eq!(
-        snapshot
-            .matches("Compaction: provider rejected compaction")
-            .count(),
-        1
-    );
-    assert!(!snapshot.contains("Compaction failed"));
-    assert!(folds(&doc).next().is_none());
-    assert_ne!(entry(&doc, PiEntryKind::Error), 0);
-    t.observe(&json!({"type":"compaction_end", "result":{"tokensBefore":44100, "estimatedTokensAfter":8200, "summary":"Prior work summary"}}));
+    t.load(&json!([{"role":"compactionSummary", "tokensBefore":44100, "estimatedTokensAfter":8200, "summary":"Prior work summary"}])).unwrap();
     assert!(text(&t).contains("▸ Compaction · 44100 tokens before · ≈8200 after"));
     assert!(!text(&t).contains("Prior work summary"));
     let key = folds(&t.render(false).unwrap()).next().unwrap();
@@ -492,19 +397,20 @@ fn compaction_is_folded_and_only_reports_counts_that_pi_supplied() {
 }
 
 #[test]
-fn active_path_history_preserves_known_entry_keys_and_keeps_precompaction_messages() {
+fn snapshot_preserves_known_entry_keys_and_keeps_precompaction_messages() {
     let mut t = Transcript::default();
     let reply =
         json!({"role":"assistant", "timestamp":17, "content":"reply", "errorMessage":"stopped"});
-    send(&mut t, reply.clone());
+    t.load(&json!([reply])).unwrap();
     let doc = t.render(false).unwrap();
     let reply_key = entry(&doc, PiEntryKind::Assistant);
     let error = entry(&doc, PiEntryKind::Error);
-    t.load_entries([
-        json!({"type":"message", "id":"prompt", "message":{"role":"user", "timestamp":12, "content":"pre-compaction request"}}),
-        json!({"type":"compaction", "id":"fold", "tokensBefore":42, "summary":"compaction summary"}),
-        json!({"type":"message", "id":"reply", "message":reply}),
-    ].into_iter().enumerate().map(Ok)).unwrap();
+    t.load(&json!([
+        {"role":"user", "timestamp":12, "content":"pre-compaction request"},
+        {"role":"compactionSummary", "tokensBefore":42, "summary":"compaction summary"},
+        reply
+    ]))
+    .unwrap();
     let doc = t.render(false).unwrap();
     assert_eq!(entry(&doc, PiEntryKind::Assistant), reply_key);
     assert_eq!(entry(&doc, PiEntryKind::Error), error);
@@ -516,15 +422,9 @@ fn active_path_history_preserves_known_entry_keys_and_keeps_precompaction_messag
     assert!(
         doc.snapshot()
             .to_string()
-            .contains("▾ Compaction · 42 tokens before")
+            .contains("▸ Compaction · 42 tokens before")
     );
     assert!(!doc.snapshot().to_string().contains("≈"));
-    let entries = &doc.rendered_markdown().unwrap().pi_entries;
-    let ids: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| entry.native_id.as_deref())
-        .collect();
-    assert_eq!(ids, ["prompt", "fold", "reply", "reply"]);
 }
 
 #[test]
@@ -536,7 +436,7 @@ fn history_is_bounded_and_clipping_respects_utf8() {
     let rendered = text(&t);
     assert!(rendered.contains("Older messages omitted"));
     assert!(rendered.contains("Message truncated in Den"));
-    assert!(t.bytes <= MAX_HISTORY);
+    assert!(t.history.iter().map(Section::len).sum::<usize>() <= MAX_HISTORY);
 }
 
 #[test]
@@ -550,7 +450,10 @@ fn markdown_projection_failure_does_not_hide_later_activity() {
     t.load(&json!([{"role":"assistant", "content":body}]))
         .unwrap();
     assert!(text(&t).contains("Markdown exceeded"));
-    t.observe(&json!({"type":"message_update", "assistantMessageEvent":{"type":"text_delta", "contentIndex":0, "delta":"new reply"}}));
+    t.load(
+        &json!([{"role":"assistant", "content":body}, {"role":"assistant", "content":"new reply"}]),
+    )
+    .unwrap();
     let live = text(&t);
     assert!(live.contains("new reply") && live.contains("Markdown exceeded"));
 }

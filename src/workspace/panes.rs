@@ -8,13 +8,12 @@ mod writes;
 pub(super) use writes::SaveIntent;
 pub(super) mod git_diff;
 mod layout;
+mod marks;
+pub use marks::SavedMark;
 pub(super) mod live_markdown;
-mod nest;
-pub(super) use nest::Nest;
 mod pi;
 pub(super) use pi::Pi;
-pub use pi::history::{PiHistoryReply, PiHistoryRequest};
-pub(crate) use pi::{PiQuestionView, PiQueueKind, PiQueuePanel, PiQueueRowLabel};
+pub(crate) use pi::{PiQueueKind, PiQueuePanel, PiQueueRowLabel};
 mod open_batch;
 pub(super) mod open_item;
 mod quickfix;
@@ -361,8 +360,8 @@ impl LocalOpen {
 
 pub(super) enum OpenIntent {
     Edit,
-    RenderedMarkdown,
-    RenderedSource,
+    RenderedMarkdown(super::lookups::Origin),
+    RenderedSource(super::lookups::Origin),
     Tab,
     ComparisonFile,
     ExplorerFile(PaneId),
@@ -375,6 +374,7 @@ pub(super) enum OpenIntent {
         origin: super::lookups::Origin,
     },
     At((usize, usize)),
+    Mark((usize, usize), super::lookups::Origin),
     Grep(super::picker::grep::Hit),
     AtOffset(usize),
     Travel(Travel),
@@ -400,8 +400,8 @@ impl OpenIntent {
             | Self::Tab
             | Self::ComparisonFile
             | Self::ExplorerFile(_)
-            | Self::RenderedMarkdown
-            | Self::RenderedSource
+            | Self::RenderedMarkdown(_)
+            | Self::RenderedSource(_)
             | Self::RefreshWeb(_) => return None,
             Self::FileReference { position, .. } => {
                 let (line, column) = position?;
@@ -413,7 +413,8 @@ impl OpenIntent {
                 Location::Saved { line, column, .. } => (line, column),
             },
             Self::Grep(ref hit) => hit.position(),
-            Self::At(position)
+            Self::Mark(position, _)
+            | Self::At(position)
             | Self::Quickfix { position, .. }
             | Self::Lookup { position, .. } => position,
         };
@@ -444,6 +445,7 @@ pub(super) struct Panes {
     next_open: u64,
     retired_open: Option<u64>,
     jumps: Jumps,
+    marks: marks::Marks,
     markdown_updates: BTreeMap<DocumentId, live_markdown::UpdateState>,
     startup_scratch: Option<DocumentId>,
     closed_revisions: BTreeMap<PathBuf, u64>,
@@ -475,6 +477,7 @@ impl Panes {
             next_open: 0,
             retired_open: None,
             jumps: Jumps::default(),
+            marks: marks::Marks::default(),
             markdown_updates: BTreeMap::new(),
             startup_scratch: startup_scratch.then_some(0),
             closed_revisions: BTreeMap::new(),
@@ -546,10 +549,16 @@ impl Panes {
         inserted: usize,
         following: Option<usize>,
     ) {
+        self.marks
+            .translate(self.document, start, removed, inserted);
         self.jumps
             .translate(self.document, |at| translate(at, start, removed, inserted));
         self.tabs
             .map_window_positions(self.document, start, removed, inserted, following);
+    }
+
+    pub(super) fn reload_marks(&mut self, document: &Document) {
+        self.marks.reload(self.document, document);
     }
 
     pub(super) fn cancel_search_refreshes(&mut self) {
@@ -839,7 +848,6 @@ impl Workspace {
                 .unwrap_or_else(|| {
                     self.document_by_id(document).is_some_and(|document| {
                         document.rendered_markdown().is_some()
-                            || document.is_nest_draft()
                             || document.is_pi_draft()
                             || document.generated_label().is_some()
                             || super::wrap::enabled(document.source_path())
@@ -977,6 +985,10 @@ impl Workspace {
             .documents
             .remove(&to)
             .expect("pane document exists");
+        self.panes
+            .marks
+            .leave(self.panes.document, &self.document, position.cursor);
+        self.panes.marks.bind(to, &next.document);
         let old = std::mem::replace(&mut self.document, next.document);
         let saving = std::mem::replace(&mut self.saving, next.saving);
         self.panes.documents.insert(
@@ -991,6 +1003,7 @@ impl Workspace {
     }
 
     fn remember_open_buffer(&mut self, id: DocumentId) {
+        self.panes.tabs.layout.markdown_backing.remove(&id);
         self.panes.tabs.layout.recent.retain(|&other| other != id);
         self.panes.tabs.layout.recent.push(id);
     }
@@ -1160,6 +1173,7 @@ impl Workspace {
 
     fn unload_buffer(&mut self) {
         let closed = self.panes.document;
+        self.release_markdown_backing(closed);
         self.unload_buffer_in_active_tab(closed, None);
         if !self.panes.tabs.open_elsewhere(closed) {
             self.drop_parked_buffer(closed);
@@ -1303,7 +1317,7 @@ impl Workspace {
         if let Some(path) = old
             .document
             .path()
-            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+            .filter(|path| crate::lsp::Language::for_path(path).is_some())
         {
             self.panes
                 .closed_revisions
@@ -1311,10 +1325,8 @@ impl Workspace {
         }
         self.panes.markdown_updates.remove(&closed);
         self.park_coverage(closed, &old.document);
+        self.panes.marks.unload(closed, &old.document);
         self.panes.jumps.unload(closed, &old.document);
-        if old.document.is_nest_draft() {
-            self.keep_nest_draft(old.document.snapshot().to_string());
-        }
         self.park_pi_document(closed, old.document);
     }
 
@@ -1397,16 +1409,11 @@ impl Workspace {
             return;
         }
         if !force && self.pi_running() {
-            self.message = "Pi is still working; use :piabort or :qa!".into();
+            self.message = "Wait for the pending Pi Roam request before quitting".into();
             return;
         }
         if !force && self.has_unsent_pi_drafts() {
             self.message = "Unsent Pi draft; return to its session or :qa! to discard".into();
-            return;
-        }
-        if !force && self.has_unsent_nest_drafts() {
-            self.message =
-                "Unsent Nest draft; return to its conversation or :qa! to discard".into();
             return;
         }
         if !force
@@ -1429,12 +1436,6 @@ impl Workspace {
             && let PaneCommand::Coverage(command @ super::CoverageCommand::Mark(_)) = command
         {
             return self.dispatch_coverage(command);
-        }
-        if matches!(self.modal.mode(), Mode::Visual(_))
-            && let PaneCommand::Nest(action @ crate::editing::panes::NestCommand::Annotate { .. }) =
-                command
-        {
-            return self.nest_command(action);
         }
         if self.history_selection.is_none()
             && matches!(self.modal.mode(), Mode::Visual(_))
@@ -1484,7 +1485,6 @@ impl Workspace {
             PaneCommand::SwapQuickfix => self.swap_quickfix(),
             PaneCommand::CycleQuickfix { newer } => self.cycle_quickfix(newer),
             PaneCommand::Coverage(command) => return self.dispatch_coverage(command),
-            PaneCommand::Nest(action) => return self.nest_command(action),
             PaneCommand::Pi(action) => return self.pi_command(action),
             PaneCommand::Open { path: None, split } => {
                 self.land_document(
@@ -1709,27 +1709,83 @@ impl Workspace {
             .find_map(|(&id, slot)| source.matches(&slot.document).then_some(id))
     }
 
+    // Commit only after the new view has loaded. Toggling isn't a file jump:
+    // keep the previous unrelated alternate and the two independent positions.
+    fn show_markdown_view(&mut self, id: DocumentId) {
+        let prior = self.active_document_id();
+        let alternate = self.panes.tabs.layout.active_memory_mut().alternate;
+        self.show_document(id, None);
+        let layout = &mut self.panes.tabs.layout;
+        layout.active_memory_mut().alternate = alternate.filter(|a| a.document != id);
+        if prior == id
+            || layout
+                .windows
+                .values()
+                .any(|w| w.parked.as_ref().is_some_and(|p| p.document == prior))
+        {
+            return;
+        }
+        layout.recent.retain(|&other| other != prior);
+        layout.markdown_backing.insert(prior, id);
+    }
+
+    // Closing a reader must not discard a modified or busy source, even with
+    // :bd!. Put that source back in the tab so it can be saved normally.
+    fn release_markdown_backing(&mut self, closed: DocumentId) {
+        let Some(backing) = self
+            .panes
+            .tabs
+            .layout
+            .markdown_backing
+            .iter()
+            .find_map(|(&id, &owner)| (owner == closed).then_some(id))
+        else {
+            return;
+        };
+        self.panes.tabs.layout.markdown_backing.remove(&backing);
+        if self
+            .buffer_by_id(backing)
+            .is_some_and(|buffer| buffer.document.is_dirty() || buffer.is_busy())
+            || self.diff_keeps_buffer(backing)
+        {
+            self.remember_open_buffer(backing);
+        } else {
+            self.panes.tabs.layout.forget_buffer(backing);
+            if !self.panes.tabs.open_elsewhere(backing) {
+                self.drop_parked_buffer(backing);
+            }
+        }
+    }
+
     fn toggle_rendered_markdown(&mut self) -> Option<Effect> {
         if let Some(rendered) = self.document.rendered_markdown() {
             use crate::document::rendered_markdown::Source;
             if let Some(id) = self.paired_source_id() {
-                self.switch_window_buffer(id);
+                self.show_markdown_view(id);
                 return None;
             }
             return match &rendered.source {
-                Source::Local(path) => {
-                    self.request_open(path.clone(), None, OpenIntent::RenderedSource)
-                }
-                Source::Web(url) => {
-                    self.request_web_target(url.clone(), None, OpenIntent::RenderedSource)
-                }
-                Source::Nest | Source::Pi => None,
+                Source::Local(path) => self.request_open(
+                    path.clone(),
+                    None,
+                    OpenIntent::RenderedSource(self.lookup_origin()),
+                ),
+                Source::Web(url) => self.request_web_target(
+                    url.clone(),
+                    None,
+                    OpenIntent::RenderedSource(self.lookup_origin()),
+                ),
+                Source::Pi => None,
             };
         }
         if let Some(url) = self.document.web_url()
             && crate::document::rendered_markdown::supported(Path::new(url.path()))
         {
-            return self.request_web_target(url.clone(), None, OpenIntent::RenderedMarkdown);
+            return self.request_web_target(
+                url.clone(),
+                None,
+                OpenIntent::RenderedMarkdown(self.lookup_origin()),
+            );
         }
         let Some(path) = self
             .document
@@ -1741,7 +1797,7 @@ impl Workspace {
             self.panes.rejected_navigation = true;
             return None;
         };
-        let id = self.begin_open(None, OpenIntent::RenderedMarkdown)?;
+        let id = self.begin_open(None, OpenIntent::RenderedMarkdown(self.lookup_origin()))?;
         Some(Effect::Open(OpenDocument {
             id,
             source: OpenSource::RenderedMarkdown(path, self.document.snapshot()),
@@ -1768,7 +1824,7 @@ impl Workspace {
     ) -> Option<Effect> {
         let render = matches!(
             intent,
-            OpenIntent::RenderedMarkdown | OpenIntent::FileReference { render: true, .. }
+            OpenIntent::RenderedMarkdown(_) | OpenIntent::FileReference { render: true, .. }
         ) && crate::document::rendered_markdown::supported(Path::new(url.path()));
         let request_id = self.begin_open(split, intent)?;
         let loaded = if render {
@@ -1802,8 +1858,8 @@ impl Workspace {
             OpenIntent::Edit
                 | OpenIntent::Tab
                 | OpenIntent::ComparisonFile
-                | OpenIntent::RenderedMarkdown
-                | OpenIntent::RenderedSource
+                | OpenIntent::RenderedMarkdown(_)
+                | OpenIntent::RenderedSource(_)
                 | OpenIntent::RefreshWeb(_)
                 | OpenIntent::FileReference { .. }
         );
@@ -1857,8 +1913,8 @@ impl Workspace {
                     OpenIntent::Edit
                         | OpenIntent::Tab
                         | OpenIntent::ComparisonFile
-                        | OpenIntent::RenderedMarkdown
-                        | OpenIntent::RenderedSource
+                        | OpenIntent::RenderedMarkdown(_)
+                        | OpenIntent::RenderedSource(_)
                         | OpenIntent::RefreshWeb(_)
                         | OpenIntent::FileReference { .. }
                         | OpenIntent::Quickfix {
@@ -2042,8 +2098,8 @@ impl Workspace {
             | Target::Register(_)
             | Target::Exploration(_) => None,
             Target::Project(root) => self.select_project(root),
-            Target::Nest { source, choice } => self.accept_nest_choice(*source, choice.value),
             Target::PiSession { path, .. } => self.resume_pi_session(path),
+            Target::PiAgent { key, epoch, .. } => self.select_pi_agent(*epoch, key),
             Target::PiModel { model, epoch, .. } => self.select_pi_model(*epoch, model),
             Target::PiThinking {
                 level,
@@ -2051,7 +2107,6 @@ impl Workspace {
                 epoch,
                 ..
             } => self.select_pi_thinking(*epoch, model, level),
-            Target::PiChoice(index) => self.accept_pi_choice(*index),
             Target::PiCommand { epoch, label, .. } => self.select_pi_command(*epoch, label),
             Target::PiExchange(passage) => {
                 self.accept_pi_exchange(passage);
@@ -2214,6 +2269,18 @@ impl Workspace {
         };
         if canceled || self.modal.mode() != Mode::Normal || !owns_open {
             self.message = "Open canceled (pane or mode changed)".into();
+            return;
+        }
+        if let OpenIntent::RenderedMarkdown(origin) | OpenIntent::RenderedSource(origin) = intent
+            && origin != self.lookup_origin()
+        {
+            self.message = "Markdown toggle canceled (source changed)".into();
+            return;
+        }
+        if let OpenIntent::Mark(_, origin) = intent
+            && origin != self.lookup_origin()
+        {
+            self.message = "Mark jump canceled (source changed)".into();
             return;
         }
         if let OpenIntent::RefreshWeb(origin) = intent {
@@ -2675,7 +2742,7 @@ impl Workspace {
                     self.land_at(offset);
                 }
                 if let OpenIntent::Travel(travel) = intent {
-                    self.panes.jumps.finish(pane, travel);
+                    self.panes.jumps.finish(pane, travel, origin);
                 } else if pane == self.active_pane() {
                     self.record_jump(origin);
                 }
@@ -2761,7 +2828,7 @@ impl Workspace {
                     intent,
                     OpenIntent::Edit
                         | OpenIntent::Existing
-                        | OpenIntent::RenderedSource
+                        | OpenIntent::RenderedSource(_)
                         | OpenIntent::Tab
                         | OpenIntent::ComparisonFile
                         | OpenIntent::ExplorerFile(_)
@@ -2777,6 +2844,15 @@ impl Workspace {
             return;
         }
         let split = tree.is_some();
+        if matches!(
+            intent,
+            OpenIntent::RenderedMarkdown(_) | OpenIntent::RenderedSource(_)
+        ) {
+            self.show_markdown_view(id);
+            self.bind_current_jumps();
+            self.prepare_active_viewport();
+            return;
+        }
         if preserve_pi_reader {
             self.open_tab_for(id);
         } else {
@@ -2809,7 +2885,7 @@ impl Workspace {
         if let OpenIntent::Travel(travel) = intent {
             self.panes
                 .jumps
-                .finish(self.panes.tabs.layout.active, travel);
+                .finish(self.panes.tabs.layout.active, travel, origin);
         } else {
             if matches!(
                 intent,
@@ -2869,6 +2945,7 @@ impl Workspace {
         }
         let id = self.panes.next_document;
         self.panes.next_document += 1;
+        self.panes.marks.bind(id, &document);
         let warning = document.take_history_warning();
         let position = Position {
             cursor: if restore_position {
@@ -3114,6 +3191,7 @@ impl Workspace {
 
     fn normalize_parked_views(&mut self, id: DocumentId) {
         let slot = self.panes.documents.get_mut(&id).unwrap();
+        self.panes.marks.reload(id, &slot.document);
         self.panes
             .tabs
             .normalize_window_positions(id, &slot.document, true);

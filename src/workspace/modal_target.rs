@@ -11,7 +11,6 @@ use super::{
     call::CallSession,
     git::GitState,
     macros::{MacroSlots, Macros},
-    nest,
     panes::{self, Panes},
     pi, viewport,
     yank::{PendingYank, YankPulse},
@@ -426,11 +425,6 @@ impl Editor<'_> {
         if let Some(limit) = self
             .byte_limit
             .or_else(|| self.document.is_pi_draft().then_some(pi::MAX_DRAFT_BYTES))
-            .or_else(|| {
-                self.document
-                    .is_nest_draft()
-                    .then_some(nest::MAX_DRAFT_BYTES)
-            })
         {
             let mut bytes = self.document.len() as i128;
             for edit in &transaction.edits {
@@ -619,7 +613,7 @@ impl Editor<'_> {
                     .replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .replace('\n', self.document.newline());
-                if edit.range.end < start {
+                if edit.range.end <= start {
                     relocated = relocated - edit.range.len() + edit.text.len();
                 }
             }
@@ -627,7 +621,9 @@ impl Editor<'_> {
                 range: start..cursor,
                 text: replacement,
             });
-            import.sort_unstable_by_key(|edit| std::cmp::Reverse(edit.range.start));
+            // For a prefix at byte zero, replace it before prepending import lines.
+            import
+                .sort_unstable_by_key(|edit| std::cmp::Reverse((edit.range.start, edit.range.end)));
             self.try_apply_edits(Transaction { edits: import }, relocated + inserted)?;
         }
         if revision != self.document.revision()

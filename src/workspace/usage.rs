@@ -23,6 +23,7 @@ enum ReportKind {
     Usage,
     Health(u64),
     Messages,
+    Review,
     Explorer,
 }
 
@@ -92,6 +93,7 @@ impl Workspace {
         let label = match report.kind {
             ReportKind::Usage => "USAGE",
             ReportKind::Health(_) => "HEALTH",
+            ReportKind::Review => "PI REVIEW",
             ReportKind::Messages => "MESSAGES",
             ReportKind::Explorer => "EXPLORER APPLY",
         };
@@ -116,6 +118,11 @@ impl Workspace {
             self.usage.remember_feedback(&message);
         }
         message
+    }
+
+    pub(super) fn show_review_report(&mut self, rows: Vec<String>) {
+        self.usage.report = Some(Report::wrapped(ReportKind::Review, rows));
+        self.layout_report(80);
     }
 
     pub(super) fn show_messages(&mut self) {

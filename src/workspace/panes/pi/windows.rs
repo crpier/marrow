@@ -64,8 +64,7 @@ impl Workspace {
         let document = self.pane_document_id(pane)?;
         (self.pi.transcript == Some(document)
             || self.pi.session_info == Some(document)
-            || self.pi.result == Some(document)
-            || self.pi_history_page(document).is_some())
+            || self.pi.result == Some(document))
         .then_some(pane)
     }
 

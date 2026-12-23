@@ -1458,9 +1458,6 @@ impl ModalTarget {
 impl Workspace {
     fn finish_local_search(&mut self, owner: super::InputOwner, response: SearchResponse) -> bool {
         use super::InputOwner;
-        if owner == InputOwner::PiQuestion {
-            return self.finish_pi_question_search(response);
-        }
         if owner == InputOwner::PiQueue {
             return self.finish_pi_queue_search(response);
         }

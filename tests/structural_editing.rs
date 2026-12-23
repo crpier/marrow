@@ -292,3 +292,337 @@ fn indent_last_change_leaves_the_line_above_a_linewise_put_at_eof_alone() {
     keys(&mut w, "yyGp>p");
     assert_eq!(text(&w), "first\r\nlast\r\n  first\r\n");
 }
+
+#[test]
+fn decorated_python_methods_swap_with_their_bodies_and_caret() {
+    let first = "    @classmethod\r\n    def first(cls, left, right):\r\n        return left";
+    let second = "    @staticmethod\r\n    async def second():\r\n        return 2";
+    let source = format!("class C:\r\n{first}\r\n\r\n{second}\r\n");
+    let (_dir, mut w) = fixture("methods.py", &source);
+    keys(&mut w, "4G$Sf");
+    assert_eq!(text(&w), format!("class C:\r\n{second}\r\n\r\n{first}\r\n"));
+    assert_eq!(w.cursor_line(), 7);
+    assert_eq!(w.cursor_column(), 18);
+    keys(&mut w, "SF");
+    assert_eq!(text(&w), source);
+    keys(&mut w, "2G^Sfu");
+    assert_eq!(text(&w), source);
+}
+
+#[test]
+fn javascript_and_typescript_class_methods_take_docs_and_decorators() {
+    for ext in ["js", "jsx", "ts", "tsx"] {
+        let first = "  /** First */\n  @logged()\n  async first() { return 1; }";
+        let second = "  /** Second */\n  @other\n  second() { return 2; }";
+        let source = format!("class C {{\n{first}\n{second}\n}}");
+        let (_dir, mut w) = fixture(&format!("methods.{ext}"), &source);
+        keys(&mut w, "3G^Sf");
+        assert_eq!(
+            text(&w),
+            format!("class C {{\n{second}\n{first}\n}}"),
+            "{ext}: {}",
+            w.message
+        );
+        assert_eq!((w.cursor_line(), w.cursor_column()), (5, 2));
+        keys(&mut w, "SF");
+        assert_eq!(text(&w), source);
+    }
+}
+
+#[test]
+fn non_rust_swaps_use_live_parameters_and_nested_calls_without_saving() {
+    for (ext, head, tail) in [
+        ("py", "def f(", "):\n    return call(inner(11, 2), 3)"),
+        ("pyi", "def f(", "):\n    return call(inner(11, 2), 3)"),
+        ("js", "function f(", ") { return call(inner(11, 2), 3); }"),
+        ("jsx", "function F(", ") { return <T x={inner(11, 2)} />; }"),
+        ("ts", "function f(", ") { return call(inner(11, 2), 3); }"),
+        ("tsx", "function F(", ") { return <T x={inner(11, 2)} />; }"),
+    ] {
+        let source = format!("{head}left, right, third{tail}");
+        let (dir, mut w) = fixture(&format!("file.{ext}"), &source);
+        keys(&mut w, "f(laX\x1bSp");
+        let once = format!("{head}right, lXeft, third{tail}");
+        assert_eq!(text(&w), once, "{ext}: {}", w.message);
+        assert_eq!(w.view.cursor, once.find('X').unwrap());
+        keys(&mut w, ".");
+        assert_eq!(text(&w), format!("{head}right, third, lXeft{tail}"));
+        keys(&mut w, "uG0f1Sp");
+        assert_eq!(text(&w), once.replace("11, 2", "2, 11"));
+        keys(&mut w, "SP");
+        assert_eq!(text(&w), once);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("file.{ext}"))).unwrap(),
+            source
+        );
+    }
+}
+
+#[test]
+fn standalone_functions_move_with_exports_and_preserve_separators() {
+    for (name, first, second) in [
+        (
+            "a.py",
+            "@decorate\ndef one():\n    return 1",
+            "def two():\n    return 2",
+        ),
+        (
+            "a.ts",
+            "export function one(a: number) {}",
+            "export async function two() {}",
+        ),
+        (
+            "a.jsx",
+            "export function One() {return <p/>}",
+            "function Two() {return <b/>}",
+        ),
+    ] {
+        let source = format!("{first}\n\n{second}");
+        let (_dir, mut w) = fixture(name, &source);
+        keys(&mut w, "Sf");
+        assert_eq!(
+            text(&w),
+            format!("{second}\n\n{first}"),
+            "{name}: {}",
+            w.message
+        );
+        keys(&mut w, "u");
+        assert_eq!(text(&w), source);
+        assert!(!w.document.is_dirty());
+    }
+}
+
+#[test]
+fn swaps_refuse_receivers_separators_mixed_roles_and_ambiguous_neighbors() {
+    for (name, source, attempt) in [
+        ("a.py", "class C(Base, Other): pass", "fBSp"),
+        ("a.py", "def f(self, b): pass", "fsSp"),
+        ("a.py", "def f(a, /, b): pass", "faSp"),
+        ("a.py", "def f(a, *, b): pass", "fbSP"),
+        ("a.py", "def f(a, b=2): pass", "faSp"),
+        ("a.py", "f(a, b=2)", "fbSP"),
+        ("a.py", "def f(a, b, # b\n    c): pass", "faSp"),
+        ("a.py", "def first(): pass\n# doc\ndef second(): pass", "Sf"),
+        ("a.ts", "function f(this: T, b: string) {}", "f(lSp"),
+        ("a.ts", "function f(a: T, b?: string) {}", "faSp"),
+        ("a.js", "function f(a, ...b) {}", "faSp"),
+        ("a.js", "function f() {} const g = () => 1", "Sf"),
+        (
+            "a.js",
+            "const f = () => 1\nfunction g() {}\n[1].map(f)",
+            "Sf",
+        ),
+        ("a.ts", "const a = () => 1, b = 2;\nfunction g() {}", "Sf"),
+        ("a.js", "f(a, /* note */ b)", "faSp"),
+        ("a.ts", "class C { one() {} field = 1; two() {} }", "foSf"),
+        (
+            "a.ts",
+            "class C { one(x: T): T; one(x: any) {} two() {} }",
+            "ftSF",
+        ),
+        ("a.js", "function a() {}\nfunction b() {} // note", "Sf"),
+        ("a.tsx", "f(a, b", "faSp"),
+        ("a.txt", "function f(a, b) {}", "faSp"),
+    ] {
+        let (_dir, mut w) = fixture(name, source);
+        keys(&mut w, attempt);
+        assert_eq!(text(&w), source, "{name}: {attempt}");
+        assert!(w.message.contains("No adjacent"), "{source}: {}", w.message);
+        assert!(!w.document.is_dirty());
+    }
+}
+
+#[test]
+fn a_method_can_be_swapped_from_the_indent_and_a_named_arrow_from_its_body() {
+    let source = "class A:\n    def one(self): pass\n    def two(self): pass";
+    let (_dir, mut w) = fixture("a.py", source);
+    keys(&mut w, "j0Sf");
+    assert_eq!(
+        text(&w),
+        "class A:\n    def two(self): pass\n    def one(self): pass"
+    );
+    assert_eq!((w.cursor_line(), w.cursor_column()), (2, 0));
+    keys(&mut w, "SF");
+    assert_eq!(text(&w), source);
+    let one = "export const One = (x: number) => <p>{x}</p>;";
+    let two = "export const Two = () => <div/>;";
+    let (_dir, mut w) = fixture("a.tsx", &format!("{one}\n{two}"));
+    keys(&mut w, "f<lSf");
+    assert_eq!(text(&w), format!("{two}\n{one}"));
+}
+
+#[test]
+fn typed_parameters_and_keyword_arguments_move_as_complete_units() {
+    for (name, head, first, second, tail) in [
+        ("a.py", "def f(", "x: int = 2", "y = 3", "): pass"),
+        ("a.py", "call(", "x=inner(1, 2)", "y=3", ")"),
+        (
+            "a.ts",
+            "function f(",
+            "x: string",
+            "y: Array<number>",
+            ") {}",
+        ),
+        (
+            "a.tsx",
+            "const f = (",
+            "x?: string",
+            "y?: number",
+            ") => <div/>;",
+        ),
+    ] {
+        let source = format!("{head}{first},\n    {second},{tail}");
+        let (_dir, mut w) = fixture(name, &source);
+        keys(&mut w, "fxSp");
+        assert_eq!(
+            text(&w),
+            format!("{head}{second},\n    {first},{tail}"),
+            "{name}: {}",
+            w.message
+        );
+        keys(&mut w, "u");
+        assert_eq!(text(&w), source);
+    }
+}
+
+#[test]
+fn function_jumps_order_nested_starts_and_ends_on_live_text() {
+    for (name, source, inserted) in [
+        (
+            "work.py",
+            "# def fake():\nclass C:\n    @classmethod\n    def run(cls):\n        def nested(): return 1\n        return café",
+            "def added(): pass",
+        ),
+        (
+            "work.pyi",
+            "# def fake():\nclass C:\n    @classmethod\n    def run(cls):\n        def nested(): ...\n        return café",
+            "def added(): ...",
+        ),
+        (
+            "work.js",
+            "// function fake() {}\nclass C {\n  /** docs */\n  run() {\n    function nested() {}\n  }\n}",
+            "function added() {}",
+        ),
+        (
+            "work.ts",
+            "// function fake() {}\nclass C {\n  @check\n  run() {\n    const nested = () => 1;\n  }\n}",
+            "export function added() {}",
+        ),
+    ] {
+        let (_dir, mut w) = fixture(name, source);
+        keys(&mut w, "2]m");
+        assert_eq!(w.cursor_line(), 4, "{name}");
+        w.handle(Input::Control('o'));
+        assert_eq!(w.cursor_line(), 0);
+        keys(&mut w, "]m");
+        assert_eq!(w.cursor_line(), 2);
+        keys(&mut w, "2]M");
+        assert_eq!(w.cursor_line(), 5);
+        assert_eq!(
+            w.view.cursor,
+            w.document.previous_grapheme(w.document.line_end(5))
+        );
+        keys(&mut w, "[M");
+        assert_eq!(w.cursor_line(), 4);
+        keys(&mut w, "2[m");
+        assert_eq!(w.cursor_line(), 2);
+        keys(&mut w, "Go");
+        w.handle(Input::Paste(inserted.into()));
+        keys(&mut w, "\u{1b}gg3]my]M");
+        assert_eq!(w.registers.get(None).unwrap().text(), inserted, "{name}");
+    }
+}
+
+#[test]
+fn js_family_objects_preserve_method_braces_and_take_metadata() {
+    for name in ["code.js", "code.jsx", "code.ts", "code.tsx"] {
+        let method = "  /** docs */\r\n  @trace\r\n  async run() { return await task(); }\r\n";
+        let source = format!("class Job {{\r\n{method}}}\r\n");
+        let (_dir, mut w) = fixture(name, &source);
+        keys(&mut w, "4G^cif");
+        w.handle(Input::Paste("return 3;".into()));
+        w.handle(Input::Escape);
+        assert_eq!(text(&w), source.replace("await task()", "3"), "{name}");
+        keys(&mut w, "u2G^vafd");
+        assert_eq!(text(&w), "class Job {\r\n}\r\n", "{name}");
+        keys(&mut w, "u");
+        assert_eq!(text(&w), source);
+    }
+}
+
+#[test]
+fn jsx_expression_arrows_and_nested_callbacks_have_distinct_objects() {
+    for name in ["list.jsx", "list.tsx"] {
+        let body = "<ul>{xs.map(x => <li>{x}</li>)}</ul>";
+        let source = format!("// before\nexport const List = (xs) => {body};\nnext();");
+        let (_dir, mut w) = fixture(name, &source);
+        keys(&mut w, "]myif");
+        assert_eq!(w.registers.get(None).unwrap().text(), body);
+        keys(&mut w, "]myia");
+        assert_eq!(w.registers.get(None).unwrap().text(), "x");
+        keys(&mut w, "vify");
+        assert_eq!(w.registers.get(None).unwrap().text(), "<li>{x}</li>");
+        keys(&mut w, "2G$daf");
+        assert_eq!(text(&w), "// before\nnext();");
+        keys(&mut w, "uggdaf");
+        assert_eq!(text(&w), "// before\nnext();");
+    }
+}
+
+#[test]
+fn parameter_objects_take_defaults_nested_calls_and_separators() {
+    for (name, signature, param, end) in [
+        ("f.py", "def f(a, β: int = 2):", "β: int = 2", "pass"),
+        ("f.pyi", "def f(a, β: int = 2):", "β: int = 2", "..."),
+        ("f.js", "function f(a, β = 2) {", "β = 2", "}"),
+        ("f.jsx", "function f(a, β = 2) {", "β = 2", "}"),
+        ("f.ts", "function f(a, β?: number) {", "β?: number", "}"),
+        ("f.tsx", "function f(a, β?: number) {", "β?: number", "}"),
+    ] {
+        let source = format!("{signature}\n    outer(inner(1, 2), 3)\n    {end}");
+        let (_dir, mut w) = fixture(name, &source);
+        keys(&mut w, "fβviay");
+        assert_eq!(w.registers.get(None).unwrap().text(), param, "{name}");
+        keys(&mut w, "daa");
+        assert_eq!(text(&w), source.replace(&format!(", {param}"), ""));
+        keys(&mut w, "u2Gf1daa");
+        assert_eq!(text(&w), source.replace("1, 2", "2"));
+        keys(&mut w, "u2G0f1d2aa");
+        assert_eq!(text(&w), source);
+    }
+}
+
+#[test]
+fn unsafe_or_incomplete_syntax_is_not_an_object() {
+    for (name, source, operation) in [
+        ("code.py", "class Child(Base, Other): pass", "fBdaa"),
+        ("code.py", "def f(a, /, b): pass", "f/dia"),
+        ("code.py", "f(1, # note\n  2)", "f1daa"),
+        ("code.ts", "f(1, /* note */ 2)", "f1daa"),
+        ("code.tsx", "function broken() { return <div>;", "daf"),
+        ("code.jsx", "call(1, 2", "f1dia"),
+        ("code.py", "def broken():\n", "daf"),
+        ("code.ts", "function f() {}", "2daf"),
+    ] {
+        let (_dir, mut w) = fixture(name, source);
+        keys(&mut w, operation);
+        assert_eq!(text(&w), source, "{name}: {operation}");
+    }
+}
+
+#[test]
+fn malformed_definitions_block_edits_but_not_navigation_to_valid_siblings() {
+    for (name, source) in [
+        ("code.py", "# before\ndef broken():\ndef good(): pass"),
+        (
+            "code.js",
+            "// before\nfunction broken() { let x = ; }\nfunction good() {}",
+        ),
+    ] {
+        let (_dir, mut w) = fixture(name, source);
+        keys(&mut w, "2Gdaf");
+        assert_eq!(text(&w), source, "{name}");
+        keys(&mut w, "gg]m");
+        assert_eq!(w.cursor_line(), 2, "{name}");
+    }
+}

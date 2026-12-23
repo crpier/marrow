@@ -8,7 +8,9 @@ use super::{
     },
 };
 use crate::editing::{
-    Command, Input, MAX_PATTERN_BYTES, Mode, panes::PaneCommand, selection::SelectionKind,
+    Command, Input, MAX_PATTERN_BYTES, Mode,
+    panes::{PaneCommand, PiCommand, ReviewCommand},
+    selection::SelectionKind,
 };
 use std::ops::Range;
 
@@ -180,20 +182,6 @@ impl PromptEditor {
         (effect, self.sync_after_edit(revision))
     }
 
-    pub(super) fn finish_expanding_insert(
-        &mut self,
-        session: &mut EditSession<'_>,
-    ) -> Result<(), super::modal_target::EditRefused> {
-        let revision = self.editor.document.revision();
-        let mut editor = self.editor.editor(session);
-        if !editor.insert_will_expand() {
-            return Ok(());
-        }
-        let result = editor.finish_submission_edit();
-        self.sync_after_edit(revision);
-        result
-    }
-
     fn sync_after_edit(&mut self, revision: u64) -> bool {
         let changed = revision != self.editor.document.revision();
         if changed {
@@ -250,6 +238,7 @@ impl Workspace {
                     | Command::QuitAll { .. }
                     | Command::Pane(
                         PaneCommand::Close
+                            | PaneCommand::Pi(PiCommand::Review(_))
                             | PaneCommand::SwapQuickfix
                             | PaneCommand::CycleQuickfix { .. }
                             | PaneCommand::Coverage(
@@ -686,7 +675,17 @@ impl Workspace {
                 } else {
                     text.trim()
                 };
-                self.remember_ex(history.to_owned(), |_| LastEx::Command(command.clone()));
+                // Never persist review prose or repeat a mutation on another row via @:.
+                if matches!(
+                    command,
+                    Command::Pane(PaneCommand::Pi(PiCommand::Review(
+                        ReviewCommand::Reply(_) | ReviewCommand::Resolve(_)
+                    )))
+                ) {
+                    self.prompt_histories.last_ex = None;
+                } else {
+                    self.remember_ex(history.to_owned(), |_| LastEx::Command(command.clone()));
+                }
             }
             return if prefix == ':' {
                 self.execute_ex_with_coaching(command)

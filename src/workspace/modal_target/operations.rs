@@ -125,7 +125,7 @@ impl Editor<'_> {
             | Motion::ScreenUp
             | Motion::ScreenDown => unreachable!(),
             Motion::FunctionBoundary { backward, end } => {
-                match crate::editing::objects::rust::function_boundary(
+                match crate::editing::objects::function_boundary(
                     self.document,
                     self.view.cursor,
                     backward,
@@ -450,7 +450,7 @@ impl Editor<'_> {
             return resolved(bytes, linewise);
         }
         if let Target::Motion(Motion::FunctionBoundary { backward, end }) = target {
-            let at = crate::editing::objects::rust::function_boundary(
+            let at = crate::editing::objects::function_boundary(
                 self.document,
                 cursor,
                 backward,
@@ -806,6 +806,7 @@ impl Editor<'_> {
                 return None;
             }
             let effect = self.copy_to_clipboard(value.text().to_owned())?;
+            self.remember_yank(&shape);
             let pending = self.pending_yank(shape);
             if let Some(clipboard) = &mut self.clipboard {
                 *clipboard.request = Some(match &self.state.generated_text {
@@ -818,11 +819,33 @@ impl Editor<'_> {
             }
             return Some(effect);
         }
+        self.remember_yank(&shape);
         if register != RegisterName::parse('_') {
             self.mark_yank(shape);
         }
         self.registers.write(register, value, true);
         None
+    }
+
+    fn remember_yank(&mut self, shape: &YankShape) {
+        let (start, end) = match shape {
+            YankShape::Bytes(range) => (range.start, self.document.previous_grapheme(range.end)),
+            YankShape::Lines(lines) => (
+                self.document.line_start(*lines.start()),
+                self.document.line_end(*lines.end()),
+            ),
+            YankShape::Block(block) => {
+                let first = block.row(self.document, *block.lines.start()).0;
+                let last = block.row(self.document, *block.lines.end()).0;
+                let end = if last.is_empty() {
+                    last.start
+                } else {
+                    self.document.previous_grapheme(last.end)
+                };
+                (first.start, end)
+            }
+        };
+        self.document.mark_yanked(start, end);
     }
 
     pub(in crate::workspace) fn store_cut(
@@ -871,12 +894,25 @@ impl Editor<'_> {
             selection.kind = SelectionKind::Characterwise;
         }
         if selection.range(self.document, cursor) == range {
+            self.remember_visual(selection, cursor);
             self.view.previous_selection = Some((selection, cursor, None));
         }
     }
 
     pub(in crate::workspace) fn take_selection(&mut self) -> Option<Selection> {
-        take_selection(self.view, self.modal)
+        let selection = take_selection(self.view, self.modal)?;
+        self.remember_visual(selection, self.view.cursor);
+        Some(selection)
+    }
+
+    fn remember_visual(&mut self, selection: Selection, cursor: usize) {
+        let mut start = selection.anchor.min(cursor);
+        let mut end = selection.anchor.max(cursor);
+        if selection.kind == SelectionKind::Linewise {
+            start = self.document.line_start(self.document.line_of(start));
+            end = self.document.line_end(self.document.line_of(end));
+        }
+        self.document.mark_visual(start, end);
     }
 
     pub(super) fn replace_selection(

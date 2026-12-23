@@ -1,7 +1,9 @@
 use super::{DocumentId, Effect, PaneId, PreviewContent, Workspace, picker::Picker};
 use crate::{
     editing::{Input, LookupKind},
-    lsp::{Language, LookupRequest, LookupResponse, LookupResult, LookupTarget, Source},
+    lsp::{
+        Language, LookupRequest, LookupResponse, LookupResult, LookupTarget, Source, occurrences,
+    },
 };
 use std::{ops::Range, path::Path};
 
@@ -87,14 +89,14 @@ impl Workspace {
                 .occurrences
                 .as_ref()
                 .is_some_and(|(origin, _)| *origin == self.lookup_origin())
-            || self.document.len() > crate::lsp::occurrences::MAX_BYTES
+            || self.document.len() > occurrences::MAX_BYTES
         {
             return None;
         }
         let path = self
             .document
             .path()
-            .filter(|path| Language::for_path(path) == Some(Language::Rust))?;
+            .filter(|path| occurrences::supported(path))?;
         let cursor = self.view.cursor;
         if cursor >= self.document.len() {
             return None;
@@ -103,8 +105,13 @@ impl Workspace {
         let text = self
             .document
             .slice(cursor..self.document.next_grapheme(cursor));
-        text.starts_with(|ch: char| ch == '_' || ch.is_alphanumeric() || !ch.is_ascii())
-            .then_some((path, self.document.revision()))
+        text.starts_with(|ch: char| {
+            ch == '_'
+                || ch.is_alphanumeric()
+                || !ch.is_ascii()
+                || (matches!(ch, '$' | '#') && Language::for_path(path) == Some(Language::JsTs))
+        })
+        .then_some((path, self.document.revision()))
     }
 
     pub fn request_occurrence_preview(&mut self) -> Option<LookupRequest> {
@@ -152,18 +159,12 @@ impl Workspace {
             if !self.editor_navigation_focused() {
                 return None;
             }
-            if self
-                .document
-                .path()
-                .and_then(crate::lsp::Language::for_path)
-                != Some(crate::lsp::Language::Rust)
-            {
-                self.message =
-                    "Symbol occurrence jumps require rust-analyzer in a Rust buffer".into();
+            if !self.document.path().is_some_and(occurrences::supported) {
+                self.message = "Symbol occurrence jumps require a named Rust, Python, JavaScript or TypeScript buffer".into();
                 return None;
             }
-            if self.document.len() > crate::lsp::occurrences::MAX_BYTES {
-                self.message = "Rust buffer is too large for symbol occurrence jumps".into();
+            if self.document.len() > occurrences::MAX_BYTES {
+                self.message = "Buffer is too large for symbol occurrence jumps".into();
                 return None;
             }
             if !self.occurrence_highlights().is_empty() {
@@ -189,13 +190,14 @@ impl Workspace {
         }
         let title = kind.picker_title();
         let Some(source) = Source::from_document(&self.document) else {
-            self.message = if kind == LookupKind::Definition {
-                "Go to definition requires a named Rust or Python buffer".into()
-            } else if kind == LookupKind::Hover {
-                "Symbol help requires a named Rust or Python buffer".into()
-            } else {
-                format!("{title} require a named Rust or Python buffer")
+            let action = match kind {
+                LookupKind::Definition => "Go to definition requires".into(),
+                LookupKind::Hover => "Symbol help requires".into(),
+                _ => format!("{title} require"),
             };
+            self.message = format!(
+                "{action} a named Rust, Python, JavaScript, TypeScript or Angular HTML buffer"
+            );
             return None;
         };
         if source.text.byte_len() > crate::lsp::MAX_SOURCE {
@@ -337,6 +339,44 @@ fn lookup_canceled(kind: LookupKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occurrence_previews_and_jumps_share_stops_across_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["py", "pyi", "js", "jsx", "ts", "tsx"] {
+            let path = dir.path().join(format!("source.{ext}"));
+            let text = if ext.starts_with("py") {
+                "val + val + val"
+            } else {
+                "$id + $id + $id"
+            };
+            std::fs::write(&path, text).unwrap();
+            let mut workspace = Workspace::open(&path).unwrap();
+            let preview = workspace.request_occurrence_preview().unwrap();
+            let Some(Effect::Lookup(jump)) = workspace.handle(Input::Control('n')) else {
+                panic!("expected a fresh jump request for {ext}");
+            };
+            assert!(!workspace.occurrence_lookup_pending(preview.id));
+            assert!(workspace.occurrence_lookup_pending(jump.id));
+            let reply = |id| LookupResponse {
+                id,
+                result: Ok(LookupResult::OccurrenceRing(vec![0..3, 6..9, 12..15])),
+            };
+            workspace.finish_lookup(reply(preview.id));
+            assert!(workspace.occurrence_highlights().is_empty());
+            workspace.finish_lookup(reply(jump.id));
+            assert_eq!(workspace.view.cursor, 6);
+            workspace.handle(Input::Char('0'));
+            let preview = workspace.request_occurrence_preview().unwrap();
+            workspace.finish_lookup(reply(preview.id));
+            assert_eq!(workspace.occurrence_highlights(), [0..3, 6..9, 12..15]);
+            assert!(workspace.handle(Input::Control('p')).is_none());
+            assert_eq!(workspace.view.cursor, 12);
+            workspace.handle(Input::Char('2'));
+            assert!(workspace.handle(Input::Control('n')).is_none());
+            assert_eq!(workspace.view.cursor, 6);
+        }
+    }
 
     #[test]
     fn exploration_picker_keeps_input_when_a_lookup_replies_at_the_same_origin() {

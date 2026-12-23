@@ -71,7 +71,6 @@ struct Projection {
 pub(crate) enum Source {
     Local(PathBuf),
     Web(url::Url),
-    Nest,
     Pi,
 }
 
@@ -80,7 +79,7 @@ impl Source {
         match self {
             Self::Local(path) => document.path() == Some(path),
             Self::Web(url) => document.web_url() == Some(url),
-            Self::Nest | Self::Pi => false,
+            Self::Pi => false,
         }
     }
 }
@@ -112,15 +111,11 @@ pub(crate) struct RenderedMarkdown {
 pub(crate) enum PiBlock {
     Message(u64),
     Body(u64, usize),
-    Metrics(u64),
     Thinking(u64),
     Compaction(u64),
     Error(u64),
     Tool { key: u64, turn: u64, foldable: bool },
     Summary(u64),
-    HistoryHeading,
-    HistoryBoundary,
-    HistoryFooter,
 }
 
 impl PiBlock {
@@ -153,8 +148,6 @@ pub(crate) struct PiEntry {
     pub(crate) offset: usize,
     pub(crate) key: u64,
     pub(crate) kind: PiEntryKind,
-    pub(crate) native_id: Option<Arc<str>>,
-    pub(crate) prompt_fingerprint: Option<[u8; 32]>,
     // Visible body runs in this projection, excluding synthetic rows.
     body: Vec<Range<usize>>,
 }
@@ -227,11 +220,7 @@ impl PiTone {
 
 pub(crate) enum PiFragment<'a> {
     Markdown(&'a str),
-    MessageBody {
-        key: u64,
-        text: &'a str,
-        literal: bool,
-    },
+    MessageBody { key: u64, text: &'a str },
     Line(Vec<(Cow<'a, str>, PiTone)>),
     Literal(Cow<'a, str>, Option<FenceLanguage>, PiTone),
 }
@@ -239,7 +228,7 @@ pub(crate) enum PiFragment<'a> {
 #[derive(Default)]
 pub(crate) struct PiSection<'a> {
     pub(crate) block: Option<PiBlock>,
-    pub(crate) entries: Vec<(u64, PiEntryKind, Option<Arc<str>>)>,
+    pub(crate) entries: Vec<(u64, PiEntryKind)>,
     pub(crate) fragments: Vec<PiFragment<'a>>,
     pub(crate) detail: Option<PiToolDetail>,
     // Assistant headings elided by this summary, for caret remapping.
@@ -248,11 +237,7 @@ pub(crate) struct PiSection<'a> {
 
 impl<'a> PiSection<'a> {
     pub(crate) fn message_body(&mut self, key: u64, text: &'a str) {
-        self.fragments.push(PiFragment::MessageBody {
-            key,
-            text,
-            literal: false,
-        });
+        self.fragments.push(PiFragment::MessageBody { key, text });
     }
 
     pub(crate) fn line(&mut self, text: impl Into<Cow<'a, str>>, tone: PiTone) {
@@ -535,16 +520,6 @@ pub(crate) fn render_pi_sections<'a>(
     )
 }
 
-pub(crate) fn render_nest<'a>(sections: impl IntoIterator<Item = &'a str>) -> io::Result<Document> {
-    let mut output = Projection::default();
-    let mut heading_counts = HashMap::new();
-    for section in sections {
-        output.break_at(true);
-        output.agent_markdown(section, &mut heading_counts)?;
-    }
-    Ok(render_projection(output.finish(), Source::Nest, None))
-}
-
 pub(crate) fn render_pi_transcript<'a>(
     sections: impl IntoIterator<Item = PiSection<'a>>,
     pi_tool_layout: u64,
@@ -573,7 +548,7 @@ pub(crate) fn render_pi_transcript<'a>(
         for fragment in fragments {
             output.break_at(matches!(
                 fragment,
-                PiFragment::Markdown(_) | PiFragment::MessageBody { literal: false, .. }
+                PiFragment::Markdown(_) | PiFragment::MessageBody { .. }
             ));
             let start = output.text.len();
             let body = match fragment {
@@ -581,12 +556,8 @@ pub(crate) fn render_pi_transcript<'a>(
                     output.agent_markdown(text, &mut heading_counts)?;
                     None
                 }
-                PiFragment::MessageBody { key, text, literal } => {
-                    if literal {
-                        output.pi_literal(text, None, PiTone::Plain);
-                    } else {
-                        output.agent_markdown(text, &mut heading_counts)?;
-                    }
+                PiFragment::MessageBody { key, text } => {
+                    output.agent_markdown(text, &mut heading_counts)?;
                     Some(key)
                 }
                 PiFragment::Line(parts) => {
@@ -637,12 +608,10 @@ pub(crate) fn render_pi_transcript<'a>(
             }
             output
                 .pi_entries
-                .extend(entries.into_iter().map(|(key, kind, native_id)| PiEntry {
+                .extend(entries.into_iter().map(|(key, kind)| PiEntry {
                     offset: start,
                     key,
                     kind,
-                    native_id,
-                    prompt_fingerprint: None,
                     body: Vec::new(),
                 }));
         }

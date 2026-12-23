@@ -1,4 +1,4 @@
-//! Working-file references in Pi's live transcript and saved history reader.
+//! Working-file references in Pi's live transcript.
 use std::{
     io,
     path::{Path, PathBuf},
@@ -79,10 +79,7 @@ impl Workspace {
         let target = WorkingPath {
             name: reference.name,
             markdown,
-            directory: self
-                .pi_history_directory()
-                .or_else(|| self.attached_pi_directory())
-                .map(Path::to_owned),
+            directory: self.attached_pi_directory().map(Path::to_owned),
         };
         self.request_local_target(
             LocalPath::Pi(target),

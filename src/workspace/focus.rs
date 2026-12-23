@@ -27,7 +27,6 @@ pub(crate) enum InputOwner {
     ExplorerReview,
     Terminal,
     AgentChoice,
-    PiQuestion,
     PiAnnotation,
     PiImagePreview,
     Close,
@@ -123,8 +122,6 @@ impl Workspace {
             ExplorerReview
         } else if self.terminal_input_mode() {
             Terminal
-        } else if self.pi_reply_has_focus() {
-            PiQuestion
         } else if self.pi_annotation_open() {
             PiAnnotation
         } else if self.agent_choice.is_some() {
@@ -214,18 +211,6 @@ impl Workspace {
             return input;
         }
         let mut input = FocusedInput::new(owner);
-        if owner == PiQuestion {
-            let (prompt, editor) = self.pi_question_focus();
-            if let Some(prompt) = prompt {
-                input.show_prompt(prompt);
-            } else if let Some(editor) = editor {
-                input.mode = editor.modal.mode();
-                input.pending_keys = editor.modal.pending_keys();
-                input.insert_rejection = editor.modal.insert_rejection;
-                input.recording_macro = editor.recording_macro();
-            }
-            return input;
-        }
         if owner == PiAnnotation {
             if let Some((_, true, editor)) = self.pi_annotation_overlay() {
                 if let Some(prompt) = editor.prompt() {

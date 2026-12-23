@@ -18,6 +18,9 @@ pub(in crate::workspace) struct Layout {
     pub(super) active: PaneId,
     pub(super) previous: Option<PaneId>,
     pub(in crate::workspace) recent: Vec<DocumentId>,
+    // Inactive Markdown view -> listed counterpart. Still owned for undo,
+    // live rendering and dirty checks, never a buffer navigation target.
+    pub(super) markdown_backing: BTreeMap<DocumentId, DocumentId>,
     pub(super) bottom_terminal: Option<BottomTerminal>,
     pub(in crate::workspace) quickfix: super::super::picker::Quickfix,
     pub(super) quickfix_view: super::quickfix::QuickfixView,
@@ -37,6 +40,7 @@ impl Layout {
             active,
             previous: None,
             recent,
+            markdown_backing: BTreeMap::new(),
             bottom_terminal: None,
             quickfix: Default::default(),
             quickfix_view: Default::default(),
@@ -52,6 +56,14 @@ impl Layout {
             vec![document],
             BTreeMap::from([(id, window)]),
         )
+    }
+
+    fn owned(&self) -> impl DoubleEndedIterator<Item = &DocumentId> {
+        self.recent.iter().chain(self.markdown_backing.keys())
+    }
+
+    fn owns(&self, id: DocumentId) -> bool {
+        self.recent.contains(&id) || self.markdown_backing.contains_key(&id)
     }
 
     pub(super) fn active_memory_mut(&mut self) -> &mut WindowMemory {
@@ -222,7 +234,7 @@ impl Tabs {
     }
 
     pub(super) fn open_elsewhere(&self, id: DocumentId) -> bool {
-        self.parked.values().any(|tab| tab.recent.contains(&id))
+        self.parked.values().any(|tab| tab.owns(id))
     }
 
     fn ordered_ids(&self) -> impl Iterator<Item = TabId> + '_ {
@@ -261,8 +273,7 @@ impl Workspace {
         tabs.ordered_ids().enumerate().filter_map(|(index, id)| {
             let layout = tabs.layout(id)?;
             let dirty = layout
-                .recent
-                .iter()
+                .owned()
                 .any(|&id| self.document_by_id(id).is_some_and(Document::is_dirty));
             Some((
                 index + 1,
@@ -510,7 +521,7 @@ impl Workspace {
             self.message = "Wait for Git staging to finish".into();
             return;
         }
-        let exclusive_busy = self.panes.tabs.layout.recent.iter().any(|&id| {
+        let exclusive_busy = self.panes.tabs.layout.owned().any(|&id| {
             !self.panes.tabs.open_elsewhere(id)
                 && self.buffer_by_id(id).is_some_and(|buffer| buffer.is_busy())
         });
@@ -540,8 +551,7 @@ impl Workspace {
             .panes
             .tabs
             .layout
-            .recent
-            .iter()
+            .owned()
             .rev()
             .copied()
             .collect::<Vec<_>>();
@@ -549,7 +559,7 @@ impl Workspace {
             ids.extend(
                 self.open_documents()
                     .map(|(id, _)| id)
-                    .filter(|id| !self.panes.tabs.layout.recent.contains(id)),
+                    .filter(|id| !self.panes.tabs.layout.owns(*id)),
             );
         }
         ids.retain(|&id| {
@@ -584,17 +594,17 @@ impl Workspace {
         let Some(close) = &self.panes.tabs.closing else {
             return Vec::new();
         };
-        let memberships = self.buffer_memberships();
+        let tabs = &self.panes.tabs;
         self.unresolved(close)
             .into_iter()
             .filter_map(|id| {
                 let item = self.open_item(id)?;
                 let doc = item.document;
-                let tabs = memberships
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(tab, _)| tab.to_string())
+                let tabs = tabs
+                    .ordered_ids()
+                    .enumerate()
+                    .filter(|&(_, tab)| tabs.layout(tab).is_some_and(|layout| layout.owns(id)))
+                    .map(|(index, _)| (index + 1).to_string())
                     .collect::<Vec<_>>()
                     .join(",");
                 let scratch = matches!(item.write_destination(), Some(WriteDestination::Scratch));
@@ -641,13 +651,13 @@ impl Workspace {
         if self.focus_buffer_window(id) {
             return;
         }
-        if !self.panes.tabs.layout.recent.contains(&id)
+        if !self.panes.tabs.layout.owns(id)
             && let Some((&tab, _)) = self
                 .panes
                 .tabs
                 .parked
                 .iter()
-                .find(|(_, layout)| layout.recent.contains(&id))
+                .find(|(_, layout)| layout.owns(id))
         {
             self.activate_tab(tab);
         }
@@ -801,11 +811,15 @@ impl Workspace {
         for (window, _) in closed.windows {
             self.retire_window(window);
         }
-        for id in closed.recent {
+        for id in closed
+            .recent
+            .into_iter()
+            .chain(closed.markdown_backing.into_keys())
+        {
             // Closing the layout hides Pi without unloading the session's
             // buffers. Explicit buffer closure still parks them as before.
             if !matches!(self.item_placement(id), Some(super::Placement::Pi(_)))
-                && !self.panes.tabs.layout.recent.contains(&id)
+                && !self.panes.tabs.layout.owns(id)
                 && !self.panes.tabs.open_elsewhere(id)
             {
                 self.drop_parked_buffer(id);

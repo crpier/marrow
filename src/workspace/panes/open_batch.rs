@@ -201,11 +201,10 @@ impl Workspace {
             Target::Branch { .. }
             | Target::Keybinding(..)
             | Target::Project(_)
+            | Target::PiAgent { .. }
             | Target::PiModel { .. }
             | Target::PiThinking { .. }
-            | Target::Nest { .. }
             | Target::PiSession { .. }
-            | Target::PiChoice(_)
             | Target::PiCommand { .. }
             | Target::PiExchange(_)
             | Target::MarkdownHeading { .. }

@@ -58,6 +58,7 @@ pub(super) fn paint(
             explorer: None,
             guide: None,
             bracket_mode: None,
+            marks: None,
             git: None,
             coverage: None,
             spelling: &[],
@@ -132,7 +133,6 @@ fn paint_badge(
     let color = match label.kind {
         PiQueueKind::Steer => theme.picker_accent,
         PiQueueKind::RemoteFollowUp => theme.overlay_border,
-        PiQueueKind::FollowUp => theme.git.added,
         PiQueueKind::Recovery | PiQueueKind::UnsentDraft => theme.virtual_text.warn_foreground,
         PiQueueKind::Compact => theme.syntax.keyword,
     };

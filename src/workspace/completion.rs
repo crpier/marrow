@@ -28,14 +28,20 @@ enum Opening {
 enum Request {
     Idle,
     Fetching(u64),
-    ResolvingImport(u64),
+    Resolving(u64, Resolution),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    Import,
+    Call,
 }
 
 impl Request {
     fn id(self) -> Option<u64> {
         match self {
             Self::Idle => None,
-            Self::Fetching(id) | Self::ResolvingImport(id) => Some(id),
+            Self::Fetching(id) | Self::Resolving(id, _) => Some(id),
         }
     }
 }
@@ -108,6 +114,7 @@ pub(crate) struct Candidate {
     pub call: Option<CallTemplate>,
     pub documentation: Option<String>,
     pub import: Option<Import>,
+    pub resolve_call: Option<Box<serde_json::Value>>,
 }
 
 pub(crate) struct CompletionItemView<'a> {
@@ -379,7 +386,7 @@ impl Workspace {
     fn request_completion(
         &mut self,
         trigger: Option<char>,
-        resolve: Option<Box<serde_json::Value>>,
+        resolve: Option<(Resolution, Box<serde_json::Value>)>,
     ) -> Option<super::Effect> {
         let source = Source::from_document(&self.document)?;
         let state = self.completion.as_mut()?;
@@ -387,8 +394,8 @@ impl Workspace {
             return None;
         }
         self.completion_id = self.completion_id.wrapping_add(1);
-        state.request = if resolve.is_some() {
-            Request::ResolvingImport(self.completion_id)
+        state.request = if let Some((kind, _)) = &resolve {
+            Request::Resolving(self.completion_id, *kind)
         } else {
             Request::Fetching(self.completion_id)
         };
@@ -399,7 +406,7 @@ impl Workspace {
             cursor: state.cursor,
             trigger,
             retry_for: None,
-            resolve,
+            resolve: resolve.map(|(_, item)| item),
         }))
     }
 
@@ -458,25 +465,32 @@ impl Workspace {
         if self.finish_prompt_paths(&response) {
             return None;
         }
-        if matches!(
-            self.pending_completion_request(response.id)?,
-            Request::ResolvingImport(_)
-        ) {
-            if let Some(item) = response.items.into_iter().next()
-                && let Some(Import::Edits(edits)) = item.import
-            {
-                self.completion = None;
-                self.execute_with_import(
+        if let Request::Resolving(_, kind) = self.pending_completion_request(response.id)? {
+            let resolved = response.items.into_iter().next().and_then(|item| {
+                let edits = match (kind, item.import) {
+                    (Resolution::Import, Some(Import::Edits(edits))) => edits,
+                    (Resolution::Call, None) => Vec::new(),
+                    _ => return None,
+                };
+                Some((
                     Command::AcceptCompletion {
                         prefix: self.document.slice(item.start..self.view.cursor),
                         replacement: item.replacement,
                         call: item.call,
                     },
                     edits,
-                );
+                ))
+            });
+            if let Some((command, edits)) = resolved {
+                self.completion = None;
+                self.execute_with_import(command, edits);
             } else {
                 self.completion.as_mut()?.request = Request::Idle;
-                self.message = "Import unavailable; Tab retries without editing".into();
+                self.message = match kind {
+                    Resolution::Import => "Import unavailable; Tab retries without editing",
+                    Resolution::Call => "Call unavailable; Tab retries without editing",
+                }
+                .into();
             }
             return None;
         }
@@ -521,12 +535,13 @@ impl Workspace {
                 .collect()
         };
         Some(CompletionView {
-            tab_hint: if matches!(state.request, Request::ResolvingImport(_)) {
-                "Import pending…"
-            } else {
-                self.call_tab_action()
+            tab_hint: match state.request {
+                Request::Resolving(_, Resolution::Import) => "Import pending…",
+                Request::Resolving(_, Resolution::Call) => "Call pending…",
+                _ => self
+                    .call_tab_action()
                     .filter(|_| !state.explicitly_selected)
-                    .map_or("Tab: accept", super::call::CallTab::hint)
+                    .map_or("Tab: accept", super::call::CallTab::hint),
             },
             prefix: self.document.slice(state.start..state.cursor),
             items,
@@ -561,9 +576,9 @@ impl Workspace {
             .completion
             .take()
             .filter(|state| self.completion_is_current(state));
-        let resolving_import = state
+        let resolving = state
             .as_ref()
-            .is_some_and(|active| matches!(active.request, Request::ResolvingImport(_)));
+            .is_some_and(|active| matches!(active.request, Request::Resolving(..)));
         if let Some(active) = &mut state
             && active.len() > 0
         {
@@ -574,7 +589,7 @@ impl Workspace {
                 } else {
                     Some(0)
                 };
-                if !resolving_import && active.slash.is_none() {
+                if !resolving && active.slash.is_none() {
                     active.request = Request::Idle;
                 }
                 self.completion = state;
@@ -639,7 +654,7 @@ impl Workspace {
                     Input::Tab
                         if active.explicitly_selected || self.call_tab_action().is_none() =>
                     {
-                        if matches!(active.request, Request::ResolvingImport(_)) {
+                        if matches!(active.request, Request::Resolving(..)) {
                             self.completion = state;
                             return None;
                         }
@@ -651,6 +666,12 @@ impl Workspace {
                             .server_matches
                             .get(active.selected)
                             .map(|&id| &active.server[id]);
+                        if let Some(resolve) = item.and_then(|item| item.resolve_call.clone()) {
+                            self.record_usage_key("Call accept", &input);
+                            self.completion = state;
+                            return self
+                                .request_completion(None, Some((Resolution::Call, resolve)));
+                        }
                         let (start, replacement, call, import) = item.map_or_else(
                             || {
                                 (
@@ -694,7 +715,7 @@ impl Workspace {
                         return match import {
                             Some(Import::Resolve(item)) => {
                                 self.completion = state;
-                                self.request_completion(None, Some(item))
+                                self.request_completion(None, Some((Resolution::Import, item)))
                             }
                             Some(Import::Edits(edits)) => self.execute_with_import(command, edits),
                             None => self.execute(command),
@@ -730,7 +751,10 @@ impl Workspace {
             && (matches!(input, Input::Char(ch) if !ch.is_control()) || backspace);
         let revision = self.document.revision();
         let effect = self.handle_editing_key(input);
-        if resolving_import && self.message.is_empty() {
+        if state.as_ref().is_some_and(|active| {
+            matches!(active.request, Request::Resolving(_, Resolution::Import))
+        }) && self.message.is_empty()
+        {
             self.message = if self.modal.mode() == Mode::Insert {
                 "Import canceled; restore the prefix and select the import (Ctrl-Space to reopen)"
             } else {
@@ -797,9 +821,9 @@ impl Workspace {
                 let can_rebase = (typing || backspace)
                     && prefix_changed(&self.document, &active, cursor, typing);
                 if can_rebase {
-                    active
-                        .server
-                        .retain(|item| item.start == start && item.import.is_none());
+                    active.server.retain(|item| {
+                        item.start == start && item.import.is_none() && item.resolve_call.is_none()
+                    });
                 } else {
                     active.server.clear();
                 }
@@ -884,6 +908,7 @@ mod tests {
             call: None,
             documentation: None,
             import: None,
+            resolve_call: None,
         };
         editor.completion.as_mut().unwrap().request = Request::Fetching(1);
         editor.finish_completion(CompletionResponse {
@@ -933,6 +958,7 @@ mod tests {
             call: None,
             documentation: None,
             import: None,
+            resolve_call: None,
         };
         editor.completion.as_mut().unwrap().request = Request::Fetching(1);
         editor.finish_completion(CompletionResponse {
@@ -1103,6 +1129,7 @@ mod tests {
             call: None,
             documentation: Some("Import HashMap".into()),
             import: Some(import),
+            resolve_call: None,
         };
         editor.finish_completion(CompletionResponse {
             id: fetch.id(),
@@ -1145,6 +1172,68 @@ mod tests {
         assert!(editor.completion_view().is_none());
     }
 
+    #[tokio::test]
+    #[ignore = "requires ty, typescript-language-server and TypeScript on PATH"]
+    async fn real_callable_completions_use_server_signatures_and_one_undo() {
+        use crate::{lsp::Client, workspace::Effect};
+        use tokio::sync::oneshot;
+
+        for (ext, declaration) in [
+            (
+                "py",
+                "def double(value: int, n: int) -> int: return value * n",
+            ),
+            (
+                "ts",
+                "function double(value: number, n: number) { return value * n; }",
+            ),
+            ("js", "function double(value, n) { return value * n; }"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(format!("main.{ext}"));
+            let original = format!("{declaration}\n\ndou");
+            std::fs::write(&path, &original).unwrap();
+            let mut editor = Workspace::open(&path).unwrap();
+            let mut client = Client::default();
+            client.warm(&path).await.unwrap();
+            editor.handle(Input::Char('G'));
+            editor.handle(Input::Char('A'));
+            let Some(Effect::Completion(fetch)) = editor.handle(Input::Char('b')) else {
+                panic!("expected completion for {ext}");
+            };
+            let (_send, cancel) = oneshot::channel();
+            editor.finish_completion(client.complete(fetch, editor.lsp_sources(), cancel).await);
+            let view = editor.completion_view().unwrap();
+            assert_eq!(view.items[view.selected].label, "double", "{ext}");
+            let effect = editor.handle(Input::Tab);
+            if ext != "py" {
+                let Some(Effect::Completion(resolve)) = effect else {
+                    panic!("expected {ext} signature resolution");
+                };
+                assert!(resolve.is_resolve());
+                let (_send, cancel) = oneshot::channel();
+                editor.finish_completion(
+                    client.complete(resolve, editor.lsp_sources(), cancel).await,
+                );
+            }
+            assert_eq!(editor.document.line(2), "double(value, n)", "{ext}");
+            assert!(editor.call_signature().unwrap().contains("double(value:"));
+            for key in [Input::Char('3'), Input::Tab, Input::Char('2'), Input::Tab] {
+                editor.handle(key);
+            }
+            assert_eq!(editor.document.line(2), "double(3, 2)");
+            assert_eq!(editor.view.cursor, editor.document.len());
+            editor.handle(Input::Escape);
+            editor.handle(Input::Char('u'));
+            assert_eq!(editor.document.snapshot().to_string(), original);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        }
+    }
+
     #[test]
     fn tab_in_a_call_requires_navigation_to_accept_even_a_late_single_match() {
         let mut editor = Workspace::new(Document::from_text(""));
@@ -1175,6 +1264,7 @@ mod tests {
                     call: None,
                     documentation: None,
                     import: None,
+                    resolve_call: None,
                 }],
             });
         };
@@ -1223,6 +1313,7 @@ mod tests {
                 }),
                 documentation: Some("Example help".into()),
                 import: None,
+                resolve_call: None,
             }],
         });
         for input in [

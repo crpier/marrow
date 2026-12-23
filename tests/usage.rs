@@ -73,7 +73,7 @@ fn leader_usage_distinguishes_explorer_from_motion_and_keeps_each_prefix() {
     // Test each side-effecting binding in isolation without running effects.
     for (keys_typed, expected) in [
         (" lg", Some("Normal <Space>lg")),
-        (" nb", Some("Normal <Space>nb")),
+        ("  q", None),
         (" xs", Some("Normal <Space>xs")),
         ("  t", Some("Normal <Space><Space>t")),
         ("  C", Some("Normal <Space><Space>C")),

@@ -1,4 +1,4 @@
-//! Workspace-side confirmation and all-or-nothing buffer updates for Rust refactors.
+//! Workspace-side confirmation and all-or-nothing buffer updates for refactors.
 //!
 //! Mounted under `panes` so hidden-buffer mutation stays within pane internals.
 use super::{
@@ -9,8 +9,8 @@ use crate::{
     document::Transaction,
     editing::{Input, Mode, motions::word_on_line},
     lsp::{
-        RefactorBase, RefactorFile, RefactorKind, RefactorPlan, RefactorRequest, RefactorResponse,
-        RefactorResult, RefactorSource, Source, read_refactor_disk,
+        Language, RefactorBase, RefactorFile, RefactorKind, RefactorPlan, RefactorRequest,
+        RefactorResponse, RefactorResult, RefactorSource, Source, read_refactor_disk,
     },
     workspace::{
         Effect, PromptView,
@@ -236,10 +236,10 @@ impl Workspace {
         if self
             .document
             .path()
-            .and_then(crate::lsp::Language::for_path)
-            != Some(crate::lsp::Language::Rust)
+            .and_then(Language::for_refactor)
+            .is_none()
         {
-            self.message = "Refactoring requires a named Rust buffer".into();
+            self.message = "Refactoring requires a named Rust, Python or JS/TS buffer".into();
             return false;
         }
         self.cancel_open();
@@ -268,12 +268,10 @@ impl Workspace {
             self.message = "Refactor canceled (buffer changed)".into();
             return None;
         }
+        let language = self.document.path().and_then(Language::for_refactor)?;
         let sources = std::iter::once(&self.document)
             .chain(self.panes.documents.values().map(|slot| &slot.document))
-            .filter(|document| {
-                document.path().and_then(crate::lsp::Language::for_path)
-                    == Some(crate::lsp::Language::Rust)
-            })
+            .filter(|document| document.path().and_then(Language::for_path) == Some(language))
             .filter_map(|document| {
                 Some(RefactorSource {
                     source: Source::from_document(document)?,
@@ -347,7 +345,7 @@ impl Workspace {
             if !name.is_empty() && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
                 return self.request_refactor(origin, RefactorKind::Rename(name.into()));
             }
-            self.message = "Enter a Rust symbol name".into();
+            self.message = "Enter a symbol name".into();
             self.refactor.phase = Some(Phase::Naming { origin, prompt });
             return None;
         }
@@ -667,12 +665,14 @@ impl Workspace {
             .as_ref()
             .map(|position| DocumentView::from(**position));
         let view = parked_view.as_mut().unwrap_or(&mut self.view);
+        let marks = &mut self.panes.marks;
         let jumps = &mut self.panes.jumps;
         let tabs = &mut self.panes.tabs;
         let before = normal_offset(document, view.cursor);
         document.end_group(before);
         let mut map = |start, removed, inserted, following| {
             view.map_positions(start, removed, inserted, following);
+            marks.translate(id, start, removed, inserted);
             jumps.translate(id, |at| translate(at, start, removed, inserted));
             tabs.map_window_positions(id, start, removed, inserted, following);
         };
@@ -778,7 +778,13 @@ mod tests {
         RefactorResponse {
             id: request.id(),
             result: Ok(RefactorResult::Rename(RefactorPlan {
-                root: path.parent().unwrap().to_owned(),
+                root: workspace
+                    .document
+                    .path()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .to_owned(),
                 files: vec![file, other],
             })),
         }
@@ -786,8 +792,14 @@ mod tests {
 
     #[test]
     fn bindings_request_only_on_explicit_submission() {
+        for extension in ["rs", "py", "pyi", "js", "jsx", "ts", "tsx"] {
+            check_bindings(extension);
+        }
+    }
+
+    fn check_bindings(extension: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("main.rs");
+        let path = dir.path().join(format!("main.{extension}"));
         fs::write(&path, "old\n").unwrap();
         let mut workspace = Workspace::open(&path).unwrap();
         for key in "grn".chars() {
@@ -1117,6 +1129,35 @@ mod tests {
         assert!(!workspace.document.is_dirty());
         assert_eq!(workspace.panes.documents[&id].document.line(0), "old");
         assert_eq!(workspace.message, "Refactor canceled (a buffer changed)");
+    }
+
+    #[test]
+    fn new_nested_project_after_preview_cancels_the_entire_rename() {
+        for (main, other, marker) in [
+            ("main.py", "other.pyi", "ty.toml"),
+            ("main.ts", "other.js", "deno.json"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fs::create_dir(root.join(".git")).unwrap();
+            let nested = root.join("nested");
+            fs::create_dir(&nested).unwrap();
+            let active = root.join(main);
+            let other = nested.join(other);
+            fs::write(&active, "old\n").unwrap();
+            fs::write(&other, "old\n").unwrap();
+            let mut workspace = Workspace::open(&active).unwrap();
+            let response = plan(&mut workspace, &other);
+            workspace.finish_refactor(response);
+            fs::write(nested.join(marker), "").unwrap();
+            let Some(Effect::CheckRefactor(check)) = workspace.handle(Input::Enter) else {
+                panic!("confirmation")
+            };
+            workspace.finish_refactor_check(check.run(None));
+            assert_eq!(workspace.document.line(0), "old");
+            assert!(workspace.panes.documents.is_empty());
+            assert!(workspace.message.contains("unsupported edit target"));
+        }
     }
 
     #[test]

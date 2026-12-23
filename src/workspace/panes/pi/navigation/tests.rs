@@ -13,7 +13,7 @@ use ratatui::{Terminal, backend::TestBackend, style::Color};
 fn message(key: u64, kind: PiEntryKind, body: &str) -> PiSection<'_> {
     let mut row = PiSection {
         block: Some(PiBlock::Message(key)),
-        entries: vec![(key, kind, None)],
+        entries: vec![(key, kind)],
         ..PiSection::default()
     };
     row.line(
@@ -35,10 +35,7 @@ fn tool(detail: bool, output: &str) -> PiSection<'_> {
             turn: 1,
             foldable: true,
         }),
-        entries: vec![
-            (12, PiEntryKind::Tool, None),
-            (12, PiEntryKind::Error, None),
-        ],
+        entries: vec![(12, PiEntryKind::Tool), (12, PiEntryKind::Error)],
         detail: Some(PiToolDetail {
             path: None,
             result: Some(PiToolResult {
@@ -110,6 +107,34 @@ fn header(w: &Workspace, key: u64) -> usize {
         .find(|row| row.key == key)
         .unwrap()
         .offset
+}
+
+#[test]
+fn prompt_boundaries_leave_the_reader_in_place() {
+    let mut w = workspace(fixture(false, "Second answer", "Output"));
+    let position = |w: &Workspace| {
+        (
+            w.active_document_id(),
+            w.view.cursor,
+            w.view.top_line,
+            w.view.pi_reading,
+        )
+    };
+    keys(&mut w, "G[p");
+    assert_eq!(w.view.cursor, header(&w, 3));
+    let newest = position(&w);
+    keys(&mut w, "]p");
+    assert_eq!(w.message, "No next Pi prompt");
+    assert_eq!(position(&w), newest);
+    keys(&mut w, "2[p");
+    assert_eq!(w.message, "No previous Pi prompt");
+    assert_eq!(position(&w), newest);
+    keys(&mut w, "[p");
+    assert_eq!(w.view.cursor, header(&w, 1));
+    let oldest = position(&w);
+    keys(&mut w, "[p");
+    assert_eq!(w.message, "No previous Pi prompt");
+    assert_eq!(position(&w), oldest);
 }
 
 #[test]

@@ -125,6 +125,7 @@ impl Workspace {
                     (detail, Some(origin)) => Some(format!("{detail}\n\n{origin}")),
                 },
                 import: None,
+                resolve_call: None,
             })
             .collect()
     }

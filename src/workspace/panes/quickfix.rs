@@ -413,6 +413,9 @@ impl Workspace {
     fn quickfix_buffer_command(&mut self, command: Command) -> Option<Effect> {
         use Command::*;
         match command {
+            Pane(PaneCommand::Pi(action @ crate::editing::panes::PiCommand::Review(_))) => {
+                return self.pi_command(action);
+            }
             Pane(PaneCommand::SwitchTab { backward, count }) => self.switch_tab(backward, count),
             RepeatEx => return self.execute(RepeatEx),
             Quit { .. } | Pane(PaneCommand::Close) => self.close_quickfix_window(),
