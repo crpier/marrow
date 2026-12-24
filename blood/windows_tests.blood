@@ -1,0 +1,457 @@
+namespace den.windows
+
+priv const BODY: den.layout.Area = den.layout.Area { width: 81, height: 20 }
+priv const CELL: den.layout.Caret = den.layout.Caret {}
+
+priv fn placement(g: den.layout.Geometry, id: den.layout.PaneId) -> Option<den.layout.Area> {
+    for p in g.panes { if p.id == id { return .Some(p.area) } }
+    .None
+}
+
+priv fn split_ok(move result: Result<den.layout.PaneId, Error>) -> den.layout.PaneId fails { Error } {
+    match result { .Ok(id) => id, .Err(e) => fail e }
+}
+
+priv fn tab_ok(move result: Result<TabId, Error>) -> TabId fails { Error } {
+    match result { .Ok(id) => id, .Err(e) => fail e }
+}
+
+priv fn cursor(w: Workspace, id: den.layout.PaneId) -> u64 {
+    if w.window(id) is .Some(at) { at.current.position.cursor } else { std.u64.MAX }
+}
+
+priv fn visit(item: den.buffers.Id, byte: u64) -> Visit { Visit { item, position: Position { cursor: byte } } }
+
+// Rust tests/panes.rs: nested_splits_focus_cycle_resize_move_to_edges_and_survive_tiny_terminal.
+test "windows nested geometry, counted focus, resize, move and tiny fallback" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let id = store.open("")?
+        let w = Workspace.new(Visit { item: id })
+        let first = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .None, BODY))?
+        let bottom = split_ok(w.split(.Rows, .After, .None, BODY))?
+        let g = w.geometry(BODY)
+        assert g.panes.len() == 3 && g.separators.len() == 2
+        assert placement(g, first) == .Some(den.layout.Area { width: 40, height: 20 })
+        assert placement(g, right) == .Some(den.layout.Area { x: 41, width: 40, height: 10 })
+        assert placement(g, bottom) == .Some(den.layout.Area { x: 41, y: 11, width: 40, height: 9 })
+        assert w.focus_direction(.Up, CELL, 1, BODY) && w.active().id == right
+        assert w.focus_direction(.Left, CELL, 1, BODY) && w.active().id == first
+        assert w.focus_previous() && w.active().id == right
+        w.cycle_window(false, .None)
+        assert w.active().id == bottom
+        w.cycle_window(true, .None)
+        assert w.active().id == right
+        w.cycle_window(false, .Some(1))
+        assert w.active().id == first
+        w.focus_edge(true)
+        assert w.active().id == bottom
+        assert w.resize_by(.Rows, 3, BODY)
+        assert placement(w.geometry(BODY), bottom) is .Some(area) && area.height == 12
+        assert w.resize_to(.Rows, 7, BODY)
+        assert placement(w.geometry(BODY), bottom) is .Some(area) && area.height == 7
+        w.equalize(BODY)
+        assert placement(w.geometry(BODY), bottom) is .Some(area) && area.height == 9
+        assert w.move_to_edge(.Up, BODY) is .Ok(_)
+        assert w.geometry(BODY).panes[0].id == bottom
+        assert placement(w.geometry(BODY), bottom) is .Some(area) && area.width == 81 && area.y == 0
+        let tiny = den.layout.Area { width: 2, height: 1 }
+        assert w.geometry(tiny).panes.len() == 1 && w.geometry(tiny).panes[0].id == bottom
+        w.cycle_window(false, .None)
+        assert w.active().id == first
+        assert w.geometry(BODY).panes.len() == 3
+        w.only()
+        assert w.active().id == first && w.pane_count() == 1
+        assert w.window(right) is .None && w.window(bottom) is .None
+        assert !w.focus_previous()
+        assert w.close_pane(BODY) is .Err(.Layout(.LastPane))
+    }
+}
+
+test "windows split preflight reserves the projected item row even at an offset" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        let b = store.open("")?
+        let w = Workspace.new(Visit { item: a })
+        let first = w.active().id
+        let short = den.layout.Area { x: 2, y: 3, width: 65, height: 3 }
+        assert w.can_split(.Rows, false, short)
+        assert !w.can_split(.Rows, true, short)
+        assert w.split(.Rows, .After, .Some(Visit { item: b }), short) is .Err(.Layout(.NoRoom))
+        assert w.active().id == first && !w.has_item(b) && !w.show_item_row()
+        assert !w.focus_previous()
+        let taller = den.layout.Area { height: 4, ..short }
+        let second = split_ok(w.split(.Rows, .After, .Some(Visit { item: b }), taller))?
+        assert w.pane_body(taller) == den.layout.Area { y: 4, height: 3, ..short }
+        let geo = w.geometry(taller)
+        assert placement(geo, first) == .Some(den.layout.Area { x: 2, y: 4, width: 65, height: 1 })
+        assert placement(geo, second) == .Some(den.layout.Area { x: 2, y: 6, width: 65, height: 1 })
+        assert w.pane_body(den.layout.Area { width: 20, height: 0 }).height == 0
+    }
+}
+
+test "windows directional focus uses the displayed row and previous skips intermediates" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        let w = Workspace.new(Visit { item: a })
+        let left = w.active().id
+        let upper = split_ok(w.split(.Columns, .After, .None, BODY))?
+        let lower = split_ok(w.split(.Rows, .After, .None, BODY))?
+        assert w.focus(left)
+        assert w.focus_direction(.Right, den.layout.Caret { row: 13 }, 1, BODY) && w.active().id == lower
+        assert w.focus(left)
+        assert w.focus_direction(.Right, den.layout.Caret { row: 3 }, 1, BODY) && w.active().id == upper
+        let far = split_ok(w.split(.Columns, .After, .None, BODY))?
+        assert w.focus(left)
+        assert w.focus_direction(.Right, den.layout.Caret { row: 3 }, 2, BODY) && w.active().id == far
+        assert w.focus_previous() && w.active().id == left
+    }
+}
+
+test "windows cycles include displayed and hidden items and alternate is local" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        let b = store.open("")?
+        let c = store.open("")?
+        let w = Workspace.new(visit(a, 2))
+        let left = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .Some(visit(b, 5)), BODY))?
+        w.select(visit(c, 9))
+        assert w.open_items(w.active_tab()) == [a, b, c]
+        assert !w.is_displayed(b)
+        assert w.focus(left)
+        w.cycle_item(false, 1)
+        assert w.active().id == left && w.active().current.item == b
+        assert w.alternate() is .Ok(_)
+        assert w.active().current.item == a && cursor(w, left) == 2
+        assert w.focus(right)
+        assert w.alternate() is .Ok(_)
+        assert w.active().current.item == b && cursor(w, right) == 5
+        assert w.focus(left)
+        w.cycle_item(false, 1)
+        assert w.active().current.item == b && w.active().id == left
+        assert w.window(right) is .Some(next) && next.current.item == b
+        w.cycle_item(false, 2)
+        assert w.active().current.item == a
+        w.cycle_item(true, 1)
+        assert w.active().current.item == c
+    }
+}
+
+test "windows removing shared membership rebinds every pane to its own alternate" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        let b = store.open("")?
+        let shared = store.open("")?
+        let w = Workspace.new(visit(a, 2))
+        let first_tab = w.active_tab()
+        let left = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .Some(visit(b, 4)), BODY))?
+        w.select(visit(shared, 5))
+        assert w.focus(left)
+        w.select(visit(shared, 8))
+        let other_tab = tab_ok(w.new_tab(visit(shared, 3)))?
+        assert w.open_items(other_tab) == [shared]
+        assert w.focus_tab(first_tab)
+        assert w.close_item(shared, .None) is .Ok(false)
+        assert w.active().id == left && w.active().current.item == a && cursor(w, left) == 2
+        assert w.window(right) is .Some(next) && next.current.item == b && next.current.position.cursor == 4
+        assert w.active().alternate is .None
+        assert w.open_items(first_tab) == [a, b]
+        assert w.focus_tab(other_tab) && w.active().current.item == shared
+        assert w.close_item(shared, .None) is .Err(.NeedReplacement)
+        assert w.active().current.item == shared && w.open_items(other_tab) == [shared]
+        let scratch = store.open("")?
+        assert w.close_item(shared, .Some(visit(scratch, 0))) is .Ok(true)
+        assert w.active().current.item == scratch && w.open_items(other_tab) == [scratch]
+    }
+}
+
+test "windows close and only retain hidden dirty items and use sibling focus" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        let b = store.open("")?
+        let c = store.open("")?
+        assert store.handle(b, .Text("i")) && store.handle(b, .Text("dirty")) && store.handle(b, .Escape)
+        let w = Workspace.new(visit(a, 0))
+        let left = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .Some(visit(b, 0)), BODY))?
+        let bottom = split_ok(w.split(.Rows, .After, .Some(visit(c, 0)), BODY))?
+        assert w.focus(right)
+        assert w.apply(.Quit { force: true, all: false }, BODY, CELL) is .Ok(.Done)
+        assert w.active().id == bottom && w.window(right) is .None
+        assert !w.is_displayed(b) && w.has_item(b)
+        assert !w.focus_previous()
+        assert w.open_items(w.active_tab()) == [a, b, c]
+        w.only()
+        assert w.window(left) is .None && w.active().id == bottom
+        assert w.open_items(w.active_tab()) == [a, b, c]
+        assert store.dirty_ids() == [b]
+        assert w.apply(.Quit { force: false, all: false }, BODY, CELL) is .Ok(.Quit(false))
+    }
+}
+
+test "windows tab traversal and close preserve layout and expose only exclusive items" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let shared = store.open("")?
+        let hidden = store.open("")?
+        let shown = store.open("")?
+        let w = Workspace.new(visit(shared, 0))
+        let first_tab = w.active_tab()
+        let first = w.active().id
+        let second_tab = tab_ok(w.new_tab(visit(shared, 1)))?
+        let second = w.active().id
+        w.select(visit(hidden, 2))
+        w.select(visit(shared, 3))
+        let right = split_ok(w.split(.Columns, .After, .Some(visit(shown, 4)), BODY))?
+        assert w.resize_by(.Columns, 7, BODY)
+        let old = placement(w.geometry(BODY), right)
+        let third_tab = tab_ok(w.new_tab(visit(shared, 7)))?
+        let third = w.active().id
+        assert w.tab_ids() == [first_tab, second_tab, third_tab]
+        assert w.open_items(first_tab) == [shared] && w.open_items(third_tab) == [shared]
+        assert w.cycle_tab(false, .Some(4)) is .Err(.NoSuchTab) && w.active().id == third
+        assert w.cycle_tab(false, .Some(1)) is .Ok(_) && w.active().id == first
+        assert w.cycle_tab(true, .Some(2)) is .Ok(_) && w.active_tab() == second_tab
+        assert w.active().id == right && placement(w.geometry(BODY), right) == old
+        assert w.exclusive_items() == [shown, hidden]
+        assert w.apply(.CloseTab, BODY, CELL) is .Ok(.CloseTab(false))
+        assert w.tab_count() == 3 && w.active().id == right // review has not committed
+        assert w.close_tab() is .Ok(ids) && ids == [shown, hidden]
+        assert w.active().id == third && w.window(second) is .None && w.window(right) is .None
+        assert w.tab_window(second_tab) is .None && !w.focus_tab(second_tab)
+        assert w.apply(.Close, BODY, CELL) is .Ok(.CloseTab(false))
+        assert w.close_tab() is .Ok(ids) && ids.is_empty()
+        assert w.active().id == first && !w.show_item_row()
+        assert w.close_tab() is .Err(.LastTab)
+        assert w.open_items(first_tab) == [shared]
+    }
+}
+
+test "windows tabs have stable identities across retirements and a bounded limit" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        let w = Workspace.new(visit(a, 0))
+        for i in 1..64 {
+            let id = tab_ok(w.new_tab(visit(a, i)))?
+            assert w.active_tab() == id && w.active().current.position.cursor == i
+        }
+        let old_tab = w.active_tab()
+        let old_window = w.active().id
+        assert !w.can_add_tab()
+        assert w.new_tab(visit(a, 0)) is .Err(.TabLimit)
+        assert w.active_tab() == old_tab && w.tab_count() == 64
+        assert w.close_tab() is .Ok(released) && released.is_empty()
+        assert w.active().current.position.cursor == 62
+        let newest = tab_ok(w.new_tab(visit(a, 0)))?
+        assert newest != old_tab && w.active().id != old_window
+        assert !w.focus_tab(old_tab) && w.window(old_window) is .None
+    }
+}
+
+test "windows edit and undo remap split, parked and alternate carets through one Store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-windows")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("shared.txt")?
+        let original = "alpha\r\ne\u{301} 👩‍💻 tail\r\nlast"
+        std.sys.Fs.write(path, std.bytes.of_str(original))?
+        let store = den.buffers.Store.new()
+        let shared = store.open(path)?
+        let other = store.open("")?
+        let w = Workspace.new(visit(shared, 11))
+        let left = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .None, BODY))?
+        assert cursor(w, right) == 11
+        assert w.set_position(right, Position { cursor: 23 })
+        w.select(visit(other, 0))
+        let _ = tab_ok(w.new_tab(visit(store.open(path)?, 0)))?
+        let source = w.active().id
+        assert w.active().current.item == shared
+
+        assert store.handle(shared, .Text("i")) && store.handle(shared, .Text("!")) && store.handle(shared, .Escape)
+        let .Some(buf) = store.get(shared) else { fail Error.NotOpen }
+        let edited = buf.editor().text()
+        assert edited == "!$original"
+        w.remap_edit(shared, original, edited, .Some(source))
+        assert cursor(w, source) == 0 && cursor(w, left) == 12
+        assert w.window(right) is .Some(next) && next.alternate is .Some(v) && v.position.cursor == 24
+        assert w.set_position(source, Position { cursor: buf.editor().cursor() })
+        assert store.handle(shared, .Text("u"))
+        let .Some(undone) = store.get(shared) else { fail Error.NotOpen }
+        assert undone.editor().text() == original
+        w.remap_edit(shared, edited, undone.editor().text(), .Some(source))
+        assert cursor(w, left) == 11 && cursor(w, source) == 0
+        assert w.cycle_tab(true, .None) is .Ok(_) && w.active().id == right
+        assert w.alternate() is .Ok(_) && w.active().current.item == shared && cursor(w, right) == 23
+    }
+}
+
+test "windows remap handles replacement edges, grapheme mergers and precise repeated text" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        let b = store.open("")?
+        let w = Workspace.new(visit(a, 0))
+        let left = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .None, BODY))?
+        assert w.set_position(right, Position { cursor: 2 })
+        w.remap_splice(a, "aaaa", 1, 0, 1, .None)
+        assert cursor(w, left) == 0 && cursor(w, right) == 3
+        assert w.set_position(left, Position { cursor: 1 })
+        assert w.set_position(right, Position { cursor: 4 })
+        w.remap_edit(a, "aX\u{301}z", "a\u{301}z", .None)
+        assert cursor(w, left) == 0 && cursor(w, right) == 3
+        assert w.set_position(left, Position { cursor: 1 })
+        assert w.set_position(right, Position { cursor: 4 })
+        w.remap_edit(a, "aXYZz", "aéz", .None)
+        assert cursor(w, left) == 1 && cursor(w, right) == 3
+        // The source is not clamped or moved by another caret's mapping.
+        w.remap_edit(a, "aéz", "", .Some(right))
+        assert cursor(w, left) == 0 && cursor(w, right) == 3
+        w.select(visit(b, 2))
+        assert w.close_item(a, .None) is .Ok(true)
+        assert w.active().current.item == b && w.alternate() is .Err(.NoAlternate)
+    }
+}
+
+test "windows translate parked viewport anchors and repeated insertions" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let id = store.open("")?
+        let viewport = den.view.Viewport.new()
+        viewport.set_top_line(1)
+        let w = Workspace.new(Visit { item: id, position: Position { cursor: 4, viewport } })
+        let parked = w.active().id
+        let source = split_ok(w.split(.Columns, .After, .None, BODY))?
+        // The extra identical line was inserted at the beginning, not EOF.
+        w.remap_edit_near(id, "aa\naa\n", "aa\naa\naa\n", .Some(source), .Some(0))
+        assert w.window(parked) is .Some(next) && next.current.position.cursor == 7
+            && next.current.position.viewport.top_line() == 2
+        assert cursor(w, source) == 4
+        w.remap_edit_near(id, "aa\naa\naa\n", "aa\naa\n", .Some(source), .Some(0))
+        assert w.window(parked) is .Some(restored) && restored.current.position.cursor == 4
+            && restored.current.position.viewport.top_line() == 1
+    }
+}
+
+test "windows preserve a UTF-8 interior anchor on aggregate undo" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let id = store.open("")?
+        let w = Workspace.new(visit(id, 7))
+        let parked = w.active().id
+        let source = split_ok(w.split(.Rows, .After, .None, BODY))?
+        let before = "ground é界 anchor ground"
+        let after = "cat é界 anchor cat"
+        w.remap_edit_near(id, before, after, .Some(source), .Some(0))
+        assert cursor(w, parked) == 4
+        assert cursor(w, source) == 7
+        w.remap_edit_near(id, after, before, .Some(source), .Some(0))
+        assert cursor(w, parked) == 7
+    }
+}
+
+test "windows splice clamps Normal carets at CRLF but retains empty lines" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let a = store.open("")?
+        // Both views start on X, on different lines. Deleting the final
+        // character of a nonempty line and deleting a whole line's content
+        // must not put both carets on the preceding character.
+        let w = Workspace.new(visit(a, 1))
+        let left = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .None, BODY))?
+        assert w.set_position(right, Position { cursor: 4 })
+        w.remap_edit(a, "aX\r\nX\r\n", "a\r\nX\r\n", .None)
+        assert cursor(w, left) == 0 && cursor(w, right) == 3
+        w.remap_edit(a, "a\r\nX\r\n", "a\r\n\r\n", .None)
+        assert cursor(w, left) == 0 && cursor(w, right) == 3
+        w.remap_edit(a, "a\r\n\r\n", "a", .None)
+        assert cursor(w, left) == 0 && cursor(w, right) == 0
+    }
+}
+
+test "windows renderer stores independent scroll positions and restores alternates" {
+    provide { std.sys.Host } {
+        let g = terminal.new_grid(13, 5)
+        let frame = den.layout.Area { width: 13, height: 5 }
+        let body = den.view.begin_frame(mut g, frame)
+        let text = "012345\nabcdef\nABCDEF\nuvwxYZ\nUVWXYZ"
+        let store = den.buffers.Store.new()
+        let shared = store.open("")?
+        let other = store.open("")?
+        let caret_byte: u64 = 17
+        let w = Workspace.new(visit(shared, caret_byte))
+        let left = w.active().id
+        let right = split_ok(w.split(.Columns, .After, .None, body))?
+        // Force the right-hand window to follow the end, then back up; let
+        // the left window approach the same caret with a fresh viewport.
+        let area = den.layout.Area { x: 7, width: 6, height: 3 }
+        let view = den.view.Viewport.new()
+        let _ = den.view.draw_document(mut g, area, mut view, text, text.len() - 1)
+        assert w.set_position(right, Position { cursor: caret_byte, viewport: view })
+        w.select(visit(other, 0))
+        assert w.alternate() is .Ok(_)
+        let geometry = w.geometry(body)
+        assert geometry.panes.len() == 2
+        let cells: Vec<u64> = []
+        for p in geometry.panes {
+            let .Some(window) = w.window(p.id) else { fail Error.NotOpen }
+            let pos = window.current.position
+            assert window.current.item == shared && pos.cursor == caret_byte
+            let rendered = den.view.draw_document(mut g, p.area, mut pos.viewport, text, pos.cursor)
+            if rendered.cell is .Some(cell) { cells.push(cell.y) }
+            assert w.set_position(p.id, pos)
+        }
+        den.view.draw_separators(mut g, w.pane_body(body), geometry)
+        assert w.window_ids() == [left, right]
+        assert cells == [3u64, 1u64]
+        assert terminal.cell_text(g, 6, 1) == "│"
+        assert !g.cursor_visible
+    }
+}
+
+test "windows command parsing and counted Ctrl-w suffix dispatch" {
+    assert parse_command("\tvs \tdir/name with spaces.txt  ") is .Some(.Open { path, split: .Some(.Columns) })
+        && path == "dir/name with spaces.txt"
+    assert parse_command("split") is .Some(.Split(.Rows))
+    assert parse_command("vnew") is .Some(.Open { path, split: .Some(.Columns) }) && path.is_empty()
+    assert parse_command("tabnew") is .Some(.NewTab(path)) && path.is_empty()
+    assert parse_command("tabedit path.txt") is .Some(.NewTab(path)) && path == "path.txt"
+    assert parse_command("tabclose") is .Some(.CloseTab)
+    assert parse_command("tabclose extra") is .None
+    assert parse_command("only!") is .Some(.Only)
+    assert parse_command("qall!") is .Some(.Quit { force: true, all: true })
+    assert parse_command("bd!") is .Some(.CloseItem(true))
+    assert parse_command("edit") is .None && parse_command("write") is .None
+    assert navigation_key(103, 116, .Some(2)) is .Some(.CycleTab { backward: false, number: .Some(2) })
+    assert navigation_key(103, 84, .None) is .Some(.CycleTab { backward: true, number: .None })
+    assert navigation_key(91, 98, .Some(11)) is .Some(.CycleItem { backward: true, count: 11 })
+    assert navigation_key(103, 103, .None) is .None
+    assert control_key(54, 1) is .Some(.Alternate) && control_key(94, 1) is .Some(.Alternate)
+    assert control_key(108, 3) is .Some(.Focus { direction: .Right, count: 3 })
+    let keys = WindowKeys.new()
+    assert keys.feed(119) is .Idle
+    keys.start(.Some(2))
+    assert keys.feed(51) is .Pending
+    assert keys.feed(119) is .Run(.CycleWindow { backward: false, number: .Some(6) })
+    assert !keys.pending()
+    keys.start(.None)
+    assert keys.feed(27) is .Cancelled && !keys.pending()
+    keys.start(.Some(5001))
+    assert keys.feed(50) is .Pending
+    assert keys.feed(115) is .Rejected(.CountLimit) && !keys.pending()
+    keys.start(.None)
+    assert keys.feed(122) is .Rejected(.UnknownWindowKey) && !keys.pending()
+    assert window_key(124, .None, .None) is .Ok(.Size { axis: .Columns, cells: 65535 })
+    assert window_key(60, .Some(3), .None) is .Ok(.Resize { axis: .Columns, delta: -3 })
+}

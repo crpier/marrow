@@ -1,0 +1,377 @@
+namespace den.git;
+
+fn fixture_git(dir: str, args: [str])
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = command(dir, args, std.sys.Clock.now())?
+    let env = cmd.env.take() ?? Vec.new<str>()
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_CONFIG_SYSTEM=/dev/null")
+    cmd.env = .Some(move env)
+    let out = run_command(cmd, TEXT_LIMIT)?
+    if !exited(out, 0) { fail git_error("Fixture Git", out) }
+}
+
+fn init(dir: str) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    fixture_git(dir, ["init", "--template=", "--initial-branch=fixture", "-q"])?
+    fixture_git(dir, ["config", "core.autocrlf", "false"])?
+    fixture_git(dir, ["config", "core.attributesFile", "/dev/null"])?
+    fixture_git(dir, ["config", "index.sparse", "false"])?
+    fixture_git(dir, ["config", "core.splitIndex", "false"])?
+}
+
+fn commit_fixture(dir: str, subject: str) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    fixture_git(dir, ["-c", "user.name=Den Test", "-c", "user.email=den@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", subject.clone()])?
+}
+
+fn put(file: File, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_os(file.path(), std.bytes.of_str(content))?
+}
+
+fn child(repo: Repository, name: str) -> File fails { Error } { repo.file(std.path.OsPath.from_str(name))? }
+
+fn repository(dir: str) -> Repository needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Error } {
+    let .Some(repo) = discover(dir)? else { fail Error { message: "No fixture repository" } }
+    move repo
+}
+
+fn failure_text(r: Result<(), Error>) -> str {
+    match r { .Err(e) => e.message.clone(), .Ok(_) => "" }
+}
+
+test "git live hunks have signs, navigation, previews, locations and byte-exact CRLF reset plans" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-hunks-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let file = child(repo, "sample")?
+        let saved = "top\r\nα before\r\nlost\r\nlost too\r\nkeep\r\nmore\r\nlast"
+        let live = "α after\r\nkeep\r\nmore\r\nadded\r\nlast\r\n"
+        put(file, saved)?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "initial")?
+        let diff = file.unstaged(.Buffer { text: live.clone() })?
+        assert diff.side() == .Unstaged && diff.old_text() == saved && diff.new_text() == live
+        assert diff.hunks().len == 2 && diff.counts() == (5u64, 3u64)
+        assert diff.sign(0) == .Some(.ChangedDeleted) && diff.sign(1) == .None
+        assert diff.sign(3) == .Some(.Changed) && diff.sign(4) == .Some(.Added)
+        assert diff.jump(0, .Next, 1, true) == .Some(3)
+        assert diff.jump(0, .Previous, 1, true) == .Some(3) && diff.jump(0, .Previous, 1, false) == .None
+        assert diff.jump(0, .Next, 2, true) == .Some(0) && diff.jump(0, .Next, 20, false) == .Some(3)
+        assert diff.locations().len() == 2 && diff.locations()[1].line == 3 && diff.locations()[1].path == file.path()
+        let preview = diff.preview(1) ?? fail Error { message: "Missing preview" }
+        assert preview.title == "Hunk 2 of 2" && preview.rows.len() == 3 && !preview.truncated
+        assert preview.rows[0].text == "last" && preview.rows[0].no_final_newline
+        assert preview.rows[1].text == "added" && !preview.rows[1].no_final_newline
+        let edit = diff.reset_plan(.Hunk { index: 1 }, live)?
+        assert edit.apply_to(live)? == "α after\r\nkeep\r\nmore\r\nlast"
+        assert (try edit.apply_to("different")).is_err()
+        assert diff.reset_plan(.All, live)?.apply_to(live)? == saved
+        assert file.disk_text()? == .Some(saved.clone()) && file.staged()?.hunks().len == 0
+        assert failure_text(try diff.update_index(.All, .Some(saved.clone()))).contains("Save")
+    }
+}
+
+test "git stages and unstages only selected CRLF hunks, preserving raw path identity" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-index-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("repo\n")?
+        std.sys.Fs.make_dir_all(dir)?
+        init(dir)?
+        let repo = repository(dir)?
+        let magic = repo.file(std.path.OsPath.from_bytes([58u8, 40u8, 41u8, 45u8, 255u8, 9u8, 10u8, 42u8]))?
+        let other = child(repo, "other")?
+        let base = "old 1\r\nkeep\r\nkeep\r\nold 2"
+        let saved = "new 1\r\nkeep\r\nkeep\r\nnew 2\r\n"
+        put(magic, base)?
+        put(other, "also tracked\n")?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "base")?
+        put(magic, saved)?
+        put(other, "unrelated staged change\n")?
+        fixture_git(dir, ["add", "--", "other"])?
+        let diff = magic.unstaged(.Disk)?
+        assert diff.hunks().len == 2
+        diff.update_index(.Hunk { index: 1 }, .Some(saved.clone()))?
+        let stage1 = magic.staged()?
+        assert stage1.old_text() == base && stage1.new_text() == "old 1\r\nkeep\r\nkeep\r\nnew 2\r\n"
+        assert magic.unstaged(.Disk)?.hunks().len == 1
+        magic.unstaged(.Disk)?.update_index(.All, .Some(saved.clone()))?
+        let stage2 = magic.staged()?
+        assert stage2.new_text() == saved && stage2.hunks().len == 2
+        stage2.update_index(.Hunk { index: 1 }, .Some(saved.clone()))?
+        let stage3 = magic.staged()?
+        assert stage3.new_text() == "new 1\r\nkeep\r\nkeep\r\nold 2" && stage3.hunks().len == 1
+        assert other.staged()?.new_text() == "unrelated staged change\n"
+        assert magic.disk_text()? == .Some(saved.clone())
+        let listed = repo.changed()?
+        let seen = false
+        for row in listed { if row.path == magic.path() && row.status == "MM" { seen = true } }
+        assert seen
+        stage3.update_index(.All, .Some(saved.clone()))?
+        assert magic.staged()?.hunks().len == 0 && magic.unstaged(.Disk)?.hunks().len == 2
+    }
+}
+
+test "git rejects stale disk, index and HEAD, and never removes another writer's index lock" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-stale-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let file = child(repo, "file")?
+        put(file, "original\n")?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "base")?
+        put(file, "saved\n")?
+        let snapshot = file.unstaged(.Disk)?
+        let index = temp.join(".git/index")?
+        let original = std.sys.Fs.read(index)?
+        put(file, "outside edit\n")?
+        assert failure_text(try snapshot.update_index(.All, .Some("saved\n"))).contains("changed on disk")
+        assert std.sys.Fs.read(index)? == original
+        put(file, "saved\n")?
+        let lock = temp.join(".git/index.lock")?
+        std.sys.write_text(lock, "someone else's lock")?
+        assert failure_text(try snapshot.update_index(.All, .Some("saved\n"))).contains("index lock")
+        assert std.sys.Fs.read_text(lock)? == "someone else's lock" && std.sys.Fs.read(index)? == original
+        std.sys.Fs.remove(lock)?
+        put(file, "external index content\n")?
+        fixture_git(dir, ["add", "--", "file"])?
+        put(file, "saved\n")?
+        assert failure_text(try snapshot.update_index(.All, .Some("saved\n"))).contains("index changed")
+        assert (try snapshot.reset_plan(.All, "saved\n")).is_err()
+        let staged = file.staged()?
+        commit_fixture(dir, "moved HEAD")?
+        assert failure_text(try staged.update_index(.All, .Some("saved\n"))).contains("HEAD changed")
+        assert !std.sys.Fs.exists(lock)?
+    }
+}
+
+// Inject faults at publication so the test doesn't depend on another process
+// winning a race or on the test user's filesystem permissions.
+layer FailIndexPublish(replace: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if replace {
+            std.sys.Fs.remove_os(from)?
+            std.sys.Fs.write_os(from, std.bytes.of_str("replacement lock"))?
+        }
+        fail std.sys.io(.Invalid, to.display_safe())
+    }
+
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if !replace { fail std.sys.io(.Denied, path.display_safe()) }
+        std.sys.Fs.remove_os(path)?
+    }
+    ..
+}
+
+test "git preserves the publication error when cleanup fails and leaves replacement locks alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-publish-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let file = child(repo, "file")?
+        put(file, "original\n")?
+        fixture_git(dir, ["add", "--", "."])?
+        put(file, "saved\n")?
+        let snapshot = file.unstaged(.Disk)?
+        let index = temp.join(".git/index")?
+        let lock = temp.join(".git/index.lock")?
+        let original = std.sys.Fs.read(index)?
+        let primary = io_error("Publish Git index", .Invalid).message
+        let denied = provide { FailIndexPublish(false) } {
+            failure_text(try snapshot.update_index(.All, .Some("saved\n")))
+        }
+        let cleanup = io_error("Git index lock cleanup", .Denied).message
+        assert denied == "$primary; $cleanup"
+        assert std.sys.Fs.exists(lock)?
+        assert std.sys.Fs.read(index)? == original
+        std.sys.Fs.remove(lock)?
+
+        let replaced = provide { FailIndexPublish(true) } {
+            failure_text(try snapshot.update_index(.All, .Some("saved\n")))
+        }
+        assert replaced == primary
+        assert std.sys.Fs.read_text(lock)? == "replacement lock"
+        assert std.sys.Fs.read(index)? == original
+        assert file.disk_text()? == .Some("saved\n")
+    }
+}
+
+test "git stages a new file in an unborn repo and unstages adds and deletes with no working-file write" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-unborn-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let info = repo.context()?
+        assert info.branch == .Some("fixture") && info.head.is_none() && info.root.eq_bytes(repo.root())
+        let file = child(repo, ":(glob)-one\n")?
+        put(file, "one\n")?
+        let first = file.unstaged(.Disk)?
+        assert !first.old_present() && first.new_present() && first.sign(0) == .Some(.Added)
+        first.update_index(.Hunk { index: 0 }, .Some("one\n"))?
+        let added = file.staged()?
+        assert added.new_text() == "one\n" && !added.old_present() && added.new_present()
+        added.update_index(.All, .Some("one\n"))?
+        assert !file.staged()?.new_present() && file.disk_text()? == .Some("one\n")
+        file.unstaged(.Disk)?.update_index(.All, .Some("one\n"))?
+        commit_fixture(dir, "first commit")?
+        std.sys.Fs.remove_os(file.path())?
+        let removed = file.unstaged(.Disk)?
+        assert removed.sign(0) == .Some(.TopDeleted) && removed.new_present() == false
+        removed.update_index(.All, .None)?
+        let staged = file.staged()?
+        assert !staged.new_present() && staged.old_text() == "one\n"
+        staged.update_index(.All, .None)?
+        assert file.disk_text()?.is_none() && file.staged()?.hunks().len == 0
+    }
+}
+
+test "git blame maps surviving live rows to pinned commits and marks edits uncommitted" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-blame-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let file = child(repo, "-foo:\t\nλ")?
+        put(file, "one\r\ntwo\r\nthree\r\nfour")?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "first")?
+        let first = repo.context()?.head ?? ""
+        put(file, "one\r\ntwo changed\r\nthree\r\nfour")?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "second")?
+        let second = repo.context()?.head ?? ""
+        let live = "live\r\none\r\ntwo changed\r\nfour"
+        let table = file.blame_file(.Buffer { text: live.clone() })?
+        assert table.len() == 4 && table[0].origin.is_none() && table[0].text == "live"
+        assert table[1].origin is .Some(origin) && origin.commit == first && origin.original_line == 0
+        assert table[2].origin is .Some(origin) && origin.commit == second && origin.author == "Den Test" && origin.subject == "second"
+        let last = file.blame(.Buffer { text: live.clone() }, 3)?
+        assert last.text == "four" && last.origin is .Some(origin) && origin.commit == first && origin.original_line == 3
+        assert file.blame(.Buffer { text: "changed\r\n" }, 0)?.origin.is_none()
+        assert (try file.blame(.Buffer { text: live.clone() }, 4)).is_err()
+    }
+}
+
+test "git linked worktrees use their own index and staged diff ignores a changed disk file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-worktree-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let primary = temp.join("primary")?
+        let linked = temp.join("linked")?
+        std.sys.Fs.make_dir_all(primary)?
+        init(primary)?
+        let repo = repository(primary)?
+        let file = child(repo, "nested/file")?
+        std.sys.Fs.make_dir_all(std.path.join(primary, "nested"))?
+        put(file, "head\n")?
+        fixture_git(primary, ["add", "--", "."])?
+        commit_fixture(primary, "base")?
+        fixture_git(primary, ["worktree", "add", "--detach", "-q", linked.clone()])?
+        let target = std.path.join(linked, "nested/file")
+        let active = resolve_file(target)? ?? fail Error { message: "No linked file" }
+        assert active.path().eq_bytes(target) && active.relative().eq_bytes("nested/file")
+        let worktree = repository(std.path.join(linked, "nested"))?
+        assert worktree.context()?.branch.is_none() && worktree.root() == linked
+        put(active, "staged\n")?
+        active.unstaged(.Disk)?.update_index(.All, .Some("staged\n"))?
+        put(active, "binary\x00on disk")?
+        assert active.staged()?.old_text() == "head\n" && active.staged()?.new_text() == "staged\n"
+        assert (try active.unstaged(.Disk)).is_err() && file.staged()?.hunks().len == 0
+        assert failure_text(try active.staged()?.update_index(.All, .Some("staged\n"))).contains("changed on disk")
+        assert std.sys.Fs.read_os(active.path())? == std.bytes.of_str("binary\x00on disk")
+    }
+}
+
+test "git refuses a selective file-directory replacement without deleting the tracked ancestor" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-directory-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let ancestor = child(repo, "tree")?
+        put(ancestor, "tracked regular file\n")?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "base")?
+        std.sys.Fs.remove_os(ancestor.path())?
+        std.sys.Fs.make_dir_all(temp.join("tree")?)?
+        let descendant = child(repo, "tree/new")?
+        put(descendant, "new under tracked ancestor\n")?
+        let index = temp.join(".git/index")?
+        let original = std.sys.Fs.read(index)?
+        let err = failure_text(try descendant.unstaged(.Disk)?.update_index(.All, .Some("new under tracked ancestor\n")))
+        assert err.contains("parent path is tracked") && std.sys.Fs.read(index)? == original
+        assert !std.sys.Fs.exists(temp.join(".git/index.lock")?)?
+    }
+}
+
+test "git unresolved index stages are refused without changing the saved file or index" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-conflict-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let file = child(repo, "conflict\n")?
+        put(file, "base\n")?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "base")?
+        let now = std.sys.Clock.now()
+        let indexed = index_entry(file, .None, now)? ?? fail Error { message: "Missing fixture index entry" }
+        let zeros = zero_oid(repo, now)?
+        let input = "0 $zeros\tconflict\n\x00100644 ${indexed.oid} 1\tconflict\n\x00100644 ${indexed.oid} 2\tconflict\n\x00"
+        let out = run_input(command(dir, ["update-index", "-z", "--index-info"], now)?, input, PATH_LIMIT)?
+        assert exited(out, 0)
+        let index = temp.join(".git/index")?
+        let unchanged = std.sys.Fs.read(index)?
+        let unstaged = try { let _ = file.unstaged(.Disk)?; "" } catch { e => e.message.clone() }
+        let staged = try { let _ = file.staged()?; "" } catch { e => e.message.clone() }
+        assert unstaged.contains("unresolved") && staged.contains("unresolved")
+        assert std.sys.Fs.read(index)? == unchanged && file.disk_text()? == .Some("base\n")
+    }
+}
+
+test "git refuses binary text, filters, intent-to-add, ignored paths and symlink ancestors" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-git-refusal-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        init(dir)?
+        let repo = repository(dir)?
+        let binary = child(repo, "binary")?
+        let filtered = child(repo, "filtered")?
+        let normal = child(repo, "normal")?
+        put(binary, "binary\x00content")?
+        put(filtered, "text\r\n")?
+        put(normal, "intent\n")?
+        std.sys.write_text(temp.join(".gitignore")?, "ignored\n")?
+        std.sys.write_text(temp.join(".gitattributes")?, "filtered text eol=lf\n")?
+        fixture_git(dir, ["add", "--", "binary", "filtered"])?
+        assert (try binary.staged()).is_err()
+        put(filtered, "different\r\n")?
+        let filtered_diff = filtered.unstaged(.Disk)?
+        assert failure_text(try filtered_diff.update_index(.All, .Some("different\r\n"))).contains("conversion")
+        fixture_git(dir, ["add", "-N", "--", "normal"])?
+        assert !normal.staged()?.new_present() && !normal.unstaged(.Disk)?.old_present()
+        assert failure_text(try normal.unstaged(.Disk)?.update_index(.All, .Some("intent\n"))).contains("intent-to-add")
+        let ignored_file = child(repo, "ignored")?
+        put(ignored_file, "not Git text\n")?
+        assert (try ignored_file.unstaged(.Disk)).is_err()
+        std.sys.Fs.symlink(dir, temp.join("alias")?)?
+        let aliased = child(repo, "alias/normal")?
+        assert (try aliased.unstaged(.Disk)).is_err()
+        assert (try child(repo, "../escape")).is_err() && (try child(repo, ".git/index")).is_err()
+    }
+}

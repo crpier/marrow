@@ -1,0 +1,55 @@
+namespace den.explorer
+
+fn Entry.parent_path(entry: Entry) -> view str { entry.path[0..entry.name_at.saturating_sub(1)] }
+
+fn Listing.index_paths(mut list: Listing) {
+    list.by_path = Map.new()
+    for i in 0..list.rows.len() { list.by_path.insert(list.rows[i].entry.path.clone(), i) }
+}
+
+// Compare two paths in depth-first, folder-first listing order. Common parent
+// components do not allocate, and directory names precede their descendants.
+fn tree_order(a: Entry, b: Entry) -> Ordering {
+    let at = 0u64
+    loop {
+        let ea = std.bytes.find_byte(a.path, at, a.path.len(), '/')
+        let eb = std.bytes.find_byte(b.path, at, b.path.len(), '/')
+        let aa = a.path[at..ea]
+        let bb = b.path[at..eb]
+        if aa == bb {
+            if ea == a.path.len() { return if eb == b.path.len() { .Equal } else { .Less } }
+            if eb == b.path.len() { return .Greater }
+            at = ea + 1
+            continue
+        }
+        let ad = ea < a.path.len() || a.directory || a.creation == .Some(.Directory)
+        let bd = eb < b.path.len() || b.directory || b.creation == .Some(.Directory)
+        if ad != bd { return if ad { .Less } else { .Greater } }
+        return std.text.cmp(aa, bb)
+    }
+}
+
+fn Listing.carry_draft(mut list: Listing, old: Listing, draft: Map<str, str>) {
+    if draft.is_empty() { return }
+    let emitted = Set.new<str>()
+    for path in draft.keys() {
+        let .Some(i) = old.row(path) else { continue }
+        let saved = old.rows[i]
+        // Never replace a reviewed source's scan stamp with a newer one.
+        if list.row(path) is .Some(row) { list.rows[row] = saved.clone() }
+        else if emitted.insert(path.clone()) { list.rows.push(saved.clone()) }
+        let parent = saved.entry.parent_path()
+        while !parent.is_empty() {
+            if !emitted.insert(parent.to_owned()) { break }
+            let .Some(row) = old.row(parent) else { break }
+            let folder = old.rows[row]
+            if list.row(parent) is .Some(i) { list.rows[i].entry = folder.entry.clone() }
+            else { list.rows.push(Row { entry: folder.entry.clone(), expanded: false, mark: folder.mark }) }
+            let next = parent.len()
+            while next > 0 && parent.byte(next - 1) != '/' { next -= 1 }
+            parent = saved.entry.path[0..next.saturating_sub(1)]
+        }
+    }
+    list.rows.sort_by(|a, b| tree_order(a.entry, b.entry))
+    list.index_paths()
+}

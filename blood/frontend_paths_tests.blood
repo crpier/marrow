@@ -1,0 +1,74 @@
+namespace den.frontend
+
+fn private_path_rows() -> Vec<den.prompt.PathMatch> { [den.prompt.PathMatch { name: "target-secret-401c.txt", folder: false }] }
+
+test "path work publishes only to the same live completion prefix and input owner" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.SystemProcess, pty.PtySys, std.os.Libc } {
+        let buffers = den.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        let t = TerminalUi { config: den.config.Config.load()?, launch_dir: "/isolated" }
+        defer den.terminals.Terminals.shutdown(move t.jobs)
+        let roam = den.roam.Client.new()
+        defer den.roam.Client.close(move roam)
+        s.document_input(.Text("i"), 1)
+        s.completion_document_key(.Text("./t"), .Insert, 2, t.launch_dir)
+        let first = s.paths.ticket
+        assert first != 0
+        s.completion_document_key(.Text("a"), .Insert, 3, t.launch_dir)
+        let second = s.paths.ticket
+        assert second > first
+        assert !s.install_insert_paths(first, private_path_rows(), t, roam)
+        assert s.completion_key('e', terminal.MOD_CTRL, terminal.KEY_PRESS, 4, t.launch_dir, roam)
+        assert !s.install_insert_paths(second, private_path_rows(), t, roam)
+        s.completion_document_key(.Text("r"), .Insert, 5, t.launch_dir)
+        assert s.paths.queued.is_none()
+        s.open_completion(.Invoked, true, 6, t.launch_dir)
+        let third = s.paths.ticket
+        assert s.install_insert_paths(third, private_path_rows(), t, roam)
+        s.completion_document_key(.Left, .Insert, 7, t.launch_dir)
+        assert !s.install_insert_paths(third, private_path_rows(), t, roam)
+        assert s.completion.menu.is_none() && text_at(s, id) == "./tar"
+    }
+}
+
+test "picker path insertion refuses a changed revision or pane even at the original byte offset" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.SystemProcess, pty.PtySys, std.os.Libc } {
+        let t = TerminalUi { config: den.config.Config.load()?, launch_dir: "/isolated" }
+        defer den.terminals.Terminals.shutdown(move t.jobs)
+        let roam = den.roam.Client.new()
+        defer den.roam.Client.close(move roam)
+        for split in [true, false] {
+            let buffers = den.buffers.Store.new()
+            let id = buffers.open("")?
+            assert buffers.replace_range(id, 0, 0, 0, "()", 0)
+            let s = Session.new(move buffers, id)
+            s.picker.path_from = s.picker_path_origin(t.launch_dir)
+            assert s.picker.path_from.is_some()
+            if split { s.window_command(.Split(.Columns), den.layout.Area { width: 80, height: 24 }, 1) }
+            else { assert s.buffers.replace_range(id, s.picker_origin().revision, 1, 2, "!", 0) }
+            let before = text_at(s, id)
+            let result = try s.insert_picked_path(std.path.OsPath.from_str("/isolated/target.txt"), t, roam, 2)
+            assert result is .Err(den.picker.Error { message }) && message.contains("changed")
+            assert text_at(s, id) == before
+        }
+    }
+}
+
+test "path insertion and acceptance respect a full Pi draft without changing its revision" {
+    let buffers = den.buffers.Store.new()
+    let id = buffers.insert_pi_prompt()
+    let text = "${std.text.repeat("a", den.roam.MAX_DRAFT_BYTES - 4)}\n./t"
+    buffers.replace_pi_prompt(id, text.clone(), [])
+    let .Some(before) = buffers.get(id) else { assert false; return }
+    let revision = before.revision()
+    assert !buffers.replace_range(id, revision, 0, 0, "./target", 8)
+    let at = text.len()
+    assert buffers.jump_to(id, at - 1)
+    assert buffers.handle(id, .Text("A"))
+    assert !buffers.complete_insert(id, revision, den.editing.InsertCompletion {
+        primary: den.editing.RangeEdit { span: den.editing.SelectedSpan { start: at - 1, end: at }, text: "target" },
+        exit: at + 5,
+    })
+    assert buffers.get(id) is .Some(after) && after.revision() == revision && after.editor().text() == text
+}

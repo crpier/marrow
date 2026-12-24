@@ -1,0 +1,193 @@
+namespace den.config;
+
+priv fn load_error() -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let _ = Config.load()?
+        ""
+    } catch { e => e.message() }
+}
+
+priv fn lookup_error(c: Config, launch_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    try {
+        let _ = c.resolve_shell(launch_dir)?
+        ""
+    } catch { e => e.message() }
+}
+
+priv fn tool(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "#!/bin/sh\nexit 0\n")?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn xdg_config(base: str) -> str needs { std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", base)
+    let dir = std.path.join(base, "den")
+    std.sys.Fs.make_dir_all(dir)?
+    std.path.join(dir, "config.toml")
+}
+
+test "Den config prefers an absolute XDG directory, otherwise uses absolute HOME" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let root = std.r#test.TempDir.with_prefix("den-config-path")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        assert config_dir().is_none()
+        assert Config.load()?.configured_shell.is_none()
+        let home = root.join("home")?
+        let fallback_dir = root.join("home/.config/den")?
+        let fallback = root.join("home/.config/den/config.toml")?
+        std.sys.Fs.make_dir_all(fallback_dir)?
+        std.sys.write_text(fallback, "shell = 'home-shell'\n")?
+        std.sys.Env.Test.set("HOME", home)
+        for ignored in ["", "relative-config"] {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", ignored)
+            assert config_dir() == .Some(fallback_dir.clone())
+            assert Config.load()?.configured_shell == .Some("home-shell")
+        }
+        let primary = xdg_config(root.join("xdg")?)?
+        assert Config.load()?.configured_shell.is_none()
+        assert !std.sys.Fs.exists(primary)?
+        std.sys.write_text(primary, "# no override\r\n")?
+        assert Config.load()?.configured_shell.is_none()
+        std.sys.write_text(primary, "\"shell\" = './tools/my shell'  # preserve spaces\r\n")?
+        assert Config.load()?.configured_shell == .Some("./tools/my shell")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.set("HOME", "relative-home")
+        assert config_dir().is_none()
+    }
+}
+
+test "invalid TOML and invalid shell values name the startup config file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let root = std.r#test.TempDir.with_prefix("den-config-invalid")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let path = xdg_config(root.path())?
+        for (contents, expected) in [
+            ("shell = [", "line 1, column"),
+            ("shell = 'fish'\nshell = 'bash'\n", "line 2, column"),
+            ("Shell = 'fish'\n", "unknown setting"),
+            ("[terminal]\nshell = 'fish'\n", "unknown setting"),
+            ("shell = 42\n", "shell must be a string"),
+            ("shell.name = 'fish'\n", "shell must be a string"),
+            ("shell = ''\n", "nonempty executable name or path"),
+            ("shell = ' \t  '\n", "nonempty executable name or path"),
+            ("shell = \"fish\\u0000bash\"\n", "nonempty executable name or path"),
+        ] {
+            std.sys.write_text(path, contents)?
+            let message = load_error()
+            assert message.starts_with("config $path: ")
+            assert message.contains(expected)
+        }
+        std.sys.Fs.write(path, [255u8])?
+        let message = load_error()
+        assert message.starts_with("config $path: ") && message.contains("UTF-8")
+    }
+}
+
+test "config reads are bounded and non-file errors do not silently become defaults" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let root = std.r#test.TempDir.with_prefix("den-config-limit")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let path = xdg_config(root.path())?
+        let maximum = "#${std.text.repeat("x", 65535u64)}"
+        std.sys.write_text(path, maximum)?
+        assert Config.load()?.configured_shell.is_none()
+        std.sys.write_text(path, "$maximum\n")?
+        let oversized = load_error()
+        assert oversized.starts_with("config $path: ") && oversized.contains("64 KiB")
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        let not_file = load_error()
+        assert not_file.starts_with("config $path: ") && not_file.contains("directory")
+        std.sys.Fs.remove(path)?
+        std.os.symlink("settings.toml", path)?
+        assert Config.load()?.configured_shell.is_none()
+        std.sys.write_text(root.join("den/settings.toml")?, "shell = 'fish'\n")?
+        assert Config.load()?.configured_shell == .Some("fish")
+    }
+}
+
+test "default shell tries fish across PATH first, then the first executable bash" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let root = std.r#test.TempDir.with_prefix("den-config-defaults")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let first = root.join("first dir")?
+        let second = root.join("second dir")?
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.make_dir_all(second)?
+        let fish1 = root.join("first dir/fish")?
+        let fish2 = root.join("second dir/fish")?
+        let bash1 = root.join("first dir/bash")?
+        let bash2 = root.join("second dir/bash")?
+        std.sys.Env.Test.set("PATH", "$first:$second")
+        let config = Config.load()?
+        tool(bash1, 0o700u32)?
+        tool(bash2, 0o700u32)?
+        tool(fish1, 0o600u32)?
+        tool(fish2, 0o700u32)?
+        assert config.resolve_shell(root.path())? == fish2
+        tool(fish1, 0o700u32)?
+        assert config.resolve_shell(root.path())? == fish1
+        std.sys.Fs.remove(fish1)?
+        std.sys.Fs.make_dir_all(fish1)?
+        tool(fish2, 0o600u32)?
+        assert config.resolve_shell(root.path())? == bash1
+        tool(bash1, 0o600u32)?
+        assert config.resolve_shell(root.path())? == bash2
+        std.sys.Env.Test.unset("PATH")
+        std.sys.Env.Test.set("SHELL", bash2)
+        assert lookup_error(config, root.path()).contains("install fish or bash")
+    }
+}
+
+test "relative and empty PATH entries use the launch directory without changing cwd" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let root = std.r#test.TempDir.with_prefix("den-config-relative-path")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        std.sys.Fs.make_dir_all(root.join("bin")?)?
+        let bash = root.join("bash")?
+        let fish = root.join("bin/fish")?
+        tool(bash, 0o700u32)?
+        tool(fish, 0o700u32)?
+        let config = Config.load()?
+        assert lookup_error(config, root.path()).contains("No terminal shell found")
+        std.sys.Env.Test.set("PATH", "")
+        assert config.resolve_shell(root.path())? == bash
+        std.sys.Env.Test.set("PATH", ":bin:")
+        assert config.resolve_shell(root.path())? == fish
+        assert lookup_error(config, "relative").contains("absolute Den launch directory")
+    }
+}
+
+test "configured executable accepts paths or exact PATH names without fallback or word splitting" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let root = std.r#test.TempDir.with_prefix("den-config-shell")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let path = xdg_config(root.path())?
+        let tools = root.join("my tools")?
+        std.sys.Fs.make_dir_all(tools)?
+        tool(root.join("my tools/fish")?, 0o700u32)?
+        let custom = root.join("my tools/my shell")?
+        tool(custom, 0o700u32)?
+        let link = root.join("my tools/linked shell")?
+        std.os.symlink("my shell", link)?
+        std.sys.Env.Test.set("PATH", tools)
+        std.sys.write_text(path, "shell = 'linked shell'\n")?
+        assert Config.load()?.resolve_shell(root.path())? == link
+        std.sys.Env.Test.unset("PATH")
+        std.sys.write_text(path, "shell = 'my tools/linked shell'\n")?
+        assert Config.load()?.resolve_shell(root.path())? == link
+        std.sys.write_text(path, "shell = '$custom'\n")?
+        assert Config.load()?.resolve_shell(root.path())? == custom
+
+        std.sys.Env.Test.set("PATH", tools)
+        std.sys.write_text(path, "shell = 'fish -l'\n")?
+        let bad = Config.load()?
+        assert lookup_error(bad, root.path()) == "Configured shell \"fish -l\" is not executable or was not found"
+        tool(custom, 0o600u32)?
+        std.sys.write_text(path, "shell = 'linked shell'\n")?
+        let denied = Config.load()?
+        assert lookup_error(denied, root.path()).contains("Configured shell \"linked shell\"")
+    }
+}

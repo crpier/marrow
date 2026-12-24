@@ -1,0 +1,187 @@
+namespace den.markdown;
+
+@derive(Copy, Eq, std.Show)
+pub enum Alignment { Default, Left, Center, Right }
+
+@derive(Copy, Eq, std.Show)
+pub struct TableColumn { pub width: u64, pub alignment: Alignment }
+
+@derive(Copy, Eq, std.Show)
+pub struct TableCell {
+    pub area_start: u64,
+    pub text: Range,
+}
+
+pub struct TableLine {
+    pub start: u64,
+    /// A decorative header rule is the only row without cells.
+    pub cells: Option<Vec<TableCell>>,
+}
+
+pub struct Table {
+    pub range: Range,
+    pub columns: Vec<TableColumn>,
+    pub lines: Vec<TableLine>,
+}
+
+priv struct Cell { part: Fragment, width: u64 }
+priv struct TableRow { source: Range, cells: Vec<Cell> }
+
+priv struct TableDraft {
+    columns: Vec<TableColumn>,
+    rows: Vec<TableRow>,
+    width: u64,
+    wide_bytes: u64,
+}
+
+priv fn table_draft(move columns: Vec<TableColumn>) -> TableDraft {
+    let width = columns.len() // Each column starts with a one-cell minimum.
+    TableDraft { columns: move columns, rows: [], width, wide_bytes: 0 }
+}
+
+priv fn add_table_row(mut table: TableDraft, move row: TableRow, available: u64) -> bool {
+    for i in 0..row.cells.len() {
+        let cell = row.cells[i]
+        if cell.part.overflow { return false }
+        if cell.width > table.columns[i].width {
+            table.width += cell.width - table.columns[i].width
+            table.columns[i].width = cell.width
+        }
+        table.wide_bytes += cell.part.text.len() - cell.width
+    }
+    table.rows.push(move row)
+    table_bytes(table.width, table.columns.len() - 1, table.rows.len(), table.wide_bytes) <= available
+}
+
+priv fn project_table(mut p: Projection, batch: md.Batch, span: md.Span, layout: md.TableLayout, mut parser: md.Inlines, marks: Marks) {
+    let heads = batch.columns[layout.start..layout.end]
+    if heads.len == 0 { return }
+    let columns: Vec<TableColumn> = []
+    let header: Vec<Cell> = []
+    let header_marks = marks
+    header_marks.strong = true
+    for col in heads {
+        header.push(table_cell(batch, mut parser, span.start, col.cell, header_marks))
+        columns.push(TableColumn { width: 1, alignment: match col.align {
+            .None => .Default, .Left => .Left, .Right => .Right, .Center => .Center,
+        } })
+    }
+    let draft = table_draft(move columns)
+    let available = MAX_RENDERED_BYTES - p.body.text.len()
+    let head_end = std.bytes.find_byte(batch.text, span.start, span.end, '\n')
+    let row = TableRow {
+        source: raw_range(batch.source_span(md.Span { start: span.start, end: head_end })), cells: move header,
+    }
+    if !add_table_row(mut draft, move row, available) { p.body.overflow = true; return }
+    let at = span.start + layout.body
+    let parts: Vec<md.Span> = []
+    while at < span.end {
+        let end = std.bytes.find_byte(batch.text, at, span.end, '\n')
+        parts.clear()
+        md.split_table_row(batch.text[at..end], mut parts)
+        let cells: Vec<Cell> = []
+        for c in 0..std.num.min(heads.len, parts.len()) { cells.push(table_cell(batch, mut parser, at, parts[c], marks)) }
+        let row = TableRow { source: raw_range(batch.source_span(md.Span { start: at, end })), cells: move cells }
+        if !add_table_row(mut draft, move row, available) { p.body.overflow = true; return }
+        at = end + 1
+    }
+    write_table(mut p, move draft)
+}
+
+priv fn write_table(mut p: Projection, move draft: TableDraft) {
+    request_gap(mut p, 2)
+    begin_block(mut p, false)
+    let start = p.body.text.len()
+    let lines: Vec<TableLine> = []
+    let index = 0u64
+    let columns = move draft.columns
+    let rails = columns.len() - 1
+    for row in move draft.rows {
+        let row_start = p.body.text.len()
+        p.body.origins.push(Origin { source: row.source, rendered: row_start })
+        let positions: Vec<TableCell> = []
+        let column = 0u64
+        for cell in move row.cells {
+            emit_cell(mut p.body, mut positions, columns[column], column, rails, move cell)
+            column += 1
+        }
+        while column < columns.len() {
+            emit_cell(mut p.body, mut positions, columns[column], column, rails, Cell { part: fragment(), width: 0 })
+            column += 1
+        }
+        write(mut p.body, "\n", Marks {}, false)
+        lines.push(TableLine { start: row_start, cells: .Some(move positions) })
+        if index == 0 {
+            lines.push(TableLine { start: p.body.text.len(), cells: .None })
+            for i in 0..columns.len() {
+                if i > 0 { write(mut p.body, "─┼─", Marks {}, false) }
+                padding(mut p.body, columns[i].width, true)
+            }
+            write(mut p.body, "\n", Marks {}, false)
+        }
+        index += 1
+    }
+    p.tables.push(Table { range: Range { start, end: p.body.text.len() }, columns: move columns, lines: move lines })
+    request_gap(mut p, 2)
+}
+
+priv fn table_bytes(width: u64, rails: u64, rows: u64, wide_bytes: u64) -> u64 {
+    // Conservative upper bound: a left/center-aligned final cell may omit right padding.
+    (width + rails * 5 + 1) * rows + (width + rails * 3) * 3 + 1 + wide_bytes
+}
+
+priv fn table_cell(batch: md.Batch, mut parser: md.Inlines, base: u64, span: md.Span, marks: Marks) -> Cell {
+    let absolute = md.Span { start: base + span.start, end: base + span.end }
+    let part = project_inline(batch, absolute, mut parser, marks, true)
+    measure_cell(move part)
+}
+
+priv fn measure_cell(move part: Fragment) -> Cell {
+    let text = part.text.to_str() ?? ""
+    let width = std.text.str_width(text)
+    Cell { part: move part, width }
+}
+
+priv fn emit_cell(mut body: Fragment, mut positions: Vec<TableCell>, col: TableColumn, index: u64, rails: u64, move cell: Cell) {
+    if index > 0 { write(mut body, " │ ", Marks {}, false) }
+    let area_start = body.text.len()
+    let pad = col.width - cell.width
+    let left = match col.alignment { .Right => pad, .Center => pad / 2, _ => 0 }
+    padding(mut body, left, false)
+    let start = body.text.len()
+    merge(mut body, move cell.part)
+    positions.push(TableCell { area_start, text: Range { start, end: body.text.len() } })
+    if index < rails { padding(mut body, pad - left, false) }
+}
+
+priv fn padding(mut body: Fragment, count: u64, rail: bool) {
+    // Write in bounded chunks (columns may be tens of thousands of cells wide).
+    let rest = count
+    let chunk = if rail { "────────────────────────────────" } else { "                                " }
+    let stride: u64 = if rail { 3 } else { 1 }
+    while rest > 0 && !body.overflow {
+        let n = std.num.min(rest, 32)
+        write(mut body, chunk[..n * stride], Marks {}, false)
+        rest -= n
+    }
+}
+
+priv fn clamp_tables(mut tables: Vec<Table>, end: u64) {
+    for table in mut tables {
+        table.range.end = std.num.min(table.range.end, end)
+        for line in mut table.lines {
+            line.start = std.num.min(line.start, end)
+            if line.cells is .Some { .. } {
+                let stored = std.mem.take(mut line.cells)
+                if move stored is .Some(cells) {
+                    for cell in mut cells {
+                        cell.area_start = std.num.min(cell.area_start, end)
+                        cell.text.start = std.num.min(cell.text.start, end)
+                        cell.text.end = std.num.min(cell.text.end, end)
+                    }
+                    line.cells = .Some(move cells)
+                }
+            }
+        }
+    }
+}

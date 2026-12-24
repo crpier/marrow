@@ -1,0 +1,152 @@
+namespace den.git;
+
+const BLAME_LIMIT: u64 = 8 * TEXT_LIMIT;
+const BLAME_ROWS: u64 = 4096;
+
+pub struct Attribution {
+    pub commit: str,
+    pub author: str,
+    pub subject: str,
+    /// Zero-based row in the attributed commit, not necessarily at HEAD.
+    pub original_line: u64,
+}
+
+pub struct BlameRow {
+    pub line: u64,
+    pub text: str,
+    /// None for a row that differs from HEAD (including staged edits).
+    pub origin: Option<Attribution>,
+}
+
+struct BlameInput { current: Text, baseline: Text, changes: Vec<Hunk>, commit: Option<str> }
+
+/// Blame one source row against a pinned HEAD. Insertion and replacement rows
+/// are uncommitted; surviving rows account for earlier additions/deletions.
+pub fn File.blame(file: File, input: Worktree, line: u64) -> BlameRow
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let data = blame_input(file, input, now)?
+    if line >= rows(data.current) { fail Error { message: "No source line to blame" } }
+    let origin: Option<Attribution> = if data.commit is .Some(commit) && head_row(data.changes, line) is .Some(row) {
+        let output = porcelain(file, commit, .Some(row), now)?
+        let at = 0u64
+        let (actual, author) = blame_record(output, mut at)?
+        if actual != row || at != output.len() { fail malformed("Git blame row") }
+        .Some(move author)
+    } else { .None }
+    BlameRow { line, text: blame_text(data.current, line), origin }
+}
+
+/// File blame keeps original source alignment and shows staged/unstaged edits
+/// as uncommitted. Read at most 4,096 lines on either side.
+pub fn File.blame_file(file: File, input: Worktree) -> Vec<BlameRow>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let data = blame_input(file, input, now)?
+    if rows(data.current) > BLAME_ROWS || rows(data.baseline) > BLAME_ROWS {
+        fail Error { message: "File blame is limited to 4,096 rows; blame a single line instead" }
+    }
+    let origins: Vec<Attribution> = []
+    if data.baseline.present && rows(data.baseline) > 0 && rows(data.current) > 0 && data.commit is .Some(commit) {
+        let output = porcelain(file, commit, .None, now)?
+        let at = 0u64
+        while at < output.len() {
+            let (line, author) = blame_record(output, mut at)?
+            if line != origins.len() || line >= rows(data.baseline) { fail malformed("Git blame row order") }
+            origins.push(move author)
+        }
+        if origins.len() != rows(data.baseline) { fail malformed("Git blame row count") }
+    }
+    let result: Vec<BlameRow> = []
+    for line in 0..rows(data.current) {
+        let origin: Option<Attribution> = if head_row(data.changes, line) is .Some(i) && i < origins.len() {
+            let a = origins[i]
+            .Some(Attribution { commit: a.commit.clone(), author: a.author.clone(), subject: a.subject.clone(), original_line: a.original_line })
+        } else { .None }
+        result.push(BlameRow { line, text: blame_text(data.current, line), origin })
+    }
+    move result
+}
+
+fn blame_input(file: File, input: Worktree, now: u64) -> BlameInput
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    check_worktree(file.repo, now)?
+    let commit = head(file.repo, now)?
+    let item: Option<Entry> = if commit is .Some(id) { tree_entry(file, id, now)? } else { .None }
+    let source = blob(file.repo, item, now)?
+    let baseline = text(move source, item.is_some())?
+    let current = working_text(file, input)?
+    let changes = compare(baseline, current, now)?
+    BlameInput { current, baseline, changes, commit }
+}
+
+fn blame_text(source: Text, row: u64) -> str {
+    display_line(source.source[source.offsets[row]..source.offsets[row + 1]]).to_owned()
+}
+
+fn head_row(hunks: [Hunk], line: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = hunks.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if hunks[mid].new_rows.end <= line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < hunks.len && hunks[lo].new_rows.start <= line { return .None }
+    if lo == 0 { return .Some(line) }
+    let prior = hunks[lo - 1]
+    .Some(prior.old_rows.end + line - prior.new_rows.end)
+}
+
+fn porcelain(file: File, commit: str, line: Option<u64>, now: u64) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    // Unlike ls-files/ls-tree, blame requires one path as argv. Blood 0.0.20
+    // cannot run raw argv with a deadline; never pass a lossy substitute.
+    let name = utf8(file.name.view_of(), "Git blame path")?
+    let args: Vec<str> = ["blame", "--line-porcelain", "--encoding=UTF-8", "--no-textconv", "--ignore-revs-file", ""]
+    if line is .Some(row) { args.push("-L"); args.push("${row + 1},${row + 1}") }
+    args.push(commit.clone())
+    args.push("--")
+    args.push(move name)
+    checked("Git blame", run(file.repo.directory, args, BLAME_LIMIT, now)?)?
+}
+
+fn blame_record(raw: [u8], mut at: u64) -> (u64, Attribution) fails { Error } {
+    let header = blame_line(raw, mut at)?
+    let sep = std.bytes.find_byte(header, 0, header.len, 32)
+    if sep == header.len || !valid_oid(header[0..sep]) { fail malformed("Git blame object ID") }
+    let commit = utf8(header[0..sep], "Git blame object ID")?
+    let pos = sep + 1
+    let original = diff_number(header, mut pos)?
+    if original == 0 || pos == header.len || header[pos] != 32 { fail malformed("Git blame original row") }
+    pos += 1
+    let final_row = diff_number(header, mut pos)?
+    if final_row == 0 || (pos < header.len && header[pos] != 32) { fail malformed("Git blame final row") }
+    let author: Option<str> = .None
+    let subject: Option<str> = .None
+    while at < raw.len {
+        let row = blame_line(raw, mut at)?
+        if row.len == 0 { fail malformed("Git blame metadata") }
+        if row[0] == 9 {
+            let .Some(who) = move author else { fail malformed("Git blame author") }
+            return (final_row - 1, Attribution { commit: move commit, author: move who,
+                subject: subject ?? "", original_line: original - 1 })
+        }
+        if row.len >= 7 && std.bytes.eq(row[0..7], "author ") { author = .Some(metadata_label(row[7..row.len])) }
+        if row.len >= 8 && std.bytes.eq(row[0..8], "summary ") { subject = .Some(metadata_label(row[8..row.len])) }
+    }
+    fail malformed("Git blame record")
+}
+
+fn blame_line(raw: [u8], mut at: u64) -> [u8] from { raw } fails { Error } {
+    let start = at
+    let end = std.bytes.find_byte(raw, start, raw.len, 10)
+    if end == raw.len { fail malformed("Git blame line") }
+    at = end + 1
+    raw[start..end]
+}
+
+fn metadata_label(raw: [u8]) -> str {
+    let label = std.text.from_utf8_lossy(raw)
+    let end = label.floor_char_boundary(std.num.min(512u64, label.len()))
+    den.project.path_label(std.path.OsPath.from_str(label[0..end]))
+}

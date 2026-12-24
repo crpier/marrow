@@ -1,0 +1,339 @@
+namespace den.files;
+
+pub struct File {
+    priv location: str,
+    priv saved_text: str,
+    priv existed: bool,
+    identity: Option<std.sys.FileId> = .None,
+}
+
+pub struct Error {
+    priv description: str,
+}
+
+pub fn Error.message(e: Error) -> str { e.description.clone() }
+
+/// Exact bytes last opened or saved at the backing path, as UTF-8.
+pub fn File.text(f: File) -> view str { f.saved_text }
+/// Resolved backing path, or empty for an unnamed scratch buffer.
+pub fn File.path(f: File) -> view str { f.location }
+fn unnamed() -> File { File { location: "", saved_text: "", existed: false } }
+fn File.has_baseline(f: File) -> bool { f.existed }
+
+priv fn problem(path: str, reason: str) -> Error {
+    Error { description: "$reason: $path" }
+}
+
+priv fn io_problem(path: str, kind: std.sys.IoKind) -> Error { problem(path, kind.message()) }
+
+priv fn stat_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+// Resolve the directory, not the last component: an unused name and a dangling
+// symlink with that name are different, especially when publishing a new file.
+priv fn resolve_entry(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    if path.is_empty() || std.path.OsPath.from_str(path).has_nul()
+        || std.path.is_sep_in(flavor, path.byte(path.len() - 1)) {
+        fail problem(path, "Not a file path")
+    }
+    let leaf = try {
+        std.path.file_name_in(flavor, path)?
+    } catch {
+        std.NotFound {} => fail problem(path, "Not a file path"),
+    }
+    if !path.ends_with(leaf) { fail problem(path, "Not a file path") }
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    let raw_parent = if parent.is_empty() { "." } else { parent }
+    let dir = try {
+        if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(raw_parent))?.kind != std.sys.FileKind.Dir {
+            fail problem(raw_parent, "Not a directory")
+        }
+        std.sys.Fs.resolve(raw_parent)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        _ => ?,
+    }
+    std.path.join_in(flavor, dir, leaf)
+}
+
+priv fn open_disk(path: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs }
+    fails { std.sys.IoError, Error }
+{
+    let .Some(entry) = stat_entry(path)? else { return .None }
+    if entry.kind != std.sys.FileKind.File { fail problem(path, "Not a regular file") }
+    // If a non-regular file appeared after lstat, don't follow a symlink or
+    // hang opening a writerless FIFO. Read from the same fd we inspected.
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    try {
+        if std.sys.Fs.stat_fd(fd)? != entry { fail problem(path, "File changed during read") }
+    } catch {
+        e => { std.sys.close_quiet(move fd); fail e },
+    }
+    .Some((move fd, entry))
+}
+
+priv fn verify_disk(path: str, meta: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some(after) = stat_entry(path)? else { fail problem(path, "File removed during read") }
+    if after != meta { fail problem(path, "File changed during read") }
+}
+
+// Bound the initial reservation, not the file size. Favor a single exact
+// allocation for ordinary large documents: growing a live input buffer can
+// leave its old pages resident through both the editor copy and the first edit.
+// Above the bound, use a rung that keeps geometric growth near the size hint.
+priv const EAGER_READ_CAP: u64 = 128 * 1024 * 1024
+priv const READ_WINDOW: u64 = 16 * 1024 * 1024
+
+priv fn initial_capacity(size: u64) -> u64 {
+    let cap = size
+    while cap > EAGER_READ_CAP { cap = cap / 2 + cap % 2 }
+    cap
+}
+
+priv fn read_contents(fd: std.os.Fd, path: str, meta: std.sys.Stat) -> std.bytes.Bytes needs { std.sys.Fs }
+    fails { std.sys.IoError, Error }
+{
+    let contents = std.bytes.Bytes.with_capacity(initial_capacity(meta.len))
+    let probe = std.bytes.Bytes.new()
+    loop {
+        let spare = contents.cap() - contents.len()
+        if spare > 0 {
+            if std.sys.Fs.read_some_max(fd, mut contents, std.num.min(spare, READ_WINDOW))? == 0 {
+                break
+            }
+            continue
+        }
+        // Never grow a full buffer merely to test for EOF.
+        probe.clear()
+        if std.sys.Fs.read_some_max(fd, mut probe, 1)? == 0 { break }
+        if std.sys.Fs.stat_fd(fd)? != meta { fail problem(path, "File changed during read") }
+        // Stable metadata can underreport the length (e.g. procfs).
+        contents.push_byte(probe.byte(0))
+    }
+    contents
+}
+
+/// A resolved open target and its observed identity, before reading any bytes.
+/// Store can use this to select an already-open buffer without reading disk text.
+pub struct Source {
+    priv location: str,
+    priv observed: Option<std.sys.Stat>,
+}
+
+pub fn Source.path(s: Source) -> view str { s.location }
+pub fn Source.observed(s: Source) -> Option<std.sys.Stat> { s.observed }
+
+pub fn resolve_source(path: str) -> Source needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() { return Source { location: "", observed: .None } }
+    let entry = resolve_entry(path)?
+    let initial = try {
+        stat_entry(entry)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+    }
+    let (location, expected) = if initial is .Some(st) && st.kind == std.sys.FileKind.Symlink {
+        try {
+            let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry))?
+            if target.kind != std.sys.FileKind.File { fail problem(path, "Not a regular file") }
+            (std.sys.Fs.resolve(entry)?, Option<std.sys.Stat>.Some(target))
+        } catch {
+            std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+            _ => ?,
+        }
+    } else {
+        if initial is .Some(st) && st.kind != std.sys.FileKind.File { fail problem(path, "Not a regular file") }
+        (entry, initial)
+    }
+    Source { location, observed: expected }
+}
+
+/// An unused leaf opens empty without creating anything. When the source was a
+/// symlink, only the previously resolved target is read and later saved.
+pub fn Source.read(move s: Source) -> File needs { std.sys.Fs } fails { Error } {
+    let Source { location, observed } = move s
+    if location.is_empty() { return unnamed() }
+    if resolve_entry(location)? != location { fail problem(location, "File directory changed during open") }
+    let saved_text = try {
+        let .Some((fd, meta)) = open_disk(location)? else {
+            if observed.is_some() { fail problem(location, "File removed during open") }
+            return File { location, saved_text: "", existed: false }
+        }
+        defer std.sys.close_quiet(move fd)
+        if observed != .Some(meta) { fail problem(location, "File changed during open") }
+        let contents = read_contents(fd, location, meta)?
+        verify_disk(location, meta)?
+        std.bytes.Bytes.into_str(move contents)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(location, kind),
+        std.Malformed { .. } => fail problem(location, "File is not valid UTF-8"),
+        _ => ?,
+    }
+    File { location, saved_text, existed: true, identity: if observed is .Some(st) { st.file_id() } else { .None } }
+}
+
+/// An empty path opens scratch; existing links open their resolved target.
+pub fn open(path: str) -> File needs { std.sys.Fs } fails { Error } {
+    let source = resolve_source(path)?
+    den.files.Source.read(move source)?
+}
+
+priv fn require_absent(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if stat_entry(path)?.is_some() { fail problem(path, "Destination already exists") }
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        _ => ?,
+    }
+}
+
+priv fn check_directory(path: str) needs { std.sys.Fs } fails { Error } {
+    if resolve_entry(path)? != path { fail problem(path, "File directory changed; save refused") }
+}
+
+priv const COMPARE_WINDOW: u64 = 256 * 1024
+
+priv fn compare_window(remaining: u64) -> u64 {
+    // After matching the final byte, still probe for EOF; a matching prefix
+    // (including an empty one) is not sufficient to authorize a save.
+    if remaining < COMPARE_WINDOW { remaining + 1 } else { COMPARE_WINDOW }
+}
+
+priv fn matches_disk(fd: std.os.Fd, expected: [u8], mut chunk: std.bytes.Bytes)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    // read_some_max limits each system read by the available spare capacity
+    // (with a small minimum). Reserve the bounded window once and reuse it
+    // across both baseline checks rather than reading a page at a time.
+    chunk.clear()
+    chunk.reserve(compare_window(expected.len()))
+    let matched = 0u64
+    loop {
+        let remaining = expected.len() - matched
+        let n = std.sys.Fs.read_some_max(fd, mut chunk, compare_window(remaining))?
+        if n == 0 { return remaining == 0 }
+        if n > remaining || !std.bytes.eq(chunk, expected[matched..matched + n]) { return false }
+        matched += n
+        chunk.clear()
+    }
+}
+
+priv fn check_baseline(path: str, expected: str, mut chunk: std.bytes.Bytes)
+    -> std.sys.Stat needs { std.sys.Fs } fails { Error }
+{
+    check_directory(path)?
+    try {
+        let .Some((fd, meta)) = open_disk(path)? else { fail problem(path, "File removed; save refused") }
+        defer std.sys.close_quiet(move fd)
+        let matches = matches_disk(fd, expected, mut chunk)?
+        verify_disk(path, meta)?
+        if !matches { fail problem(path, "Disk changed; save refused") }
+        meta
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        _ => ?,
+    }
+}
+
+/// Verify exact bytes of an existing backing file, with the same identity and
+/// no-follow checks used immediately before an ordinary save.
+fn verify_baseline(path: str, expected: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let scratch = std.bytes.Bytes.new()
+    check_baseline(path, expected, mut scratch)?
+}
+
+priv fn remove_stage(path: std.path.OsPath) needs { std.sys.Fs } {
+    // Cleanup must not hide a publish failure or report failure after success.
+    let _ = try { std.sys.Fs.remove_os(path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn publish(path: str, text: str, baseline: Option<view str>) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+    let chunk = std.bytes.Bytes.new()
+    let prior: Option<std.sys.Stat> = match baseline {
+        .Some(expected) => .Some(check_baseline(path, expected, mut chunk)?),
+        .None => {
+            check_directory(path)?
+            require_absent(path)?
+            .None
+        },
+    }
+    try {
+        let stage = std.sys.AtomicFile.create(path, 0o600u32)?
+        let (staged, fd) = std.sys.AtomicFile.into_parts(move stage)
+        errdefer remove_stage(staged)
+        let identity = {
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, text)?
+            if prior is .Some(meta) && meta.mode != 0 {
+                let mode = meta.mode & 0o7777u16
+                std.sys.set_file_mode(fd, mode.to_u32())?
+                if (std.sys.Fs.stat_fd(fd)?.mode & 0o7777u16) != mode {
+                    fail problem(path, "Cannot preserve file permissions; save refused")
+                }
+            }
+            std.sys.Fs.sync(fd, .Stable)?
+            std.sys.Fs.stat_fd(fd)?.file_id()
+        }
+        let destination = std.path.OsPath.from_str(path)
+        match baseline {
+            .Some(expected) => {
+                if Option<std.sys.Stat>.Some(check_baseline(path, expected, mut chunk)?) != prior {
+                    fail problem(path, "File changed during save; save refused")
+                }
+                // A portable rename is atomic, but not a compare-and-swap.
+                std.sys.Fs.rename_os(staged, destination)?
+            },
+            .None => {
+                check_directory(path)?
+                // A same-filesystem link publishes the complete, flushed file
+                // atomically and fails if anything has taken the destination.
+                std.sys.Fs.link_os(staged, destination)?
+                remove_stage(staged)
+            },
+        }
+        identity
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => fail problem(path, "Destination already exists"),
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        _ => ?,
+    }
+}
+
+priv fn remember_baseline(mut baseline: str, text: str) {
+    if baseline == text { return }
+    // Reuse the old allocation for ordinary edits. Release it after a large
+    // deletion instead of keeping a large retired snapshot indefinitely.
+    if text.is_empty() || text.len() < baseline.len() / 2 { baseline = "" }
+    else { baseline.clear() }
+    // If growth is needed, retire the empty old block before filling the new one.
+    baseline.reserve(text.len())
+    baseline.push(text)
+}
+
+/// Save to the current path when `path` is empty. The first write names a
+/// scratch buffer; a different destination on a named buffer exports a copy
+/// without advancing the backing-file snapshot. Never replace a save-as target.
+pub fn File.save(mut f: File, path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() && f.location.is_empty() {
+        fail Error { description: "No file name" }
+    }
+    let destination = if path.is_empty() { f.location.clone() } else { resolve_entry(path)? }
+    let current = destination == f.location
+    let baseline: Option<view str> = if current && f.existed { .Some(f.text()) } else { .None }
+    let identity = publish(destination, text, baseline)?
+    if current || f.location.is_empty() {
+        f.location = move destination
+        f.identity = identity
+        // Keep the old exact baseline through both comparisons and publication.
+        remember_baseline(mut f.saved_text, text)
+        f.existed = true
+    }
+}

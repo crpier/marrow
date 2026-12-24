@@ -1,0 +1,62 @@
+namespace den.view
+
+test "LSP diagnostic view underlines the complete wide glyph and ASCII range without replacing source ink" {
+    let grid = terminal.new_grid(35, 7)
+    let editor = den.editing.Editor.new("a界zz\nquiet\n")
+    let vp = Viewport.new()
+    let rows = [DiagnosticLine { anchor: 0, marks: [.Warning, .Error], label: "error text" },
+        DiagnosticLine { anchor: 7, marks: [.Info], label: "info text" }]
+    let errors = [den.search.Span { start: 1, end: 5 }]
+    let tokens = [den.syntax.Span { start: 1, end: 6, role: .String }]
+    let theme = den.theme.Theme.macchiato()
+    let pane = den.layout.Area { width: 25, height: 6 }
+    let paint = DiagnosticPaint { lines: rows[..], errors: errors[..], colors: theme.virtual_text }
+    let source = SourcePaint { spans: tokens[..], diagnostics: .Some(paint) }
+    let care = draw_editor_with_syntax(mut grid, pane, mut vp, editor, theme, .None, source)
+    assert care.cell is .Some(ScreenCaret { x: 2, y: 0, .. })
+    assert terminal.cell_text(grid, 3, 0) == "界"
+    assert terminal.cell_width(grid, 4, 0) == 0
+    for x in 3..6 {
+        let ink = terminal.cell_style(grid, x, 0)
+        assert terminal.attr_has(ink.attr, terminal.ATTR_UNDERLINE)
+        assert ink.fg == grid_color(theme.syntax.string)
+    }
+    assert !terminal.attr_has(terminal.cell_style(grid, 6, 0).attr, terminal.ATTR_UNDERLINE)
+    assert row_text(grid, 7, 0, 3) == "   "
+    assert row_text(grid, 10, 0, 13) == "■■ error text"
+    assert terminal.cell_style(grid, 10, 0).fg == grid_color(theme.virtual_text.warn_foreground)
+    assert terminal.cell_style(grid, 11, 0).fg == grid_color(theme.virtual_text.error_foreground)
+    assert row_text(grid, 10, 1, 11) == "■ info text"
+    assert terminal.verify_invariants(grid)
+}
+
+test "LSP diagnostic view clips a partial wide inline glyph without painting the next pane" {
+    let grid = terminal.new_grid(20, 4)
+    let vp = Viewport.new()
+    let editor = den.editing.Editor.new("x")
+    let rows = [DiagnosticLine { anchor: 0, marks: [.Error], label: "界x" }]
+    let theme = den.theme.Theme.macchiato()
+    let paint = DiagnosticPaint { lines: rows[..], errors: [], colors: theme.virtual_text }
+    let source = SourcePaint { spans: [], diagnostics: .Some(paint) }
+    let out = terminal.put_str(mut grid, 9, 0, "neighbor", terminal.default_style())
+    assert out == 17
+    let _ = draw_editor_with_syntax(mut grid, den.layout.Area { width: 9, height: 4 }, mut vp, editor, theme, .None, source)
+    assert terminal.cell_text(grid, 6, 0) == "■"
+    assert terminal.cell_text(grid, 8, 0) == " "
+    assert terminal.cell_style(grid, 8, 0).bg == grid_color(theme.virtual_text.error_background)
+    assert terminal.cell_text(grid, 9, 0) == "n"
+    assert terminal.verify_invariants(grid)
+}
+
+test "LSP inspection view fits beside the caret within the split and wraps without source rows" {
+    let grid = terminal.new_grid(64, 20)
+    let pane = den.layout.Area { x: 14, y: 4, width: 30, height: 10 }
+    let at = ScreenCaret { x: 28, y: 12 }
+    let .Some(box) = inspection_box(pane, at, 13) else { assert false; return }
+    assert box == den.layout.Area { x: 14, y: 4, width: 30, height: 8 }
+    assert inspection_box(den.layout.Area { width: 11, height: 15 }, ScreenCaret { x: 1, y: 1 }, 6).is_none()
+    let rows: Vec<InspectionRow> = []
+    inspection_rows(grid, "abc def\n界p\n\nend", 4, 2, mut rows)
+    assert rows.len() == 5 && rows[0].start == 0 && rows[0].end == 3 && rows[1].start == 4
+    assert rows[2].width == 3 && rows[3].width == 0 && rows[4].section == 2
+}

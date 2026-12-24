@@ -1,0 +1,121 @@
+namespace den.frontend
+
+fn Session.active_source_outline(s: Session) -> Option<MarkdownSource> {
+    let buffer = s.buffers.get(s.active.id)?
+    if !buffer.markdown_source() || s.active_diff().is_some() { return .None }
+    .Some(MarkdownSource { id: s.active.id, revision: buffer.revision() })
+}
+
+fn Session.outline_space(s: Session) -> Option<den.markdown.Space> {
+    if s.markdown_active() { .Some(.Rendered) }
+    else if s.active_source_outline().is_some() { .Some(.Source) }
+    else { .None }
+}
+
+fn Session.current_headings(s: Session, space: den.markdown.Space) -> Option<[den.markdown.Heading]> from { s } {
+    if space is .Rendered {
+        let i = s.markdown.by_reader(s.active.id)?
+        return .Some(s.markdown.readers[i].metadata.headings.view_of())
+    }
+    let current = s.active_source_outline()?
+    if s.markdown.by_source(current.id) is .Some(i) && s.markdown.readers[i].revision == current.revision {
+        return .Some(s.markdown.readers[i].metadata.headings.view_of())
+    }
+    if s.markdown.outline is .Some(cache) && cache.source == current && cache.result is .Ok(headings) {
+        return .Some(headings.view_of())
+    }
+    .None
+}
+
+fn Session.markdown_source_error(s: Session) -> Option<den.markdown.TooLarge> {
+    if s.markdown.outline is .Some(cache) && s.active_source_outline() == .Some(cache.source) && cache.result is .Err(err) {
+        .Some(err)
+    } else { .None }
+}
+
+fn markdown_limit(err: den.markdown.TooLarge) -> str { "Markdown outline exceeds ${err.limit / 1024} KiB" }
+
+fn Session.open_markdown_outline(mut s: Session, now: u64) {
+    if s.outline_space().is_none() { return }
+    s.begin_picker_input(now)
+    let origin = s.picker_origin()
+    let .Some(item) = origin.item else { return }
+    let work = s.picker.control.begin(.MarkdownHeadings(den.picker.HeadingOwner { pane: origin.pane, item }), origin)
+    s.queue_markdown_outline(work.ticket)
+}
+
+fn Session.queue_markdown_outline(mut s: Session, ticket: den.picker.Ticket) {
+    s.markdown.pick = .Some(MarkdownPick { origin: s.picker_origin(), ticket })
+    let _ = s.fill_markdown_picker()
+}
+
+fn Session.fill_markdown_picker(mut s: Session) -> bool {
+    let .Some(pick) = s.markdown.pick else { return false }
+    if pick.origin != s.picker_origin() || s.outline_space().is_none() {
+        s.markdown.pick = .None
+        return s.picker.control.reject(pick.ticket, "Markdown window changed; reopen the outline")
+    }
+    let space = s.outline_space() ?? .Source
+    if s.current_headings(space) is .Some(headings) {
+        let rows = heading_rows(headings, space, s.active.id, pick.origin.revision)
+        s.markdown.pick = .None
+        return s.picker.control.install(pick.ticket, move rows)
+    }
+    if s.markdown_source_error() is .Some(err) {
+        s.markdown.pick = .None
+        return s.picker.control.reject(pick.ticket, markdown_limit(err))
+    }
+    false
+}
+
+priv fn heading_label(h: den.markdown.Heading) -> str { "H${h.level}  ${h.title}" }
+
+fn heading_rows(headings: [den.markdown.Heading], space: den.markdown.Space, item: den.buffers.Id,
+    revision: u64) -> Vec<den.picker.Candidate> {
+    let seen = Set.new<str>()
+    let repeated = Set.new<str>()
+    let labels = Vec.with_capacity<str>(headings.len)
+    for heading in headings {
+        let label = heading_label(heading)
+        if !seen.insert(label.clone()) && !repeated.contains(label) { let _ = repeated.insert(label.clone()) }
+        labels.push(move label)
+    }
+    let rows = Vec.with_capacity<den.picker.Candidate>(headings.len)
+    let i = 0u64
+    for label in move labels {
+        let offset = den.markdown.heading_range(headings[i], space).start
+        let target = den.picker.HeadingTarget { item, revision, offset, key: label.clone(), unique: !repeated.contains(label) }
+        rows.push(den.picker.Candidate { target: .Heading(move target), label: move label })
+        i += 1
+    }
+    move rows
+}
+
+fn Session.markdown_trail(s: Session, cursor: u64) -> str {
+    let .Some(space) = s.outline_space() else { return "" }
+    let .Some(headings) = s.current_headings(space) else { return "" }
+    let trail = ""
+    for i in den.markdown.heading_path(headings, space, cursor) {
+        if !trail.is_empty() { trail.push(" > ") }
+        trail.push("# ")
+        let title = headings[i].title
+        // The small status slot must not do work proportional to a long heading.
+        let end = std.num.min(title.len(), 192)
+        while !title.is_char_boundary(end) { end -= 1 }
+        trail.push(title[..end])
+        if end < title.len() { trail.push("…") }
+    }
+    trail
+}
+
+fn Session.open_picked_heading(mut s: Session, plan: den.picker.OpenPlan, now: u64) fails { den.picker.Error } {
+    let targets = plan.targets()
+    if plan.mode != .Current || targets.len != 1 { fail picker_open_error("Choose one heading in the original window") }
+    let .Heading(heading) = targets[0] else { fail picker_open_error("Not a Markdown heading") }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { fail picker_open_error("Markdown window closed") }
+    if s.active.id != heading.item || buffer.revision() != heading.revision || s.outline_space().is_none() ||
+        !buffer.editor().source().is_boundary(heading.offset) {
+        fail picker_open_error("Markdown heading changed; reopen the outline")
+    }
+    s.land_heading(.Some(heading.offset), now)
+}

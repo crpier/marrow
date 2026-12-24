@@ -1,0 +1,210 @@
+namespace den.editing
+
+priv fn keys(mut e: Editor, input: str) needs { std.test.Asserts } {
+    for c in input.chars() { assert e.handle(.Text(std.text.from_scalar(c))) }
+}
+
+test "pending echoes counts, operator and prefixes and clears without dispatching invalid suffix" {
+    let e = Editor.new("abc def\nghi")
+    keys(mut e, "2")
+    assert e.pending() == "2"
+    keys(mut e, "d")
+    assert e.pending() == "2d"
+    keys(mut e, "3")
+    assert e.pending() == "2d3"
+    keys(mut e, "g")
+    assert e.pending() == "2d3g"
+    assert !e.handle(.Text("x"))
+    assert e.pending() == ""
+    assert e.text() == "abc def\nghi"
+    keys(mut e, "di")
+    assert e.pending() == "di"
+    assert e.handle(.Escape)
+    assert e.pending() == ""
+    keys(mut e, "2l0")
+    assert e.cursor() == 0
+    keys(mut e, "d0")
+    assert e.pending() == ""
+    assert e.text() == "abc def\nghi"
+    assert !e.handle(.Text("<Home>"))
+}
+
+test "word and WORD motions use Unicode classes and stop on empty lines" {
+    let e = Editor.new("élan.foo 👩‍💻 end\r\n\r\n  次々")
+    keys(mut e, "w")
+    assert e.cursor() == "élan".len()
+    keys(mut e, "we")
+    assert e.cursor() == "élan.fo".len()
+    keys(mut e, "2w")
+    assert e.cursor() == "élan.foo 👩‍💻 ".len()
+    keys(mut e, "2b")
+    assert e.cursor() == "élan.".len()
+    keys(mut e, "0W")
+    assert e.cursor() == "élan.foo ".len()
+    keys(mut e, "2W")
+    assert e.cursor() == "élan.foo 👩‍💻 end\r\n".len()
+    keys(mut e, "W")
+    assert e.cursor() == "élan.foo 👩‍💻 end\r\n\r\n  ".len()
+    keys(mut e, "B")
+    assert e.cursor() == "élan.foo 👩‍💻 end\r\n".len()
+}
+
+test "counted absolute and nonblank motions distinguish byte offsets from screen columns" {
+    let e = Editor.new("  first  \r\n\t界  \r\n    last\r\n")
+    keys(mut e, "2g_")
+    assert e.cursor() == "  first  \r\n\t".len()
+    keys(mut e, "2_-")
+    assert e.cursor() == "  first  \r\n\t".len()
+    keys(mut e, "-2+")
+    assert e.cursor() == "  first  \r\n\t界  \r\n    ".len()
+    keys(mut e, "2G")
+    assert e.cursor() == "  first  \r\n".len()
+    keys(mut e, "G")
+    assert e.cursor() == e.text().len()
+    keys(mut e, "1gg")
+    assert e.cursor() == 0
+    keys(mut e, "2$")
+    assert e.cursor() == "  first  \r\n\t界 ".len()
+}
+
+test "anonymous yanks stay at the original caret and neither yank nor blocked put replaces repeat" {
+    let e = Editor.new("one two three\nfour five")
+    keys(mut e, "pwyw")
+    assert e.cursor() == 4
+    assert e.text() == "one two three\nfour five"
+    keys(mut e, "uP")
+    assert e.text() == "one two two three\nfour five"
+    keys(mut e, "uGyy.")
+    assert e.text() == "one two three\nfour five\nfour five"
+}
+
+test "linewise register normalizes to destination breaks, leaves the caret on inserted text" {
+    let e = Editor.new("  one\r\n\ttwo\nlast")
+    keys(mut e, "2yy2p")
+    assert e.text() == "  one\r\n  one\r\n\ttwo\r\n  one\r\n\ttwo\r\n\ttwo\nlast"
+    assert e.cursor() == "  one\r\n  ".len()
+    keys(mut e, "u")
+    assert e.text() == "  one\r\n\ttwo\nlast"
+    assert e.cursor() == 0
+    assert e.handle(.Redo)
+    assert e.cursor() == "  one\r\n  ".len()
+}
+
+test "characterwise put places a grapheme-safe caret and dot reads the current register" {
+    let e = Editor.new("é👩‍💻界")
+    keys(mut e, "ylp")
+    assert e.text() == "éé👩‍💻界"
+    assert e.cursor() == "é".len()
+    keys(mut e, "2P")
+    assert e.text() == "éééé👩‍💻界"
+    assert e.cursor() == "éé".len()
+    keys(mut e, "u$$yl3.")
+    assert e.text() == "éé👩‍💻界界界界"
+
+    let merged = Editor.new("🇫\n🇷")
+    keys(mut merged, "yljp")
+    assert merged.text() == "🇫\n🇷🇫"
+    assert merged.cursor() == "🇫\n".len()
+}
+
+test "insert motion detaches the previous group and gives dot only the new local edits" {
+    let e = Editor.new("abc def")
+    keys(mut e, "3iX")
+    assert e.handle(.Right)
+    keys(mut e, "Y")
+    assert e.handle(.Escape)
+    assert e.text() == "XaYbc def"
+    keys(mut e, "w.")
+    assert e.text() == "XaYbc Ydef"
+    keys(mut e, "2u")
+    assert e.text() == "Xabc def"
+    keys(mut e, "u")
+    assert e.text() == "abc def"
+}
+
+test "count refusals consume the whole command without dangerous insert fallthrough" {
+    let e = Editor.new("abc\r\ndef")
+    keys(mut e, "10001dd10001x10001gg2d6000fw")
+    assert e.text() == "abc\r\ndef"
+    assert e.pending() == ""
+    keys(mut e, "2c6000w")
+    assert e.mode() == .Insert // Ignoring the rejected Change body.
+    keys(mut e, "xDD")
+    assert e.handle(.Enter)
+    assert e.handle(.Escape)
+    assert e.mode() == .Normal
+    assert e.text() == "abc\r\ndef"
+    keys(mut e, "10001oZZrx")
+    assert e.handle(.Escape)
+    assert e.text() == "abc\r\ndef"
+    keys(mut e, "x")
+    assert e.text() == "bc\r\ndef"
+}
+
+test "dot retains separately pasted breaks and rejects multi-grapheme replacement" {
+    let e = Editor.new("ab")
+    keys(mut e, "i")
+    assert e.handle(.Text("X\r"))
+    assert e.handle(.Text("\nY"))
+    assert e.handle(.Escape)
+    keys(mut e, "G$.")
+    assert e.text() == "X\n\nYaX\n\nYb"
+    keys(mut e, "gg2r")
+    assert e.handle(.Text("👩‍💻")) // Not enough graphemes, so no edit.
+    assert e.text() == "X\n\nYaX\n\nYb"
+    keys(mut e, "r")
+    assert !e.handle(.Text("two"))
+    keys(mut e, "r")
+    assert e.handle(.Text("é"))
+    assert e.text() == "é\n\nYaX\n\nYb"
+}
+
+test "dot re-evaluates an initially blocked Insert edit at the new caret" {
+    let e = Editor.new("abc def")
+    keys(mut e, "i")
+    assert e.handle(.Backspace)
+    keys(mut e, "X")
+    assert e.handle(.Escape)
+    assert e.text() == "Xabc def"
+    keys(mut e, "w.")
+    assert e.text() == "XabcXdef"
+}
+
+test "mixed modal transactions keep the caret on an extended-grapheme boundary" (seed: u64) {
+    let commands = [
+        "2d3w", "2y2y", "p", "P", "2G", "d5$", "ck", "2C", "c2W", "10x", "r界",
+        "f👩", "gJ", "3J", "2ge", "d}", "2diW", "dgg", "2cc", "Y", "3o", "O", "2A", "u", "2.", "^"
+    ]
+    let state = seed % 2147483646 + 1
+    let e = Editor.new("  é.👩‍💻\r\n\r\n🇫x🇷\n\tक्ष  \r\n  次々\n")
+    for _ in 0..80 {
+        state = (state * 48271) % 2147483647
+        keys(mut e, commands[state % commands.len()])
+        if e.mode() == .Insert {
+            assert e.handle(.Text("🇵🇱é"))
+            if state % 2 == 0 { assert e.handle(.Backspace) }
+            assert e.handle(.Escape)
+        }
+        if state % 7 == 0 { assert e.handle(.Redo) }
+        let caret = e.cursor()
+        let at: u64 = 0
+        assert e.text().is_char_boundary(caret)
+        while at < caret { at = e.text().next_grapheme(at) }
+        assert at == caret
+        assert caret == line_start(e.text(), caret) || caret < line_end(e.text(), caret)
+        assert e.pending() == ""
+    }
+}
+
+test "counted Insert and put expansions are bounded before growing without limit" {
+    let e = Editor.new("")
+    keys(mut e, "10000i")
+    let payload = std.text.repeat("界", 3000)
+    assert e.handle(.Text(payload.clone()))
+    assert e.handle(.Escape)
+    assert e.text() == payload
+    keys(mut e, "0y$10000p")
+    assert e.text() == payload
+    keys(mut e, "u")
+    assert e.text() == ""
+}

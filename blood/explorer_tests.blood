@@ -1,0 +1,31 @@
+namespace den.explorer
+
+test "Explorer Git projection keeps tracked exceptions and prioritizes descendant marks" {
+    let git = GitSnapshot {}
+    let records = "!! sub/ignored/\0?? sub/z.txt\0 M sub/src/b.txt\0MM sub/src/a.txt\0 D sub/src/gone.txt\0UU sub/broken/merge.txt\0?? suburb/outside.txt\0"
+    git.parse(records, "sub/", false)?
+    git.parse("sub/ignored/kept.txt\0sub/ignored/deep/also.txt\0sub/src/a.txt\0", "sub/", true)?
+    assert !git.hides("ignored") && !git.hides("ignored/kept.txt") && !git.hides("ignored/deep")
+    assert git.hides("ignored/other.txt") && git.hides("ignored/deep/other.txt")
+    assert git.mark("src") == .Staged && git.mark("src/b.txt") == .Modified && git.mark("src/gone.txt") == .Deleted
+    assert git.mark("broken") == .Conflict && git.mark("z.txt") == .Untracked
+    assert git.mark("outside.txt") == .Clean
+}
+
+test "Explorer never makes protocol or traversal components into selectable text" {
+    assert safe_relative(".hidden/a b:c😀.txt")
+    assert !safe_relative("sub/.GiT/config") && !safe_relative("./file") && !safe_relative("sub/../file")
+    assert !safe_relative("/absolute") && !safe_relative("a//b") && !safe_relative("a\nname")
+    assert !safe_relative("file\u{1b}]52;o;payload") && !safe_relative("file\u{202e}reversed")
+    assert relative("/work/app", "/work/app2/test").is_none()
+    assert relative("/work/app", "/work/app").is_none()
+    assert relative("/", "/work") is .Some("work")
+}
+
+test "Explorer Git rejects incomplete records and skips malformed names" {
+    let git = GitSnapshot {}
+    assert (try git.parse("?? not-terminated", "", false)).is_err()
+    assert (try git.parse("x\0", "", false)).is_err()
+    git.parse([63u8, 63, 32, 255, 0, 63, 63, 32, 97, 0], "", false)?
+    assert git.marks.len() == 1 && git.mark("a") == .Untracked
+}

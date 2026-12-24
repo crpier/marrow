@@ -1,0 +1,155 @@
+namespace den.navigation
+
+priv fn visit(path: str, line: u64, time: u64) -> SavedPosition {
+    SavedPosition { path: path.clone(), line, column: 2, timestamp: time }
+}
+
+priv fn named(project: str, name: u8, path: str, time: u64) -> SavedMark {
+    SavedMark { project: project.clone(), name, position: visit(path, 8, time) }
+}
+
+priv fn exit_one(root: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let a = visit("/project/a notes é", 8, 20)
+    let jump = visit("/project/a notes é", 4, 3)
+    merge(root, State { positions: [a.clone()], jumps: [jump.clone(), jump],
+        named: [named("/project", 98, "/project/a notes é", 40), named("/project", 99, "/project/c", 2)], exits: [a] })?
+}
+
+priv fn exit_two(root: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let a = visit("/project/a notes é", 1, 10)
+    let b = visit("/other/b", 2, 30)
+    merge(root, State { positions: [a, b.clone()], jumps: [visit("/other/b", 9, 5)],
+        named: [named("/project", 98, "/project/older", 1), named("/other", 98, "/other/b", 3)], exits: [b] })?
+}
+
+priv fn verify_merged(state: State) needs { std.test.Asserts } {
+    assert state.positions.len() == 2
+    assert state.positions[0] == visit("/other/b", 2, 30)
+    assert state.positions[1] == visit("/project/a notes é", 8, 20)
+    assert state.jumps.len() == 2
+    assert state.jumps[0] == visit("/project/a notes é", 4, 3)
+    assert state.jumps[1] == visit("/other/b", 9, 5)
+    assert state.named.len() == 3
+    assert state.named[0] == named("/project", 98, "/project/a notes é", 40)
+    assert state.named[1] == named("/other", 98, "/other/b", 3)
+    assert state.named[2] == named("/project", 99, "/project/c", 2)
+    assert state.exits.len() == 2
+    assert state.exits[0].timestamp == 30 && state.exits[1].timestamp == 20
+}
+
+test "navigation store rereads at exit, isolates Rust state and retains a private lock inode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-nav-orderly")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("state")?
+        let legacy = temp.join("state/den/cursor/positions.json")?
+        let (_, dir) = state_dirs(root)?
+        let file = std.path.join(dir, "state.bin")
+        let lock = std.path.join(dir, "state.lock")
+        assert load(root)?.positions.is_empty() && !std.sys.Fs.exists(root)?
+        let earlier_startup = load(root)?
+        let later_startup = load(root)?
+        std.sys.Fs.make_dir_all(temp.join("state/den/cursor")?)?
+        std.sys.write_text(legacy, "rust reference")?
+        exit_one(root)?
+        let first = std.sys.Fs.stat(file)?
+        let lock_before = std.sys.Fs.stat(lock)?
+        assert load(root)?.positions.len() == 1
+        assert earlier_startup.positions.is_empty() && later_startup.positions.is_empty()
+        exit_two(root)? // writes the older visit to the same file last
+        verify_merged(load(root)?)
+        assert lock_before.file_id() == std.sys.Fs.stat(lock)?.file_id()
+        assert first.file_id() != std.sys.Fs.stat(file)?.file_id()
+        assert std.sys.Fs.stat(dir)?.mode & 0o777u16 == 0o700u16
+        assert std.sys.Fs.stat(file)?.mode & 0o777u16 == 0o600u16
+        assert std.sys.Fs.stat(lock)?.mode & 0o777u16 == 0o600u16
+        assert std.sys.Fs.list(dir)?.len() == 2
+        assert std.sys.Fs.read_text(legacy)? == "rust reference"
+    }
+}
+
+test "navigation store trims histories and counts duplicate numbered exits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-nav-bounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let positions: Vec<SavedPosition> = []
+        let jumps: Vec<SavedPosition> = []
+        let exits: Vec<SavedPosition> = []
+        for i in 0..10004 {
+            positions.push(visit("/p/$i", i, i))
+            jumps.push(visit("/p/a", i, i))
+            if i < 11 { exits.push(visit("/p/a", 7, i)) }
+        }
+        exits.push(visit("/p/a", 7, 10))
+        positions.push(visit("relative", 0, std.u64.MAX))
+        jumps.push(visit("/a\0b", 0, std.u64.MAX))
+        let names: Vec<SavedMark> = [named("/p", 97, "/p/a", 4), named("/p", 66, "/p/a", 4),
+            named("/p", 98, "/px/actual", 4), named("/p", 98, "/p/a", 4)]
+        merge(root, State { positions: move positions, jumps: move jumps, named: move names, exits: move exits })?
+        let s = load(root)?
+        assert s.positions.len() == 10000 && s.positions[0].timestamp == 10003 && s.positions[9999].timestamp == 4
+        assert s.jumps.len() == 10000 && s.jumps[0].timestamp == 4 && s.jumps[9999].timestamp == 10003
+        assert s.named.len() == 1 && s.named[0].name == 98
+        assert s.exits.len() == 10 && s.exits[0] == s.exits[1] && s.exits[9].timestamp == 2
+    }
+}
+
+priv fn overwrite_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600u32)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+test "navigation store refuses unknown, malformed and oversized snapshots without replacing them" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-nav-invalid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        exit_one(root)?
+        let (_, dir) = state_dirs(root)?
+        let path = std.path.join(dir, "state.bin")
+        for data in ["DENNAV02abcdefgh", "DENNAV01\x01\x00\x00\x00tiny", "DENNAV01\x00\x00\x00\x00"] {
+            overwrite_file(path, data)?
+            let refused = try { exit_two(root)?; false } catch { StoreError.InvalidState => true, _ => ? }
+            assert refused
+            assert std.sys.Fs.read_text(path)? == data
+        }
+        {
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, BYTE_LIMIT + 1)?
+        }
+        let refused = try { exit_two(root)?; false } catch { StoreError.Limit => true, _ => ? }
+        assert refused && std.sys.Fs.stat(path)?.len == BYTE_LIMIT + 1
+    }
+}
+
+test "navigation store rejects unsafe state and lock entries without touching their targets" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-nav-unsafe")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        exit_one(root)?
+        let (_, dir) = state_dirs(root)?
+        let path = std.path.join(dir, "state.bin")
+        let lock = std.path.join(dir, "state.lock")
+        let outside = temp.join("untouched")?
+        std.sys.write_text(outside, "original")?
+        std.sys.Fs.remove(lock)?
+        std.sys.Fs.symlink(outside, lock)?
+        let unsafe_lock = try { exit_two(root)?; false } catch { StoreError.UnsafeStorage => true, _ => ? }
+        assert unsafe_lock
+        std.sys.Fs.remove(lock)?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(outside, path)?
+        let unsafe_load = try { let _ = load(root)?; false } catch { StoreError.UnsafeStorage => true, _ => ? }
+        let unsafe_replace = try { exit_two(root)?; false } catch { StoreError.UnsafeStorage => true, _ => ? }
+        assert unsafe_load && unsafe_replace
+        assert std.sys.Fs.read_text(outside)? == "original"
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir(path)?
+        let not_file = try { exit_two(root)?; false } catch { StoreError.UnsafeStorage => true, _ => ? }
+        assert not_file
+    }
+}

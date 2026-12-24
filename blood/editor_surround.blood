@@ -1,0 +1,133 @@
+namespace den.editing
+
+enum SurroundInput {
+    Word, Delete, Old, New(Delimiter), Visual, Rejected,
+    Target { motion: Motion, preview: SelectedSpan },
+}
+
+enum SurroundEdit {
+    Word(Delimiter), Change { old: Delimiter, replacement: Option<Delimiter> },
+    Target { motion: Motion, delimiter: Delimiter },
+}
+
+/// The core is waiting for a surround delimiter, not a motion or object suffix.
+pub fn Editor.awaiting_surround_delimiter(e: Editor) -> bool { e.command.surround.is_some() }
+
+/// The exact bytes that `ys` or `yss` will wrap, excluding any linewise leading
+/// indentation and final line break. Normal mode and the caret are unchanged.
+pub fn Editor.surround_preview(e: Editor) -> Option<SelectedSpan> {
+    if e.command.surround is .Some(.Target { preview, .. }) { .Some(preview) } else { .None }
+}
+
+fn Editor.begin_surround(mut e: Editor, move pending: Pending, move input: SurroundInput, suffix: str) -> bool {
+    pending.prefix = .None
+    pending.surround = .Some(move input)
+    pending.echo.push(suffix)
+    e.command = move pending
+    true
+}
+
+fn Editor.preview_surround(mut e: Editor, move pending: Pending, move motion: Motion, suffix: str) -> bool {
+    let count = pending.count()
+    if count > MAX_COUNT { return e.begin_surround(move pending, .Rejected, suffix) }
+    let .Some(preview) = e.surround_target_span(motion, count) else {
+        e.fail_macro(.Refused)
+        return true
+    }
+    e.begin_surround(move pending, .Target { motion: move motion, preview }, suffix)
+}
+
+fn Editor.finish_surround(mut e: Editor, move pending: Pending, symbol: str) -> bool {
+    let count = pending.count()
+    let input = std.mem.replace(mut pending.surround, .None)
+    let .Some(input) = move input else { return false }
+    if input is .Rejected { e.fail_macro(.Limit); return true }
+    let .Some(delimiter) = Delimiter.parse(symbol) else { e.fail_macro(.Refused); return true }
+    let surround: SurroundEdit = match move input {
+        .Word => .Word(delimiter),
+        .Delete => .Change { old: delimiter, replacement: .None },
+        .Old => return e.begin_surround(move pending, .New(delimiter), symbol),
+        .New(old) => .Change { old, replacement: .Some(delimiter) },
+        .Target { motion, .. } => .Target { motion: move motion, delimiter },
+        .Visual => return e.visual_edit(.Surround(delimiter), count, UNNAMED),
+        .Rejected => return true,
+    }
+    e.run_edit(.Surround(move surround), count)
+}
+
+fn Editor.surround_target_span(e: Editor, motion: Motion, count: u64) -> Option<SelectedSpan> {
+    let text = e.storage
+    let .Some(span) = e.operator_target(.Yank, motion, count) else { return .None }
+    if span.linewise {
+        let last = if span.end > span.start && text.at_line_start(span.end) { span.end - 1 } else { span.end }
+        let start = text.nonblank(span.start, text.row_end(span.start))
+        return .Some(SelectedSpan { start, end: text.row_end(last) })
+    }
+    if span.start == span.end { .None } else { .Some(SelectedSpan { start: span.start, end: span.end }) }
+}
+
+fn Editor.run_surround(mut e: Editor, edit: SurroundEdit, count: u64) -> bool {
+    let text = e.storage
+    let at = e.cursor()
+    let row = text.row_start(at)
+    let patches: Vec<Rewrite> = []
+    let start: u64 = match edit {
+        .Word(delimiter) => {
+            let .Some(span) = object_word_at_caret(text, at) else { e.fail_macro(.Refused); return false }
+            surround_patches(mut patches, SelectedSpan { start: span.start, end: span.end }, delimiter)
+            span.start
+        },
+        .Change { old, replacement } => {
+            let .Some(span) = old.find(text, at, row, 1, false) else { e.fail_macro(.Refused); return false }
+            let new_left = if replacement is .Some(d) { delimiter_text(d.open) } else { "" }
+            let new_right = if replacement is .Some(d) { delimiter_text(d.close) } else { "" }
+            patches.push(Rewrite { span: SelectedSpan { start: span.start, end: text.next(span.start) }, text: move new_left })
+            patches.push(Rewrite { span: SelectedSpan { start: text.prev(span.end), end: span.end }, text: move new_right })
+            span.start
+        },
+        .Target { motion, delimiter } => {
+            let .Some(span) = e.surround_target_span(motion, count) else { e.fail_macro(.Refused); return false }
+            surround_patches(mut patches, span, delimiter)
+            span.start
+        },
+    }
+    e.rewrite_rows(patches, start)
+}
+
+fn delimiter_text(byte: u8) -> str { std.text.from_scalar(byte.to_u32()) }
+
+fn surround_patches(mut patches: Vec<Rewrite>, span: SelectedSpan, delimiter: Delimiter) {
+    let left = delimiter_text(delimiter.open)
+    let right = delimiter_text(delimiter.close)
+    if span.start == span.end {
+        left.push(right)
+        patches.push(Rewrite { span, text: move left })
+    } else {
+        patches.push(Rewrite { span: SelectedSpan { start: span.start, end: span.start }, text: move left })
+        patches.push(Rewrite { span: SelectedSpan { start: span.end, end: span.end }, text: move right })
+    }
+}
+
+fn Editor.surround_selection(mut e: Editor, s: Selection, block: Option<BlockSelection>, delimiter: Delimiter) -> bool {
+    let text = e.storage
+    let patches: Vec<Rewrite> = []
+    if block is .Some(b) {
+        let row = b.top
+        loop {
+            let span = b.row(text, row).span
+            if span.start < span.end { surround_patches(mut patches, span, delimiter) }
+            if row == b.bottom { break }
+            row = text.row_after(row)
+        }
+    } else {
+        let span = s.range(text)
+        if s.kind is .Linewise && span.start < span.end && text.at_line_start(span.end) {
+            span.end = text.row_end(span.end - 1)
+        }
+        surround_patches(mut patches, span, delimiter)
+    }
+    if patches.is_empty() { e.fail_macro(.Refused); return false }
+    let start = patches[0].span.start
+    e.end_visual()
+    e.rewrite_rows(patches, start)
+}

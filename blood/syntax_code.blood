@@ -1,0 +1,400 @@
+namespace den.syntax;
+
+/// All code state that carries across a line break, including Blood's full Lexer
+/// (its public State alone does not capture WebScript and shell context).
+@derive(Copy, Eq)
+priv struct CodeState {
+    language: Language,
+    built: syntax.Lexer,
+    extra: ExtraState,
+    toml_depth: u64,
+}
+
+priv fn code_state(language: Language) -> CodeState {
+    CodeState { language, built: syntax.start(builtin_name(language)), extra: .Normal, toml_depth: 0 }
+}
+
+priv fn builtin_name(language: Language) -> str {
+    match language {
+        .Blood => "blood", .Rust => "rust", .Python => "python", .Bash => "bash",
+        .JavaScript => "js", .Jsx => "jsx", .TypeScript => "ts", .Tsx => "tsx",
+        _ => "",
+    }
+}
+
+priv fn code_line(mut lexer: CodeState, line: str, base: u64, mut scratch: Vec<syntax.Span>, mut out: Vec<Span>) {
+    match lexer.language {
+        .Plain | .Markdown => return,
+        .Lua | .Toml | .Json | .Yaml | .Dockerfile => {
+            extra_line(lexer.language, mut lexer.extra, mut lexer.toml_depth, line, base, mut out)
+            return
+        },
+        .AngularHtml => {
+            angular_line(mut lexer.extra, line, base, mut out)
+            return
+        },
+        _ => (),
+    }
+    syntax.lex_line(mut lexer.built, line, mut scratch)
+    let shell_cmd = true
+    for token in scratch {
+        if out.len() > MAX_SPANS { break }
+        if token.tone is .Space { continue }
+        if token.tone is .Comment {
+            comment(line, base, token.start, token.end, mut out)
+            continue
+        }
+        let role = builtin_role(lexer.language, line, token, shell_cmd)
+        if role is .Some(value) { emit(mut out, base + token.start, base + token.end, value) }
+        if lexer.language is .Bash {
+            let word = line[token.start..token.end]
+            shell_cmd = word is "if" | "then" | "elif" | "else" | "while" | "until" | "do" | ";" | "|" | "||" | "&&"
+        }
+    }
+}
+
+priv fn builtin_role(language: Language, line: str, token: syntax.Span, shell_cmd: bool) -> Option<Role> {
+    if language is .Python {
+        let word = line[token.start..token.end]
+        if token.tone is .Keyword && (word is "if" | "elif" | "else") { return .Some(.Conditional) }
+        if token.tone is .Variable && (word is "self" | "cls") { return .Some(.Receiver) }
+    }
+    if language is .Bash && shell_cmd && (token.tone is .Variable || token.tone is .Constant) {
+        if name_start(line.byte(token.start)) { return .Some(.Function) }
+    }
+    .Some(match token.tone {
+        .Keyword => Role.Keyword,
+        .StringLit => Role.String,
+        .Number | .Constant => Role.Literal,
+        .Type => Role.Type,
+        .Function => Role.Function,
+        .Property => Role.Property,
+        .Parameter => Role.Parameter,
+        .Operator => Role.Operator,
+        .Punctuation => Role.Punctuation,
+        _ => return .None,
+    })
+}
+
+@derive(Copy, Eq)
+priv enum ExtraState {
+    Normal,
+    Quote { byte: u8, count: u64, role: Role },
+    LuaLong { equals: u64, role: Role },
+    JsonComment,
+    YamlScalar { indent: u64 },
+    HtmlComment,
+    HtmlTag,
+    HtmlQuote { byte: u8 },
+}
+
+priv fn name_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b >= 128 }
+priv fn digit(b: u8) -> bool { std.text.is_ascii_digit(b) }
+priv fn name_byte(b: u8) -> bool { name_start(b) || digit(b) }
+
+priv fn name_end(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() && name_byte(line.byte(at)) { at += 1 }
+    at
+}
+
+priv fn byte_run(line: str, start: u64, byte: u8) -> u64 {
+    let at = start
+    while at < line.len() && line.byte(at) == byte { at += 1 }
+    at
+}
+
+/// TOML basic and Lua short strings escape their quote with a backslash; YAML single
+/// quotes escape via a doubled quote. JSON only permits double-quoted, single-line strings.
+priv fn quote_end(line: str, start: u64, byte: u8, count: u64, language: Language) -> Option<u64> {
+    let at = start
+    while at < line.len() {
+        let b = line.byte(at)
+        if b == '\\' && (byte == '"' || language is .Lua) && at + 1 < line.len() {
+            at = next_scalar(line, at + 1)
+        } else if b == byte {
+            let end = byte_run(line, at, byte)
+            if language is .Yaml && byte == '\'' && end - at >= 2 {
+                if (end - at) % 2 == 1 { return .Some(end) }
+            } else if end - at >= count {
+                // TOML allows 1 or 2 literal quotes immediately before a triple terminator.
+                if count == 3 && end - at <= 5 { return .Some(end) }
+                return .Some(at + count)
+            }
+            at = end
+        } else {
+            at = next_scalar(line, at)
+        }
+    }
+    .None
+}
+
+/// Accept `[=*[` or `]=*]`, returning the delimiter width and the content offset.
+priv fn lua_delimiter(line: str, at: u64, bracket: u8) -> Option<(u64, u64)> {
+    if at >= line.len() || line.byte(at) != bracket { return .None }
+    let end = byte_run(line, at + 1, '=')
+    if end < line.len() && line.byte(end) == bracket { .Some((end - at - 1, end + 1)) } else { .None }
+}
+
+priv fn lua_long_end(line: str, start: u64, equals: u64) -> Option<u64> {
+    let at = start
+    while at < line.len() {
+        at = std.bytes.find_byte(line, at, line.len(), ']')
+        if at == line.len() { break }
+        if lua_delimiter(line, at, ']') is .Some((width, end)) {
+            if width == equals { return .Some(end) }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn tagged_span(line: str, base: u64, start: u64, end: u64, role: Role, mut out: Vec<Span>) {
+    if role is .Comment { comment(line, base, start, end, mut out) }
+    else { emit(mut out, base + start, base + end, role) }
+}
+
+priv fn lua_long(line: str, base: u64, start: u64, body: u64, equals: u64, role: Role, mut state: ExtraState, mut out: Vec<Span>) -> u64 {
+    let end = line.len()
+    if lua_long_end(line, body, equals) is .Some(close) {
+        end = close
+        state = .Normal
+    } else { state = .LuaLong { equals, role } }
+    tagged_span(line, base, start, end, role, mut out)
+    end
+}
+
+priv fn json_comment(line: str, base: u64, start: u64, body: u64, mut state: ExtraState, mut out: Vec<Span>) -> u64 {
+    let close = find_from(line, body, "*/")
+    let end = line.len()
+    if close < line.len() {
+        state = .Normal
+        end = close + 2
+    } else { state = .JsonComment }
+    comment(line, base, start, end, mut out)
+    end
+}
+
+priv fn extra_line(language: Language, mut state: ExtraState, mut toml_depth: u64, line: str, base: u64, mut out: Vec<Span>) {
+    let first = space_end(line, 0)
+    let at: u64 = 0
+    if state is .Quote { byte, count, role } {
+        let .Some(end) = quote_end(line, 0, byte, count, language) else {
+            emit(mut out, base, base + line.len(), role)
+            return
+        }
+        emit(mut out, base, base + end, role)
+        state = .Normal
+        at = end
+    } else if state is .LuaLong { equals, role } {
+        at = lua_long(line, base, 0, 0, equals, role, mut state, mut out)
+    } else if state is .JsonComment {
+        at = json_comment(line, base, 0, 0, mut state, mut out)
+    } else if state is .YamlScalar { indent } {
+        if first == line.len() || first > indent {
+            emit(mut out, base, base + line.len(), .String)
+            return
+        }
+        state = .Normal
+    }
+
+    let toml_top = language is .Toml && at == 0 && toml_depth == 0
+    let toml_header = toml_top && at_text(line, first, "[")
+    let toml_key = toml_top && !toml_header
+    let docker_key = false
+    if language is .Dockerfile && first < line.len() {
+        if line.byte(first) == '#' {
+            comment(line, base, first, line.len(), mut out)
+            return
+        }
+        let end = name_end(line, first)
+        // Dockerfile instructions are ASCII case-insensitive, not shell keywords.
+        if end > first && end - first <= 12 {
+            let instruction = line[first..end].clone()
+            let word = std.text.ascii_upper_str(instruction)
+            if word is "FROM" | "RUN" | "CMD" | "LABEL" | "MAINTAINER" | "EXPOSE" | "ENV" | "ADD"
+                | "COPY" | "ENTRYPOINT" | "VOLUME" | "USER" | "WORKDIR" | "ARG" | "ONBUILD" | "STOPSIGNAL"
+                | "HEALTHCHECK" | "SHELL" {
+                emit(mut out, base + first, base + end, .Keyword)
+                docker_key = word is "ENV" | "ARG" | "LABEL"
+                at = end
+            }
+        }
+    }
+
+    while at < line.len() && out.len() <= MAX_SPANS {
+        let b = line.byte(at)
+        if ascii_space(b) { at += 1; continue }
+        if b == '#' && ((language is .Toml) || (language is .Yaml && yaml_comment_ok(line, at))) {
+            comment(line, base, at, line.len(), mut out)
+            return
+        }
+        if language is .Json && b == '/' {
+            if at_text(line, at, "//") { comment(line, base, at, line.len(), mut out); return }
+            if at_text(line, at, "/*") {
+                at = json_comment(line, base, at, at + 2, mut state, mut out)
+                continue
+            }
+        }
+        if language is .Lua {
+            let is_comment = at_text(line, at, "--")
+            let delim = if is_comment { at + 2 } else { at }
+            if lua_delimiter(line, delim, '[') is .Some((equals, body)) {
+                let role = if is_comment { Role.Comment } else { Role.String }
+                at = lua_long(line, base, at, body, equals, role, mut state, mut out)
+                continue
+            }
+            if is_comment { comment(line, base, at, line.len(), mut out); return }
+        }
+        if language is .Yaml && (b == '|' || b == '>') && yaml_scalar_header(line, at, first) {
+            let marker_end = nonspace_end(line, at)
+            emit(mut out, base + at, base + marker_end, .Operator)
+            state = .YamlScalar { indent: first }
+            at = marker_end
+            continue
+        }
+        if b == '"' || (b == '\'' && !(language is .Json)) {
+            // Avoid treating apostrophes/quotes in a YAML plain scalar as string delimiters.
+            if !(language is .Yaml) || yaml_value_start(line, at, first) {
+                let count = if language is .Toml && at + 2 < line.len() && line.byte(at + 1) == b && line.byte(at + 2) == b { 3u64 } else { 1u64 }
+                let role = if toml_header { Role.Type } else if toml_key { Role.Property } else { Role.String }
+                let end = line.len()
+                if quote_end(line, at + count, b, count, language) is .Some(close) {
+                    end = close
+                    let after = space_end(line, end)
+                    if (language is .Json | .Yaml && mapping_colon(language, line, after))
+                        || (language is .Toml && !toml_header && at_text(line, after, "=")) { role = .Property }
+                } else if count == 3 || language is .Yaml {
+                    state = .Quote { byte: b, count, role }
+                }
+                emit(mut out, base + at, base + end, role)
+                at = end
+                continue
+            }
+        }
+        if name_byte(b) || (b == '-' && language is .Toml) || number_start(language, line, at) {
+            let end = if language is .Toml | .Yaml | .Dockerfile { data_word_end(line, at) } else { name_end(line, at) }
+            let after = space_end(line, end)
+            let role: Option<Role> = .None
+            if toml_header { role = .Some(.Type) }
+            else if toml_key || (language is .Yaml && mapping_colon(language, line, after))
+                || ((language is .Toml || docker_key) && at_text(line, after, "=")) { role = .Some(.Property) }
+            else if number_start(language, line, at) {
+                let number = number_end(language, line, at)
+                emit(mut out, base + at, base + number, .Literal)
+                // Consume any plain-scalar suffix already scanned for a mapping key;
+                // otherwise `1-1-1-…` would rescan the suffix at every number.
+                at = if end > number { end } else { number }
+                continue
+            } else { role = word_role(language, line, line[at..end], after) }
+            if role is .Some(value) { emit(mut out, base + at, base + end, value) }
+            at = end
+            continue
+        }
+        if language is .Toml && !toml_header {
+            if b is '[' | '{' { toml_depth += 1 }
+            else if (b is ']' | '}') && toml_depth > 0 { toml_depth -= 1 }
+        }
+        if b == '=' {
+            toml_key = false
+            emit(mut out, base + at, base + at + 1, .Operator)
+        } else if b is '[' | ']' | '{' | '}' | '(' | ')' | ',' | ':' | '.' | ';' {
+            emit(mut out, base + at, base + at + 1, .Punctuation)
+        } else if b is '+' | '-' | '*' | '/' | '%' | '<' | '>' | '~' | '&' | '|' | '!' {
+            emit(mut out, base + at, base + at + 1, .Operator)
+        }
+        at = next_scalar(line, at)
+    }
+}
+
+priv fn mapping_colon(language: Language, line: str, at: u64) -> bool {
+    if at >= line.len() || line.byte(at) != ':' { return false }
+    if language is .Json || at + 1 == line.len() { return true }
+    let after = line.byte(at + 1)
+    ascii_space(after) || (after is ']' | '}' | ',' | '[' | '{')
+}
+
+priv fn data_word_end(line: str, start: u64) -> u64 {
+    let at = start + 1
+    while at < line.len() && (name_byte(line.byte(at)) || line.byte(at) == '-') { at += 1 }
+    at
+}
+
+priv fn word_role(language: Language, line: str, word: str, after: u64) -> Option<Role> {
+    if word is "true" | "false" { return .Some(.Literal) }
+    if language is .Json | .Yaml && word == "null" { return .Some(.Literal) }
+    if language is .Toml && (word is "inf" | "nan") { return .Some(.Literal) }
+    if language is .Lua {
+        if word == "nil" { return .Some(.Literal) }
+        if word is "and" | "break" | "do" | "else" | "elseif" | "end" | "for" | "function" | "goto" | "if" | "in"
+            | "local" | "not" | "or" | "repeat" | "return" | "then" | "until" | "while" { return .Some(.Keyword) }
+        if after < line.len() && line.byte(after) == '(' { return .Some(.Function) }
+    }
+    .None
+}
+
+// Recognize common numeric forms without the parser's validation rules. Stop at a lone
+// trailing dot or an incomplete exponent so editing either still leaves readable colors.
+priv fn number_start(language: Language, line: str, at: u64) -> bool {
+    let b = line.byte(at)
+    if digit(b) { return true }
+    if at + 1 == line.len() || !digit(line.byte(at + 1)) { return false }
+    (b == '-' && !(language is .Lua)) || (b == '+' && language is .Toml | .Yaml)
+        || (b == '.' && language is .Lua | .Yaml)
+}
+
+priv fn number_end(language: Language, line: str, start: u64) -> u64 {
+    let at = if line.byte(start) is '+' | '-' { start + 1 } else { start }
+    let radix: u8 = 10
+    if !(language is .Json | .Dockerfile) && at_text(line, at, "0") && at + 2 < line.len() {
+        radix = match line.byte(at + 1) { 'x' | 'X' => 16, 'o' => 8, 'b' => 2, _ => 10 }
+        if radix != 10 { at += 2 }
+    }
+    let separators = language is .Toml | .Yaml
+    at = digits_end(line, at, radix, separators)
+    if radix >= 10 && at + 1 < line.len() && line.byte(at) == '.' && radix_digit(line.byte(at + 1), radix) {
+        at = digits_end(line, at + 1, radix, separators)
+    }
+    if at < line.len() {
+        let exponent = line.byte(at)
+        if (radix == 10 && exponent is 'e' | 'E') || (radix == 16 && language is .Lua && exponent is 'p' | 'P') {
+            let pos = at + 1
+            if pos < line.len() && (line.byte(pos) is '+' | '-') { pos += 1 }
+            if pos < line.len() && digit(line.byte(pos)) { at = digits_end(line, pos, 10, separators) }
+        }
+    }
+    at
+}
+
+priv fn digits_end(line: str, start: u64, radix: u8, separators: bool) -> u64 {
+    let at = start
+    while at < line.len() && (radix_digit(line.byte(at), radix) || (separators && line.byte(at) == '_')) { at += 1 }
+    at
+}
+
+priv fn radix_digit(b: u8, radix: u8) -> bool {
+    if radix == 16 { return std.text.is_ascii_hexdigit(b) }
+    b >= '0' && b < '0' + radix
+}
+
+priv fn yaml_comment_ok(line: str, at: u64) -> bool { at == 0 || ascii_space(line.byte(at - 1)) }
+
+priv fn yaml_value_start(line: str, at: u64, first: u64) -> bool {
+    let prev = at
+    while prev > first && ascii_space(line.byte(prev - 1)) { prev -= 1 }
+    prev == first || (line.byte(prev - 1) is ':' | '-' | '[' | '{' | ',')
+}
+
+priv fn yaml_scalar_header(line: str, at: u64, first: u64) -> bool {
+    if !yaml_value_start(line, at, first) { return false }
+    let end = nonspace_end(line, at)
+    if end - at > 3 { return false }
+    let i = at + 1
+    while i < end {
+        let b = line.byte(i)
+        if !(b is '+' | '-' || digit(b)) { return false }
+        i += 1
+    }
+    let rest = space_end(line, end)
+    rest == line.len() || line.byte(rest) == '#'
+}

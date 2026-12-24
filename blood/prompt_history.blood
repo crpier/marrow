@@ -1,0 +1,183 @@
+namespace den.prompt
+
+pub const HISTORY_LIMIT: u64 = 64
+const STATE_BYTES: u64 = HISTORY_LIMIT * (COMMAND_BYTES + 1)
+
+/// Recent submissions for one search mode or other in-memory input. The
+/// command log uses the same recency rule, with an explicit admission policy.
+pub struct History { priv entries: Vec<str> = [] }
+pub fn History.new() -> History { History {} }
+pub fn History.entries(h: History) -> [str] from { h } { h.entries.view_of() }
+
+pub fn History.remember(mut h: History, text: str) {
+    if text.is_empty() || text.len() > COMMAND_BYTES || !single_line(text) { return }
+    h.entries.retain(|entry| entry != text)
+    let previous = h.entries.len()
+    h.entries.push(text.clone())
+    for i in 0..previous { h.entries.swap(previous - i, previous - i - 1) }
+    if previous == HISTORY_LIMIT { let _ = h.entries.try_pop() }
+}
+
+@derive(Copy, Eq)
+pub enum CommandOutcome { Accepted, Rejected, Sensitive }
+
+pub struct Commands {
+    priv recent: History = History {},
+    priv submitted: History = History {},
+    priv last: Option<str> = .None,
+}
+
+pub fn Commands.new() -> Commands { Commands {} }
+pub fn Commands.entries(c: Commands) -> [str] from { c } { c.recent.entries() }
+
+/// A lazy load may finish after a live submission. Restored entries can
+/// supply recall rows, but never displace a live submission or set `@:`.
+pub fn Commands.restore(mut c: Commands, text: str) {
+    if c.recent.entries.len() == HISTORY_LIMIT || !valid_entry(text) || c.recent.entries.contains(text) { return }
+    c.recent.entries.push(text.clone())
+}
+
+/// For Normal-mode @:, not for selection in the prompt. Loaded history and
+/// rejected drafts never set this. Repeat dispatch must revalidate context.
+pub fn Commands.last(c: Commands) -> Option<view str> {
+    if c.last is .Some(text) { .Some(text) } else { .None }
+}
+
+/// Call only after Session has classified this explicit submission. Sensitive
+/// inputs go neither to recall nor to @:. Built-in review mutations never go
+/// to recall, even if a dispatcher forgot to flag them as sensitive.
+pub fn Commands.record(mut c: Commands, text: str, outcome: CommandOutcome) {
+    if outcome is .Rejected { return }
+    let entry = text.trim()
+    if outcome is .Sensitive || private_command(entry) { c.last = .None; return }
+    if text.len() > COMMAND_BYTES || !single_line(text) || !valid_entry(entry) { return }
+    c.recent.remember(entry)
+    c.submitted.remember(entry)
+    c.last = .Some(move entry)
+}
+
+fn private_command(text: str) -> bool {
+    let end = token_end(text)
+    let name: view str = text[0..end]
+    name is "pireply" | "piresolve" | "pireopen"
+}
+
+fn valid_entry(text: str) -> bool {
+    !text.is_empty() && text.len() <= COMMAND_BYTES && single_line(text) && text.trim() == text && !private_command(text)
+}
+
+@derive(Copy)
+pub enum StoreError { InvalidRoot, InvalidHistory, Limit, UnsafeStorage }
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .InvalidRoot => "Command history needs an absolute state root",
+        .InvalidHistory => "Invalid command history",
+        .Limit => "Command history exceeds its size limit",
+        .UnsafeStorage => "Command history storage must be private and not a symlink",
+    }
+}
+
+/// Root is the same absolute XDG/HOME state base as den.history.state_root().
+/// This does not read Rust's history or create a missing directory.
+pub fn Commands.load(root: str) -> Commands needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let (parent, dir) = history_dirs(root)?
+    if !history_dir(parent, false)? || !history_dir(dir, true)? { return Commands.new() }
+    Commands { recent: read_commands(std.path.join(dir, "commands"))? }
+}
+
+/// Merge this instance's submissions (not its startup snapshot) on orderly
+/// exit. Concurrent writers serialize on the same lock, reread the current
+/// file, and durably replace it without rewriting a malformed snapshot.
+pub fn Commands.save(c: Commands, root: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    if c.submitted.entries.is_empty() { return }
+    let (parent, dir) = history_dirs(root)?
+    std.sys.Fs.make_dir_all(root)?
+    prepare_history_dir(parent, false)?
+    prepare_history_dir(dir, true)?
+    let lock = std.path.join(dir, "commands.lock")
+    if history_stat(lock)? is .Some(st) { require_history_file(st)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .ReadWriteCreateNoFollow, 0o600u32)?
+    defer std.sys.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    require_history_file(opened)?
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let .Some(locked) = history_stat(lock)? else { fail StoreError.UnsafeStorage }
+    require_history_file(locked)?
+    if opened.file_id() != locked.file_id() { fail StoreError.UnsafeStorage }
+
+    let path = std.path.join(dir, "commands")
+    let recent = read_commands(path)?
+    let newest = c.submitted.entries()
+    let kept = History.new()
+    for i in 0..recent.entries.len() { kept.remember(recent.entries[recent.entries.len() - 1 - i]) }
+    for i in 0..newest.len { kept.remember(newest[newest.len - 1 - i]) }
+    let output = ""
+    for entry in kept.entries { output.push(entry); output.push("\n") }
+    let file = std.sys.AtomicFile.create(path, 0o600u32)?
+    try { file.write_all(output)? } catch {
+        e => { std.sys.AtomicFile.abort(move file); fail e },
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+fn history_dirs(root: str) -> (str, str) fails { StoreError } {
+    if !absolute(root) { fail StoreError.InvalidRoot }
+    let parent = std.path.join(root, "den")
+    let dir = std.path.join(parent, "prompt-blood-v1")
+    (move parent, move dir)
+}
+
+fn history_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+fn history_dir(path: str, private_dir: bool) -> bool needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let .Some(st) = history_stat(path)? else { return false }
+    let forbidden = if private_dir { 0o077u16 } else { 0o022u16 }
+    if st.kind != .Dir || (st.mode & forbidden) != 0 { fail StoreError.UnsafeStorage }
+    true
+}
+
+fn prepare_history_dir(path: str, private_dir: bool) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    if history_dir(path, private_dir)? { return }
+    try { std.sys.Fs.create_dir_mode(path, 0o700u32)? } catch {
+        e => if e.kind != .Exists || !history_dir(path, private_dir)? { fail e },
+    }
+}
+
+fn require_history_file(st: std.sys.Stat) fails { StoreError } {
+    if st.kind != .File || (st.mode & 0o077u16) != 0 { fail StoreError.UnsafeStorage }
+}
+
+fn read_commands(path: str) -> History needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let .Some(st) = history_stat(path)? else { return History.new() }
+    require_history_file(st)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    require_history_file(opened)?
+    if opened.len > STATE_BYTES { fail StoreError.Limit }
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut bytes, STATE_BYTES + 1 - bytes.len())? > 0 {
+        if bytes.len() > STATE_BYTES { fail StoreError.Limit }
+    }
+    let text = try { std.bytes.to_str(bytes.view_of())? } catch { _ => fail StoreError.InvalidHistory }
+    if text.is_empty() { return History.new() }
+    if !text.ends_with("\n") { fail StoreError.InvalidHistory }
+    // Stream lines: malformed delimiter floods cannot allocate millions of views.
+    let entries: Vec<str> = []
+    let start = 0u64
+    for end in 0..text.len() {
+        if text.byte(end) != 10 { continue }
+        if entries.len() == HISTORY_LIMIT { fail StoreError.Limit }
+        let entry: view str = text[start..end]
+        if !valid_entry(entry) || entries.contains(entry) { fail StoreError.InvalidHistory }
+        entries.push(entry.to_owned())
+        start = end + 1
+    }
+    History { entries: move entries }
+}

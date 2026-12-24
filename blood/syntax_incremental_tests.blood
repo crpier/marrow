@@ -1,0 +1,154 @@
+namespace den.syntax;
+
+priv fn compare_snapshot(mut cache: Syntax, revision: u64, language: Language, text: str) needs { std.test.Asserts } {
+    assert cache.refresh(revision, language, text, true)
+    let full = highlight(language, text)
+    let got = cache.spans()
+    std.test.assert_eq("span count at revision $revision", got.len, full.len())
+    let i: u64 = 0
+    while i < got.len && i < full.len() {
+        if got[i] != full[i] {
+            std.test.assert_eq("span $i at revision $revision", got[i], full[i])
+            break
+        }
+        i += 1
+    }
+}
+
+priv fn replace_bytes(text: str, start: u64, end: u64, inserted: str) -> str {
+    "${text[..start]}${inserted}${text[end..]}"
+}
+
+// Edit the state-setting line after earlier checkpoints, with several more
+// opportunities to resume in its body and in the suffix after it closes.
+priv fn compare_multiline(language: Language, first: str, edited: str, body: str, close: str) needs { std.test.Asserts } {
+    let lead = std.text.repeat("    untouched = 17; // lead\r\n", 90)
+    let inside = std.text.repeat(body, 140)
+    let tail = std.text.repeat("    untouched = 19; // tail\r\n", 90)
+    let before = "$lead$first$inside$close$tail"
+    let after = "$lead$edited$inside$close$tail"
+    let cache = Syntax.new()
+    compare_snapshot(mut cache, 14, language, before)
+    compare_snapshot(mut cache, 15, language, after)
+    compare_snapshot(mut cache, 16, language, before)
+    // Jump to an earlier revision number with different bytes. The cache uses
+    // exact source equality, not a presumed forward edit or undo history.
+    compare_snapshot(mut cache, 1, language, after)
+    let at = lead.len() + edited.len() + body.len() * 76
+    let changed = replace_bytes(after, at, at, "  punctuation 🙂\r\n")
+    compare_snapshot(mut cache, 2, language, changed)
+    compare_snapshot(mut cache, 3, language, after)
+}
+
+test "incremental syntax follows multiline state through and beyond edits" {
+    compare_multiline(.Rust, "/* outside comment\r\n", "let raw = r##\"\r\n", "/* nested TODO */ \"# World\r\n", "*/ \"##;\r\n")
+    compare_multiline(.Lua, "local value = [==[\n", "--[==[\n", "local other = 'world' -- TODO\n", "]==]\n")
+    compare_multiline(.Python, "value = '''\n", "value = 1\n", "if self: pass # TODO\n", "'''\n")
+    compare_multiline(.Bash, "cat <<'DOC'\n", "cat <<'END'\n", "# TODO pay attention\n", "DOC\nEND\n")
+    let template = r#"const msg = `before ${item({"#
+    let nested = r#"const msg = `before ${item(`nested ${ready ? {"#
+    compare_multiline(.TypeScript, "$template\n", "$nested\n", "    key: true, // TODO\n", "  })} text`;\n")
+    compare_multiline(.Toml, "values = [\r\n", "values = 1 # trailing\r\n", "    'value', # TODO trailing\r\n", "]\r\n")
+    compare_multiline(.Yaml, "title: |\n", "title: value\n", "  key: true # TODO\n", "next: 1\n")
+    compare_multiline(.AngularHtml, "<a title=\"\n", "<!-- TODO\n", "  <tag [value]='item'>{{ count() }}\n", "\"> -->\n")
+}
+
+test "incremental syntax follows Markdown comment, fence, and embedded lexer changes" {
+    compare_multiline(.Markdown, " ```rust\n", "  ```lua\n", "  --[[ // TODO raw text\n", "  ```\n")
+    compare_multiline(.Markdown, "<!-- TODO\r\n", "~~~rust\r\n", "`code` -- *emphasis* [link](next)\r\n", "-->\r\n~~~\r\n")
+    let inside = std.text.repeat("  // TODO r# string\r\n", 600)
+    let tail = std.text.repeat("## After\r\n**bold** and `code`\r\n", 120)
+    let initial = "```rust\r\nlet value = r##\"start\r\n$inside\"##;\r\n```\r\n$tail"
+    let cache = Syntax.new()
+    compare_snapshot(mut cache, 0, .Markdown, initial)
+    let closer = initial.len() - tail.len() - 5
+    // Break the closer, then reintroduce it and switch language at the same revision.
+    let unclosed = replace_bytes(initial, closer, closer + 3, "``")
+    compare_snapshot(mut cache, 1, .Markdown, unclosed)
+    compare_snapshot(mut cache, 2, .Markdown, initial)
+    compare_snapshot(mut cache, 2, .Rust, initial)
+    compare_snapshot(mut cache, 2, .Markdown, initial)
+}
+
+test "incremental syntax matches newlines, UTF-8 bytes, EOF and repeated local edits" {
+    let fixture = std.text.repeat("local text = 'café 世界'\r\n-- TODO: café\nlocal val = send(text)\n\n", 230)
+    let cache = Syntax.new()
+    compare_snapshot(mut cache, 5, .Lua, fixture)
+    let edits = ["", "é", "è", "🙂", "\r", "\n", "\r\n", "\n\n", " --[==[", "]==]", "\"", "TODO", "--"]
+    let text = fixture.clone()
+    for i in 0..156 {
+        // Sample beginning, end and interior (including repeated edits near the
+        // same splice). Start/end stay on scalar boundaries, not always on lines.
+        let at = match i % 4 { 0 => 0u64, 1 => text.len(), 2 => text.len() / 2, _ => (i * 911) % text.len() }
+        while !text.is_char_boundary(at) { at -= 1 }
+        let end = if i % 3 == 0 { std.num.min(at + i % 9, text.len()) } else { at }
+        while !text.is_char_boundary(end) { end += 1 }
+        text = replace_bytes(text, at, end, edits[i % edits.len()])
+        compare_snapshot(mut cache, 6 + i, .Lua, text)
+    }
+    compare_snapshot(mut cache, 170, .Lua, text)
+    assert !cache.refresh(170, .Lua, text, true)
+    assert cache.refresh(170, .Lua, text, false) && cache.spans().len == 0
+    compare_snapshot(mut cache, 170, .Lua, text)
+    compare_snapshot(mut cache, 171, .Lua, "")
+    compare_snapshot(mut cache, 172, .Lua, fixture)
+}
+
+test "incremental syntax does not reuse a checkpoint after its line joins the previous comment" {
+    let prefix = std.text.repeat(" \n", 500)
+    let comment = "-- comment without code\n"
+    let tail = std.text.repeat("local text = nil\r\n", 180)
+    let before = "$prefix$comment$tail"
+    let join = prefix.len() + comment.len() - 1
+    let joined = replace_bytes(before, join, join + 1, "")
+    let cache = Syntax.new()
+    compare_snapshot(mut cache, 0, .Lua, before)
+    assert cache.role_at(join + 1) == .Some(.Keyword)
+    compare_snapshot(mut cache, 1, .Lua, joined)
+    assert cache.role_at(join) == .Some(.Comment)
+    let separated = replace_bytes(joined, join, join, "\r\n")
+    compare_snapshot(mut cache, 2, .Lua, separated)
+    assert cache.role_at(join + 2) == .Some(.Keyword)
+}
+
+test "incremental syntax preserves byte and span budgets and restarts after overflow" {
+    let pad = std.text.repeat(" ", MAX_BYTES - 4)
+    let allowed = "${pad}\nnil"
+    let denied = "${allowed}\n"
+    let cache = Syntax.new()
+    compare_snapshot(mut cache, 1, .Lua, allowed)
+    assert cache.spans().len == 1
+    compare_snapshot(mut cache, 2, .Lua, denied)
+    assert cache.spans().len == 0
+    compare_snapshot(mut cache, 3, .Lua, allowed)
+    compare_snapshot(mut cache, 4, .Plain, allowed)
+    compare_snapshot(mut cache, 4, .Lua, allowed)
+
+    let many = std.text.repeat("local x = 1\n", (MAX_SPANS - 1) / 3)
+    let at = std.bytes.find(many, many.len() / 2, many.len(), "local")
+    let exact = replace_bytes(many, at, at, "nil ")
+    let overflow = replace_bytes(exact, at, at, "true ")
+    compare_snapshot(mut cache, 5, .Lua, many)
+    compare_snapshot(mut cache, 6, .Lua, exact)
+    assert cache.spans().len == MAX_SPANS
+    compare_snapshot(mut cache, 7, .Lua, overflow)
+    assert cache.spans().len == 0
+    compare_snapshot(mut cache, 8, .Lua, exact)
+    assert cache.spans().len == MAX_SPANS
+}
+
+test "incremental syntax still matches a full pass after a change propagates over a large suffix" {
+    let prefix = std.text.repeat("fn untouched() {}\r\n", 150)
+    let body = std.text.repeat("let state = 'value' // TODO\r\n", 1500)
+    let tail = std.text.repeat("fn recover() {}\n", 150)
+    let before = "$prefix$body*/\n$tail"
+    let after = "$prefix/*\n$body*/\n$tail"
+    let cache = Syntax.new()
+    compare_snapshot(mut cache, 1, .Rust, before)
+    compare_snapshot(mut cache, 2, .Rust, after)
+    compare_snapshot(mut cache, 3, .Rust, before)
+    // Single long lines can also exceed the incremental work window.
+    let line = std.text.repeat("token ", 4000)
+    compare_snapshot(mut cache, 4, .Rust, "let label = \"$line\"")
+    compare_snapshot(mut cache, 5, .Rust, "let label = /*$line*/")
+}

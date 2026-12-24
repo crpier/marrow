@@ -1,0 +1,158 @@
+namespace den.editing
+
+priv fn js_editor(source: str, path: str = "demo.js") -> Editor {
+    let e = Editor.new(source.clone())
+    e.set_file_path(path)
+    e
+}
+
+test "structural replay resolves JS functions and arguments without opening the logical file" {
+    let initial = "// above\n\nexport function one(a, b) { return combine(a, b); }\nfunction two() { return 2; }\n"
+    let cut = den.replay.apply_with_path(initial.clone(), "daf.", "/not/a/project/demo.js")?
+    assert cut == "// above\n\n"
+    assert den.replay.apply_with_path(initial.clone(), "3Gfbdia", "sample.jsx")? ==
+        "// above\n\nexport function one(a, ) { return combine(a, b); }\nfunction two() { return 2; }\n"
+    for path in ["sample.ts", "sample.tsx", "sample.txt", "", "jsx/sample", "dir.js/item.txt"] {
+        assert den.replay.apply_with_path(initial.clone(), "dafcif:wq<Enter><Esc>", path)? == initial
+    }
+}
+
+test "structural function owns an exported single binding and attached docs, not unrelated syntax" {
+    let source = "// gap\r\n/** useful */\r\nexport const make = async () => { return /x+/.test(`x$${1}`) };\r\nnext();"
+    let e = js_editor(source)
+    e.visual_keys("2Gvaf")
+    assert e.mode() == .Visual(.Linewise)
+    assert_span(e, "/** useful */\r\nexport const make = async () => { return /x+/.test(`x$${1}`) };\r\n")
+    e.visual_keys("d")
+    assert e.text() == "// gap\r\nnext();"
+    e.visual_keys("u")
+    assert e.text() == source
+    let multi = js_editor("const f = () => 1, keep = 2;")
+    multi.visual_keys("f(vafy")
+    assert_register(multi, "\"", "() => 1", .Characterwise)
+    let inline = js_editor("use(); /** unrelated */\nexport default function f() {}\nend();")
+    inline.visual_keys("daf")
+    assert inline.text() == "use(); /** unrelated */\nend();"
+}
+
+test "structural JSX expression bodies and bare arrow parameters stay nested" {
+    let source = "export const List = (xs) => <ul>{xs.map(β => <li>Welcome {β}</li>)}</ul>;"
+    let e = js_editor(source, "/logical/Component.jsx")
+    e.visual_keys("yif")
+    assert_register(e, "\"", "<ul>{xs.map(β => <li>Welcome {β}</li>)}</ul>", .Characterwise)
+    e.visual_keys("fβvia")
+    assert_span(e, "β")
+    e.visual_keys("y")
+    assert_register(e, "\"", "β", .Characterwise)
+    e.visual_keys("vif")
+    assert_span(e, "<li>Welcome {β}</li>")
+    e.visual_keys("\x1b0fβyaa")
+    assert_register(e, "\"", "β", .Characterwise)
+}
+
+test "structural method changes preserve braces, attached decorators and CRLF" {
+    let source = "class Job {\r\n  /** doc */\r\n  @trace\r\n  async run() { return await task(); }\r\n}\r\n"
+    let e = js_editor(source)
+    e.visual_keys("2G^cifreturn 3;\x1b")
+    assert e.text() == "class Job {\r\n  /** doc */\r\n  @trace\r\n  async run() { return 3; }\r\n}\r\n"
+    e.visual_keys("u3G^daf")
+    assert e.text() == "class Job {\r\n}\r\n"
+    e.visual_keys("u")
+    assert e.text() == source
+}
+
+test "structural change and dot resolve current unsaved syntax and undo atomically" {
+    let source = "function f() { return 1; }\nfunction g() { return 2; }\n"
+    let e = js_editor(source)
+    e.visual_keys("cifreturn h(α, β);\x1b")
+    assert e.text() == "function f() { return h(α, β); }\nfunction g() { return 2; }\n"
+    e.visual_keys("2G2.0.")
+    assert e.text() == "function f() { return h(α, β); }\nfunction g() { return h(α, β); }\n"
+    e.visual_keys("u2G0u")
+    assert e.text() == source
+    e.visual_keys("2Go const reply = (café, β = 7) => <p>Hi {café}</p>;\x1b0fβvia")
+    assert_span(e, "β = 7")
+    e.visual_keys("\x1b0fcyaa")
+    assert_register(e, "\"", "café, ", .Characterwise)
+}
+
+test "structural argument lookahead respects rows and never includes the preceding gap" {
+    for distance in [10u64, 11] {
+        let gap = std.text.repeat("\r\n", distance)
+        let e = js_editor("// waiting${gap}invoke(α, β);\r\n")
+        e.visual_keys("vaa")
+        if distance == 10 { assert_span(e, "α, ") }
+        else { assert_span(e, "/") }
+        let f = js_editor("// waiting${gap}export function f() {\r\n return 1;\r\n}\r\n")
+        f.visual_keys("yif")
+        if distance == 10 { assert_register(f, "\"", "return 1;", .Characterwise) }
+        else { assert f.cursor() == 0; assert f.text().starts_with("// waiting") }
+    }
+}
+
+test "structural parameters and arguments keep comma ownership and comments" {
+    for (source, keys, expected) in [
+        ("function f(a, β = 2) {}", "fβdaa", "function f(a) {}"),
+        ("outer(inner(1, 2), 3);", "f1daa", "outer(inner(2), 3);"),
+        ("run(a, β , );", "fβdaa", "run(a,  );"),
+        ("run(a, /* keep */ b);", "fadaa", "run(a, /* keep */ b);"),
+        ("run(a, /* keep */ b);", "fbdia", "run(a, /* keep */ );"),
+        ("run(one);", "fodaa", "run();"),
+    ] {
+        let e = js_editor(source)
+        e.visual_keys(keys)
+        assert e.text() == expected
+    }
+}
+
+test "structural misses preserve caret, selection, registers and previous repeat" {
+    for (source, keys) in [
+        ("outer(inner(), later);", "f(f(daa"),
+        ("outer(inner(1, /* keep */ 2), later);", "f1daa"),
+        ("outer(inner(1, 2), later);", "f2ldaa"),
+        ("function broken() { let x = ; }\nfunction good() {}", "daf"),
+        ("call(1, 2", "f1dia"),
+        ("function f() { return 1; }", "2daf"),
+    ] {
+        let e = js_editor(source)
+        let motion = keys[0..keys.len() - 3]
+        e.visual_keys("yiw")
+        let .Some(register) = e.register("\"") else { assert false; return }
+        e.visual_keys(motion)
+        let before = e.cursor()
+        e.visual_keys(keys[keys.len() - 3..keys.len()])
+        assert e.text() == source
+        assert e.cursor() == before
+        assert_register(e, "\"", register.text(), .Characterwise)
+    }
+    let e = js_editor("// keep\n\n\n\n\n\n\n\n\n\n\n\nfunction f() { return 1; }")
+    e.visual_keys("r#vif")
+    assert_span(e, "#")
+    e.visual_keys("\x1bcifdd:q!")
+    assert e.discarding_insert_body()
+    e.visual_keys("\x1b")
+    assert !e.discarding_insert_body()
+    assert e.text().starts_with("#/ keep")
+    assert e.cursor() == 0
+    e.visual_keys("l.")
+    assert e.text().starts_with("## keep")
+}
+
+test "structural size cap fails closed without discarding ordinary object support" {
+    let source = "function f() { return 1; }\n// ${std.text.repeat("x", STRUCTURAL_MAX_BYTES)}"
+    let e = js_editor(source)
+    e.visual_keys("daf")
+    assert e.text() == source
+    e.visual_keys("diw")
+    assert e.text().starts_with(" f() { return 1; }")
+}
+
+test "structural operator-target surround resolves and repeats on live objects" {
+    let e = js_editor("call(a, b); call(c, d);")
+    e.visual_keys("faysia")
+    assert e.surround_preview() == .Some(SelectedSpan { start: 5, end: 6 })
+    e.visual_keys("]fb.")
+    assert e.text() == "call([a], [b]); call(c, d);"
+    e.visual_keys("uu")
+    assert e.text() == "call(a, b); call(c, d);"
+}

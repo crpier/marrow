@@ -1,0 +1,211 @@
+namespace den.frontend
+
+fn Session.quickfix_has_row(s: Session, body: den.layout.Area) -> bool {
+    s.workspace.quickfix_area(body) is .Some(area) && area.height > 0 && area.width >= 3
+}
+
+fn Session.quickfix_step(mut s: Session, by: den.quickfix.Motion, count: u64, body: den.layout.Area, now: u64) {
+    let q = s.workspace.quickfix()
+    let .Some(list) = q.list else { s.notify("No Quickfix entries in this tab", now); return }
+    let .Some(row) = list.step(by, count) else { s.notify("No Quickfix entry in that direction", now); return }
+    s.quickfix_visit(row, q.focused, body, now)
+}
+
+/// The reader consumes every event while focused, even when resize hides the
+/// editor or leaves the reader without an actionable row.
+fn Session.quickfix_input(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client,
+    event: terminal.Event, data: [u8], now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
+{
+    if s.quickfix.visit.is_some() {
+        if event is .Key { code, mods, .. } && cancel_key(code, mods) { s.cancel_quickfix_visit(now) }
+        return true
+    }
+    if t.jobs.focused().is_some() || !s.workspace.quickfix().focused { return false }
+    let body = document_body(t)
+    if s.command.is_some() {
+        match event {
+            .Key { code, mods, kind, .. } => if kind == terminal.KEY_PRESS || code != terminal.KEY_ENTER {
+                s.command_key(mut t, mut roam, code, mods, now)
+            },
+            .Paste { span } => {
+                let a = span.off.to_u64()
+                let b = a + span.len.to_u64()
+                if b <= data.len { s.prompt_paste(data[a..b], now) }
+            },
+            _ => {},
+        }
+        return true
+    }
+    if move s.quickfix.search.take() is .Some(p) {
+        let action: den.prompt.Action = match event {
+            .Key { code, mods, kind, .. } if kind == terminal.KEY_PRESS || code != terminal.KEY_ENTER =>
+                if move document_key(code, mods, p.mode()) is .Some(key) { p.handle(key) } else { .None },
+            .Paste { span } => {
+                let a = span.off.to_u64()
+                let b = a + span.len.to_u64()
+                if b <= data.len { p.paste(data[a..b]) } else { .None }
+            },
+            _ => .None,
+        }
+        match move action {
+            .Dismiss => {
+                s.detach_prompt(mut p)
+                let q = s.workspace.take_quickfix()
+                if move q.list.take() is .Some(list) {
+                    let _ = list.search.cancel()
+                    q.list = .Some(move list)
+                }
+                s.workspace.put_quickfix(move q)
+                s.quickfix.draining = true
+            },
+            .Submit(query) => {
+                if s.quickfix_accept_search(query, p.kind() == .Backward, now) {
+                    s.detach_prompt(mut p)
+                    s.quickfix.draining = true
+                } else { s.quickfix.search = .Some(move p) }
+            },
+            .Refused(message) => { s.notify(move message, now); s.quickfix.search = .Some(move p) },
+            _ => s.quickfix.search = .Some(move p),
+        }
+        return true
+    }
+    if event is .Key { code, mods, kind, .. } { s.quickfix_key(code, mods, kind, body, now) }
+    true
+}
+
+fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: den.layout.Area, now: u64)
+    needs { std.sys.Fs }
+{
+    let .Some(reader) = s.workspace.quickfix().list else { return }
+    let mode = reader.editor.mode()
+    let pending = reader.editor.pending()
+    let normal = mode == .Normal && !reader.editor.discarding_insert_body()
+    let count = modal_count(pending)
+    if normal && reader.prefix != 0 {
+        if kind != terminal.KEY_PRESS { return }
+        let prefix = reader.prefix
+        s.set_quickfix_prefix(0)
+        if prefix == 'w' {
+            let key = suffix_byte(code, mods)
+            if key is 'k' | 'p' | 'w' | 'W' | 't' { s.quickfix_return(now) }
+            else if key == 'c' { s.leave_quickfix(true); s.quickfix.draining = true }
+        } else if no_modifier(mods) && code is 'q' | 'Q' {
+            s.quickfix_step(den.quickfix.motion(prefix, code), s.quickfix.count, body, now)
+        }
+        return
+    }
+    if normal && no_modifier(mods) && (code == 't' || code == 'T') && pending.ends_with("g") {
+        let digits = pending[0..pending.len() - 1]
+        if modal_count(digits).is_some() {
+            if kind == terminal.KEY_PRESS {
+                s.set_quickfix_prefix(0)
+                if move den.windows.navigation_key('g', code.to_u8(), optional_count(digits)) is .Some(command) {
+                    s.quickfix.offer = .None
+                    s.window_command(command, body, now)
+                    s.quickfix.draining = true
+                }
+            }
+            return
+        }
+    }
+    if normal && (no_modifier(mods) && code is 'd' && pending.ends_with("d")) &&
+        modal_count(pending[0..pending.len() - 1]).is_some() {
+        if kind == terminal.KEY_PRESS {
+            let row = reader.row()
+            if s.quickfix_has_row(body) { s.quickfix_delete(row) }
+            else { s.set_quickfix_prefix(0); s.notify("Resize to read Quickfix entries", now) }
+        }
+        return
+    }
+    if normal && count.is_some() {
+        if no_modifier(mods) && code == terminal.KEY_ENTER {
+            if kind == terminal.KEY_PRESS { s.quickfix_visit(reader.row(), true, body, now) }
+            return
+        }
+        if no_modifier(mods) && code is 'q' | 'Q' || mods == terminal.MOD_CTRL && code == 'q' {
+            if kind == terminal.KEY_PRESS { s.leave_quickfix(true); s.quickfix.draining = true }
+            return
+        }
+        if mods == terminal.MOD_CTRL && code == 'k' {
+            if kind == terminal.KEY_PRESS { s.quickfix_return(now) }
+            return
+        }
+        if mods == terminal.MOD_CTRL && code == 'w' || no_modifier(mods) && code is '[' | ']' {
+            if kind == terminal.KEY_PRESS {
+                s.quickfix.count = count ?? 1
+                s.set_quickfix_prefix(code.to_u8())
+            }
+            return
+        }
+        if no_modifier(mods) && code is ':' | '/' | '?' {
+            if kind == terminal.KEY_PRESS {
+                s.quickfix.offer = .None
+                s.set_quickfix_prefix(0)
+                if code == ':' { s.begin_command("") }
+                else {
+                    s.quickfix.count = count ?? 1
+                    let p = den.prompt.Prompt.new(if code == '?' { .Backward } else { .Forward }, "")
+                    s.attach_prompt(mut p)
+                    s.quickfix.search = .Some(move p)
+                }
+            }
+            return
+        }
+        if no_modifier(mods) && code is 'n' | 'N' { s.quickfix_repeat(code == 'N', count ?? 1, now); return }
+    }
+    // Numeric prefixes can be part of a fresh repeated [q/]q visit.
+    if !(normal && count.is_some() && no_modifier(mods) && code >= '0' && code <= '9') { s.quickfix.offer = .None }
+    if move document_key(code, mods, mode) is .Some(key) {
+        let q = s.workspace.take_quickfix()
+        if move q.list.take() is .Some(list) {
+            let _ = s.buffers.handle_generated(mut list.editor, key)
+            q.list = .Some(move list)
+        }
+        s.workspace.put_quickfix(move q)
+    }
+}
+
+fn Session.set_quickfix_prefix(mut s: Session, prefix: u8) {
+    let q = s.workspace.take_quickfix()
+    if move q.list.take() is .Some(list) {
+        list.prefix = prefix
+        list.editor.cancel_pending()
+        q.list = .Some(move list)
+    }
+    s.workspace.put_quickfix(move q)
+}
+
+fn Session.quickfix_accept_search(mut s: Session, query: str, reverse: bool, now: u64) -> bool {
+    let q = s.workspace.take_quickfix()
+    let ok = false
+    if move q.list.take() is .Some(list) {
+        let result = try {
+            den.search.enforce_limits(list.editor.source().len(), query)?
+            let text = list.editor.text()
+            list.search.begin(list.editor.cursor(), if reverse { .Backward } else { .Forward }, s.quickfix.count)
+            let _ = list.search.preview(text, list.revision, den.search.Query.typed(.Exact, query, .Default))?
+            let hit = list.search.accept(text, list.revision, mut list.repeat)?
+            if hit is .Some(target) { list.editor.jump_to(target.cursor) }
+            else { s.notify("No Quickfix text matches", now) }
+            true
+        } catch { den.search.SearchError { message } => { s.notify(move message, now); false } }
+        ok = result
+        q.list = .Some(move list)
+    }
+    s.workspace.put_quickfix(move q)
+    ok
+}
+
+fn Session.quickfix_repeat(mut s: Session, reverse: bool, count: u64, now: u64) {
+    let q = s.workspace.take_quickfix()
+    if move q.list.take() is .Some(list) {
+        try {
+            let target = list.search.repeat_in(list.editor.source(), list.revision, list.editor.cursor(), count, reverse, list.repeat)?
+            if target is .Some(hit) { list.editor.jump_to(hit.cursor) }
+            else { s.notify("No Quickfix text matches", now) }
+        } catch { den.search.SearchError { message } => s.notify(move message, now) }
+        q.list = .Some(move list)
+    }
+    s.workspace.put_quickfix(move q)
+}

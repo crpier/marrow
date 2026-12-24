@@ -1,0 +1,33 @@
+namespace den.view
+
+test "modal prompt overlay keeps a covered search hit visible and owns the real caret" {
+    let grid = terminal.new_grid(64, 10)
+    let frame = den.layout.Area { width: 64, height: 10 }
+    let theme = den.theme.Theme.macchiato()
+    let body = begin_frame_themed(mut grid, frame, theme)
+    let hit = ScreenCaret { x: 25, y: 3 }
+    let _ = terminal.put_str(mut grid, hit.x, hit.y, "target", terminal.default_style())
+    let p = den.prompt.Prompt.new(.Backward, "a界e\u{301}")
+    let _ = p.handle(.Left)
+    let overlay = Prompt.from_input(p, body, "Exact", .Some(hit))
+    let shape = draw_chrome_themed(mut grid, frame, Status { mode: "NORMAL" }, .Some(hit), .Block,
+        .Some(move overlay), "", theme)
+    assert row_text(grid, hit.x, hit.y, 6) == "target"
+    assert grid.cursor_visible && grid.cursor_row != hit.y
+    assert terminal.cell_text(grid, grid.cursor_col, grid.cursor_row) == "e\u{301}"
+    assert shape == .Bar
+    assert row_text(grid, 1, 9, 16) == "SEARCH · INSERT "
+}
+
+test "prompt geometry never masks the preview target merely to fit suggestions" {
+    for height in 2u64..15 {
+        let body = den.layout.Area { x: 4, y: 1, width: 52, height }
+        for y in body.y..body.y + height {
+            let hit = ScreenCaret { x: 12, y }
+            let (top, boxed, rows) = prompt_geometry(body, 6, .Some(hit))
+            let bottom = top + if boxed { 3 + rows } else { 1u64 }
+            assert rows <= 6 && top >= body.y && bottom <= body.y + height
+            assert y < top || y >= bottom
+        }
+    }
+}

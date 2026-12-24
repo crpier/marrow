@@ -1,0 +1,242 @@
+namespace den.layout_tests
+
+priv fn id(value: u64) -> den.layout.PaneId { den.layout.PaneId { value } }
+
+priv fn area(x: u64, y: u64, width: u64, height: u64) -> den.layout.Area {
+    den.layout.Area { x, y, width, height }
+}
+
+priv fn pane(value: u64, x: u64, y: u64, width: u64, height: u64) -> den.layout.Placement {
+    den.layout.Placement { id: id(value), area: area(x, y, width, height) }
+}
+
+test "nested pane geometry, separators, and outer-edge moves keep stable IDs" {
+    let body = area(5, 2, 81, 20)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .After, body) is .Ok(_)
+    assert l.split(id(1), id(2), .Rows, .After, body) is .Ok(_)
+    let g = l.geometry(body, id(2))
+    assert g.panes == [pane(0, 5, 2, 40, 20), pane(1, 46, 2, 40, 10), pane(2, 46, 13, 40, 9)]
+    assert g.separators == [
+        den.layout.Separator { axis: .Columns, area: area(45, 2, 1, 20) },
+        den.layout.Separator { axis: .Rows, area: area(46, 12, 40, 1) },
+    ]
+    assert l.minimum_size() == (9u64, 3u64)
+    assert l.move_to_edge(id(2), .Up, body) is .Ok(_)
+    assert l.geometry(body, id(2)).panes == [pane(2, 5, 2, 81, 10), pane(0, 5, 13, 40, 9), pane(1, 46, 13, 40, 9)]
+    assert l.move_to_edge(id(0), .Right, body) is .Ok(_)
+    assert l.geometry(body, id(0)).panes == [pane(2, 5, 2, 40, 10), pane(1, 5, 13, 40, 9), pane(0, 46, 2, 40, 20)]
+}
+
+test "displayed caret selects the neighbor along both axes and clamps to the pane" {
+    let body = area(0, 0, 81, 20)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .After, body) is .Ok(_)
+    assert l.split(id(1), id(2), .Rows, .After, body) is .Ok(_)
+    assert l.focus_direction(id(0), .Right, den.layout.Caret { row: 1 }, 1, body) == id(1)
+    assert l.focus_direction(id(0), .Right, den.layout.Caret { row: 14 }, 1, body) == id(2)
+    assert l.focus_direction(id(0), .Right, den.layout.Caret { row: std.u64.MAX }, 1, body) == id(2)
+    assert l.focus_direction(id(2), .Left, den.layout.Caret {}, 99, body) == id(0)
+    assert l.focus_direction(id(2), .Up, den.layout.Caret {}, 1, body) == id(1)
+    assert l.focus_direction(id(1), .Up, den.layout.Caret {}, 1, body) == id(1)
+    assert l.move_to_edge(id(2), .Down, body) is .Ok(_)
+    assert l.focus_direction(id(2), .Up, den.layout.Caret { column: 20 }, 1, body) == id(0)
+    assert l.focus_direction(id(2), .Up, den.layout.Caret { column: 60 }, 1, body) == id(1)
+}
+
+test "directional ranks use distance, caret miss, overlap, then traversal order" {
+    let areas: Vec<den.layout.Placement> = [
+        pane(0, 0, 0, 10, 10),
+        pane(1, 11, 0, 5, 2),
+        pane(2, 13, 3, 5, 7),
+        pane(3, 10, 10, 5, 7),
+        pane(4, 10, 0, 0, 10),
+    ]
+    assert den.layout.neighbor(areas.view_of(), id(0), .Right, den.layout.Caret { row: 8 }) == .Some(id(1))
+    let staggered: Vec<den.layout.Placement> = [pane(0, 0, 0, 10, 10), pane(1, 11, 0, 5, 2), pane(2, 11, 3, 5, 7)]
+    assert den.layout.neighbor(staggered.view_of(), id(0), .Right, den.layout.Caret { row: 1 }) == .Some(id(1))
+    assert den.layout.neighbor(staggered.view_of(), id(0), .Right, den.layout.Caret { row: 2 }) == .Some(id(2))
+    let tied: Vec<den.layout.Placement> = [pane(0, 0, 0, 10, 9), pane(2, 11, 6, 5, 3), pane(1, 11, 0, 5, 3)]
+    assert den.layout.neighbor(tied.view_of(), id(0), .Right, den.layout.Caret { row: 4 }) == .Some(id(2))
+    assert den.layout.neighbor(tied.view_of(), id(99), .Right, den.layout.Caret {}) == .None
+}
+
+test "equalize divides cells among leaves, not subtrees, and counted focus crosses both splits" {
+    let body = area(0, 0, 81, 20)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .After, body) is .Ok(_)
+    assert l.split(id(1), id(2), .Columns, .After, body) is .Ok(_)
+    l.equalize(body)
+    assert l.geometry(body, id(0)).panes == [pane(0, 0, 0, 26, 20), pane(1, 27, 0, 27, 20), pane(2, 55, 0, 26, 20)]
+    assert l.focus_direction(id(0), .Right, den.layout.Caret {}, 0, body) == id(0)
+    assert l.focus_direction(id(0), .Right, den.layout.Caret {}, 2, body) == id(2)
+    assert l.focus_direction(id(2), .Left, den.layout.Caret {}, std.u64.MAX, body) == id(0)
+}
+
+test "resize changes the nearest divider first and grows through an ancestor when needed" {
+    let body = area(0, 0, 81, 20)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .After, body) is .Ok(_)
+    assert l.split(id(1), id(2), .Columns, .After, body) is .Ok(_)
+    l.equalize(body)
+    assert l.resize_by(id(1), .Columns, body, 12)
+    let resized = l.geometry(body, id(1))
+    assert resized.panes == [pane(0, 0, 0, 26, 20), pane(1, 27, 0, 39, 20), pane(2, 67, 0, 14, 20)]
+    assert !l.resize_by(id(1), .Rows, body, 5)
+    assert l.resize_to(id(1), .Columns, body, 65)
+    assert l.geometry(body, id(1)).panes[1].area.width == 65
+    assert l.resize_to(id(1), .Columns, body, std.u64.MAX)
+    assert l.geometry(body, id(1)).panes == [pane(0, 0, 0, 4, 20), pane(1, 5, 0, 71, 20), pane(2, 77, 0, 4, 20)]
+    assert !l.resize_by(id(1), .Columns, body, std.i64.MAX)
+    assert l.resize_by(id(1), .Columns, body, std.i64.MIN)
+    assert l.geometry(body, id(1)).panes[1].area.width == 4
+    assert !l.resize_to(id(1), .Columns, body, 1)
+}
+
+test "row sizing matches the nested split reference" {
+    let body = area(0, 0, 81, 20)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .After, body) is .Ok(_)
+    assert l.split(id(1), id(2), .Rows, .After, body) is .Ok(_)
+    assert l.resize_by(id(2), .Rows, body, 3)
+    assert l.geometry(body, id(2)).panes[2] == pane(2, 41, 8, 40, 12)
+    l.equalize(body)
+    assert l.geometry(body, id(2)).panes[2] == pane(2, 41, 11, 40, 9)
+}
+
+test "tiny bodies hide but do not delete panes, and refused moves are atomic" {
+    let body = area(4, 2, 20, 7)
+    let thin = area(4, 2, 2, 1)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .Before, body) is .Ok(_)
+    assert l.resize_by(id(1), .Columns, body, 2)
+    let before = l.geometry(body, id(1))
+    let tiny = l.geometry(thin, id(0))
+    assert tiny.panes == [pane(0, 4, 2, 2, 1)]
+    assert tiny.separators.len() == 0
+    assert l.ids() == [id(1), id(0)]
+    assert l.focus_direction(id(0), .Left, den.layout.Caret {}, 1, thin) == id(0)
+    assert !l.resize_by(id(1), .Columns, thin, 2)
+    assert l.move_to_edge(id(0), .Left, thin) is .Err(.NoRoom)
+    assert l.split(id(0), id(2), .Rows, .After, thin) is .Err(.NoRoom)
+    assert l.geometry(body, id(1)).panes == before.panes
+    l.equalize(thin)
+    assert l.geometry(body, id(1)).panes == [pane(1, 4, 2, 10, 7), pane(0, 15, 2, 9, 7)]
+    assert l.geometry(area(4, 2, 0, 0), id(0)).panes == [pane(0, 4, 2, 0, 0)]
+    assert l.geometry(thin, id(9)).panes.len() == 0
+}
+
+test "split preflight uses the projected body including a new buffer row" {
+    let l = den.layout.Layout.new(id(0))
+    let short = area(0, 1, 65, 2)
+    let enough = area(0, 1, 65, 3)
+    assert !l.can_split(id(0), .Rows, short)
+    assert !l.can_split(id(0), .Columns, area(0, 0, 8, 10))
+    assert l.can_split(id(0), .Rows, enough)
+    assert l.split(id(0), id(1), .Rows, .After, short) is .Err(.NoRoom)
+    assert l.split(id(9), id(1), .Rows, .After, enough) is .Err(.MissingPane)
+    assert l.split(id(0), id(0), .Rows, .After, enough) is .Err(.DuplicatePane)
+    assert l.split(id(0), id(1), .Rows, .After, enough) is .Ok(_)
+    assert l.geometry(enough, id(0)).panes == [pane(0, 0, 1, 65, 1), pane(1, 0, 3, 65, 1)]
+    assert l.move_to_edge(id(0), .Right, area(0, 1, 4, 3)) is .Err(.NoRoom)
+    assert l.ids() == [id(0), id(1)]
+}
+
+test "opening and closing a full-width bottom pane restores the resized editor tree" {
+    let body = area(0, 0, 100, 30)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .After, body) is .Ok(_)
+    assert l.resize_by(id(1), .Columns, body, 12)
+    let before = l.geometry(body, id(1))
+    assert l.append_bottom(id(2), body, std.u16.MAX.to_u64()) is .Ok(_)
+    let visible = l.geometry(body, id(2))
+    assert visible.panes == [pane(0, 0, 0, 38, 20), pane(1, 39, 0, 61, 20), pane(2, 0, 21, 100, 9)]
+    assert l.close_neighbor(id(2)) == .Some(id(1))
+    assert l.close(id(2)) is .Ok(next) && next == id(1)
+    assert l.geometry(body, id(1)).panes == before.panes
+    assert l.geometry(body, id(1)).separators == before.separators
+    assert l.append_bottom(id(3), body, 4) is .Ok(_)
+    assert l.geometry(body, id(3)).panes[2] == pane(3, 0, 26, 100, 4)
+}
+
+test "edge panes refuse insufficient room without editing the current tree" {
+    let l = den.layout.Layout.new(id(0))
+    let body = area(5, 3, 38, 4)
+    assert l.prepend_sidebar(id(1), area(5, 3, 37, 4)) is .Err(.NoRoom)
+    assert l.append_bottom(id(1), body, 1) is .Err(.NoRoom)
+    assert l.append_bottom(id(1), area(5, 3, 38, 3), 9) is .Err(.NoRoom)
+    assert l.prepend_sidebar(id(1), body) is .Ok(_)
+    assert l.geometry(body, id(1)).panes == [pane(1, 5, 3, 18, 4), pane(0, 24, 3, 19, 4)]
+    assert l.append_bottom(id(2), body, 9) is .Ok(_)
+    assert l.geometry(body, id(2)).panes == [pane(1, 5, 3, 18, 1), pane(0, 24, 3, 19, 1), pane(2, 5, 5, 38, 2)]
+}
+
+test "closing chooses the sibling subtree edge and refuses to remove the last pane" {
+    let body = area(0, 0, 81, 20)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Rows, .After, body) is .Ok(_)
+    assert l.split(id(1), id(2), .Columns, .Before, body) is .Ok(_)
+    assert l.close_neighbor(id(0)) == .Some(id(2))
+    assert l.close(id(0)) is .Ok(next) && next == id(2)
+    assert l.geometry(body, id(2)).panes == [pane(2, 0, 0, 40, 20), pane(1, 41, 0, 40, 20)]
+    assert l.close(id(9)) is .Err(.MissingPane)
+    assert !l.keep_only(id(9))
+    assert l.keep_only(id(1))
+    assert l.close_neighbor(id(1)) == .None
+    assert l.close(id(1)) is .Err(.LastPane)
+    assert l.geometry(body, id(1)).panes == [pane(1, 0, 0, 81, 20)]
+}
+
+test "projecting a saved layout prunes and remaps panes without disturbing surviving shares" {
+    let body = area(0, 0, 81, 20)
+    let l = den.layout.Layout.new(id(0))
+    assert l.split(id(0), id(1), .Columns, .After, body) is .Ok(_)
+    assert l.resize_by(id(0), .Columns, body, 10)
+    assert l.split(id(1), id(2), .Rows, .After, body) is .Ok(_)
+    let result = l.filter_map_ids() { old =>
+        if old == id(0) { .Some(id(2)) } else if old == id(2) { .Some(id(0)) } else { .None }
+    }
+    let .Ok(.Some(projected)) = move result else { assert false; return }
+    assert projected.geometry(body, id(2)).panes == [pane(2, 0, 0, 50, 20), pane(0, 51, 0, 30, 20)]
+    assert l.ids() == [id(0), id(1), id(2)]
+    assert l.filter_map_ids() { _ => .None } is .Ok(.None)
+    assert l.filter_map_ids() { _ => .Some(id(8)) } is .Err(.DuplicatePane)
+}
+
+test "pane allocation is shared across tabs and never reuses a closed pane ID" {
+    let ids = den.layout.PaneIds.new()
+    let .Some(first) = ids.allocate() else { assert false; return }
+    let .Some(second) = ids.allocate() else { assert false; return }
+    let .Some(split) = ids.allocate() else { assert false; return }
+    let editor = den.layout.Layout.new(first)
+    let other = den.layout.Layout.new(second)
+    let body = area(0, 0, 16, 5)
+    assert editor.split(first, split, .Columns, .After, body) is .Ok(_)
+    assert editor.close(split) is .Ok(_)
+    assert ids.allocate() == .Some(id(3))
+    assert editor.ids() == [id(0)]
+    assert other.ids() == [id(1)]
+    let last = den.layout.PaneIds.starting_at(std.u64.MAX)
+    assert last.allocate() == .Some(id(std.u64.MAX))
+    assert last.allocate() == .None
+}
+
+test "the pane ceiling is atomic and recycled slots still accept new stable IDs" {
+    let body = area(0, 0, 200, 80)
+    let l = den.layout.Layout.new(id(0))
+    for i in 1..32u64 {
+        assert l.split(id(i - 1), id(i), .Columns, .After, body) is .Ok(_)
+    }
+    assert l.minimum_size() == (159u64, 1u64)
+    assert !l.can_split(id(31), .Rows, body)
+    assert l.split(id(31), id(32), .Rows, .After, body) is .Err(.LimitReached)
+    assert l.count() == 32
+    for i in 31..101u64 {
+        assert l.close(id(i)) is .Ok(_)
+        assert !l.contains(id(i))
+        assert l.split(id(30), id(i + 1), .Columns, .After, body) is .Ok(_)
+    }
+    assert l.count() == 32
+    assert l.ids()[31] == id(101)
+    assert l.geometry(body, id(101)).panes.len() == 32
+}

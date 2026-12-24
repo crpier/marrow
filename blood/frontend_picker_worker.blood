@@ -1,0 +1,185 @@
+namespace den.frontend
+
+const INPUT_WORK_POLL_NS: u64 = 8_000_000
+
+struct PickerResolve {
+    serial: u64,
+    facts: den.project.Facts,
+}
+
+struct PickerDiscovery {
+    ticket: den.picker.Ticket,
+    source: den.picker.Source,
+    overlays: Vec<den.project.Overlay> = [],
+}
+
+enum PickerWork { Resolve(PickerResolve), Discover(PickerDiscovery) }
+
+// Picker discovery and local search cannot both own the input. Reuse the
+// bounded mailbox, but keep their separate notions of a current request.
+enum InputWork { Picker(PickerWork), Search(SearchWork), CommandHistory(str),
+    InsertPath(InsertPathWork), CommandPath(den.prompt.PathRequest), Quickfix(QuickfixWork), QuickfixPreview(QuickfixPreviewWork) }
+enum InputReply {
+    Scope(u64, Result<den.project.Scope, den.project.Error>),
+    Rows(den.picker.Ticket, Result<Vec<den.picker.Candidate>, den.picker.Error>),
+    Search(SearchReply),
+    CommandHistory(Result<den.prompt.Commands, str>),
+    InsertPath(u64, Vec<den.prompt.PathMatch>),
+    CommandPath(den.prompt.PathReply),
+    Quickfix(QuickfixReply),
+    QuickfixPreview(QuickfixPreviewReply),
+}
+
+fn input_worker(requests: std.sync.Channel<InputWork>, replies: std.sync.Channel<InputReply>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    loop {
+        let work = try { requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if requests.is_closed() { return }
+        let reply = match move work {
+            .Picker(.Resolve(job)) => InputReply.Scope(job.serial, try job.facts.resolve()),
+            .Picker(.Discover(job)) => InputReply.Rows(job.ticket, try job.source.discover(job.overlays.view_of())),
+            .Search(job) => InputReply.Search(SearchWork.run(move job)),
+            .Quickfix(job) => InputReply.Quickfix(job.run()),
+            .QuickfixPreview(job) => InputReply.QuickfixPreview(job.run()),
+            .CommandHistory(root) => InputReply.CommandHistory(load_commands(root)),
+            .InsertPath(job) => InputReply.InsertPath(job.ticket, den.prompt.scan_paths(job.directory, job.query, job.spelling)),
+            .CommandPath(job) => InputReply.CommandPath(job.run()),
+        }
+        if replies.send(move reply) is .Err(_) { return }
+    }
+}
+
+fn drive_with_input_worker(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, wall: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks,
+        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, den.explorer.RenameSys }
+{
+    let requests = std.sync.Channel.new<InputWork>(1)
+    let replies = std.sync.Channel.new<InputReply>(1)
+    defer requests.release()
+    defer replies.release()
+    let lsp_work = std.sync.Channel.new<LspWork>(1)
+    let lsp_replies = std.sync.Channel.new<LspReply>(8)
+    let generation = std.sync.Atomic.new(0u64)
+    defer lsp_work.release()
+    defer lsp_replies.release()
+    scope {
+        let worker = fork { provide { std.sys.Env.Snapshot } { input_worker(requests, replies) } }
+        let completed = drive(mut host, mut s, mut t, mut roam, wall, requests, replies, lsp_work, lsp_replies, generation)
+        // Closing both mailboxes wakes idle work and prevents publishing on
+        // shutdown. One running request may still need its process deadline.
+        requests.close()
+        replies.close()
+        worker.join_ok()
+        completed
+    }
+}
+
+fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>,
+    replies: std.sync.Channel<InputReply>, t: TerminalUi, roam: den.roam.Client, now: u64) -> bool
+{
+    let changed = false
+    if move replies.try_recv() is .Ok(reply) {
+        match move reply {
+            .InsertPath(ticket, rows) => {
+                s.paths.busy = false
+                changed = s.install_insert_paths(ticket, move rows, t, roam)
+            },
+            .CommandPath(result) => {
+                s.paths.busy = false
+                if move s.command.take() is .Some(prompt) {
+                    changed = s.completion.focused && prompt.install_paths(move result)
+                    s.command = .Some(move prompt)
+                }
+            },
+            .CommandHistory(result) => {
+                s.install_commands(move result, t.jobs.focused().is_some(), now)
+                changed = true
+            },
+            .Quickfix(result) => {
+                s.quickfix.busy = false
+                if s.quickfix.visit.is_some() && result.serial == s.quickfix.serial {
+                    s.quickfix.ready = .Some(move result)
+                }
+            },
+            .QuickfixPreview(result) => {
+                s.picker.busy = false
+                changed = s.install_quickfix_preview(move result)
+            },
+            .Search(result) => {
+                s.search.busy = false
+                s.install_search(move result, now)
+                changed = true
+            },
+            .Scope(serial, result) => {
+                s.picker.busy = false
+                changed = s.picker_scope(serial, move result, document_body(t), now)
+            },
+            .Rows(ticket, .Ok(rows)) => {
+                s.picker.busy = false
+                changed = s.picker.control.install(ticket, move rows)
+                if changed { s.retry_picker_accept(document_body(t), now) }
+            },
+            .Rows(ticket, .Err(error)) => {
+                s.picker.busy = false
+                changed = s.picker.control.reject(ticket, error.message)
+                if changed {
+                    // A failed request cannot fulfill its deferred open. A
+                    // stale failure must not discard a newer request's intent.
+                    s.picker.accept = .None
+                    s.picker.feedback = ""
+                }
+            },
+        }
+    }
+    if s.search.prompt is .Some(p) && p.due != 0 && now >= p.due && s.input_worker_idle() {
+        if s.inline_search() { s.preview_search(now) }
+        else if move s.take_search_work(now) is .Some(job) {
+            assert requests.try_send(.Search(move job)).is_ok()
+            s.search.busy = true
+        }
+        changed = true
+    }
+    if s.input_worker_idle() && move s.quickfix.queued.take() is .Some(job) {
+        assert requests.try_send(.Quickfix(move job)).is_ok()
+        s.quickfix.busy = true
+    }
+    if s.input_worker_idle() && now >= s.picker.not_before {
+        let work = s.picker.work.take()
+        if move work is .Some(job) {
+            let ready = match move job {
+                .Discover(discover) => {
+                    if discover.source is .Grep(req) && !req.disk_only {
+                        discover.overlays = den.picker.dirty_overlays(s.buffers, s.picker.ids.view_of())
+                    }
+                    PickerWork.Discover(move discover)
+                },
+                .Resolve(resolve) => PickerWork.Resolve(move resolve),
+            }
+            // Exactly one request can be outstanding, with one newer request
+            // retained in the frontend. A full/closed mailbox is an invariant violation.
+            assert requests.try_send(.Picker(move ready)).is_ok()
+            s.picker.busy = true
+        }
+    }
+    if s.input_worker_idle() && s.command.is_some() && s.command_recall == .Unrequested {
+        if s.navigation.root is .Some(root) {
+            assert requests.try_send(.CommandHistory(root.clone())).is_ok()
+            s.command_recall = .Loading
+        } else { s.command_recall = .Ready }
+    }
+    if s.input_worker_idle() { s.dispatch_path_work(requests, t, roam, now) }
+    if s.input_worker_idle() && move s.picker.quickfix_preview.take() is .Some(job) {
+        assert requests.try_send(.QuickfixPreview(move job)).is_ok()
+        s.picker.busy = true
+    }
+    let search_due = if s.search.prompt is .Some(prompt) { prompt.due } else { 0 }
+    s.work_at = if !s.input_worker_idle() { now + INPUT_WORK_POLL_NS }
+        else { next_deadline(s.paths.due,
+            if s.picker.work.is_some() { next_deadline(s.picker.not_before, search_due) } else { search_due }) }
+    changed
+}
+
+fn Session.input_worker_idle(s: Session) -> bool {
+    !s.picker.busy && !s.search.busy && !s.paths.busy && !s.quickfix.busy && s.command_recall != .Loading
+}

@@ -1,0 +1,270 @@
+/// Embedded terminal transport. Neither shell lifetime nor VT state depends on an outer UI.
+namespace den.shell
+
+priv const SCROLLBACK_BYTES: u64 = 4 * 1024 * 1024
+priv const INPUT_BYTES: u64 = 64 * 1024
+priv const QUEUE_BYTES: u64 = INPUT_BYTES + 32 * 1024
+priv const WRITE_CHUNK: u64 = 4096
+priv const EXIT_DRAIN_NS: u64 = 80_000_000
+
+/// Owns the child and its emulator. Consume it with `shutdown`, even after exit.
+pub struct Session {
+    priv child: Option<pty.Pty>,
+    priv state: SessionState,
+}
+
+priv struct SessionState {
+    screen: vt.Terminal,
+    output: std.bytes.Bytes,
+    pending: std.bytes.Bytes,
+    sent: u64,
+    events: Vec<vt.Event>,
+    exit_seen_at: Option<u64>,
+    exit: Option<pty.ExitStatus>,
+    hung_up: bool,
+}
+
+/// Start an executable with explicit argv and working directory (empty inherits cwd).
+/// Keep spawn and explicit shutdown off an event loop that cannot wait for child management.
+pub fn Session.spawn(program: str, args: [str], cwd: str, size: vt.GridSize) -> Session
+    needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    let env = std.sys.Env.vars()
+    Session.spawn_with_env(program, args, cwd, size, move env)?
+}
+
+/// Start with an environment snapshot (for example `std.sys.Env.vars()` taken before
+/// moving startup onto a worker). Den still overrides the nested terminal identity.
+pub fn Session.spawn_with_env(program: str, args: [str], cwd: str, size: vt.GridSize, move env: Vec<(str, str)>) -> Session
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target_os() >= 2u8 {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    let winsize = shell_winsize(size)?
+    let child = pty.Pty.spawn(program, args, pty.SpawnOptions {
+        cwd: cwd.clone(), size: winsize, env: .Clear(shell_environment(program, move env)),
+    })?
+    errdefer shell_abort(move child)
+    let .Some(fd) = child.wait_handle().as_raw_fd() else {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    try { std.os.fcntl_nonblocking(fd, true)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, program),
+    }
+    Session {
+        child: .Some(move child),
+        state: SessionState {
+            screen: vt.Terminal.with_config(vt.Config { size, scrollback: .Bytes(SCROLLBACK_BYTES) }),
+            output: std.bytes.Bytes.with_capacity(std.sys.READ_SPARE),
+            pending: std.bytes.Bytes.new(),
+            sent: 0,
+            events: Vec.new<vt.Event>(),
+            exit_seen_at: .None,
+            exit: .None,
+            hung_up: false,
+        },
+    }
+}
+
+priv fn shell_abort(move child: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let _ = pty.Pty.kill_and_close(move child)
+}
+
+priv fn shell_winsize(size: vt.GridSize) -> pty.WinSize fails { std.sys.IoError } {
+    if size.rows < vt.MIN_DIM || size.rows > vt.MAX_ROWS || size.cols < vt.MIN_DIM || size.cols > vt.MAX_COLS {
+        fail std.sys.io(.Invalid, "terminal dimensions")
+    }
+    pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16())
+}
+
+priv fn shell_environment(program: str, move inherited: Vec<(str, str)>) -> Vec<(str, str)> {
+    // Use a copied environment rather than letting fork/exec read mutable libc
+    // environ. Do not let the child mistake the outer terminal for this emulator.
+    let env = Vec.with_capacity<(str, str)>(inherited.len() + 3u64)
+    let fish_cursor_supplied = false
+    for (key, value) in move inherited {
+        if key == "fish_vi_force_cursor" { fish_cursor_supplied = true }
+        if key != "TERM" && key != "COLORTERM" && key != "TERM_PROGRAM" && key != "TERM_PROGRAM_VERSION"
+            && key != "KITTY_WINDOW_ID" && key != "GHOSTTY_RESOURCES_DIR" && key != "WINDOWID" {
+            env.push((move key, move value))
+        }
+    }
+    env.push(("TERM", "xterm-256color"))
+    env.push(("COLORTERM", "truecolor"))
+    if (program == "fish" || program.ends_with("/fish")) && !fish_cursor_supplied {
+        env.push(("fish_vi_force_cursor", "1"))
+    }
+    env
+}
+
+/// Read the live VT state or snapshot the selected viewport. This lends data only;
+/// don't write child text, titles or hyperlinks back to the outer terminal as escapes.
+pub fn Session.terminal(s: Session) -> view vt.Terminal { s.state.screen }
+
+/// Reuse a render snapshot and acknowledge the emulator's dirty rows.
+pub fn Session.snapshot_into(mut s: Session, mut out: vt.Snapshot) {
+    s.state.screen.snapshot_into(mut out)
+    s.state.screen.clear_dirty()
+}
+
+pub fn Session.scroll(mut s: Session, target: vt.ScrollTarget) {
+    s.state.screen.scroll(target)
+}
+
+/// Available once pump has recorded the child status and finished its final output drain.
+pub fn Session.exit_status(s: Session) -> Option<pty.ExitStatus> { s.state.exit }
+
+/// Returns false when input is no longer accepted (including PTY EOF before child exit).
+pub fn Session.accepts_input(s: Session) -> bool { s.state.accepts_input() }
+
+priv fn SessionState.accepts_input(s: SessionState) -> bool {
+    s.exit_seen_at.is_none() && !s.hung_up
+}
+
+/// All-or-nothing enqueue for trusted frontend input. Treat WouldBlock as backpressure;
+/// split a payload larger than INPUT_BYTES into separate ordered calls if needed.
+pub fn Session.send_bytes(mut s: Session, bytes: [u8]) fails { std.sys.IoError } {
+    if !s.accepts_input() { fail std.sys.io(.BrokenPipe, "terminal input") }
+    if bytes.len() > INPUT_BYTES { fail std.sys.io(.Invalid, "terminal input too large") }
+    if !s.state.enqueue(bytes, INPUT_BYTES) { fail std.sys.io(.WouldBlock, "terminal input queue") }
+}
+
+pub fn Session.send_key(mut s: Session, event: vt.KeyEvent) fails { std.sys.IoError } {
+    // Kitty associated text can expand to several bytes per input byte.
+    if event.text.len() > WRITE_CHUNK { fail std.sys.io(.Invalid, "terminal key text too large") }
+    let bytes = s.state.screen.encode_key(event, .None)
+    s.send_bytes(bytes.view_of())?
+}
+
+/// VT handles control filtering, line endings and bracketed paste. The frontend owns
+/// confirmation for multiline paste and must not retry a payload rejected as too large.
+pub fn Session.paste(mut s: Session, text: str) fails { std.sys.IoError } {
+    if text.len() > INPUT_BYTES { fail std.sys.io(.Invalid, "terminal paste too large") }
+    let bytes = s.state.screen.encode_paste(text)
+    s.send_bytes(bytes.view_of())?
+}
+
+pub fn Session.resize(mut s: Session, size: vt.GridSize) needs { pty.PtySys } fails { std.sys.IoError } {
+    let winsize = shell_winsize(size)?
+    if s.state.screen.size() == size { return }
+    if s.accepts_input() && s.child is .Some(child) { child.resize(winsize)? }
+    s.state.screen.resize(size.rows, size.cols)
+    s.state.collect_replies()
+}
+
+priv fn SessionState.enqueue(mut s: SessionState, bytes: [u8], limit: u64) -> bool {
+    if bytes.len() == 0 { return true }
+    let remaining = s.pending.len() - s.sent
+    if remaining + bytes.len() > limit { return false }
+    if s.pending.len() + bytes.len() > limit {
+        s.pending.copy_within(0, s.sent, remaining)
+        s.pending.truncate(remaining)
+        s.sent = 0
+    }
+    s.pending.push_bytes(bytes)
+    true
+}
+
+priv fn SessionState.collect_replies(mut s: SessionState) {
+    let events = std.mem.replace(mut s.events, Vec.new<vt.Event>())
+    s.screen.drain_events(mut events)
+    if s.accepts_input() {
+        for event in events {
+            // Only replies generated by VT go back to this child. OSC clipboard,
+            // notifications, etc. never reach the host. A flood can lose replies
+            // when the bounded FIFO is full, but cannot impede reading output.
+            if event is .Reply(reply) { let _ = s.enqueue(reply.view_of(), QUEUE_BYTES) }
+        }
+    }
+    events.clear()
+    s.events = move events
+}
+
+/// Poll the child and do one bounded read and one bounded write with O_NONBLOCK.
+/// True means bytes moved or the child finished. On an I/O failure the caller still
+/// owns the handle and must shut it down; the last screen is still available.
+pub fn Session.pump(mut s: Session) -> bool needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let slot = move s.child
+    let result: Result<bool, std.sys.IoError> = match move slot {
+        .Some(child) => {
+            let progress = try s.state.pump_child(mut child)
+            s.child = if s.state.exit.is_some() {
+                // try_wait already reaped the leader. POSIX close only releases its fd.
+                let _ = pty.Pty.close(move child)
+                s.state.pending.clear()
+                s.state.sent = 0
+                .None
+            } else { .Some(move child) }
+            progress
+        },
+        .None => {
+            s.child = .None
+            .Ok(false)
+        },
+    }
+    match move result {
+        .Ok(progressed) => progressed,
+        .Err(error) => fail move error,
+    }
+}
+
+priv fn SessionState.pump_child(mut s: SessionState, mut child: pty.Pty) -> bool
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let status = child.try_wait()
+    if status.is_some() && s.exit_seen_at.is_none() { s.exit_seen_at = .Some(std.perf.now_ns()) }
+    let got = s.read_child(mut child)?
+    if status is .Some(final_status) && s.exit_seen_at is .Some(since) {
+        // Once the leader is gone, never wait on descendants that kept the slave open.
+        if got == 0 || std.perf.now_ns() - since >= EXIT_DRAIN_NS {
+            s.exit = .Some(final_status)
+            return true
+        }
+    }
+    let wrote = if s.accepts_input() { s.write_child(mut child)? } else { 0u64 }
+    got > 0 || wrote > 0
+}
+
+priv fn SessionState.read_child(mut s: SessionState, mut child: pty.Pty) -> u64
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    s.output.clear()
+    let got = try { child.read_some(mut s.output)? } catch {
+        std.sys.IoError { kind, path } => if kind is .WouldBlock { 0u64 } else { fail std.sys.io(kind, path) },
+    }
+    if child.is_eof() { s.hung_up = true }
+    if got > 0 {
+        // The streaming parser handles incomplete UTF-8/sequences. Plain feed rejects
+        // external Kitty transfers locally; we never resolve their paths or shared memory.
+        s.screen.feed(s.output.view_of())
+        s.collect_replies()
+    }
+    got
+}
+
+priv fn SessionState.write_child(mut s: SessionState, mut child: pty.Pty) -> u64
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let count = std.num.min(WRITE_CHUNK, s.pending.len() - s.sent)
+    if count == 0 { return 0u64 }
+    let wrote = try { child.write_some(s.pending.view_range(s.sent, s.sent + count))? } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .WouldBlock => 0u64,
+            .BrokenPipe => { s.hung_up = true; 0u64 },
+            .Other { code } if code == std.os.EIO => { s.hung_up = true; 0u64 },
+            _ => fail std.sys.io(kind, path),
+        },
+    }
+    s.sent += wrote
+    if s.sent == s.pending.len() {
+        s.pending.clear()
+        s.sent = 0
+    }
+    wrote
+}
+
+/// Kill and reap a live child; offload this operation if the editor is staying open.
+/// A completed session returns the status already observed by pump.
+pub fn Session.shutdown(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let Session { child, state } = move s
+    match move child {
+        .Some(p) => pty.Pty.kill_and_close(move p),
+        .None => state.exit ?? .Unknown,
+    }
+}

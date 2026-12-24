@@ -1,0 +1,63 @@
+namespace den.frontend
+
+struct ParkedPiEditor {
+    home: den.roam.Identity,
+    editor: den.editing.Editor,
+    position: den.windows.Position,
+}
+
+// The client alone decides which draft belongs to this attachment. Park the
+// modal editor (not a clone of its history), and resume it only if the client's
+// verified draft still has those exact bytes. Recovery and delivery continue
+// to use the client's ordinary revision and receipt checks.
+fn Session.pi_handoff_draft(mut s: Session, roam: den.roam.Client, identity: den.roam.Identity) {
+    let prior = std.mem.replace(mut s.pi.identity, .Some(identity.clone()))
+    let .Some(tab) = s.pi.tab else { return }
+    let .Some(buffer) = s.buffers.get(tab.prompt) else { return }
+    let retain = if prior is .Some(home) {
+        for draft in roam.inactive_drafts() {
+            if draft.home is .Some(owner) && owner == home {
+                break pi_matches_draft(buffer.editor(), draft)
+            }
+        } else { false }
+    } else { false }
+    let old_position = if s.active.id == tab.prompt {
+        den.windows.Position { cursor: buffer.editor().cursor(), viewport: s.active.viewport }
+    } else if tab.prompt_pane is .Some(pane) && s.workspace.window(pane) is .Some(window) {
+        window.current.position
+    } else { den.windows.Position { cursor: buffer.editor().cursor() } }
+    let saved = for i in 0..s.pi.parked_editors.len() {
+        if s.pi.parked_editors[i].home == identity { break (try s.pi.parked_editors.remove(i)).ok() }
+    } else { .None }
+    let draft = roam.draft()
+    let position = den.windows.Position {}
+    let editor = if move saved is .Some(parked) && pi_matches_draft(parked.editor, draft) {
+        position = parked.position
+        move parked.editor
+    } else { den.editing.Editor.draft(draft.text.clone(), draft.notes.view_of(), den.roam.MAX_DRAFT_BYTES) }
+    if move s.buffers.swap_pi_prompt(tab.prompt, move editor) is .Some(outgoing) && retain && move prior is .Some(home) {
+        // Seal only the live bytes. A partially typed count must not expand
+        // while the prior recipient is being parked.
+        if outgoing.mode() is .Insert { outgoing.finish_insert(false) }
+        else if outgoing.mode() is .Visual(_) { let _ = outgoing.handle(.Escape) }
+        outgoing.cancel_pending()
+        let at = den.windows.Position { cursor: outgoing.cursor(), viewport: old_position.viewport }
+        s.pi.parked_editors.push(ParkedPiEditor { home: move home, editor: move outgoing, position: at })
+    }
+    if tab.prompt_pane is .Some(pane) { let _ = s.workspace.set_position(pane, position) }
+    if s.active.id == tab.prompt {
+        s.active.viewport = position.viewport
+        s.reset_search_view()
+        s.park_document()
+    }
+    if s.buffers.get(tab.prompt) is .Some(prompt) { s.pi.synced = prompt.revision() }
+}
+
+fn pi_matches_draft(editor: den.editing.Editor, draft: den.roam.Draft) -> bool {
+    let live = editor.draft_view()
+    let notes_match = if live.notes is .Some(notes) {
+        if notes.len != draft.notes.len() { false }
+        else { for i in 0..notes.len { if notes[i] != draft.notes[i] { break false } } else { true } }
+    } else { draft.notes.is_empty() }
+    notes_match && live.text.range_equals(den.text_store.Span { start: 0, end: live.text.len() }, draft.text)
+}

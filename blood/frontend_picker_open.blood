@@ -1,0 +1,254 @@
+namespace den.frontend
+
+fn picker_open_error(message: str) -> den.picker.Error { den.picker.Error { message: message.clone() } }
+
+fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: den.roam.Client, now: u64) needs { std.sys.Fs } {
+    let .Some(handoff) = move s.picker.handoff.take() else { return }
+    let body = document_body(t)
+    if handoff.intent is .Open(plan) && s.picker.control.picker().source() is .Some(.Quickfix) {
+        s.open_quickfix_picker(move handoff, body, now)
+        return
+    }
+    let problem = try {
+        if handoff.intent is .Pin(_) | .RemoveQuickfix(_) && (t.jobs.focused().is_some() || !s.completion.focused) {
+            fail picker_open_error("Picker input owner changed")
+        }
+        let rows = picker_rows(body, s.picker.control, s.picker.path_only())
+        if !s.picker.control.can_commit(handoff, s.picker_origin(), rows) {
+            fail picker_open_error("Selection no longer visible or current")
+        }
+        match handoff.intent {
+            .Open(_) if s.picker.path_only() => fail picker_open_error("Use Ctrl-y to insert a path into the Pi draft"),
+            .Open(plan) => if s.picker.control.picker().source() is .Some(.LanguageLocations(kind)) {
+                s.open_lsp_pick(kind, plan, body)?
+            } else if s.picker.control.picker().source() is .Some(.Diagnostics) {
+                s.open_diagnostic_pick(plan, body)?
+            } else if s.picker.control.picker().source() is .Some(.MarkdownHeadings(_)) {
+                s.open_picked_heading(plan, now)?
+            } else { s.open_picked(handoff, plan, body, rows)? },
+            .InsertPath(path) => s.insert_picked_path(path, t, roam, now)?,
+            .RemoveQuickfix(key) => {
+                s.remove_picked_quickfix(key, rows)?
+                // Removal is an in-place list edit, not picker dismissal.
+                let _ = s.picker.control.keep_open(handoff)
+            },
+            .Pin(plan) => {
+                if s.picker.path_only() { fail picker_open_error("Quickfix is not available in a path prompt") }
+                s.pin_quickfix(plan, body, t.launch_dir, now)?
+            },
+        }
+        Option<str>.None
+    } catch { den.picker.Error { message } => .Some(message.clone()) }
+    let _ = s.picker.control.finish(handoff, move problem)
+    if !s.picker.active() {
+        s.lsp.choices.clear()
+        s.lsp.files.clear()
+        s.clear_picker_preview()
+        s.picker.live = .None
+        s.picker.path_from = .None
+        s.picker.ids.clear()
+    }
+}
+
+fn Session.cancel_location_picker_handoff(mut s: Session) {
+    if s.picker.handoff is .Some(h) && (h.intent is .Pin(_) | .RemoveQuickfix(_) ||
+        s.picker.control.picker().source() is .Some(.Quickfix | .Diagnostics | .LanguageLocations(_))) {
+        if move s.picker.handoff.take() is .Some(handoff) {
+            let _ = s.picker.control.finish(handoff, .Some("Picker input owner changed"))
+            s.picker.draining = true
+        }
+    }
+}
+
+fn picker_open_axis(mode: den.picker.OpenMode) -> Option<den.layout.Axis> {
+    match mode { .Below => .Some(.Rows), .Right => .Some(.Columns), _ => .None }
+}
+
+fn Session.open_picked(mut s: Session, handoff: den.picker_ui.Handoff, plan: den.picker.OpenPlan,
+    body: den.layout.Area, rows: u64) needs { std.sys.Fs } fails { den.picker.Error }
+{
+    if plan.mode == .Existing {
+        // Focusing an existing view must not read or size-limit its document.
+        let targets = plan.targets()
+        if targets.len == 1 && targets[0] is .Buffer(id) && s.buffers.get(id).is_some() {
+            s.focus_picked_window(id)?
+            return
+        }
+        fail picker_open_error("Buffer is no longer open")
+    }
+    for target in plan.targets() {
+        if target is .Buffer(id) && s.buffers.get(id) is .Some(b) && b.staged_comparison() {
+            if plan.mode == .Current && plan.targets().len == 1 && s.picker.control.picker().mark_count() == 0 {
+                s.focus_picked_window(id)?
+                return
+            }
+            fail picker_open_error("Git diff requires its own window")
+        }
+    }
+    let live_ids = s.picker.ids.view_of()
+    let prepared = handoff.prepare_open(s.buffers, live_ids)?
+    let .Some(primary) = prepared.landing(0) else { fail picker_open_error("No files selected") }
+    let axis = picker_open_axis(plan.mode)
+    let adds = for i in 0..prepared.count() {
+        let .Some(landing) = prepared.landing(i) else { continue }
+        if !(landing.buffer is .Some(id) && s.workspace.has_item(id)) { break true }
+    } else { false }
+    if !s.workspace.fits_picker_batch(axis, adds, body) {
+        fail picker_open_error("Not enough room for the pane layout")
+    }
+    if !s.picker.control.can_commit_open(handoff, prepared, s.picker_origin(), rows, s.buffers, live_ids) {
+        fail picker_open_error("Picker target changed; refresh the results")
+    }
+
+    // Store.open has stable IDs and reuses canonical aliases. No layout,
+    // navigation, or active editor access points to a new entry until all
+    // rows, including duplicates, revalidate. Roll back provisional entries
+    // on every failure, excluding buffers that were already open.
+    let staged: Vec<den.buffers.Id> = []
+    let added: Vec<den.buffers.Id> = []
+    let old_warning = s.buffers.take_history_warning()
+    try {
+        for i in 0..prepared.count() {
+            let .Some(landing) = prepared.landing(i) else { fail picker_open_error("Picker target disappeared") }
+            let id = s.stage_picker_landing(landing)?
+            if !staged.contains(id) { staged.push(id) }
+            let already_open = for existing in live_ids { if existing == id { break true } } else { false }
+            if !already_open && !added.contains(id) { added.push(id) }
+        }
+        if !s.picker.control.can_commit_open(handoff, prepared, s.picker_origin(), rows, s.buffers, live_ids) {
+            fail picker_open_error("Picker target changed during open; refresh the results")
+        }
+        let first = staged[0]
+        if primary.target is .Location(location) {
+            let .Some(buffer) = s.buffers.get(first) else { fail picker_open_error("Picker target disappeared") }
+            if location.offset_in(buffer.editor().source()) != primary.offset {
+                fail picker_open_error("Location changed during open")
+            }
+        }
+        s.publish_picker_batch(staged.view_of(), primary.offset, axis, adds, body)?
+    } catch {
+        e => {
+            for id in added { assert s.buffers.close(id, false) == .Closed }
+            s.buffers.restore_picker_history_warning(move old_warning)
+            fail e
+        },
+    }
+    s.buffers.keep_picker_history_warning(move old_warning)
+}
+
+fn Session.stage_picker_landing(mut s: Session, landing: den.picker.Landing) -> den.buffers.Id
+    needs { std.sys.Fs } fails { den.picker.Error } {
+    if landing.buffer is .Some(id) { return id }
+    let path = match landing.target {
+        .File(path) => path,
+        .Location(loc) => loc.path,
+        .Buffer(_) => fail picker_open_error("Buffer is no longer open"),
+        .Heading(_) => fail picker_open_error("Markdown headings are local to their window"),
+        .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) => fail picker_open_error("This choice does not open a file"),
+    }
+    let text = try { path.to_str()? } catch {
+        std.Malformed { .. } => fail picker_open_error("File names must be UTF-8 to open in Den"),
+    }
+    try { s.buffers.open(text)? } catch { e => fail picker_open_error(e.message()) }
+}
+
+fn Session.publish_picker_batch(mut s: Session, ids: [den.buffers.Id], offset: Option<u64>,
+    axis: Option<den.layout.Axis>, adds: bool, body: den.layout.Area) needs { std.sys.Fs } fails { den.picker.Error }
+{
+    let old = s.active
+    let origin = s.here()
+    let first = ids[0]
+    let known = s.workspace.has_item(first)
+    let proposed = if known { den.windows.Visit { item: first } }
+        else { s.navigation_pick_visit(first) }
+    // A row caused only by a hidden member is not yet visible to split().
+    if axis is .Some(direction) {
+        let split_body = if adds && known && !s.workspace.show_item_row() {
+            den.layout.Area { y: body.y + 1, height: body.height.saturating_sub(1), ..body }
+        } else { body }
+        s.park_document()
+        let pane = match s.workspace.split(direction, .After, .Some(proposed), split_body) {
+            .Ok(id) => id,
+            .Err(error) => fail picker_open_error(error.message()),
+        }
+        s.navigation.jumps.split(old.pane, pane)
+    } else if old.id != first {
+        s.prepare_workspace()
+        s.workspace.select(proposed)
+    }
+    for id in ids { s.bind_navigation(id) }
+    s.activate_document()
+    if offset is .Some(at) {
+        let _ = s.buffers.jump_to(first, at)
+        s.park_document()
+    }
+    let background = Vec.new<den.windows.Visit>()
+    for i in 1..ids.len { background.push(s.resumed_visit(ids[i])) }
+    s.workspace.enroll_picked(background.view_of())
+    if axis.is_none() && s.startup == .Some(old.id) && !s.workspace.is_displayed(old.id)
+        && s.buffers.get(old.id) is .Some(buffer) && buffer.path().is_empty()
+        && buffer.editor().source().len() == 0 && !buffer.dirty()
+        && s.workspace.close_item(old.id, .None) is .Ok(true) {
+        s.release_buffer(old.id, false)
+    } else { s.record_jump(origin) }
+}
+
+fn Session.navigation_pick_visit(s: Session, id: den.buffers.Id) -> den.windows.Visit {
+    // Newly staged buffers are not bound yet. Seed their start position
+    // without publishing marks or consuming navigation state during preflight.
+    let .Some(buffer) = s.buffers.get(id) else { return den.windows.Visit { item: id } }
+    let cursor = if buffer.path().is_empty() { 0 }
+        else { s.navigation.positions.resume_in(buffer.path(), buffer.editor().source()) }
+    den.windows.Visit { item: id, position: den.windows.Position { cursor } }
+}
+
+fn Session.focus_picked_window(mut s: Session, id: den.buffers.Id) fails { den.picker.Error } {
+    let current = s.workspace.active_tab()
+    let tab = current
+    let pane = s.workspace.picker_window(current, id)
+    if pane.is_none() {
+        for candidate in s.workspace.tab_ids() {
+            if s.workspace.picker_window(candidate, id) is .Some(window) {
+                tab = candidate
+                pane = .Some(window)
+                break
+            }
+        }
+    }
+    let .Some(target) = pane else { fail picker_open_error("Buffer is hidden; Enter opens it here") }
+    s.prepare_workspace()
+    assert s.workspace.focus_tab(tab)
+    assert s.workspace.focus(target)
+    s.activate_document()
+}
+
+fn Session.insert_picked_path(mut s: Session, path: std.path.OsPath, t: TerminalUi,
+    roam: den.roam.Client, now: u64) fails { den.picker.Error } {
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { fail picker_open_error("Original buffer closed") }
+    if buffer.read_only() { fail picker_open_error(buffer.read_only_message()) }
+    let .Some(origin) = s.picker.path_from else { fail picker_open_error("Open this picker from an editable buffer") }
+    if t.jobs.focused().is_some() || s.command.is_some() || s.search.prompt.is_some() || s.review.is_some() ||
+        s.pi.quote.is_some() || s.pi.annotation.is_some() || s.refactor.phase.is_some() ||
+        !(s.picker_path_origin(t.launch_dir) is .Some(current) && current == origin) || !origin.attached(roam) {
+        fail picker_open_error("Original caret, buffer, or Pi attachment changed; reopen the picker")
+    }
+    let absolute = try { path.to_str()? } catch { std.Malformed { .. } => fail picker_open_error("Path is not UTF-8") }
+    let at = origin.caret.cursor
+    let generation = buffer.editor().text_revision()
+    let document = buffer.editor().source()
+    let start = document.row_start(at)
+    if at - start > den.prompt.PATH_CONTEXT_BYTES { fail picker_open_error("Path context is too long") }
+    let .Some(text) = den.prompt.inserted_path(absolute, origin.base, document.slice(start, at)) else {
+        fail picker_open_error("Path cannot be inserted as plain text in this context")
+    }
+    if !s.buffers.replace_range(id, origin.caret.revision, at, at, text, at + text.len()) {
+        fail picker_open_error("Original editor cannot insert the path within its limits")
+    }
+    if origin.epoch.is_none() {
+        let _ = s.remap_navigation_edit(generation, false)
+        s.queue_search_refresh(now)
+    } else { s.active.viewport.wrap_splice(at) }
+    s.search.view_state.forget_landing()
+    s.park_document()
+}

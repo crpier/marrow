@@ -1,0 +1,72 @@
+namespace den.text_store;
+
+test "text store: stream opens through a split scalar and writes exact bytes" {
+    provide { std.sys.MemFs } {
+        let flat = std.text.repeat("a", 65535)
+        flat.push("界\r\n")
+        flat.push(std.text.repeat("utf8 👩‍🔬\r\n", 18000))
+        let bytes: [u8] = flat
+        std.sys.Fs.write_atomic("input", bytes)?
+        let t = {
+            let fd = std.sys.Fs.open("input", .Read)?
+            defer std.sys.Fs.close(move fd)?
+            Text.read(fd, flat.len())?
+        }
+        assert t.range_equals(Span { start: 0, end: flat.len() }, flat)
+        assert t.sha256() == std.crypto.sha256(flat)
+        assert t.line_count() == 18002
+        assert t.splice(Span { start: 65535, end: 65538 }, "é")
+        {
+            let fd = std.sys.Fs.open("output", .CreateNew)?
+            defer std.sys.Fs.close(move fd)?
+            t.write(fd)?
+        }
+        let expected: str = flat[0..65535]
+        expected.push("é")
+        expected.push(flat[65538..flat.len()])
+        assert std.sys.Fs.read_text("output")? == expected
+        assert t.sha256() == std.crypto.sha256(expected)
+    }
+}
+
+test "text store: malformed bytes or truncated scalar refuse the whole stream" {
+    provide { std.sys.MemFs } {
+        let bytes = std.bytes.Bytes.with_capacity(66000)
+        bytes.push_str(std.text.repeat("a", 65535))
+        bytes.push_byte(0xe7)
+        for suffix in ["", "X", "XXXXXX", "界"] {
+            let current = bytes.clone()
+            current.push_str(suffix)
+            std.sys.Fs.write_atomic("malformed", current.view_of())?
+            let fd = std.sys.Fs.open("malformed", .Read)?
+            defer std.sys.Fs.close(move fd)?
+            let expected = try { std.bytes.validate_utf8(current.view_of())?; Option<u64>.None } catch {
+                std.Malformed { at } => Option<u64>.Some(at),
+            }
+            let got = try { let _ = Text.read(fd)?; Option<u64>.None } catch {
+                std.Malformed { at } => Option<u64>.Some(at),
+                _ => ?,
+            }
+            assert got.is_some() && got == expected
+        }
+    }
+}
+
+test "text store: a stream byte cap accepts an exact fit but refuses extra bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("input", "界\n")?
+        let fd = std.sys.Fs.open("input", .Read)?
+        defer std.sys.Fs.close(move fd)?
+        let t = Text.read(fd, 4)?
+        assert t.range_equals(Span { start: 0, end: 4 }, "界\n")
+        // Read reaches EOF but does not close the descriptor.
+        assert Text.read(fd, 0)?.len() == 0
+        let other = std.sys.Fs.open("input", .Read)?
+        defer std.sys.Fs.close(move other)?
+        let limit = try { let _ = Text.read(other, 3)?; Option<u64>.None } catch {
+            ReadLimit { max_bytes } => Option<u64>.Some(max_bytes),
+            _ => ?,
+        }
+        assert limit == .Some(3)
+    }
+}

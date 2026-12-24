@@ -1,0 +1,247 @@
+namespace den.markdown;
+
+priv struct PendingTarget { start: u64, destination: Option<str> }
+
+priv struct InlineFlow {
+    out: Fragment,
+    base: Marks,
+    strong: u64,
+    emphasis: u64,
+    strike: u64,
+    link: Option<PendingTarget>,
+    image: Option<PendingTarget>,
+    image_depth: u64,
+    line_start: u64,
+    soft_before: Option<u64>,
+    lines: Vec<Option<u64>>,
+    cell: bool,
+}
+
+priv fn project_inline(batch: md.Batch, span: md.Span, mut parser: md.Inlines, marks: Marks, cell: bool) -> Fragment {
+    let flow = InlineFlow {
+        out: fragment(), base: marks, strong: 0, emphasis: 0, strike: 0,
+        link: .None, image: .None, image_depth: 0, line_start: 0, soft_before: .None, lines: [], cell,
+    }
+    let bytes = span.slice(batch.text)
+    if cell { parser.parse_cell(bytes) { event => emit_inline(mut flow, event) } }
+    else { parser.parse(bytes) { event => emit_inline(mut flow, event) } }
+    let _ = complete_inline_line(mut flow)
+    if !cell && flow.out.text.len() > 0 { inline_origins(mut flow, batch, span) }
+    flow.out
+}
+
+priv fn inline_marks(flow: InlineFlow) -> Marks {
+    let marks = flow.base
+    marks.strong = marks.strong || flow.strong > 0
+    marks.emphasis = marks.emphasis || flow.emphasis > 0
+    marks.strike = marks.strike || flow.strike > 0
+    marks.link = marks.link || flow.link.is_some() || flow.image_depth > 0
+    marks
+}
+
+priv fn emit_inline(mut f: InlineFlow, event: md.Inline) {
+    if f.out.overflow { return }
+    let start = f.out.text.len()
+    let marks = inline_marks(f)
+    match event {
+        .Text { text } => write(mut f.out, text, marks, f.cell),
+        .Html { .. } => (),
+        .Code { text } => {
+            marks.code = true
+            write(mut f.out, text, marks, f.cell)
+        }
+        .Open { tag } => match tag {
+            .Em => f.emphasis += 1,
+            .Strong => f.strong += 1,
+            .Del => f.strike += 1,
+        },
+        .Close { tag } => match tag {
+            .Em => f.emphasis -= 1,
+            .Strong => f.strong -= 1,
+            .Del => f.strike -= 1,
+        },
+        .Break { kind } => {
+            let standalone = complete_inline_line(mut f)
+            let soft = kind is .Soft && !standalone
+            let linefeed = !soft && f.image_depth == 0 && !f.cell
+            write(mut f.out, if linefeed { "\n" } else { " " }, marks, f.cell)
+            f.soft_before = if soft && f.image_depth == 0 && !f.cell { .Some(start) } else { .None }
+            f.line_start = f.out.text.len()
+        }
+        .Link { dest, safe, .. } => {
+            if f.image_depth == 0 {
+                f.link = .Some(PendingTarget { start, destination: destination(dest, safe, false) })
+            }
+        }
+        .EndLink => {
+            if f.image_depth == 0 {
+                let pending = std.mem.take(mut f.link)
+                if move pending is .Some(target) && start > target.start {
+                    if move target.destination is .Some(url) {
+                        f.out.links.push(Link { range: Range { start: target.start, end: start }, destination: move url })
+                    }
+                }
+            }
+        }
+        .Image { dest, safe, .. } => {
+            if f.image_depth == 0 {
+                f.image = .Some(PendingTarget { start, destination: destination(dest, safe, true) })
+                marks.link = true
+                write(mut f.out, "[", marks, f.cell)
+            }
+            f.image_depth += 1
+        }
+        .EndImage => {
+            f.image_depth -= 1
+            if f.image_depth == 0 {
+                let pending = std.mem.take(mut f.image)
+                if move pending is .Some(target) {
+                    if start == target.start + 1 { write(mut f.out, "Image", marks, f.cell) }
+                    write(mut f.out, "]", marks, f.cell)
+                    f.out.media.push(Media {
+                        range: Range { start: target.start, end: f.out.text.len() }, kind: .Image,
+                        destination: move target.destination, standalone: false,
+                    })
+                }
+            }
+        }
+        .Autolink { kind, text, safe } => {
+            if f.image_depth == 0 { marks.link = true }
+            write(mut f.out, text, marks, f.cell)
+            if f.image_depth == 0 && start < f.out.text.len() && !(kind is .Email) {
+                let target = if kind is .Www {
+                    let label = std.bytes.to_str(text) ?? ""
+                    destination("http://$label", safe, false)
+                } else { destination(text, safe, false) }
+                if move target is .Some(url) {
+                    f.out.links.push(Link { range: Range { start, end: f.out.text.len() }, destination: move url })
+                }
+            }
+        }
+    }
+}
+
+priv fn complete_inline_line(mut f: InlineFlow) -> bool {
+    if f.out.overflow { return false }
+    let end = f.out.text.len()
+    if !f.cell { f.lines.push(if end > f.line_start { .Some(f.line_start) } else { .None }) }
+    let n = f.out.media.len()
+    if f.cell || n == 0 || f.image_depth != 0 { return false }
+    let range = f.out.media[n - 1].range
+    if range.start != f.line_start || range.end != end { return false }
+    f.out.media[n - 1].standalone = true
+    // Soft breaks are one byte; changing one to LF preserves all recorded offsets.
+    if f.soft_before is .Some(at) {
+        let slot = f.out.text.slice_mut(at, at + 1)
+        slot[0] = '\n'
+    }
+    true
+}
+
+priv fn inline_origins(mut f: InlineFlow, batch: md.Batch, span: md.Span) {
+    let lines = f.lines.view_of()
+    let count = 1u64
+    for b in span.slice(batch.text) { if b == '\n' { count += 1 } }
+    if count != lines.len {
+        // Inline events do not expose offsets. A code span or a tag can absorb source LFs;
+        // when there is more than one visible row, marking a guessed row would mislead.
+        if std.bytes.find_byte(f.out.text, 0, f.out.text.len(), '\n') == f.out.text.len() {
+            f.out.origins.push(Origin { source: raw_range(batch.source_span(span)), rendered: 0 })
+        }
+        return
+    }
+    let at = span.start
+    for row in lines {
+        let end = std.bytes.find_byte(batch.text, at, span.end, '\n')
+        if row is .Some(rendered) {
+            f.out.origins.push(Origin {
+                source: raw_range(batch.source_span(md.Span { start: at, end })), rendered,
+            })
+        }
+        at = end + 1
+    }
+}
+
+/// The renderer never follows a link. Drop ambiguous schemes and terminal controls before
+/// exposing an actionable target. Callers still resolve and guard opens in workspace context.
+priv fn destination(bytes: [u8], parser_safe: bool, local_only: bool) -> Option<str> {
+    if !parser_safe || bytes.len == 0 { return .None }
+    let url = std.bytes.to_str(bytes) ?? ""
+    if url.len() == 0 || std.text.trim_view(url) != url || url.starts_with("//") { return .None }
+    let at = 0u64
+    let first_colon = url.len()
+    let component_end = url.len()
+    while at < url.len() {
+        let ch = std.text.decode_char(url, at)
+        if control(ch.c) || ch.c == 92 || ch.c == 0x2028 || ch.c == 0x2029 { return .None }
+        if ch.c == 37 && at + 2 < url.len() {
+            let hi = hex_value(url.byte(at + 1))
+            let lo = hex_value(url.byte(at + 2))
+            if hi < 16 && lo < 16 {
+                let escaped = hi * 16 + lo
+                if escaped < 32 || escaped == 127 || escaped == 92 || escaped == 58 || escaped == 47 { return .None }
+            }
+        }
+        if ch.c == 58 && first_colon == url.len() { first_colon = at }
+        if (ch.c == 47 || ch.c == 35 || ch.c == 63) && component_end == url.len() { component_end = at }
+        at += ch.len
+    }
+    if first_colon < component_end {
+        if local_only || first_colon != 4 && first_colon != 5 { return .None }
+        let expect = if first_colon == 4 { "http" } else { "https" }
+        for i in 0..first_colon {
+            if std.text.ascii_lower(url.byte(i)) != expect.byte(i) { return .None }
+        }
+        let rest = url[first_colon + 1..]
+        if !rest.starts_with("//") || rest.len() <= 2 { return .None }
+        let authority_end = 2u64
+        while authority_end < rest.len() && !(rest.byte(authority_end) is '/' | '#' | '?') { authority_end += 1 }
+        if authority_end == 2 { return .None }
+        let cursor = 0u64
+        while cursor < rest.len() {
+            let ch = std.text.decode_char(rest, cursor)
+            if std.text.is_whitespace(ch.c) { return .None }
+            cursor += ch.len
+        }
+    }
+    if local_only && (url.starts_with("#") || url.starts_with("?")) { return .None }
+    .Some(move url)
+}
+
+priv fn hex_value(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+    else { 16 }
+}
+
+priv fn project_video(mut p: Projection, bytes: [u8], source: Range, marks: Marks) -> bool {
+    // Match only the prototype's explicit one-line video block, never arbitrary HTML attributes.
+    let raw = std.bytes.to_str(bytes) ?? ""
+    let text = std.text.trim_view(raw)
+    if text.len() <= 21 || !text.starts_with("<video src=") || !text.ends_with("></video>") { return false }
+    let quote = text.byte(11)
+    let close = text.len() - 10
+    if !(quote is '\'' | '"') || close <= 12 || text.byte(close) != quote { return false }
+    let reference = text[12..close]
+    let at = 0u64
+    while at < reference.len() {
+        let ch = std.text.decode_char(reference, at)
+        if ch.c == quote.to_u32() || ch.c == 60 || ch.c == 62 || control(ch.c) { return false }
+        at += ch.len
+    }
+    request_gap(mut p, 1)
+    begin_block(mut p, true)
+    let start = p.body.text.len()
+    let style = marks
+    style.link = true
+    write(mut p.body, "[Video]", style, false)
+    let end = p.body.text.len()
+    p.body.origins.push(Origin { source, rendered: start })
+    p.body.media.push(Media {
+        range: Range { start, end }, kind: .Video, standalone: true, destination: destination(reference, true, true),
+    })
+    p.media_tail = true
+    request_gap(mut p, 2)
+    true
+}

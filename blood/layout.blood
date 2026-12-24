@@ -1,0 +1,533 @@
+namespace den.layout
+
+/// Identity of a pane, independent of its position, window content, and tab.
+@derive(Copy, Eq, Hash)
+pub struct PaneId { pub value: u64 }
+
+/// Share one allocator across tabs for workspace-wide identities. Deliberately
+/// not Copy: two allocators starting from the same state would issue duplicates.
+pub struct PaneIds { priv next: Option<u64> }
+
+pub fn PaneIds.new() -> PaneIds { PaneIds { next: .Some(0) } }
+
+/// Use when restoring existing IDs: start above all IDs previously issued.
+pub fn PaneIds.starting_at(next: u64) -> PaneIds { PaneIds { next: .Some(next) } }
+
+/// Never reuses an ID; returns None on exhaustion.
+pub fn PaneIds.allocate(mut ids: PaneIds) -> Option<PaneId> {
+    let .Some(value) = ids.next else { return .None }
+    ids.next = if value == std.u64.MAX { .None } else { .Some(value + 1) }
+    .Some(PaneId { value })
+}
+
+@derive(Copy, Eq)
+pub enum Axis { Rows, Columns }
+@derive(Copy, Eq)
+pub enum Side { Before, After }
+@derive(Copy, Eq)
+pub enum Direction { Left, Down, Up, Right }
+
+/// Half-open rectangle in terminal cells. Pass the body after reserving any
+/// external rows (status, buffer row, etc.). Width and height must fit u16.
+@derive(Copy, Eq)
+pub struct Area { pub x: u64 = 0, pub y: u64 = 0, pub width: u64, pub height: u64 }
+
+/// Displayed caret cell relative to the pane, not a byte or document position.
+@derive(Copy, Eq)
+pub struct Caret { pub column: u64 = 0, pub row: u64 = 0 }
+
+@derive(Copy, Eq)
+pub struct Placement { pub id: PaneId, pub area: Area }
+
+/// The axis is the dimension divided by the separator: Columns paints a
+/// vertical rule; Rows paints a horizontal rule.
+@derive(Copy, Eq)
+pub struct Separator { pub axis: Axis, pub area: Area }
+
+pub struct Geometry {
+    pub panes: Vec<Placement>,
+    pub separators: Vec<Separator>,
+}
+
+@derive(Copy, Eq)
+pub enum LayoutError { MissingPane, DuplicatePane, LimitReached, NoRoom, LastPane }
+
+priv const SCALE: u64 = 10000
+priv const MAX_PANES: u64 = 32
+priv const MAX_SPAN: u64 = 65535
+
+@derive(Copy)
+priv struct Split { axis: Axis, share: u64, first: u64, second: u64 }
+
+// A bounded tree of index-linked nodes. Slot 0 is its root; the other slots can
+// be recycled after a collapse. Node indices are never exposed as pane IDs.
+@derive(Copy)
+priv enum Node { Vacant, Leaf(PaneId), Branch(Split) }
+
+pub struct Layout {
+    priv nodes: Vec<Node>,
+    priv leaves: u64,
+}
+
+pub fn Layout.new(first: PaneId) -> Layout { Layout { nodes: [.Leaf(first)], leaves: 1 } }
+pub fn Layout.count(l: Layout) -> u64 { l.leaves }
+pub fn Layout.contains(l: Layout, id: PaneId) -> bool { l.node_for(id) is .Some(_) }
+
+priv fn Layout.node_for(l: Layout, id: PaneId) -> Option<u64> {
+    for i in 0..l.nodes.len() {
+        if l.nodes[i] is .Leaf(at) && at == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Layout.add_node(mut l: Layout, node: Node) -> u64 {
+    for i in 1..l.nodes.len() {
+        if l.nodes[i] is .Vacant {
+            l.nodes[i] = node
+            return i
+        }
+    }
+    let i = l.nodes.len()
+    l.nodes.push(node)
+    i
+}
+
+priv fn Layout.wrap_node(mut l: Layout, at: u64, axis: Axis, side: Side, share: u64, id: PaneId) {
+    let old = l.nodes[at]
+    let kept = l.add_node(old)
+    let added = l.add_node(.Leaf(id))
+    let (first, second) = if side == .Before { (added, kept) } else { (kept, added) }
+    l.nodes[at] = .Branch(Split { axis, share, first, second })
+    l.leaves = l.leaves + 1
+}
+
+priv fn Layout.collect_ids(l: Layout, node: u64, mut out: Vec<PaneId>) {
+    match l.nodes[node] {
+        .Leaf(id) => out.push(id),
+        .Branch(s) => {
+            l.collect_ids(s.first, mut out)
+            l.collect_ids(s.second, mut out)
+        },
+        .Vacant => {},
+    }
+}
+
+/// First-child then second-child order, including panes hidden by a small body.
+pub fn Layout.ids(l: Layout) -> Vec<PaneId> {
+    let ids = Vec.with_capacity<PaneId>(l.leaves)
+    l.collect_ids(0, mut ids)
+    ids
+}
+
+priv fn Area.valid(a: Area) -> bool {
+    a.width <= MAX_SPAN && a.height <= MAX_SPAN &&
+        a.width <= std.u64.MAX - a.x && a.height <= std.u64.MAX - a.y
+}
+
+priv fn Area.span(a: Area, axis: Axis) -> u64 {
+    if axis == .Columns { a.width } else { a.height }
+}
+
+priv fn Area.divide(a: Area, axis: Axis, first: u64) -> (Area, Separator, Area) {
+    if axis == .Columns {
+        let gap = Area { x: a.x + first, width: 1, ..a }
+        (
+            Area { width: first, ..a },
+            Separator { axis, area: gap },
+            Area { x: gap.x + 1, width: a.width - first - 1, ..a },
+        )
+    } else {
+        let gap = Area { y: a.y + first, height: 1, ..a }
+        (
+            Area { height: first, ..a },
+            Separator { axis, area: gap },
+            Area { y: gap.y + 1, height: a.height - first - 1, ..a },
+        )
+    }
+}
+
+// For minimum cells, charge for separators. For equalizing, count just the
+// divisions. Across an orthogonal split the children occupy the same span.
+priv fn Layout.measure(l: Layout, node: u64, axis: Axis, leaf: u64, gap: u64, replacing: Option<u64>) -> u64 {
+    match l.nodes[node] {
+        .Leaf(_) => if replacing == .Some(node) { 2 * leaf + gap } else { leaf },
+        .Branch(s) => {
+            let a = l.measure(s.first, axis, leaf, gap, replacing)
+            let b = l.measure(s.second, axis, leaf, gap, replacing)
+            if axis == s.axis { a + gap + b } else { std.num.max(a, b) }
+        },
+        .Vacant => 0,
+    }
+}
+
+priv fn Layout.minimum(l: Layout, node: u64, axis: Axis, replacing: Option<u64>) -> u64 {
+    l.measure(node, axis, if axis == .Columns { 4 } else { 1 }, 1, replacing)
+}
+
+/// Minimum width and height in cells, including all split separators.
+pub fn Layout.minimum_size(l: Layout) -> (u64, u64) {
+    (l.minimum(0, .Columns, .None), l.minimum(0, .Rows, .None))
+}
+
+pub fn Layout.fits(l: Layout, body: Area) -> bool {
+    let (width, height) = l.minimum_size()
+    body.valid() && width <= body.width && height <= body.height
+}
+
+priv fn Layout.check_split(l: Layout, at: PaneId, axis: Axis, body: Area) -> Result<u64, LayoutError> {
+    let .Some(node) = l.node_for(at) else { return .Err(.MissingPane) }
+    if l.leaves >= MAX_PANES { return .Err(.LimitReached) }
+    let width = l.minimum(0, .Columns, if axis == .Columns { .Some(node) } else { .None })
+    let height = l.minimum(0, .Rows, if axis == .Rows { .Some(node) } else { .None })
+    if !body.valid() || width > body.width || height > body.height { return .Err(.NoRoom) }
+    .Ok(node)
+}
+
+/// Preflight against the projected body; the side of the new pane does not affect fit.
+pub fn Layout.can_split(l: Layout, at: PaneId, axis: Axis, body: Area) -> bool {
+    l.check_split(at, axis, body) is .Ok(_)
+}
+
+/// Insert a 50/50 split at `at`. On refusal nothing changes. The workspace
+/// can call `equalize` afterwards for ordinary editor splits.
+pub fn Layout.split(mut l: Layout, at: PaneId, id: PaneId, axis: Axis, side: Side, body: Area) -> Result<(), LayoutError> {
+    if l.contains(id) { return .Err(.DuplicatePane) }
+    match l.check_split(at, axis, body) {
+        .Ok(node) => { l.wrap_node(node, axis, side, SCALE / 2, id); .Ok(()) },
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn Layout.check_add(l: Layout, id: PaneId, body: Area) -> Result<(), LayoutError> {
+    if l.contains(id) { return .Err(.DuplicatePane) }
+    if l.leaves >= MAX_PANES { return .Err(.LimitReached) }
+    if !l.fits(body) { return .Err(.NoRoom) }
+    .Ok(())
+}
+
+/// Add a full-width bottom pane for a terminal or Quickfix. It takes about a
+/// third of the usable height (minimum two rows), capped by `max_height` and
+/// the existing tree's needs. Existing internal shares are untouched.
+pub fn Layout.append_bottom(mut l: Layout, id: PaneId, body: Area, max_height: u64) -> Result<(), LayoutError> {
+    if l.check_add(id, body) is .Err(reason) { return .Err(reason) }
+    let available = body.height - 1
+    let minimum = l.minimum(0, .Rows, .None)
+    if available < minimum + 2 || max_height < 2 { return .Err(.NoRoom) }
+    let height = std.num.min(std.num.clamp(available / 3, 2u64, max_height), available - minimum)
+    l.wrap_node(0, .Rows, .After, (available - height) * SCALE / available, id)
+    .Ok(())
+}
+
+fn Layout.sidebar_share(l: Layout, body: Area) -> Result<u64, LayoutError> {
+    if l.leaves >= MAX_PANES { return .Err(.LimitReached) }
+    if !l.fits(body) { return .Err(.NoRoom) }
+    let available = body.width - 1
+    let minimum = l.minimum(0, .Columns, .None)
+    if available < minimum + 18 { return .Err(.NoRoom) }
+    let width = std.num.min(std.num.clamp(available / 3, 18u64, 36u64),
+        std.num.min((available - 1) / 2, available - minimum))
+    if width < 18 { return .Err(.NoRoom) }
+    .Ok((width * SCALE + available - 1) / available)
+}
+
+/// Add a sidebar spanning the full left edge, normally 18–36 cells wide.
+pub fn Layout.prepend_sidebar(mut l: Layout, id: PaneId, body: Area) -> Result<(), LayoutError> {
+    if l.contains(id) { return .Err(.DuplicatePane) }
+    match l.sidebar_share(body) {
+        .Ok(share) => { l.wrap_node(0, .Columns, .Before, share, id); .Ok(()) },
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn Layout.edge(l: Layout, node: u64, last: bool) -> Option<PaneId> {
+    let at = node
+    while true {
+        match l.nodes[at] {
+            .Leaf(id) => return .Some(id),
+            .Branch(s) => at = if last { s.second } else { s.first },
+            .Vacant => return .None,
+        }
+    }
+    .None
+}
+
+priv fn Layout.parent(l: Layout, node: u64) -> Option<(u64, u64, bool)> {
+    for index in 0..l.nodes.len() {
+        if l.nodes[index] is .Branch(s) {
+            if s.first == node { return .Some((index, s.second, false)) }
+            if s.second == node { return .Some((index, s.first, true)) }
+        }
+    }
+    .None
+}
+
+/// The close-focus candidate is the nearest sibling subtree's adjoining edge.
+pub fn Layout.close_neighbor(l: Layout, at: PaneId) -> Option<PaneId> {
+    let .Some(node) = l.node_for(at) else { return .None }
+    let .Some((_, sibling, last)) = l.parent(node) else { return .None }
+    l.edge(sibling, last)
+}
+
+/// Remove a pane and collapse its parent, without equalizing surviving splits.
+/// Returns the suggested new focus if this was the active pane. An ordinary
+/// close can equalize; hiding a bottom shell should preserve the editor shares.
+pub fn Layout.close(mut l: Layout, at: PaneId) -> Result<PaneId, LayoutError> {
+    let .Some(node) = l.node_for(at) else { return .Err(.MissingPane) }
+    let .Some((parent, sibling, last)) = l.parent(node) else { return .Err(.LastPane) }
+    let .Some(next) = l.edge(sibling, last) else { return .Err(.MissingPane) }
+    let kept = l.nodes[sibling]
+    l.nodes[parent] = kept
+    l.nodes[node] = .Vacant
+    l.nodes[sibling] = .Vacant
+    l.leaves = l.leaves - 1
+    .Ok(next)
+}
+
+/// Collapse the layout to a single existing pane (the layout part of :only).
+pub fn Layout.keep_only(mut l: Layout, at: PaneId) -> bool {
+    if !l.contains(at) { return false }
+    l.nodes.clear()
+    l.nodes.push(.Leaf(at))
+    l.leaves = 1
+    true
+}
+
+/// Project a saved layout onto the surviving pane IDs, retaining the shares
+/// between surviving branches. Neither pruning nor remapping changes `l`.
+pub fn Layout.filter_map_ids(l: Layout, map: PaneId -> Option<PaneId> from { map }) -> Result<Option<Layout>, LayoutError> {
+    let projected = l.clone()
+    let ids = l.ids()
+    let replacements: Vec<(PaneId, PaneId)> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if map(id) is .Some(replacement) {
+            for previous in replacements {
+                if previous.1 == replacement { return .Err(.DuplicatePane) }
+            }
+            replacements.push((id, replacement))
+        } else {
+            // Returning an empty projection is fine; a live Layout cannot be empty.
+            if projected.leaves == 1 { return .Ok(.None) }
+            if projected.close(id) is .Err(reason) { return .Err(reason) }
+        }
+    }
+    // Remap each original leaf once so ID permutations do not cause collisions.
+    for i in 0..projected.nodes.len() {
+        if projected.nodes[i] is .Leaf(old) {
+            for replacement in replacements {
+                if replacement.0 == old {
+                    projected.nodes[i] = .Leaf(replacement.1)
+                    break
+                }
+            }
+        }
+    }
+    .Ok(.Some(move projected))
+}
+
+priv fn Direction.axis(d: Direction) -> Axis {
+    if d == .Left || d == .Right { .Columns } else { .Rows }
+}
+
+priv fn Direction.forward(d: Direction) -> bool { d == .Right || d == .Down }
+
+/// Move the same pane ID to the full outer edge; equalize on success. A move
+/// at the last pane is a no-op, as is a refused move in a too-small body.
+pub fn Layout.move_to_edge(mut l: Layout, at: PaneId, direction: Direction, body: Area) -> Result<(), LayoutError> {
+    if !l.contains(at) { return .Err(.MissingPane) }
+    if l.leaves == 1 { return .Ok(()) }
+    let candidate = l.clone()
+    if candidate.close(at) is .Err(reason) { return .Err(reason) }
+    let side: Side = if direction.forward() { .After } else { .Before }
+    candidate.wrap_node(0, direction.axis(), side, SCALE / 2, at)
+    if !candidate.fits(body) { return .Err(.NoRoom) }
+    candidate.equalize(body)
+    l = move candidate
+    .Ok(())
+}
+
+@derive(Copy)
+priv struct Bounds { available: u64, minimum: u64, maximum: u64 }
+
+priv fn Layout.bounds(l: Layout, s: Split, body: Area) -> Bounds {
+    let available = body.span(s.axis) - 1
+    Bounds {
+        available,
+        minimum: l.minimum(s.first, s.axis, .None),
+        maximum: available - l.minimum(s.second, s.axis, .None),
+    }
+}
+
+priv fn Bounds.first_size(b: Bounds, share: u64) -> u64 {
+    std.num.clamp((share * b.available + SCALE / 2) / SCALE, b.minimum, b.maximum)
+}
+
+priv fn Layout.collect_geometry(l: Layout, node: u64, body: Area, mut out: Geometry) {
+    match l.nodes[node] {
+        .Leaf(id) => out.panes.push(Placement { id, area: body }),
+        .Branch(s) => {
+            let (a, divider, b) = body.divide(s.axis, l.bounds(s, body).first_size(s.share))
+            out.separators.push(divider)
+            l.collect_geometry(s.first, a, mut out)
+            l.collect_geometry(s.second, b, mut out)
+        },
+        .Vacant => {},
+    }
+}
+
+/// If the body is too small, show only `focused` without changing the tree.
+/// For an invalid body or unknown focus in that fallback, return empty geometry.
+pub fn Layout.geometry(l: Layout, body: Area, focused: PaneId) -> Geometry {
+    let out = Geometry { panes: [], separators: [] }
+    if l.fits(body) {
+        l.collect_geometry(0, body, mut out)
+    } else if body.valid() && l.contains(focused) {
+        out.panes.push(Placement { id: focused, area: body })
+    }
+    out
+}
+
+priv fn Layout.equalize_at(mut l: Layout, node: u64, body: Option<Area>) {
+    let .Branch(s) = l.nodes[node] else { return }
+    let a = l.measure(s.first, s.axis, 1, 0, .None)
+    let b = l.measure(s.second, s.axis, 1, 0, .None)
+    let (share, left, right) = if body is .Some(rect) {
+        let bounds = l.bounds(s, rect)
+        // Equalize leaves, accounting for the internal separator cells.
+        let total = a + b
+        let numerator = (bounds.available + 2) * a - total
+        let denominator = bounds.available * total
+        let share = (numerator * SCALE + denominator / 2) / denominator
+        let (left, _, right) = rect.divide(s.axis, bounds.first_size(share))
+        (share, Option.Some(left), Option.Some(right))
+    } else { (a * SCALE / (a + b), Option<Area>.None, Option<Area>.None) }
+    l.nodes[node] = .Branch(Split { share, ..s })
+    l.equalize_at(s.first, left)
+    l.equalize_at(s.second, right)
+}
+
+/// Equalize the leaves, not the subtrees. In a too-small body use proportions
+/// so the hidden tree is still equalized when the body grows.
+pub fn Layout.equalize(mut l: Layout, body: Area) {
+    let available: Option<Area> = if l.fits(body) { .Some(body) } else { .None }
+    l.equalize_at(0, available)
+}
+
+priv fn Layout.locate(l: Layout, node: u64, body: Area, at: PaneId) -> Option<Area> {
+    match l.nodes[node] {
+        .Leaf(id) => if id == at { .Some(body) } else { .None },
+        .Branch(s) => {
+            let (a, _, b) = body.divide(s.axis, l.bounds(s, body).first_size(s.share))
+            if l.locate(s.first, a, at) is .Some(rect) { .Some(rect) }
+            else { l.locate(s.second, b, at) }
+        },
+        .Vacant => .None,
+    }
+}
+
+priv fn Layout.resize_at(mut l: Layout, node: u64, body: Area, point: Area, axis: Axis, delta: i64) -> bool {
+    let .Branch(s) = l.nodes[node] else { return false }
+    let bounds = l.bounds(s, body)
+    let size = bounds.first_size(s.share)
+    let (a, _, b) = body.divide(s.axis, size)
+    let first = if s.axis == .Columns { point.x < b.x } else { point.y < b.y }
+    let changed = if first { l.resize_at(s.first, a, point, axis, delta) }
+        else { l.resize_at(s.second, b, point, axis, delta) }
+    if changed || axis != s.axis { return changed }
+    let adjusted = std.num.clamp(size.to_i64() + (if first { delta } else { -delta }),
+        bounds.minimum.to_i64(), bounds.maximum.to_i64()).to_u64()
+    if adjusted == size { return false }
+    let share = (adjusted * SCALE + bounds.available / 2) / bounds.available
+    if share == s.share { return false }
+    l.nodes[node] = .Branch(Split { share, ..s })
+    true
+}
+
+/// Nearest matching divider first, then matching ancestors when a subtree
+/// reaches its minimum. Returns whether the displayed span changed.
+pub fn Layout.resize_to(mut l: Layout, at: PaneId, axis: Axis, body: Area, target: u64) -> bool {
+    if l.leaves < 2 || !l.fits(body) { return false }
+    let .Some(rect) = l.locate(0, body, at) else { return false }
+    let point = rect
+    let changed = false
+    let wanted = std.num.min(target, body.span(axis)).to_i64()
+    for _ in 0..l.leaves {
+        let delta = wanted - point.span(axis).to_i64()
+        if delta == 0 || !l.resize_at(0, body, point, axis, delta) { break }
+        let .Some(next) = l.locate(0, body, at) else { break }
+        if next.span(axis) == point.span(axis) { break }
+        changed = true
+        point = next
+    }
+    changed
+}
+
+pub fn Layout.resize_by(mut l: Layout, at: PaneId, axis: Axis, body: Area, delta: i64) -> bool {
+    if delta == 0 || l.leaves < 2 || !l.fits(body) { return false }
+    let .Some(point) = l.locate(0, body, at) else { return false }
+    let limit = body.span(axis).to_i64()
+    let target = std.num.clamp(point.span(axis).to_i64() + std.num.clamp(delta, -limit, limit), 0i64, limit)
+    l.resize_to(at, axis, body, target.to_u64())
+}
+
+@derive(Copy)
+priv struct Range { start: u64, end: u64 }
+
+priv fn Area.ranges(a: Area, horizontal: bool) -> (Range, Range) {
+    let cols = Range { start: a.x, end: a.x + a.width }
+    let rows = Range { start: a.y, end: a.y + a.height }
+    if horizontal { (cols, rows) } else { (rows, cols) }
+}
+
+@derive(Copy)
+priv struct Rank { distance: u64, miss: u64, overlap: u64 }
+
+priv fn Rank.better(r: Rank, best: Rank) -> bool {
+    if r.distance != best.distance { r.distance < best.distance }
+    else if r.miss != best.miss { r.miss < best.miss }
+    else { r.overlap > best.overlap }
+}
+
+/// Find the next pane in `areas` by edge distance, then closeness to the
+/// displayed caret, then greatest overlap; keep paint order for exact ties.
+pub fn neighbor(areas: [Placement], at: PaneId, direction: Direction, caret: Caret) -> Option<PaneId> {
+    let current: Option<Area> = .None
+    for p in areas {
+        if p.id == at { current = .Some(p.area); break }
+    }
+    let .Some(area) = current else { return .None }
+    if !area.valid() || area.width == 0 || area.height == 0 { return .None }
+    let horizontal = direction.axis() == .Columns
+    let forward = direction.forward()
+    let (along, cross) = area.ranges(horizontal)
+    let offset = if horizontal { caret.row } else { caret.column }
+    let cursor = cross.start + std.num.min(offset, cross.end - cross.start - 1)
+    let best: Option<(Rank, PaneId)> = .None
+    for p in areas {
+        if p.id == at || !p.area.valid() || p.area.width == 0 || p.area.height == 0 { continue }
+        let (other, side) = p.area.ranges(horizontal)
+        let low = std.num.max(cross.start, side.start)
+        let high = std.num.min(cross.end, side.end)
+        if high <= low { continue }
+        if (forward && other.start < along.end) || (!forward && other.end > along.start) { continue }
+        let distance = if forward { other.start - along.end } else { along.start - other.end }
+        let miss = if cursor < side.start { side.start - cursor }
+            else if cursor >= side.end { cursor - (side.end - 1) }
+            else { 0u64 }
+        let rank = Rank { distance, miss, overlap: high - low }
+        if best is .Some((previous, _)) && !rank.better(previous) { continue }
+        best = .Some((rank, p.id))
+    }
+    if best is .Some((_, id)) { .Some(id) } else { .None }
+}
+
+/// Resolve an entire counted focus movement before the workspace changes
+/// focus. Reuses the original pane-relative caret, clamping in each pane.
+pub fn Layout.focus_direction(l: Layout, at: PaneId, direction: Direction, caret: Caret, steps: u64, body: Area) -> PaneId {
+    let visible = l.geometry(body, at)
+    let current = at
+    for _ in 0..std.num.min(steps, visible.panes.len()) {
+        let .Some(next) = neighbor(visible.panes.view_of(), current, direction, caret) else { break }
+        current = next
+    }
+    current
+}

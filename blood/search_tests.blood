@@ -1,0 +1,216 @@
+namespace den.search
+
+fn target_at(target: Option<Target>, start: u64, end: u64, cursor: u64) -> bool {
+    target == .Some(Target { span: Span { start, end }, cursor })
+}
+
+test "search preview reanchors, accepts once, and wraps counted directional repeats" {
+    let source = "a ab a ab"
+    let window = SearchView.new()
+    let workspace = RepeatSearch.new()
+    window.begin(0, .Forward, 2)
+    assert target_at(window.preview(source, 1, Query.typed(.Exact, "a", .Default))?, 5, 6, 5)
+    assert target_at(window.preview(source, 1, Query.typed(.Exact, "ab", .Default))?, 7, 9, 7)
+    assert window.position(1, 7) == .Some(Position { current: .Some(2), total: 2 })
+    assert workspace.query().is_none()
+    assert target_at(window.accept(source, 1, mut workspace)?, 7, 9, 7)
+    assert window.origin().is_none()
+    assert target_at(window.repeat(source, 1, 7, 1, false, workspace)?, 2, 4, 2)
+    assert target_at(window.repeat(source, 1, 2, 1, true, workspace)?, 7, 9, 7)
+    assert target_at(window.repeat(source, 1, 7, 2, false, workspace)?, 7, 9, 7)
+    window.begin(7, .Backward, 1)
+    assert window.preview(source, 1, Query.typed(.Fuzzy, "", .Default))?.is_none()
+    assert window.highlights(1).len == 0
+    assert target_at(window.accept(source, 1, mut workspace)?, 2, 4, 2)
+    assert target_at(window.repeat(source, 1, 2, 1, false, workspace)?, 7, 9, 7)
+}
+
+test "range search repeats re-use cached spans and land before cross-piece combining marks" {
+    let edge = 8191u64
+    let padding = std.text.repeat("x", edge)
+    let rest = std.text.repeat("y", edge)
+    let flat = "${padding}e\u{301} x e\u{301}\r\n$rest"
+    let text = den.text_store.Text.copy_open_text(flat)
+    let window = SearchView.new()
+    let workspace = RepeatSearch.new()
+    window.begin(0, .Forward, 1)
+    assert target_at(window.preview(flat, 1, Query.typed(.Regex, "(?<=e)\\p{M}", .Default))?,
+        edge + 1, edge + 3, edge)
+    assert target_at(window.accept(flat, 1, mut workspace)?, edge + 1, edge + 3, edge)
+    assert target_at(window.repeat_in(text, 1, edge, 1, false, workspace)?, edge + 7, edge + 9, edge + 6)
+    assert target_at(window.repeat_in(text, 1, edge + 6, 1, true, workspace)?, edge + 1, edge + 3, edge)
+    assert text.splice(den.text_store.Span { start: 0, end: 0 }, "\r\n")
+    assert target_at(window.repeat_in(text, 2, 0, 1, false, workspace)?, edge + 3, edge + 5, edge + 2)
+}
+
+test "search errors and canceled previews preserve the accepted query and highlights" {
+    let source = "one two one"
+    let window = SearchView.new()
+    let workspace = RepeatSearch.new()
+    window.begin(0, .Forward, 1)
+    assert (try window.accept(source, 3, mut workspace)).is_err()
+    assert target_at(window.preview(source, 3, Query.typed(.Exact, "one", .Default))?, 8, 11, 8)
+    assert target_at(window.accept(source, 3, mut workspace)?, 8, 11, 8)
+    window.begin(8, .Backward, 1)
+    assert target_at(window.preview(source, 3, Query.typed(.Exact, "two", .Default))?, 4, 7, 4)
+    assert (try window.preview(source, 3, Query.typed(.Regex, "[", .Default))).is_err()
+    assert window.highlights(3).len == 0
+    assert (try window.accept(source, 3, mut workspace)).is_err()
+    assert window.origin() == .Some(8)
+    assert window.cancel() == .Some(8)
+    assert window.highlights(3).len == 2
+    assert target_at(window.repeat(source, 3, 8, 1, false, workspace)?, 0, 3, 0)
+    window.begin(0, .Forward, 1)
+    assert window.preview(source, 3, Query.typed(.Exact, "absent", .Default))?.is_none()
+    assert window.accept(source, 3, mut workspace)?.is_none()
+    assert window.origin().is_none()
+    let .Some(query) = workspace.query() else { assert false; return }
+    assert query.text() == "absent"
+}
+
+test "search cache is scoped to a view and revision; refresh never reenables dismissed highlights" {
+    let a = SearchView.new()
+    let b = SearchView.new()
+    let workspace = RepeatSearch.new()
+    a.begin(0, .Backward, 1)
+    assert target_at(a.preview("Foo foo", 0, Query.typed(.Exact, "foo", .Insensitive))?, 4, 7, 4)
+    // The preview above must not be used after the source revision changes.
+    assert target_at(a.accept("x Foo", 1, mut workspace)?, 2, 5, 2)
+    assert target_at(b.repeat("foo bar foo", 1, 4, 1, false, workspace)?, 0, 3, 0)
+    b.hide()
+    b.refresh("bar Foo", 2)?
+    assert b.highlights(2).len == 0
+    assert target_at(b.repeat("bar Foo", 2, 0, 1, false, workspace)?, 4, 7, 4)
+    assert b.highlights(2).len == 1
+    assert b.highlights(3).len == 0
+    b.refresh("Foo foo", 3)?
+    assert b.highlights(3).len == 2
+    assert b.position(3, 3) == .Some(Position { current: .None, total: 2 })
+    assert a.highlights(1).len == 1
+}
+
+test "search exact smart case, overrides, and exact UTF-8 byte lengths" {
+    let window = SearchView.new()
+    window.begin(0, .Forward, 1)
+    let text = "É. é. E.\\Cfoo foo FOO"
+    assert target_at(window.preview(text, 0, Query.typed(.Exact, "é.", .Default))?, 4, 7, 4)
+    assert window.highlights(0).len == 2
+    assert target_at(window.preview(text, 0, Query.typed(.Exact, "É.", .Default))?, 0, 3, 0)
+    assert window.highlights(0).len == 1
+    assert target_at(window.preview(text, 0, Query.typed(.Exact, "\\Cfoo", .Default))?, 12, 15, 12)
+    assert window.highlights(0).len == 2
+    assert target_at(window.preview(text, 0, Query.typed(.Exact, "foo", .Insensitive))?, 12, 15, 12)
+    assert window.highlights(0).len == 3
+    assert target_at(window.preview(text, 0, Query.typed(.Exact, "\\\\Cfoo", .Default))?, 10, 15, 10)
+    assert target_at(window.preview(text, 0, Query.literal("\\Cfoo"))?, 10, 15, 10)
+    assert target_at(window.preview("K K k", 0, Query.typed(.Exact, "k", .Default))?, 4, 5, 4)
+    let spans = window.highlights(0)
+    assert spans.len == 3 && spans[0] == Span { start: 0, end: 3 }
+}
+
+test "search regex multiline CRLF, inline case, lookbehind, empty matches, and grapheme caret" {
+    let window = SearchView.new()
+    let workspace = RepeatSearch.new()
+    let text = "skip\r\ne\u{301}é\r\nword\r\nnext\nWORD\nnext"
+    window.begin(0, .Forward, 1)
+    assert target_at(window.preview(text, 0, Query.typed(.Regex, "(?<=e)\\p{M}|é", .Default))?, 7, 9, 6)
+    assert target_at(window.accept(text, 0, mut workspace)?, 7, 9, 6)
+    assert target_at(window.repeat(text, 0, 6, 1, false, workspace)?, 9, 11, 9)
+    window.begin(0, .Forward, 1)
+    assert target_at(window.preview(text, 0, Query.typed(.Regex, "^word\\Rnext$", .Default))?, 13, 23, 13)
+    assert window.highlights(0).len == 1
+    assert target_at(window.preview(text, 0, Query.typed(.Regex, "(?i)^word\\Rnext$", .Default))?, 13, 23, 13)
+    assert window.highlights(0).len == 2
+    assert target_at(window.preview("é\r\né", 1, Query.typed(.Regex, "(?=é)|\\z", .Default))?, 4, 4, 4)
+    let spans = window.highlights(1)
+    assert spans.len == 3 && spans[0].start == 0 && spans[2].start == 6
+}
+
+test "search regex applies case options, supports backrefs, and reports unsupported syntax" {
+    let window = SearchView.new()
+    window.begin(0, .Forward, 1)
+    let text = "AA aa Aa"
+    let matching = "(a)\\1"
+    assert target_at(window.preview(text, 0, Query.typed(.Regex, matching, .Insensitive))?, 3, 5, 3)
+    assert window.highlights(0).len == 3
+    assert target_at(window.preview(text, 0, Query.typed(.Regex, "(?-i:(a)\\1)", .Insensitive))?, 3, 5, 3)
+    assert window.highlights(0).len == 1
+    assert (try window.preview(text, 0, Query.typed(.Regex, "(?R)", .Default))).is_err()
+    assert (try window.preview("é", 1, Query.typed(.Regex, "(?-u:.)", .Default))).is_err()
+}
+
+test "search zero-width endpoints keep their rank at a Normal caret clamped left" {
+    let window = SearchView.new()
+    let workspace = RepeatSearch.new()
+    let text = "é\r\n中"
+    window.begin(0, .Forward, 1)
+    let query = Query.typed(.Regex, "$", .Default)
+    assert target_at(window.preview(text, 0, move query)?, 2, 2, 0)
+    assert target_at(window.accept(text, 0, mut workspace)?, 2, 2, 0)
+    assert target_at(window.repeat(text, 0, 0, 1, false, workspace)?, 7, 7, 4)
+    assert window.position(0, 4) == .Some(Position { current: .Some(2), total: 2 })
+    assert target_at(window.repeat(text, 0, 4, 1, false, workspace)?, 2, 2, 0)
+}
+
+test "search word is literal and prioritizes a keyword on the same row" {
+    let window = SearchView.new()
+    let workspace = RepeatSearch.new()
+    let text = ".* e e\u{301} eel e E\n.*"
+    assert target_at(window.word(text, 0, 0, .Forward, 1, mut workspace)?, 13, 14, 13)
+    assert window.highlights(0).len == 2
+    assert target_at(window.word(text, 0, 3, .Backward, 1, mut workspace)?, 13, 14, 13)
+    assert target_at(window.repeat(text, 0, 13, 1, false, workspace)?, 3, 4, 3)
+    assert target_at(window.word(text, 0, text.len() - 2, .Forward, 1, mut workspace)?, 0, 2, 0)
+    assert (try window.word("   \nword", 3, 0, .Forward, 1, mut workspace)).is_err()
+    assert target_at(window.word("猫 猫咪 猫", 4, 0, .Forward, 1, mut workspace)?, 11, 14, 11)
+}
+
+test "search fuzzy ranks disjoint hits, resumes from inside a hit, and does not cross rows" {
+    let window = SearchView.new()
+    let workspace = RepeatSearch.new()
+    let text = "f____b\r\nfb fb fb\nf\nb"
+    window.begin(0, .Forward, 1)
+    assert target_at(window.preview(text, 0, Query.typed(.Fuzzy, "fb", .Default))?, 8, 10, 8)
+    assert window.highlights(0).len == 4
+    assert window.highlights(0)[0] == Span { start: 0, end: 6 }
+    assert target_at(window.accept(text, 0, mut workspace)?, 8, 10, 8)
+    assert window.position(0, 12) == .Some(Position { current: .Some(2), total: 4 })
+    assert target_at(window.repeat(text, 0, 12, 1, false, workspace)?, 14, 16, 14)
+    window.begin(14, .Backward, 2)
+    assert target_at(window.preview(text, 0, Query.typed(.Fuzzy, "fb", .Default))?, 0, 6, 0)
+    assert window.preview("aab ab", 1, Query.typed(.Fuzzy, "ab", .Default))?.is_some()
+    let overlaps = window.highlights(1)
+    assert overlaps.len == 2 && overlaps[0].end == 3 && overlaps[1] == Span { start: 4, end: 6 }
+}
+
+test "search fuzzy handles clusters, multibyte offsets, and Unicode smart case" {
+    let window = SearchView.new()
+    window.begin(0, .Forward, 1)
+    let left = "e\u{301} 👩‍🚀 "
+    let right = "👩‍💻b"
+    let text = "$left$right"
+    assert target_at(window.preview(text, 0, Query.typed(.Fuzzy, "👩‍💻b", .Default))?, left.len(), text.len(), left.len())
+    assert window.highlights(0).len == 1
+    assert window.preview(text, 0, Query.typed(.Fuzzy, "👩b", .Default))?.is_none()
+    assert window.preview(text, 0, Query.typed(.Fuzzy, "eb", .Default))?.is_none()
+    let accents = "e\u{301}b\nE\u{301}b\nE\u{301}B"
+    assert window.preview(accents, 1, Query.typed(.Fuzzy, "e\u{301}b", .Default))?.is_some()
+    assert window.highlights(1).len == 3
+    assert target_at(window.preview(accents, 1, Query.typed(.Fuzzy, "E\u{301}b", .Default))?, 5, 9, 5)
+    assert window.highlights(1).len == 1
+    assert window.preview(accents, 1, Query.typed(.Fuzzy, "E\u{301}b", .Insensitive))?.is_some()
+    assert window.highlights(1).len == 3
+}
+
+test "search caps dense hits and fuzzy work without a partial result" {
+    let window = SearchView.new()
+    window.begin(0, .Forward, 1)
+    let dense = std.text.repeat("aA", 100000)
+    assert window.preview(dense, 0, Query.typed(.Exact, "a", .Default))?.is_some()
+    assert window.highlights(0).len == 200000
+    let over = std.text.repeat("a", 250001)
+    assert (try window.preview(over, 1, Query.typed(.Exact, "a", .Default))).is_err()
+    assert window.highlights(1).len == 0
+    assert (try window.preview(over, 1, Query.typed(.Fuzzy, "a", .Default))).is_err()
+    assert window.highlights(1).len == 0
+}

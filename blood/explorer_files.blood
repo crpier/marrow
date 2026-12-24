@@ -1,0 +1,213 @@
+namespace den.explorer
+
+const ENTRY_BUDGET: u64 = 32768
+const SCAN_NS: u64 = 2_000_000_000
+
+fn identity(stat: std.sys.CStat) -> Identity {
+    Identity { device: std.sys.stat_dev(stat), inode: std.sys.stat_ino(stat) }
+}
+
+fn dir_identity(dir: std.os.DirFd) -> Identity needs { std.os.Libc } fails { std.os.Errno } {
+    identity(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)
+}
+
+// Walk from a trusted descriptor. Neither realpath nor a stat followed by an
+// absolute-path open can enforce no symlink traversal through all parents.
+fn descend(from_dir: std.os.DirFd, parts: [view str]) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { std.os.Errno, Error }
+{
+    if parts.len == 0 { return from_dir.open_dir_at_nofollow(".")? }
+    if !safe_component(parts[0]) { fail path_error() }
+    let next = from_dir.open_dir_at_nofollow(parts[0])?
+    if parts.len == 1 { return move next }
+    defer std.os.DirFd.close_quiet(move next)
+    descend(next, parts[1..])?
+}
+
+fn pin_root(path: str) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno, Error } {
+    if !path.starts_with("/") || path.len() > PATH_LIMIT { fail path_error() }
+    let base = std.os.DirFd.open_dir_nofollow("/")?
+    if path == "/" { return move base }
+    defer std.os.DirFd.close_quiet(move base)
+    let relative = path[1..].clone()
+    let parts = std.text.split_views(relative, "/")
+    if parts.len() > 128 { fail path_error() }
+    descend(base, parts.view_of())?
+}
+
+fn Root.resolve(facts: den.project.Facts) -> Root
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { Error }
+{
+    try {
+        let scope = facts.resolve(true)?
+        let dir = pin_root(scope.directory())?
+        defer std.os.DirFd.close_quiet(move dir)
+        Root { identity: dir_identity(dir)?, scope: move scope }
+    } catch { den.project.Error { message } => fail Error { message: message.clone() },
+        std.os.Errno { .. } => fail path_error(), _ => ? }
+}
+
+fn Root.pin(root: Root) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno, Error } {
+    let dir = pin_root(root.path())?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if dir_identity(dir)? != root.identity { fail path_error() }
+    move dir
+}
+
+fn Root.check(root: Root) needs { std.os.Libc } fails { Error } {
+    try { std.os.DirFd.close_quiet(move root.pin()?) }
+    catch { std.os.Errno { .. } => fail path_error(), _ => ? }
+}
+
+fn pin_branch(root: Root, folder: Entry) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { std.os.Errno, Error }
+{
+    if !folder.directory || !safe_relative(folder.path) { fail path_error() }
+    let dir = root.pin()?
+    defer std.os.DirFd.close_quiet(move dir)
+    let parts = std.text.split_views(folder.path, "/")
+    let parent = descend(dir, parts.view_of()[0..parts.len() - 1])?
+    defer std.os.DirFd.close_quiet(move parent)
+    if dir_identity(parent)? != folder.parent { fail path_error() }
+    let child = parent.open_dir_at_nofollow(folder.name())?
+    errdefer std.os.DirFd.close_quiet(move child)
+    if dir_identity(child)? != folder.identity { fail path_error() }
+    move child
+}
+
+fn check_branch(root: Root, folder: Entry) needs { std.os.Libc } fails { Error } {
+    try { std.os.DirFd.close_quiet(move pin_branch(root, folder)?) }
+    catch { std.os.Errno { .. } => fail path_error(), _ => ? }
+}
+
+fn scan_branch(root: Root, folder: Entry, expanded: Set<str>) -> Vec<Entry>
+    needs { std.os.Libc, std.sys.Clock } fails { Error }
+{
+    try {
+        let dir = pin_branch(root, folder)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if !expanded.contains_str(folder.path) { return [] }
+        if folder.depth >= DEPTH_LIMIT { fail Error { message: "Explorer depth limit reached" } }
+        let work = Scan { deadline: std.sys.Clock.now().saturating_add(SCAN_NS) }
+        work.folder(dir, folder.path, folder.depth + 1, expanded, "", .None)?
+        check_branch(root, folder)?
+        move work.entries
+    } catch { std.os.Errno { .. } => fail path_error(), _ => ? }
+}
+
+struct Scan {
+    entries: Vec<Entry> = [],
+    seen: u64 = 0,
+    deadline: u64,
+}
+
+fn scan(root: Root, expanded: Set<str>, focus: str, git: Option<view GitSnapshot>) -> Vec<Entry>
+    needs { std.os.Libc, std.sys.Clock } fails { Error }
+{
+    try {
+        let dir = root.pin()?
+        defer std.os.DirFd.close_quiet(move dir)
+        let work = Scan { deadline: std.sys.Clock.now().saturating_add(SCAN_NS) }
+        work.folder(dir, "", 0, expanded, focus, git)?
+        root.check()?
+        move work.entries
+    } catch { std.os.Errno { code } => fail Error { message: "Explorer directory read: ${std.sys.io_of(code, "").kind.message()}" }, _ => ? }
+}
+
+fn Scan.folder(mut work: Scan, dir: std.os.DirFd, prefix: str, depth: u64, expanded: Set<str>, focus: str,
+    git: Option<view GitSnapshot>) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Error }
+{
+    let raw = std.bytes.Bytes.with_capacity(8192)
+    let cursor = std.os.DirCursor.new()
+    let parent = dir_identity(dir)?
+    let entries: Vec<Entry> = []
+    while cursor.next(dir, mut raw, 8192)? is .Some(record) {
+        work.seen += 1
+        if work.seen > ENTRY_BUDGET || work.entries.len() + entries.len() >= ROW_LIMIT {
+            fail Error { message: "Explorer scan exceeds its entry limit" }
+        }
+        if work.seen % 64 == 0 && std.sys.Clock.now() > work.deadline {
+            fail Error { message: "Explorer scan exceeds its time budget" }
+        }
+        if !(record.dtype is 0 | 4 | 8) { continue }
+        let leaf = raw.view_of()[record.name_off..record.name_off + record.name_len]
+        let name = try { std.bytes.to_str(leaf)? } catch { std.Malformed { .. } => continue }
+        if !safe_component(name) { continue }
+        let path = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        if path.len() > PATH_LIMIT || (git is .Some(g) && g.hides(path)) { continue }
+        let st = try { dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } if code == std.os.ENOENT => continue,
+            _ => ?,
+        }
+        let kind = std.sys.stat_mode(st) & 0xf000
+        if !(kind is 0x4000 | 0x8000) { continue }
+        entries.push(Entry { name_at: path.len() - name.len(), path: move path, depth, directory: kind == 0x4000,
+            identity: identity(st), parent, observed: if kind == 0x8000 { .Some(std.sys.stat_meta(st)) } else { .None } })
+    }
+    entries.sort_by(|a, b| order(a, b))
+    for entry in move entries {
+        if work.entries.len() >= ROW_LIMIT { fail Error { message: "Explorer row limit reached" } }
+        let walk = entry.directory && (expanded.contains_str(entry.path) || relative(entry.path, focus).is_some())
+        if walk {
+            if depth >= DEPTH_LIMIT { fail Error { message: "Explorer depth limit reached" } }
+            let next = dir.open_dir_at_nofollow(entry.name())?
+            defer std.os.DirFd.close_quiet(move next)
+            if dir_identity(next)? != entry.identity { fail path_error() }
+            let sub = entry.path.clone()
+            work.entries.push(move entry)
+            work.folder(next, sub, depth + 1, expanded, focus, git)?
+        } else { work.entries.push(move entry) }
+    }
+}
+
+fn File.pin(file: File) -> std.os.Fd from {} needs { std.os.Libc } fails { Error, std.os.Errno } {
+    if file.entry.directory || !safe_relative(file.entry.path) { fail path_error() }
+    let root = file.root.pin()?
+    defer std.os.DirFd.close_quiet(move root)
+    let parts = std.text.split_views(file.entry.path, "/")
+    let parent = descend(root, parts.view_of()[0..parts.len() - 1])?
+    defer std.os.DirFd.close_quiet(move parent)
+    if dir_identity(parent)? != file.entry.parent { fail path_error() }
+    parent.open_at_bytes(file.entry.name(), den.files.LINUX_O_PATH | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+}
+
+struct File { root: Root, entry: Entry }
+
+fn File.path(file: File) -> str { absolute(file.root.path(), file.entry.path) }
+
+fn File.observe(file: File) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    try {
+        if std.os.linux() {
+            let fd = file.pin()?
+            defer std.os.close_quiet(move fd)
+            return file.check_stat(std.sys.Fs.stat_fd(fd)?)?
+        }
+        // Metadata-only path for reusing an existing file buffer on Unix.
+        if file.entry.directory || !safe_relative(file.entry.path) { fail path_error() }
+        let root = file.root.pin()?
+        defer std.os.DirFd.close_quiet(move root)
+        let parts = std.text.split_views(file.entry.path, "/")
+        let parent = descend(root, parts.view_of()[0..parts.len() - 1])?
+        defer std.os.DirFd.close_quiet(move parent)
+        if dir_identity(parent)? != file.entry.parent { fail path_error() }
+        file.check_stat(std.sys.stat_meta(parent.fstatat(file.entry.name(), std.os.AT_SYMLINK_NOFOLLOW)?))?
+    } catch { std.os.Errno { .. } | std.sys.IoError { .. } => fail path_error(), _ => ? }
+}
+
+fn File.check_stat(file: File, st: std.sys.Stat) -> std.sys.Stat fails { Error } {
+    if st.kind != .File || st.file_id().is_none() || st.dev != file.entry.identity.device || st.inode != file.entry.identity.inode {
+        fail path_error()
+    }
+    st
+}
+
+fn File.read(file: File, observed: std.sys.Stat) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if !std.os.linux() { fail Error { message: "Safe Explorer file reads require Linux procfs" } }
+    try {
+        let fd = file.pin()?
+        defer std.os.close_quiet(move fd)
+        try { den.files.read_pinned_file(fd, file.path(), observed, READ_LIMIT)? }
+        catch { e => fail Error { message: e.message() } }
+    } catch { std.os.Errno { .. } => fail path_error(), _ => ? }
+
+}

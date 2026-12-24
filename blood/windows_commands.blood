@@ -1,0 +1,200 @@
+namespace den.windows
+
+pub enum Command {
+    Split(den.layout.Axis), Open { path: str, split: Option<den.layout.Axis> },
+    Focus { direction: den.layout.Direction, count: u64 },
+    CycleWindow { backward: bool, number: Option<u64> },
+    Edge(bool), Previous, Move(den.layout.Direction), Equalize,
+    Resize { axis: den.layout.Axis, delta: i64 }, Size { axis: den.layout.Axis, cells: u64 },
+    Only, Close, Quit { force: bool, all: bool },
+    CycleItem { backward: bool, count: u64 }, Alternate, CloseItem(bool),
+    NewTab(str), CycleTab { backward: bool, number: Option<u64> }, CloseTab,
+}
+
+/// The core applies pure workspace actions itself; the frontend handles these
+/// requests before committing any open or destructive close.
+pub enum Dispatch {
+    Done,
+    Open { path: str, split: Option<den.layout.Axis> }, NewTab(str),
+    CloseTab(bool), CloseItem(bool), Quit(bool),
+}
+
+pub fn Workspace.apply(mut w: Workspace, command: Command, body: den.layout.Area,
+    caret: den.layout.Caret) -> Result<Dispatch, Error>
+{
+    match command {
+        .Split(axis) => if w.split(axis, .After, .None, body) is .Err(e) { return .Err(e) },
+        .Open { path, split } => return .Ok(.Open { path: path.clone(), split }),
+        .Focus { direction, count } => { let _ = w.focus_direction(direction, caret, count, body) },
+        .CycleWindow { backward, number } => w.cycle_window(backward, number),
+        .Edge(last) => w.focus_edge(last),
+        .Previous => { let _ = w.focus_previous() },
+        .Move(direction) => if w.move_to_edge(direction, body) is .Err(e) { return .Err(e) },
+        .Equalize => w.equalize(body),
+        .Resize { axis, delta } => { let _ = w.resize_by(axis, delta, body) },
+        .Size { axis, cells } => { let _ = w.resize_to(axis, cells, body) },
+        .Only => w.only(),
+        .Close => {
+            if w.pane_count() == 1 && w.tab_count() > 1 { return .Ok(.CloseTab(false)) }
+            if w.close_pane(body) is .Err(e) { return .Err(e) }
+        },
+        .Quit { force, all } => {
+            if all || (w.pane_count() == 1 && w.tab_count() == 1) { return .Ok(.Quit(force)) }
+            if w.pane_count() == 1 { return .Ok(.CloseTab(force)) }
+            if w.close_pane(body) is .Err(e) { return .Err(e) }
+        },
+        .CycleItem { backward, count } => w.cycle_item(backward, count),
+        .Alternate => if w.alternate() is .Err(e) { return .Err(e) },
+        .CloseItem(force) => return .Ok(.CloseItem(force)),
+        .NewTab(path) => {
+            if !w.can_add_tab() { return .Err(.TabLimit) }
+            return .Ok(.NewTab(path.clone()))
+        },
+        .CycleTab { backward, number } => if w.cycle_tab(backward, number) is .Err(e) { return .Err(e) },
+        .CloseTab => {
+            if w.tab_count() == 1 { return .Err(.LastTab) }
+            return .Ok(.CloseTab(false))
+        },
+    }
+    .Ok(.Done)
+}
+
+priv const COUNT_LIMIT: u64 = 10000
+
+/// Map a completed Normal-mode Ctrl-w chord. For arrow keys pass h/j/k/l,
+/// for Backspace pass h, for Ctrl-letter pass the lowercase letter byte.
+/// Counts on each side of the prefix multiply, like the Rust workspace.
+pub fn window_key(key: u8, before: Option<u64>, after: Option<u64>) -> Result<Command, Error> {
+    let left = std.num.max(1, before ?? 1)
+    let right = std.num.max(1, after ?? 1)
+    if left > COUNT_LIMIT / right { return .Err(.CountLimit) }
+    let count = left * right
+    let number: Option<u64> = if before is .None && after is .None { .None } else { .Some(count) }
+    let command: Command = match key {
+        115 | 83 => .Split(.Rows), // s S
+        118 => .Split(.Columns), // v
+        104 => .Focus { direction: .Left, count },
+        106 => .Focus { direction: .Down, count },
+        107 => .Focus { direction: .Up, count },
+        108 => .Focus { direction: .Right, count },
+        119 | 87 => .CycleWindow { backward: key == 87, number }, // w W
+        116 | 98 => .Edge(key == 98), // t b
+        72 => .Move(.Left), // H
+        74 => .Move(.Down),
+        75 => .Move(.Up),
+        76 => .Move(.Right),
+        112 => .Previous, // p
+        99 => .Close, // c
+        113 => .Quit { force: false, all: false }, // q
+        111 => .Only, // o
+        61 => .Equalize, // =
+        43 | 45 => .Resize { axis: .Rows, delta: if key == 43 { count.to_i64() } else { -count.to_i64() } },
+        62 | 60 => .Resize { axis: .Columns, delta: if key == 62 { count.to_i64() } else { -count.to_i64() } },
+        95 | 124 => .Size { axis: if key == 95 { .Rows } else { .Columns }, cells: number ?? 65535 },
+        _ => return .Err(.UnknownWindowKey),
+    }
+    .Ok(move command)
+}
+
+pub enum WindowInput { Idle, Pending, Cancelled, Run(Command), Rejected(Error) }
+
+/// Owns only the Ctrl-w suffix. The frontend starts it from unowned Normal
+/// input; it maps keys as in `window_key` and cancels on context changes.
+@derive(Copy)
+pub struct WindowKeys {
+    priv waiting: bool = false,
+    priv before: Option<u64> = .None,
+    priv after: Option<u64> = .None,
+}
+
+pub fn WindowKeys.new() -> WindowKeys { WindowKeys {} }
+pub fn WindowKeys.pending(k: WindowKeys) -> bool { k.waiting }
+pub fn WindowKeys.label(k: WindowKeys) -> str {
+    if !k.waiting { return "" }
+    let before = if k.before is .Some(n) { "$n" } else { "" }
+    let after = if k.after is .Some(n) { "$n" } else { "" }
+    "$before^W$after"
+}
+pub fn WindowKeys.start(mut k: WindowKeys, before: Option<u64>) {
+    k = WindowKeys { waiting: true, before }
+}
+pub fn WindowKeys.cancel(mut k: WindowKeys) { k = WindowKeys {} }
+
+/// ESC (27) or Ctrl-c (3) cancels. Unknown suffixes are consumed and rejected.
+pub fn WindowKeys.feed(mut k: WindowKeys, key: u8) -> WindowInput {
+    if !k.waiting { return .Idle }
+    if key == 27 || key == 3 { k.cancel(); return .Cancelled }
+    if key >= 48 && key <= 57 && (key != 48 || k.after is .Some(_)) {
+        k.after = .Some(std.num.min(COUNT_LIMIT + 1, (k.after ?? 0) * 10 + key.to_u64() - 48))
+        return .Pending
+    }
+    let result = window_key(key, k.before, k.after)
+    k.cancel()
+    match move result {
+        .Ok(command) => .Run(move command),
+        .Err(reason) => .Rejected(reason),
+    }
+}
+
+/// Normal-mode Ctrl-h/j/k/l, Ctrl-6 and Ctrl-^. Pass the ASCII key label
+/// (not its C0 control code); Ctrl-w starts WindowKeys instead.
+pub fn control_key(key: u8, count: u64) -> Option<Command> {
+    match key {
+        104 => .Some(.Focus { direction: .Left, count }),
+        106 => .Some(.Focus { direction: .Down, count }),
+        107 => .Some(.Focus { direction: .Up, count }),
+        108 => .Some(.Focus { direction: .Right, count }),
+        54 | 94 => .Some(.Alternate),
+        _ => .None,
+    }
+}
+
+/// Normal-mode gt/gT and [b/]b, after the frontend owns the prefix and count.
+pub fn navigation_key(prefix: u8, key: u8, count: Option<u64>) -> Option<Command> {
+    if prefix == 103 && (key == 116 || key == 84) {
+        return .Some(.CycleTab { backward: key == 84, number: count })
+    }
+    if (prefix == 91 || prefix == 93) && key == 98 {
+        return .Some(.CycleItem { backward: prefix == 91, count: count ?? 1 })
+    }
+    .None
+}
+
+/// Parse only workspace-related Ex commands, without the leading colon.
+/// Other commands (including argument-less :edit and saves) stay frontend-owned.
+pub fn parse_command(prompt: str) -> Option<Command> {
+    let text = prompt.trim_view()
+    let split = text.len()
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == 32 || (ch >= 9 && ch <= 13) { split = i; break }
+    }
+    let name: view str = text[0..split]
+    let arg: view str = text[split..text.len()].trim_view()
+    let axis: Option<den.layout.Axis> = match name {
+        "sp" | "split" | "new" => .Some(.Rows),
+        "vs" | "vsplit" | "vnew" => .Some(.Columns),
+        _ => .None,
+    }
+    if axis is .Some(at) {
+        if arg.is_empty() && name != "new" && name != "vnew" { return .Some(.Split(at)) }
+        return .Some(.Open { path: arg.to_owned(), split: axis })
+    }
+    match name {
+        "e" | "edit" if !arg.is_empty() => .Some(.Open { path: arg.to_owned(), split: .None }),
+        "enew" if arg.is_empty() => .Some(.Open { path: "", split: .None }),
+        "tabnew" | "tabedit" => .Some(.NewTab(arg.to_owned())),
+        "tabclose" if arg.is_empty() => .Some(.CloseTab),
+        "clo" | "close" | "close!" if arg.is_empty() => .Some(.Close),
+        "on" | "only" | "only!" if arg.is_empty() => .Some(.Only),
+        "bn" | "bnext" if arg.is_empty() => .Some(.CycleItem { backward: false, count: 1 }),
+        "bp" | "bprevious" if arg.is_empty() => .Some(.CycleItem { backward: true, count: 1 }),
+        "bd" | "bdelete" if arg.is_empty() => .Some(.CloseItem(false)),
+        "bd!" | "bdelete!" if arg.is_empty() => .Some(.CloseItem(true)),
+        "q" | "quit" if arg.is_empty() => .Some(.Quit { force: false, all: false }),
+        "q!" | "quit!" if arg.is_empty() => .Some(.Quit { force: true, all: false }),
+        "qa" | "qall" if arg.is_empty() => .Some(.Quit { force: false, all: true }),
+        "qa!" | "qall!" if arg.is_empty() => .Some(.Quit { force: true, all: true }),
+        _ => .None,
+    }
+}

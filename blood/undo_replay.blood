@@ -1,0 +1,200 @@
+namespace den.history;
+
+// A piece borrows bytes by index from the starting text (revision zero) or
+// an immutable splice payload. Replay never copies those bytes into scratch.
+@derive(Copy, Eq)
+priv struct PieceSource {
+    revision: u64 = 0,
+    change: u64 = 0,
+    inserted: bool = false,
+}
+
+@derive(Copy)
+priv struct ReplayPiece {
+    source: PieceSource = PieceSource {},
+    start: u64 = 0,
+    len: u64,
+}
+
+priv struct ReplayInput {
+    nodes: [Revision],
+    text: [u8],
+}
+
+priv fn ReplayInput.bytes(src: ReplayInput, piece: ReplayPiece) -> [u8] {
+    let end = piece.start + piece.len
+    if piece.source.revision == 0 { return src.text[piece.start..end] }
+    let c = src.nodes[piece.source.revision].changes[piece.source.change]
+    let bytes: [u8] = if piece.source.inserted { c.inserted } else { c.removed }
+    bytes[piece.start..end]
+}
+
+@derive(Copy)
+priv struct ReplayBudget {
+    max_text: u64 = 18446744073709551615u64,
+    bytes_left: u64 = 18446744073709551615u64,
+    pieces_left: u64 = 18446744073709551615u64,
+}
+
+priv fn ReplayBudget.bytes(mut b: ReplayBudget, count: u64) fails { Error } {
+    if count > b.bytes_left { fail Error.Limit }
+    b.bytes_left -= count
+}
+
+priv fn ReplayBudget.piece(mut b: ReplayBudget) fails { Error } {
+    if b.pieces_left == 0 { fail Error.Limit }
+    b.pieces_left -= 1
+}
+
+// Two stacks meet at the edit position. The right stack is in reverse order.
+// Seeking moves metadata, not content; adjacent pieces of the same source
+// coalesce. Alternating far-apart edits costs one step per crossed piece, not
+// one per byte. Bound that work separately from comparisons and hashing.
+priv struct UndoReplay {
+    left: Vec<ReplayPiece> = [],
+    right: Vec<ReplayPiece> = [],
+    at: u64 = 0,
+    len: u64,
+    budget: ReplayBudget,
+}
+
+priv fn new_replay(len: u64, budget: ReplayBudget) -> UndoReplay fails { Error } {
+    if len > budget.max_text { fail Error.Limit }
+    let right: Vec<ReplayPiece> = []
+    if len > 0 { right.push(ReplayPiece { len }) }
+    UndoReplay { len, right: move right, budget }
+}
+
+// Cut up to count bytes from the top piece on one side of the edit position.
+priv fn cut_piece(mut pieces: Vec<ReplayPiece>, count: u64, front: bool) -> ReplayPiece {
+    let last = pieces.len() - 1
+    let piece = pieces[last]
+    if count >= piece.len { pieces.truncate(last); return piece }
+    let keep = piece.len - count
+    pieces[last].len = keep
+    if front { pieces[last].start += count }
+    ReplayPiece { source: piece.source, start: if front { piece.start } else { piece.start + keep }, len: count }
+}
+
+priv fn push_piece(mut pieces: Vec<ReplayPiece>, piece: ReplayPiece, forward: bool) {
+    if !pieces.is_empty() {
+        let last = pieces.len() - 1
+        let prior = pieces[last]
+        if prior.source == piece.source {
+            if forward && prior.start + prior.len == piece.start {
+                pieces[last].len += piece.len
+                return
+            }
+            if !forward && piece.start + piece.len == prior.start {
+                pieces[last].start = piece.start
+                pieces[last].len += piece.len
+                return
+            }
+        }
+    }
+    pieces.push(piece)
+}
+
+priv fn UndoReplay.seek(mut r: UndoReplay, at: u64) fails { Error } {
+    if at > r.len { fail Error.Invalid }
+    while at < r.at {
+        r.budget.piece()?
+        let piece = cut_piece(mut r.left, r.at - at, false)
+        push_piece(mut r.right, piece, false)
+        r.at -= piece.len
+    }
+    while at > r.at {
+        r.budget.piece()?
+        let piece = cut_piece(mut r.right, at - r.at, true)
+        push_piece(mut r.left, piece, true)
+        r.at += piece.len
+    }
+}
+
+priv fn UndoReplay.check_cut(r: UndoReplay, src: ReplayInput) fails { Error } {
+    if !r.right.is_empty() {
+        let bytes = src.bytes(r.right[r.right.len() - 1])
+        if bytes[0] & 0xC0u8 == 0x80u8 { fail Error.Invalid }
+    }
+}
+
+priv fn UndoReplay.splice(mut r: UndoReplay, src: ReplayInput, start: u64, old: [u8], new: ReplayPiece)
+    fails { Error } {
+    if start > r.len || old.len > r.len - start { fail Error.Invalid }
+    let kept = r.len - old.len
+    if new.len > r.budget.max_text - kept { fail Error.Limit }
+    r.budget.bytes(old.len)?
+    r.seek(start)?
+    r.check_cut(src)?
+    let used = 0u64
+    while used < old.len {
+        r.budget.piece()?
+        let gone = cut_piece(mut r.right, old.len - used, true)
+        if !std.bytes.eq(src.bytes(gone), old[used..used + gone.len]) { fail Error.Invalid }
+        used += gone.len
+    }
+    r.check_cut(src)?
+    if new.len != 0 { push_piece(mut r.left, new, true) }
+    r.at += new.len
+    r.len = kept + new.len
+}
+
+fn UndoReplay.apply(mut r: UndoReplay, src: ReplayInput, id: u64, forward: bool) fails { Error } {
+    let node = src.nodes[id]
+    r.seek(if forward { node.before } else { node.after })?
+    r.check_cut(src)?
+    let count = node.changes.len()
+    for i in 0..count {
+        let change = if forward { i } else { count - 1 - i }
+        let c = node.changes[change]
+        let old: [u8] = if forward { c.removed } else { c.inserted }
+        let len = if forward { c.inserted.len() } else { c.removed.len() }
+        r.splice(src, c.start, old, ReplayPiece { source: PieceSource { revision: id, change, inserted: forward }, len })?
+    }
+    r.seek(if forward { node.after } else { node.before })?
+    r.check_cut(src)?
+}
+
+fn UndoReplay.rewind(mut r: UndoReplay, src: ReplayInput, current: u64) fails { Error } {
+    let id = current
+    while id != 0 {
+        r.apply(src, id, false)?
+        id = src.nodes[id].parent
+    }
+}
+
+// Use one ordered walk for hashing, comparison and the final owned landing.
+priv fn UndoReplay.piece_at(r: UndoReplay, i: u64) -> ReplayPiece {
+    if i < r.left.len() { r.left[i] } else { r.right[r.left.len() + r.right.len() - 1 - i] }
+}
+
+fn UndoReplay.digest(mut r: UndoReplay, src: ReplayInput) -> [u8; 32] fails { Error } {
+    r.budget.bytes(r.len)?
+    let hash = std.crypto.Sha256.new()
+    for i in 0..(r.left.len() + r.right.len()) {
+        r.budget.piece()?
+        hash.update(src.bytes(r.piece_at(i)))
+    }
+    hash.finish()
+}
+
+fn UndoReplay.check_saved(mut r: UndoReplay, src: ReplayInput) fails { Error } {
+    if r.len != src.text.len { fail Error.Invalid }
+    let at = 0u64
+    for i in 0..(r.left.len() + r.right.len()) {
+        r.budget.piece()?
+        let p = r.piece_at(i)
+        // Identity proves equality without reading an unchanged span again.
+        if p.source.revision != 0 || p.start != at {
+            r.budget.bytes(p.len)?
+            if !std.bytes.eq(src.bytes(p), src.text[at..at + p.len]) { fail Error.Invalid }
+        }
+        at += p.len
+    }
+}
+
+fn UndoReplay.materialize(r: UndoReplay, src: ReplayInput) -> str fails { Error } {
+    let bytes = std.bytes.Bytes.with_capacity(r.len)
+    for i in 0..(r.left.len() + r.right.len()) { bytes.push_bytes(src.bytes(r.piece_at(i))) }
+    try { std.bytes.Bytes.into_str(move bytes)? } catch { _ => fail Error.Invalid }
+}

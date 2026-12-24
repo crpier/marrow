@@ -1,0 +1,298 @@
+namespace den.search
+
+const MAX_REPLACEMENTS: u64 = 4096
+const SUBSTITUTE_USAGE: str = "Use :s/pattern/replacement/[gc]"
+
+@derive(Copy)
+enum Scope { Line, Buffer, Visual }
+enum Replacement { Text(str), Match }
+
+struct Spec {
+    scope: Scope,
+    pattern: str,
+    replacement: Vec<Replacement>,
+    global: bool,
+    confirm: bool,
+}
+
+fn command_parts(command: str) -> Option<(Scope, u64)> {
+    let input = command.trim_start_view()
+    let body = if input.starts_with(":") { input[1..input.len()].trim_start_view() } else { input }
+    let scope: Scope = if body.starts_with("%") { .Buffer }
+        else if body.starts_with("'<,'>") { .Visual }
+        else { .Line }
+    let prefix = match scope { .Line => 0u64, .Buffer => 1u64, .Visual => 5u64 }
+    let verb = body[prefix..body.len()].trim_start_view()
+    if !verb.starts_with("s") { return .None }
+    if verb.len() > 1 && std.text.is_alphanumeric(std.text.decode_char(verb, 1).c) { return .None }
+    .Some((scope, command.len() - verb.len() + 1))
+}
+
+/// Test whether the colon input is intended as substitution, even if not yet complete.
+pub fn is_substitute(command: str) -> bool { command_parts(command).is_some() }
+
+struct Field { text: str, next: u64 }
+
+fn read_field(input: str, start: u64, delimiter: u8, pattern: bool) -> Field fails { SearchError } {
+    let field: str = ""
+    let at = start
+    while at < input.len() {
+        let b = input.byte(at)
+        if b == delimiter { return Field { text: move field, next: at + 1 } }
+        if b == '\\' && at + 1 < input.len() {
+            let next = input.byte(at + 1)
+            if pattern || next != delimiter || next == '&' { std.text.push_byte(mut field, '\\') }
+            at += 1
+        }
+        let scalar = std.text.decode_char(input, at)
+        std.text.push_char(mut field, scalar.c)
+        at += scalar.len
+        if field.len() > MAX_PATTERN_BYTES {
+            fail SearchError { message: "Substitute limited to 4 KiB per pattern and replacement" }
+        }
+    }
+    Field { text: move field, next: input.len() + 1 }
+}
+
+fn parse_replacement(text: str) -> Vec<Replacement> fails { SearchError } {
+    let parts: Vec<Replacement> = []
+    let literal: str = ""
+    let at = 0u64
+    while at < text.len() {
+        let scalar = std.text.decode_char(text, at)
+        at += scalar.len
+        let c: u32 = scalar.c
+        if c == '&' {
+            if !literal.is_empty() {
+                parts.push(.Text(std.mem.replace(mut literal, "")))
+            }
+            parts.push(.Match)
+        } else if c == '\\' {
+            if at == text.len() { fail SearchError { message: "Incomplete substitute replacement escape" } }
+            let escaped = std.text.decode_char(text, at)
+            at += escaped.len
+            let x: u32 = escaped.c
+            if x == 't' { std.text.push_byte(mut literal, '\t') }
+            else if x == '\\' || x == '&' { std.text.push_char(mut literal, escaped.c) }
+            else {
+                let repr = std.text.from_scalar(escaped.c)
+                fail SearchError { message: "Unsupported substitute replacement escape: \\$repr" }
+            }
+        } else {
+            std.text.push_char(mut literal, scalar.c)
+        }
+    }
+    if !literal.is_empty() { parts.push(.Text(move literal)) }
+    move parts
+}
+
+fn parse_substitute(command: str) -> Spec fails { SearchError } {
+    let .Some(parts) = command_parts(command) else { fail SearchError { message: SUBSTITUTE_USAGE } }
+    let (scope, offset) = parts
+    let fields = command[offset..command.len()]
+    if fields.is_empty() || fields.contains("\n") || fields.contains("\r") {
+        fail SearchError { message: SUBSTITUTE_USAGE }
+    }
+    let b = fields.byte(0)
+    let punctuation = (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+    if !punctuation || b == '\\' || b == '"' || b == '|' { fail SearchError { message: SUBSTITUTE_USAGE } }
+    let pattern = read_field(fields, 1, b, true)?
+    if pattern.next > fields.len() { fail SearchError { message: SUBSTITUTE_USAGE } }
+    let replacement = read_field(fields, pattern.next, b, false)?
+    let global = false
+    let confirm = false
+    if replacement.next <= fields.len() {
+        let flags = fields[replacement.next..fields.len()].trim_view()
+        for c in flags.chars() {
+            if c == 'g' && !global { global = true }
+            else if c == 'c' && !confirm { confirm = true }
+            else {
+                let flag = std.text.from_scalar(c)
+                fail SearchError { message: "Unsupported substitute flag: $flag (only g and c)" }
+            }
+        }
+    }
+    Spec { scope, pattern: move pattern.text, replacement: parse_replacement(replacement.text)?, global, confirm }
+}
+
+/// Expand `&` against the immutable source and enforce the total output budget before storing it.
+fn expand(parts: Vec<Replacement>, original: str, mut bytes_left: u64) -> str fails { SearchError } {
+    let out: str = ""
+    for part in parts {
+        let piece: view str = match part { .Text(piece) => piece[0..piece.len()], .Match => original[0..original.len()] }
+        if piece.len() > bytes_left { fail SearchError { message: "Substitute replacement output exceeds 16 MiB" } }
+        bytes_left -= piece.len()
+        std.text.push(mut out, piece)
+    }
+    move out
+}
+
+/// A replacement in original buffer coordinates. The caller applies a whole batch in
+/// one transaction (descending byte offsets if applying edits one at a time).
+pub struct SubstituteEdit { pub span: Span, pub text: str }
+
+struct Candidate { edit: SubstituteEdit, changed: bool }
+
+/// A synchronous preview on one caller-owned revision. The source buffer is not retained.
+/// Discard the plan/review on buffer switch; revisions only distinguish edits to the same buffer.
+pub struct SubstitutePlan {
+    priv origin: u64,
+    priv revision: u64,
+    priv confirm: bool,
+    priv candidates: Vec<Candidate>,
+}
+
+/// Parse and plan `:s`, `:%s`, or `:'<,'>s`. Pass the Visual anchor only for an active
+/// selection. Cursor and anchor select whole rows. RepeatSearch supplies an empty pattern.
+pub fn preview_substitute(text: str, revision: u64, command: str, cursor: u64,
+    visual_anchor: Option<u64>, repeat: RepeatSearch) -> SubstitutePlan fails { SearchError } {
+    if text.len() > MAX_DOCUMENT_BYTES {
+        fail SearchError { message: "Substitute limited to 16 MiB documents" }
+    }
+    let spec = parse_substitute(command)?
+    let (start, stop) = match spec.scope {
+        .Line => {
+            let row = containing_row(text, cursor)
+            (row.start, row.start)
+        },
+        .Buffer => {
+            // Final LF terminates a row; it does not add an Ex range row.
+            let last = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+            (0u64, containing_row(text, last).start)
+        },
+        .Visual => {
+            let .Some(anchor) = visual_anchor else {
+                fail SearchError { message: "Substitute range needs an active Visual selection" }
+            }
+            let first = containing_row(text, std.num.min(anchor, cursor))
+            let last = containing_row(text, std.num.max(anchor, cursor))
+            (first.start, last.start)
+        },
+    }
+    let pattern = if !spec.pattern.is_empty() { PatternScan.new(spec.pattern, false, .Line)? } else {
+        let .Some(query) = repeat.query() else { fail SearchError { message: "No previous local search" } }
+        if query.mode == .Fuzzy { fail SearchError { message: "Cannot substitute a Fuzzy search; enter a pattern" } }
+        if query.mode == .Exact && query.exact_text().is_empty() { fail SearchError { message: "No previous nonempty search pattern" } }
+        PatternScan.new(query.pattern(), query.is_case_insensitive()?, .Line)?
+    }
+    let candidates: Vec<Candidate> = []
+    let room = MAX_DOCUMENT_BYTES
+    let base = start
+    while base <= stop {
+        let row = row_at(text, base)
+        let line: view str = text[base..row.end]
+        let at = 0u64
+        while at <= line.len() {
+            let .Some(hit) = pattern.find(line, at)? else { break }
+            if candidates.len() >= MAX_REPLACEMENTS {
+                fail SearchError { message: "Substitute limited to 4096 matches; narrow the range or pattern" }
+            }
+            let span = Span { start: base + hit.start, end: base + hit.end }
+            if grapheme_floor(text, span.start) != span.start || grapheme_floor(text, span.end) != span.end {
+                fail SearchError { message: "Substitute would split a grapheme or CRLF" }
+            }
+            let original = line[hit.start..hit.end]
+            let replacement = expand(spec.replacement, original, mut room)?
+            let changed = replacement != original
+            candidates.push(Candidate { edit: SubstituteEdit { span, text: move replacement }, changed })
+            if !spec.global { break }
+            at = next_match_offset(line, hit)
+        }
+        base = row.next
+    }
+    if candidates.is_empty() { fail SearchError { message: "Pattern not found" } }
+    SubstitutePlan { origin: cursor, revision, confirm: spec.confirm, candidates: move candidates }
+}
+
+pub fn SubstitutePlan.matched(plan: SubstitutePlan) -> u64 { plan.candidates.len() }
+
+/// Temporary render output; painted ranges use coordinates in `text`, not the source.
+/// Deletions can produce zero-width highlights. Unchanged matches are never highlighted.
+pub struct SubstituteProjection { pub text: str, pub highlights: Vec<Span> }
+
+pub fn SubstitutePlan.project(plan: SubstitutePlan, text: str, revision: u64)
+    -> SubstituteProjection fails { SearchError } {
+    same_revision(plan.revision, revision)?
+    let projected = std.text.Builder.with_capacity(text.len())
+    let highlights: Vec<Span> = []
+    let at = 0u64
+    for candidate in plan.candidates {
+        let span = candidate.edit.span
+        if !candidate.changed { continue }
+        projected.push_str_range(text, at, span.start - at)
+        let start = projected.len()
+        projected.push_str(candidate.edit.text)
+        highlights.push(Span { start, end: projected.len() })
+        at = span.end
+    }
+    projected.push_str_range(text, at, text.len() - at)
+    SubstituteProjection { text: std.text.Builder.finish(move projected), highlights: move highlights }
+}
+
+pub struct SubstituteBatch {
+    /// Original source revision. Verify it again before applying if the buffer could have changed.
+    pub revision: u64,
+    /// Changed replacements only, in ascending source byte order. Length is the replaced count.
+    pub edits: Vec<SubstituteEdit>,
+}
+
+pub enum SubstituteSubmission { Apply(SubstituteBatch), Review(SubstituteReview) }
+
+pub fn SubstitutePlan.accept(move plan: SubstitutePlan, revision: u64)
+    -> SubstituteSubmission fails { SearchError } {
+    same_revision(plan.revision, revision)?
+    if plan.confirm {
+        return .Review(SubstituteReview { origin: plan.origin, revision, candidates: move plan.candidates })
+    }
+    let edits: Vec<SubstituteEdit> = []
+    for candidate in move plan.candidates {
+        if candidate.changed { edits.push(move candidate.edit) }
+    }
+    .Apply(SubstituteBatch { revision, edits: move edits })
+}
+
+pub fn SubstitutePlan.cancel(move plan: SubstitutePlan) -> u64 { plan.origin }
+
+@derive(Copy)
+pub enum SubstituteChoice { Yes, No, All }
+
+/// Confirmation stays atomic: No mutation is published until the final decision.
+pub struct SubstituteReview {
+    priv origin: u64,
+    priv revision: u64,
+    priv candidates: Vec<Candidate>,
+    priv next: u64 = 0,
+    priv chosen: Vec<SubstituteEdit> = [],
+}
+
+pub fn SubstituteReview.current(review: SubstituteReview, revision: u64) -> Option<view SubstituteEdit> {
+    if review.revision != revision || review.next >= review.candidates.len() { return .None }
+    .Some(review.candidates[review.next].edit)
+}
+
+pub fn SubstituteReview.position(review: SubstituteReview, revision: u64) -> Option<Position> {
+    if review.current(revision).is_none() { return .None }
+    .Some(Position { current: .Some(review.next + 1), total: review.candidates.len() })
+}
+
+pub fn SubstituteReview.choose(mut review: SubstituteReview, revision: u64, choice: SubstituteChoice)
+    -> Option<SubstituteBatch> fails { SearchError } {
+    same_revision(review.revision, revision)?
+    let total = review.candidates.len()
+    if review.next >= total { return .None }
+    let stop = if choice is .All { total } else { review.next + 1 }
+    while review.next < stop {
+        let candidate = review.candidates[review.next]
+        if !(choice is .No) && candidate.changed { review.chosen.push(candidate.edit.clone()) }
+        review.next += 1
+    }
+    if review.next != total { return .None }
+    .Some(SubstituteBatch { revision, edits: std.mem.take(mut review.chosen) })
+}
+
+/// Escape / Ctrl-c / q discard all staged decisions and restore the original caret.
+pub fn SubstituteReview.cancel(move review: SubstituteReview) -> u64 { review.origin }
+
+fn same_revision(expected: u64, actual: u64) fails { SearchError } {
+    if expected != actual { fail SearchError { message: "Substitute canceled: document changed" } }
+}

@@ -1,0 +1,338 @@
+/// Bridge between Den's embedded VT and its outer Blood terminal.
+namespace den.terminal_view
+
+@derive(Copy)
+pub struct Colors {
+    pub fg: terminal.Color = .Default,
+    pub bg: terminal.Color = .Default,
+}
+
+/// Coordinates are relative to the snapshot viewport, not to the outer screen.
+@derive(Copy)
+pub enum Caret {
+    Program,
+    Inspection { col: u64, row: u64, shape: terminal.CursorShape },
+    Hidden,
+}
+
+/// A half-open viewport cell range for a search match, yank flash, or selection.
+/// Both halves of a wide glyph are tinted together. Later highlights win.
+@derive(Copy)
+pub struct Highlight {
+    pub row: u64,
+    pub start_col: u64,
+    pub end_col: u64,
+    pub bg: terminal.Color,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenCaret {
+    pub col: u64,
+    pub row: u64,
+    pub shape: terminal.CursorShape,
+}
+
+/// Apply only the focused pane's caret, after painting all panes. Update the real
+/// host cursor shape separately (e.g. Host.set_cursor_shape) when the shape changes.
+pub fn place_caret(mut screen: terminal.Screen, caret: Option<ScreenCaret>) -> Option<terminal.CursorShape> {
+    screen.dirty = true
+    if caret is .Some(at) && at.col < screen.grid.cols && at.row < screen.grid.rows {
+        terminal.set_cursor(mut screen.grid, at.col, at.row, true)
+        .Some(at.shape)
+    } else {
+        terminal.hide_cursor(mut screen.grid)
+        .None
+    }
+}
+
+/// Paint the selected viewport, including blank cells, into `area` (no gutter or
+/// status line). Use `source.snapshot_into(mut frame)` or `session.snapshot_into`
+/// just before painting, with no intervening VT mutations: the matching VT supplies
+/// the palette and exact cell boundaries for pinned non-ASCII runs. Preserve `area`
+/// as the origin even when a parent clip or the screen bounds trim it. As with
+/// other Grid draws, overwriting an old wide cell across an edge clears its old
+/// partner; compose other panes as usual when a split moves.
+///
+/// This only changes grid cells and requests presentation; it does not change the
+/// shared hardware cursor. Feed the focused result to `place_caret`.
+pub fn paint(mut screen: terminal.Screen, area: ui.tokens.Area, source: vt.Terminal,
+    frame: vt.Snapshot, colors: Colors, caret: Caret, highlights: [Highlight]) -> Option<ScreenCaret> {
+    let bounds = terminal.rect(0, 0, screen.grid.cols, screen.grid.rows)
+    let visible = terminal.rect_intersect(terminal.rect_intersect(area, bounds), terminal.clip_rect(screen.grid))
+    if terminal.rect_empty(visible) { return .None }
+    let x = area.x.to_u64()
+    let y = area.y.to_u64()
+    let width = std.num.min(area.w.to_u64(), screen.grid.cols - x)
+    let first = visible.y.to_u64()
+    let bottom = first + visible.h.to_u64()
+    let pen = pane_colors(source, colors)
+    let base = cell_style(source.palette, pen, vt.Style.default())
+    let blank = terminal.pack_cell_a(32, base.attr, 1)
+    let fill = terminal.pack_cell_b(base.fg, base.bg)
+    provide { std.mem.Arena } {
+        let glyphs = std.slice.new<u64>(width, blank)
+        let inks = std.slice.new<u64>(width, fill)
+        for row in first..bottom {
+            for i in 0u64..width { glyphs[i] = blank; inks[i] = fill }
+            let rel = row - y
+            if rel < frame.rows.len() {
+                paint_row(mut screen.grid, source, frame.rows[rel], rel, pen, mut glyphs, mut inks)
+                for mark in highlights {
+                    if mark.row == rel { tint_wide_cells(mark, glyphs, mut inks) }
+                }
+            }
+            let left = visible.x.to_u64() - x
+            let right = left + visible.w.to_u64()
+            // Blank an orphaned visible half with its original attributes instead
+            // of letting Grid's wide-cell repair drop reverse or underline styling.
+            if terminal.unpack_width(glyphs[left]) == 0u8 { blank_half(mut glyphs, left) }
+            if terminal.unpack_width(glyphs[right - 1]) == 2u8 { blank_half(mut glyphs, right - 1) }
+            let _ = terminal.put_lanes(mut screen.grid, row, x + left, glyphs[left..right], inks[left..right])
+        }
+    }
+    screen.dirty = true
+    caret_at(caret, frame, area, visible)
+}
+
+priv fn blank_half(mut glyphs: [u64], at: u64) {
+    glyphs[at] = terminal.pack_cell_a(32, terminal.unpack_attr(glyphs[at]), 1)
+}
+
+priv fn caret_at(caret: Caret, frame: vt.Snapshot, area: ui.tokens.Area, visible: ui.tokens.Area)
+    -> Option<ScreenCaret> {
+    let local: Option<ScreenCaret> = match caret {
+        .Program => match frame.cursor {
+            .Visible { row, col, shape, blink } => .Some(ScreenCaret { col, row, shape: cursor_shape(shape, blink) }),
+            _ => .None,
+        },
+        .Inspection { col, row, shape } => .Some(ScreenCaret { col, row, shape }),
+        .Hidden => .None,
+    }
+    let .Some(at) = local else { return .None }
+    if at.col >= frame.size.cols || at.row >= frame.size.rows { return .None }
+    let col = area.x.to_u64() + at.col
+    let row = area.y.to_u64() + at.row
+    if !terminal.rect_contains(visible, col, row) { return .None }
+    .Some(ScreenCaret { col, row, shape: at.shape })
+}
+
+priv fn cursor_shape(shape: vt.CursorShape, blink: bool) -> terminal.CursorShape {
+    match shape {
+        .Block => if blink { .BlockBlink } else { .Block },
+        .Underline => if blink { .UnderlineBlink } else { .Underline },
+        .Bar => if blink { .BarBlink } else { .Bar },
+    }
+}
+
+priv fn rgb_color(color: vt.Rgb) -> terminal.Color { terminal.rgb(color.r, color.g, color.b) }
+
+priv fn paint_color(palette: vt.Palette, color: vt.Color, fallback: terminal.Color) -> terminal.Color {
+    match color {
+        .Default => fallback,
+        .Indexed(i) => rgb_color(palette.get(.Palette(i))),
+        .Rgb { r, g, b } => terminal.rgb(r, g, b),
+    }
+}
+
+priv fn pane_colors(source: vt.Terminal, defaults: Colors) -> Colors {
+    let fg = if source.palette.fg_override is .Some(rgb) { rgb_color(rgb) } else { defaults.fg }
+    let bg = if source.palette.bg_override is .Some(rgb) { rgb_color(rgb) } else { defaults.bg }
+    // DECSCNM swaps the emulator's defaults, not each cell's explicit colors.
+    // Resolve any remaining Default before moving it into the opposite role.
+    if source.modes().reverse_video {
+        Colors {
+            fg: if bg is .Default { rgb_color(source.palette.base_bg) } else { bg },
+            bg: if fg is .Default { rgb_color(source.palette.base_fg) } else { fg },
+        }
+    } else { Colors { fg, bg } }
+}
+
+priv fn cell_style(palette: vt.Palette, colors: Colors, style: vt.Style) -> terminal.Style {
+    // These flags have the same ui.tokens values. Others aren't emitted by terminal.
+    let attrs = style.attrs & (vt.ATTR_BOLD | vt.ATTR_DIM | vt.ATTR_ITALIC | vt.ATTR_REVERSE | vt.ATTR_STRIKE)
+    if !style.has_attr(vt.ATTR_HIDDEN) {
+        attrs = attrs | match style.underline {
+            .None => 0u16,
+            .Curly => vt.ATTR_UNDERCURL,
+            _ => vt.ATTR_UNDERLINE,
+        }
+    } else {
+        attrs = attrs & ~vt.ATTR_STRIKE
+    }
+    terminal.Style {
+        fg: paint_color(palette, style.fg(), colors.fg),
+        bg: paint_color(palette, style.bg(), colors.bg),
+        attr: terminal.Attr { bits: attrs },
+    }
+}
+
+priv fn paint_row(mut grid: terminal.Grid, source: vt.Terminal, line: vt.RowSnapshot, row: u64,
+    colors: Colors, mut glyphs: [u64], mut inks: [u64]) {
+    // Fill colored blanks/spacers first. Text runs then supply complete cell style,
+    // including reverse-color roles and the background underneath wide cells.
+    for span in line.bg_spans {
+        let bg = paint_color(source.palette, span.color, colors.bg)
+        let ink = terminal.pack_cell_b(colors.fg, bg)
+        let end = std.num.min(inks.len, span.end_col)
+        for col in std.num.min(end, span.start_col)..end { inks[col] = ink }
+    }
+    for run in line.runs {
+        let end = std.num.min(glyphs.len, run.end_col)
+        let start = std.num.min(end, run.start_col)
+        if start == end { break }
+        let style = cell_style(source.palette, colors, run.style)
+        let ink = terminal.pack_cell_b(style.fg, style.bg)
+        let blank = terminal.pack_cell_a(32, style.attr, 1)
+        for col in start..end { inks[col] = ink; glyphs[col] = blank }
+        if run.style.has_attr(vt.ATTR_HIDDEN) { continue }
+        if !run.pinned {
+            let bytes: [u8] = run.text
+            for i in 0u64..std.num.min(end - start, bytes.len) {
+                let c = bytes[i]
+                if c >= 32u8 && c < 127u8 {
+                    glyphs[start + i] = terminal.pack_cell_a(c.to_u32(), style.attr, 1)
+                }
+            }
+        } else {
+            // Concatenated run strings can join across VT cell boundaries. Read the
+            // original cluster and column width instead of segmenting the run again.
+            let col = start
+            while col < end {
+                let cell = source.cell(row, col)
+                let width = if cell.width() is .Wide { 2u64 } else { 1u64 }
+                if width <= end - col {
+                    let text = match cell.content() {
+                        .Scalar(cp) => std.text.from_scalar(cp),
+                        .Grapheme(_) => source.grapheme_at(row, col),
+                        _ => "",
+                    }
+                    if safe_glyph(text, grid.width_method, width) {
+                        let glyph = terminal.pool_intern(mut grid.pool, text)
+                        glyphs[col] = terminal.pack_cell_a(glyph, style.attr, width.to_u8())
+                        if width == 2 { glyphs[col + 1] = terminal.pack_cell_a(0, style.attr, 0) }
+                    }
+                }
+                col += width
+            }
+        }
+    }
+}
+
+priv fn safe_glyph(text: str, method: ui.tokens.WidthMethod, width: u64) -> bool {
+    if text.len() == 0 || terminal.has_term_hazard(text) { return false }
+    let cluster = text.cluster_at(0)
+    // A child can request explicit glyph widths. If the outer width model can't
+    // render this footprint, use styled spaces rather than spill into its neighbor.
+    cluster.end == text.len() && ui.tokens.cluster_width_with(text, 0, cluster.end, method) == width
+}
+
+priv fn tint_wide_cells(mark: Highlight, glyphs: [u64], mut inks: [u64]) {
+    let lo = std.num.min(glyphs.len, mark.start_col)
+    let hi = std.num.min(glyphs.len, mark.end_col)
+    if lo >= hi { return }
+    if lo > 0 && terminal.unpack_width(glyphs[lo]) == 0u8 { lo -= 1 }
+    if hi < glyphs.len && terminal.unpack_width(glyphs[hi]) == 0u8 { hi += 1 }
+    for col in lo..hi {
+        let style = terminal.unpack_style(glyphs[col], inks[col])
+        inks[col] = if (style.attr.bits & vt.ATTR_REVERSE) != 0u16 {
+            terminal.pack_cell_b(mark.bg, style.bg)
+        } else {
+            terminal.pack_cell_b(style.fg, mark.bg)
+        }
+    }
+}
+
+/// Forward one already-routed outer event. The caller handles Den shortcuts,
+/// inspection keys and paste confirmation first. For Paste, supply the decoder's
+/// exact input buffer (Screen.rx) before it compacts and invalidates the span.
+/// True means a supported event was consumed; resize, replies, mouse, etc. are
+/// ignored. Queue/backpressure and invalid paste errors are returned unchanged.
+pub fn forward(mut session: den.shell.Session, event: terminal.Event, input: [u8]) -> bool fails { std.sys.IoError } {
+    if event is .Paste { span } {
+        let start = span.off.to_u64()
+        let end = start + span.len.to_u64()
+        if end > input.len { fail std.sys.io(.Invalid, "terminal paste span") }
+        let text = try { std.bytes.to_str(input[start..end])? } catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, "terminal paste UTF-8"),
+        }
+        session.paste(text)?
+        return true
+    }
+    let .Some(key) = translate_key(event) else { return false }
+    if key.mods.alt {
+        // The outer decoder has already identified Alt/Meta. Session.send_key uses
+        // OptionAsAlt.None, which otherwise strips the legacy Meta ESC prefix.
+        let bytes = session.terminal().encode_key(key, .Both)
+        session.send_bytes(bytes.view_of())?
+    } else {
+        session.send_key(key)?
+    }
+    true
+}
+
+/// Convert key identity, typed text, modifiers and action, without choosing an
+/// encoding. The inner VT chooses legacy, application keypad/cursor or Kitty.
+pub fn translate_key(event: terminal.Event) -> Option<vt.KeyEvent> {
+    let .Key { code, mods, kind, key, us_key } = event else { return .None }
+    let action: vt.KeyAction = match kind {
+        n if n == terminal.KEY_PRESS => .Press,
+        n if n == terminal.KEY_REPEAT => .Repeat,
+        n if n == terminal.KEY_RELEASE => .Release,
+        _ => return .None,
+    }
+    let modifiers = vt.KeyMods.from_ui_bits(mods)
+    let typed = !(action is .Release) && is_text_scalar(code)
+    // The decoder emits key == 0 for text with no physical key (e.g. the rest
+    // of Kitty associated text). Keep that identity when the child requests it.
+    if key == 0 && typed {
+        return .Some(vt.KeyEvent { key: .Char(0), mods: modifiers, action, text: std.text.from_scalar(code) })
+    }
+    let id = if key == 0 { code } else { key }
+    let .Some(logical) = logical_key(id) else { return .None }
+    let text = if typed && (code != id || (!modifiers.ctrl && !modifiers.super_key)) {
+        std.text.from_scalar(code)
+    } else { "" }
+    .Some(vt.KeyEvent {
+        key: logical, mods: modifiers, action, text: move text, base_layout_key: us_key,
+        shifted_key: if modifiers.shift && typed && code != id { .Some(code) } else { .None },
+    })
+}
+
+priv fn is_text_scalar(code: u32) -> bool {
+    code >= 32 && code != 127 && (code < 128 || code >= 160)
+        && (code < 0xd800 || code > 0xdfff) && code <= 0x10ffff
+        // Reserved functional codes of the outer Kitty decoder (not text).
+        && (code < 57344 || code > 57454)
+}
+
+priv fn logical_key(id: u32) -> Option<vt.Key> {
+    let key: vt.Key = match id {
+        n if n == terminal.KEY_ENTER || n == 57345u32 => .Enter,
+        n if n == terminal.KEY_TAB || n == 57346u32 => .Tab,
+        n if n == terminal.KEY_BACKSPACE || n == 57347u32 => .Backspace,
+        n if n == terminal.KEY_ESCAPE || n == 57344u32 => .Escape,
+        n if n == terminal.KEY_INSERT => .Insert,
+        n if n == terminal.KEY_DELETE => .Delete,
+        n if n == terminal.KEY_LEFT => .Left,
+        n if n == terminal.KEY_RIGHT => .Right,
+        n if n == terminal.KEY_UP => .Up,
+        n if n == terminal.KEY_DOWN => .Down,
+        n if n == terminal.KEY_HOME => .Home,
+        n if n == terminal.KEY_END => .End,
+        n if n == terminal.KEY_PAGE_UP => .PageUp,
+        n if n == terminal.KEY_PAGE_DOWN => .PageDown,
+        n if n >= terminal.KEY_F1 && n < terminal.KEY_F1 + 35u32 => .F((n - terminal.KEY_F1 + 1u32).to_u8()),
+        n if n >= 57399 && n <= 57427 => {
+            // Kitty keypad block; order from the protocol, not the enum layout.
+            let keys: [vt.KeypadKey; 29] = [
+                .Digit0, .Digit1, .Digit2, .Digit3, .Digit4, .Digit5, .Digit6, .Digit7, .Digit8, .Digit9,
+                .Decimal, .Divide, .Multiply, .Subtract, .Add, .Enter, .Equal, .Separator,
+                .Left, .Right, .Up, .Down, .PageUp, .PageDown, .Home, .End, .Insert, .Delete, .Begin,
+            ]
+            .Keypad(keys[(n - 57399u32).to_u64()])
+        },
+        n if is_text_scalar(n) => .Char(n),
+        _ => return .None,
+    }
+    .Some(key)
+}

@@ -1,0 +1,61 @@
+namespace den.editing
+
+// Newlines are the correspondence between the editing target and the tree's
+// identities. Neither text commands nor a multi-range edit can touch them.
+// This reserved cell is inserted only by the explicit Explorer Trash action.
+const EXPLORER_TRASH: str = "\u{2400}"
+
+struct ExplorerNames {
+    writable: Vec<bool>,
+    touched: Vec<u64> = [],
+    ends: Vec<u64> = [0],
+}
+
+fn Editor.explorer_names(move text: str, move editable: Vec<bool>) -> Editor {
+    let e = Editor.new(move text)
+    e.explorer_rows.push(ExplorerNames { writable: move editable })
+    move e
+}
+
+// Filenames never add/remove a row. Record which rows an undo node
+// touched so undo/redo can update the plan without rescanning the tree.
+fn Editor.remember_explorer_row(mut e: Editor, at: u64) {
+    if e.explorer_rows.is_empty() { return }
+    let id = e.history.current_id()
+    let row = e.storage.line_of(at)
+    e.explorer_rows[0].touched.push(row)
+    let end = e.explorer_rows[0].touched.len()
+    if id == e.explorer_rows[0].ends.len() { e.explorer_rows[0].ends.push(end) }
+    else {
+        assert id + 1 == e.explorer_rows[0].ends.len()
+        e.explorer_rows[0].ends[id] = end
+    }
+}
+
+fn Editor.explorer_allows(e: Editor, span: den.text_store.Span, inserted: str) -> bool {
+    if e.explorer_rows.is_empty() { return true }
+    let editable = e.explorer_rows[0].writable
+    let row = e.storage.line_of(span.start)
+    if row >= editable.len() || !editable[row] { return false }
+    let .Some(line) = e.storage.line(row) else { return false }
+    span.end <= line.end && line.end - line.start - (span.end - span.start) + inserted.len() <= 255 &&
+        !inserted.contains("/") && !inserted.contains(EXPLORER_TRASH) && !terminal.has_term_hazard(inserted) &&
+        !e.storage.range_equals(den.text_store.Span { start: line.start, end: line.end }, EXPLORER_TRASH)
+}
+
+fn Editor.explorer_trash(mut e: Editor, row: u64) -> bool {
+    if e.explorer_rows.is_empty() { return false }
+    let editable = e.explorer_rows[0].writable
+    if e.mode != .Normal || row >= editable.len() || !editable[row] { return false }
+    let .Some(line) = e.storage.line(row) else { return false }
+    let span = den.text_store.Span { start: line.start, end: line.end }
+    if e.storage.range_equals(span, EXPLORER_TRASH) { return false }
+    e.begin_changes()
+    e.cancel_pending()
+    let before = e.cursor
+    let edit = e.track_splice(span.start, span.end, EXPLORER_TRASH.len())
+    e.apply_splice(span, EXPLORER_TRASH)
+    e.cursor = line.start
+    e.finish_splice(before, move edit)
+    true
+}

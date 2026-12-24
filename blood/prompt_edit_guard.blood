@@ -1,0 +1,30 @@
+namespace den.history
+
+/// Check newly committed transactions, not just the checked-out text: a macro
+/// might introduce a line break and undo or join it before returning.
+pub fn History.prompt_edits_valid(h: History, first: u64, length: u64, limit: u64) -> bool {
+    if first >= h.len() { return true }
+    if first + 1 == h.len() && h.current == first && h.nodes[first].changes.len() == 1 {
+        return true // The caller already checked this exact result.
+    }
+    let root_length = length
+    let id = h.current
+    while id > 0 {
+        let n = h.nodes[id]
+        for c in n.changes { root_length += c.removed.len() }
+        for c in n.changes { root_length -= c.inserted.len() }
+        id = n.parent
+    }
+    let sizes = Vec.with_capacity<u64>(h.len())
+    sizes.push(root_length)
+    for i in 1..h.len() {
+        let n = h.nodes[i]
+        let size = sizes[n.parent]
+        for c in n.changes {
+            size = size - c.removed.len() + c.inserted.len()
+            if i >= first && (size > limit || !den.prompt.single_line(c.inserted)) { return false }
+        }
+        sizes.push(size)
+    }
+    true
+}

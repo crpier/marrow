@@ -1,0 +1,58 @@
+namespace den.clipboard
+
+pub const COPY_LIMIT: u64 = 64 * 1024
+pub const TEXT_LIMIT: u64 = 16 * 1024 * 1024
+
+@derive(Copy)
+pub enum EncodeError { TooLarge }
+
+/// A complete OSC 5522 text/plain transaction. No I/O and no OSC 52 fallback.
+/// A successful terminal write does not confirm clipboard acceptance.
+pub fn osc5522_text(text: str) -> str fails { EncodeError } {
+    if text.len() > COPY_LIMIT { fail .TooLarge }
+    let wire = "\x1b]5522;type=write\x1b\\"
+    let bytes: [u8] = text
+    let at = 0u64
+    while at < bytes.len() {
+        // 3072 raw bytes produce 4096 Base64 bytes, without internal padding.
+        let end = std.num.min(at + 3072, bytes.len())
+        wire.push("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;")
+        wire.push(std.enc.base64_str(bytes[at..end], .Standard))
+        wire.push("\x1b\\")
+        at = end
+    }
+    wire.push("\x1b]5522;type=wdata\x1b\\")
+    wire
+}
+
+/// One explicit frontend action. Paste reads local UTF-8 text, not an OSC reply.
+pub enum Action { WriteOsc5522(str), Export { path: str, text: str }, ReadText }
+
+pub struct Request { pub id: u64, pub action: Action }
+
+/// Done means the write/export finished, not that the outer terminal accepted it.
+/// Return Text only for ReadText, or Failed for any unsuccessful operation.
+pub enum Completion { Done, Text(str), Failed(str) }
+
+/// Adapter for an Export request. Publish only a complete private file and
+/// never replace a destination (including a symlink). Relative paths use cwd.
+pub fn export_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || path.contains("\x00") || text.len() > TEXT_LIMIT {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let stage = std.sys.AtomicFile.create(path, 0o600u32)?
+    let (staged, fd) = std.sys.AtomicFile.into_parts(move stage)
+    errdefer remove_stage(staged)
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    // The sibling hard link is atomic and refuses an occupied destination.
+    std.sys.Fs.link_os(staged, std.path.OsPath.from_str(path))?
+    remove_stage(staged)
+}
+
+priv fn remove_stage(path: std.path.OsPath) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_os(path)?; true } catch { std.sys.IoError { .. } => false }
+}

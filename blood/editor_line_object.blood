@@ -1,0 +1,41 @@
+namespace den.editing
+
+/// The modal parser owns the prefix, count and register. A frontend can
+/// supply a checked line object without introducing a contextful replay key.
+fn Editor.awaiting_line_object(e: Editor) -> bool {
+    e.mode != .Insert && !e.command.surround_target && e.command.prefix is .Object(false)
+}
+
+fn Editor.resolve_line_object(mut e: Editor, span: Option<SelectedSpan>) -> bool {
+    if !e.awaiting_line_object() { return false }
+    let pending = std.mem.replace(mut e.command, Pending {})
+    let recording = e.macros.recording.is_some()
+    e.invalidate_macro_recording()
+    e.cancel_clipboard_paste()
+    e.begin_changes()
+    let range = span ?? SelectedSpan { start: 0, end: 0 }
+    let text = e.storage
+    if recording || pending.count() > 1 || range.start >= range.end || range.end > text.len() ||
+        !text.at_line_start(range.start) || (range.end != text.len() && !text.at_line_start(range.end)) {
+        // A refused Change must not reinterpret its intended Insert body.
+        if pending.operator is .Some(.Change) { e.mode = .Insert }
+        return false
+    }
+    if pending.operator is .Some(op) {
+        let slot = pending.register
+        if slot == CLIPBOARD && !e.begin_clipboard_action() { return true }
+        let count = text.line_of(range.end - 1) - text.line_of(range.start) + 1
+        let changed = e.operate_span(op, Span { start: range.start, end: range.end, linewise: true }, slot)
+        // Dot repeats the linewise shape, never old absolute hunk coordinates.
+        if changed || e.insert.is_some() {
+            let repeat: Edit = .Operate { operator: op, motion: .Lines,
+                register: if slot == CLIPBOARD { BLACK_HOLE } else { slot } }
+            let recipe = Recipe { edit: move repeat, count }
+            if e.insert.is_some() { e.set_insert_recipe(move recipe) } else { e.last_edit = .Some(move recipe) }
+        }
+        return true
+    }
+    let head = text.row_start(range.end - 1)
+    e.activate_visual(Selection { kind: .Linewise, anchor: range.start, head })
+    true
+}

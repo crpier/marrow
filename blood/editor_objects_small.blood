@@ -1,0 +1,148 @@
+namespace den.editing
+
+fn paragraph_blank(text: den.text_store.Text, row: u64) -> bool {
+    blank_row(text, row, text.row_end(row))
+}
+
+fn object_paragraph(text: den.text_store.Text, row: u64, around: bool, count: u64) -> Option<Span> {
+    let last = text.row_start(text.len())
+    let limit = text.step_lines(row, true, OBJECT_LOOKAHEAD)
+    let first = row
+    while paragraph_blank(text, first) {
+        if first == limit { return .None }
+        first = text.row_after(first)
+    }
+    let start = first
+    while start > 0 {
+        let prev = text.row_start(start - 1)
+        if paragraph_blank(text, prev) { break }
+        start = prev
+    }
+    let end = paragraph_run_end(text, first, last, false)
+    for _ in 1..count {
+        if end == last { break }
+        let next = text.row_after(end)
+        end = if paragraph_blank(text, next) { paragraph_run_end(text, next, last, true) } else { end }
+        if end == last { break }
+        end = paragraph_run_end(text, text.row_after(end), last, false)
+    }
+    if around {
+        let next = text.row_after(end)
+        if end < last && paragraph_blank(text, next) { end = paragraph_run_end(text, next, last, true) }
+        else if first == row {
+            while start > 0 {
+                let prev = text.row_start(start - 1)
+                if !paragraph_blank(text, prev) { break }
+                start = prev
+            }
+        }
+    }
+    .Some(Span { start, end: text.row_after(end), linewise: true })
+}
+
+fn paragraph_run_end(text: den.text_store.Text, first: u64, last: u64, blank: bool) -> u64 {
+    let row = first
+    while row < last {
+        let next = text.row_after(row)
+        if paragraph_blank(text, next) != blank { break }
+        row = next
+    }
+    row
+}
+
+fn object_rest_of_paragraph(text: den.text_store.Text, row: u64, count: u64) -> Option<Span> {
+    if paragraph_blank(text, row) { return .None }
+    let last = text.row_start(text.len())
+    let end = paragraph_run_end(text, row, last, false)
+    for _ in 1..count {
+        if end == last { break }
+        end = paragraph_run_end(text, text.row_after(end), last, true)
+        if end == last { break }
+        end = paragraph_run_end(text, text.row_after(end), last, false)
+    }
+    .Some(Span { start: row, end: text.row_after(end), linewise: true })
+}
+
+fn object_line(text: den.text_store.Text, row: u64, around: bool, count: u64) -> Option<Span> {
+    if count != 1 { return .None }
+    let end = text.row_end(row)
+    let start = row
+    if !around {
+        while start < end {
+            let scalar = text.decode(start)
+            if !std.text.is_whitespace(scalar.c) { break }
+            start += scalar.len
+        }
+    }
+    if start >= end || !text.grapheme_boundary(start) { .None }
+    else { .Some(Span { start, end }) }
+}
+
+fn object_near_end(text: den.text_store.Text, row: u64, at: u64, count: u64) -> Option<Span> {
+    let end = text.row_end(row)
+    while end > row {
+        let prev = text.scalar_before(end)
+        if !std.text.is_whitespace(text.decode(prev).c) { break }
+        end = prev
+    }
+    for _ in 0..count {
+        if end <= at { return .None }
+        end = text.prev(end)
+    }
+    if end <= at { .None } else { .Some(Span { start: at, end }) }
+}
+
+fn identifier_part(text: den.text_store.Text, at: u64, row: u64, around: bool, count: u64) -> Option<Span> {
+    if word_class(text, at, false) != 1 { return .None }
+    let start = at
+    while start > row {
+        let prev = text.prev(start)
+        if word_class(text, prev, false) != 1 { break }
+        start = prev
+    }
+    let end = text.next(word_last(text, at, false))
+    let parts: Vec<Span> = []
+    let cursor = start
+    let begin = start
+    let previous: std.text.Char = 95
+    let index: Option<u64> = .None
+    while cursor < end {
+        let c = text.decode(cursor).c
+        let next = text.next(cursor)
+        if c == 95 {
+            if begin < cursor {
+                if index.is_none() && cursor > at { index = .Some(parts.len()) }
+                parts.push(Span { start: begin, end: cursor })
+            }
+            begin = next
+        } else if previous != 95 {
+            let lower_after = next < end && object_lowercase(text.decode(next).c)
+            if object_numeric(previous) != object_numeric(c) ||
+                (object_uppercase(c) && (object_lowercase(previous) || (object_uppercase(previous) && lower_after))) {
+                if index.is_none() && cursor > at { index = .Some(parts.len()) }
+                parts.push(Span { start: begin, end: cursor })
+                begin = cursor
+            }
+        }
+        previous = c
+        cursor = next
+    }
+    if begin < end { parts.push(Span { start: begin, end }) }
+    if parts.is_empty() { return .None }
+    let first = index ?? (parts.len() - 1)
+    let last = first + count - 1
+    if last >= parts.len() { return .None }
+    let span = Span { start: parts[first].start, end: parts[last].end }
+    if around {
+        let after = if last + 1 == parts.len() { end } else { parts[last + 1].start }
+        if span.end < after { span.end = after }
+        else { span.start = if first == 0 { start } else { parts[first - 1].end } }
+    }
+    .Some(span)
+}
+
+// The current Blood std exposes simple scalar case mappings and alphanumeric
+// classification, not Rust's separate Lowercase/Uppercase/Number properties.
+fn object_lowercase(c: std.text.Char) -> bool { std.text.upper_char(c) != c && std.text.lower_char(c) == c }
+fn object_uppercase(c: std.text.Char) -> bool { std.text.lower_char(c) != c && std.text.upper_char(c) == c }
+fn object_numeric(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c) }

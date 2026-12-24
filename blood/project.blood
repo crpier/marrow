@@ -1,0 +1,145 @@
+namespace den.project;
+
+pub struct Error { pub message: str }
+
+/// Inputs to the picker scope decision; empty values mean absent. The focused
+/// source may be the backing path of a rendered document, not its buffer name.
+pub struct Facts {
+    pub launch: str,
+    pub source: str = "",
+    pub explorer: str = "",
+    pub pin: str = "",
+}
+
+/// Frozen scope for one investigation. It neither owns nor changes process cwd.
+@derive(Eq)
+pub struct Scope {
+    priv directory: str,
+    priv checkout: Option<std.path.OsPath>,
+    priv explicit: bool,
+}
+
+pub fn Scope.directory(s: Scope) -> view str { s.directory }
+pub fn Scope.checkout(s: Scope) -> Option<view std.path.OsPath> {
+    match s.checkout { .Some(root) => .Some(root), .None => .None }
+}
+pub fn Scope.explicit(s: Scope) -> bool { s.explicit }
+
+/// Pin > Explorer > focused source's parent > launch. In automatic mode Git's
+/// root becomes the search directory; a pin to a subdirectory stays scoped.
+pub fn Facts.resolve(f: Facts, require_marker: bool = false) -> Scope needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let explicit = !f.pin.is_empty() || !f.explorer.is_empty()
+    let start = if !f.pin.is_empty() { f.pin.clone() }
+        else if !f.explorer.is_empty() { f.explorer.clone() }
+        else if !f.source.is_empty() {
+            let path = from_launch(f.launch, f.source)
+            std.path.parent(path) ?? f.launch.clone()
+        } else { f.launch.clone() }
+    let directory = if explicit { from_launch(f.launch, start) } else { move start }
+    if f.launch.is_empty() || !std.path.OsPath.from_str(f.launch).is_absolute()
+        || directory.is_empty() || std.path.OsPath.from_str(directory).has_nul() {
+        fail Error { message: "Project resolution needs an absolute launch directory and a valid scope" }
+    }
+    let resolved = try {
+        let resolved = std.sys.Fs.resolve(directory)?
+        if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))?.kind != .Dir {
+            fail Error { message: "Project scope is not a directory" }
+        }
+        move resolved
+    } catch { std.sys.IoError { kind, .. } => fail Error { message: "Project directory: ${kind.message()}" }, _ => ? }
+    let checkout: Option<std.path.OsPath> = if require_marker && !checkout_marker(resolved)? { .None } else { discover_checkout(resolved)? }
+    let effective = if !explicit && checkout is .Some(root) {
+        try { root.to_str()? } catch {
+            std.Malformed { .. } => fail Error { message: "The checkout root is not UTF-8" },
+        }
+    } else { move resolved }
+    Scope { directory: move effective, checkout: move checkout, explicit }
+}
+
+fn from_launch(launch: str, path: str) -> str {
+    if std.path.OsPath.from_str(path).is_absolute() { path.clone() } else { std.path.join(launch, path) }
+}
+
+// Explorer also browses plain directories without invoking Git. A checkout
+// can have a .git directory or a .git worktree pointer file.
+priv fn checkout_marker(directory: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let path = directory.clone()
+    for _ in 0..128 {
+        let marker = try {
+            let _ = std.sys.Fs.stat(std.path.join(path, ".git"))?
+            true
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
+            std.sys.IoError { kind, .. } => fail Error { message: "Project marker: ${kind.message()}" },
+        }
+        if marker { return true }
+        let parent = std.path.parent(path) ?? { return false }
+        if parent == path { return false }
+        path = move parent
+    }
+    fail Error { message: "Project directory exceeds the ancestor limit" }
+}
+
+fn discover_checkout(directory: str) -> Option<std.path.OsPath> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let cmd = git_command(directory, ["rev-parse", "--show-toplevel"])
+    let result = capture(cmd, 64 * 1024)?
+    if exit_code(result, 0) {
+        let n = result.stdout.len()
+        if n < 2 || result.stdout[n - 1] != 10 { fail malformed("Git root") }
+        // Strip precisely the record separator, not whitespace in the name.
+        let path = std.path.OsPath.from_bytes(result.stdout.view_of()[0..n - 1])
+        if !path.is_absolute() || path.has_nul() { fail malformed("Git root") }
+        return .Some(move path)
+    }
+    let stderr = std.text.from_utf8_lossy(result.stderr)
+    if exit_code(result, 128) && (stderr.contains("not a git repository")
+        || stderr.contains("this operation must be run in a work tree")) { return .None }
+    fail command_error("Git root discovery", result)
+}
+
+/// Keep control characters out of single-row labels without changing path identity.
+pub fn path_label(path: std.path.OsPath) -> str {
+    let escaped = path.display_safe()
+    let label = std.text.with_capacity(escaped.len())
+    for char in escaped.chars() {
+        match char {
+            9 => label.push("\\t"), 10 => label.push("\\n"), 13 => label.push("\\r"),
+            c => if (c < 32 || (c >= 127 && c <= 159)) {
+                label.push("\\u{")
+                std.text.push_u64(mut label, c.to_u64())
+                label.push("}")
+            } else { std.text.push_scalar(mut label, c) },
+        }
+    }
+    move label
+}
+
+fn relative_path(bytes: [u8]) -> std.path.OsPath fails { Error } {
+    let bytes = if bytes.len >= 2 && bytes[0] == 46 && bytes[1] == 47 { bytes[2..bytes.len] } else { bytes }
+    let path = std.path.OsPath.from_bytes(bytes)
+    if path.is_empty() || path.is_absolute() || path.has_nul() || path.normalize() != path {
+        fail malformed("project path")
+    }
+    if bytes[0] == 46 && (bytes.len == 1 || (bytes[1] == 46 && (bytes.len == 2 || bytes[2] == 47))) {
+        fail malformed("project path")
+    }
+    move path
+}
+
+/// Components, not textual prefixes: /a/project is not an ancestor of /a/project-old.
+fn under(root: std.path.OsPath, path: std.path.OsPath) -> Option<std.path.OsPath> {
+    let bytes = path.view_of()
+    let pre = root.view_of()
+    if bytes.len <= pre.len || !path.starts_with_bytes(pre) { return .None }
+    let at = if pre[pre.len - 1] == 47 { pre.len }
+        else if bytes[pre.len] == 47 { pre.len + 1 } else { return .None }
+    if at == bytes.len { return .None }
+    .Some(std.path.OsPath.from_bytes(bytes[at..bytes.len]))
+}
+
+fn delimiter(bytes: [u8], from_at: u64, byte: u8) -> Option<u64> {
+    for i in from_at..bytes.len { if bytes[i] == byte { return .Some(i) } }
+    .None
+}
+
+fn malformed(label: str) -> Error { Error { message: "Malformed $label output" } }

@@ -1,0 +1,274 @@
+namespace den.frontend
+
+const WEB_POLL_NS: u64 = 10_000_000
+
+struct WebUi {
+    intent: Option<WebIntent> = .None,
+    work: Option<WebWork> = .None,
+    serial: u64 = 0,
+    busy: bool = false,
+    draining: bool = false,
+}
+
+@derive(Copy)
+enum WebAction { Open, Refresh, RestoreSource }
+
+struct WebIntent {
+    origin: den.picker_ui.Origin,
+    terminal: Option<den.terminals.TerminalId>,
+    url: std.url.Url,
+    source: Option<FollowBuffer>,
+    reader: Option<FollowBuffer>,
+    render: bool,
+    action: WebAction,
+    landing: den.follow.Landing,
+}
+
+fn Session.web_active(s: Session) -> bool {
+    s.buffers.get(s.active.id) is .Some(b) && b.web_info().is_some()
+}
+
+fn Session.web_version(s: Session, id: den.buffers.Id) -> Option<FollowBuffer> {
+    let buffer = s.buffers.get(id)?
+    .Some(FollowBuffer { id, revision: buffer.revision() })
+}
+
+fn Session.web_reader(s: Session, url: str) -> Option<FollowBuffer> {
+    for reader in s.markdown.readers {
+        if s.buffers.get(reader.reader) is .Some(b) && b.web_info() is .Some(meta) && meta.url.text == url {
+            return .Some(FollowBuffer { id: reader.reader, revision: b.revision() })
+        }
+    }
+    .None
+}
+
+fn web_changed() -> den.follow.Error { den.follow.Error { message: "Web open canceled: destination changed" } }
+
+fn Session.edit_web(mut s: Session, arg: str, focused: Option<den.terminals.TerminalId>, now: u64) -> bool {
+    try {
+        let den.web.Target { url, .. } = den.web.parse(arg)?
+        s.open_web(url, false, .Remembered, focused, now)?
+    } catch {
+        den.web.Error { message } | den.follow.Error { message } => { s.notify(move message, now); false },
+    }
+}
+
+fn Session.open_web(mut s: Session, url: std.url.Url, render: bool, landing: den.follow.Landing,
+    focused: Option<den.terminals.TerminalId>, now: u64) -> bool fails { den.follow.Error }
+{
+    let source: Option<FollowBuffer> = if s.buffers.by_web(url.text) is .Some(id) { s.web_version(id) } else { .None }
+    let reader: Option<FollowBuffer> = if render { s.web_reader(url.text) } else { .None }
+    let intent = WebIntent { origin: s.picker_origin(), terminal: focused, url: url.clone(), source, reader,
+        render, action: .Open, landing: landing.clone() }
+    let live: Option<FollowBuffer> = if !render { source }
+        else if reader is .Some(found) && s.markdown.by_reader(found.id) is .Some(i) {
+            let known = s.markdown.readers[i]
+            if source.is_none() || (source is .Some(backing) && known.source == backing.id && known.revision == backing.revision) {
+                reader
+            } else { .None }
+        } else { .None }
+    if live is .Some(found) {
+        let .Some(buffer) = s.buffers.get(found.id) else { fail web_changed() }
+        let point = s.web_point(found.id, buffer.editor().source(), intent.landing)?
+        if render && source is .Some(backing) { s.workspace.enroll_reader(s.resumed_visit(backing.id), found.id) }
+        s.land_web(found.id, point, now)
+        return true
+    }
+    let input: WebInput = if source is .Some(found) && s.buffers.get(found.id) is .Some(buffer) {
+        if buffer.editor().source().len() > den.markdown.MAX_SOURCE_BYTES {
+            fail den.follow.Error { message: "Markdown projection exceeds ${den.markdown.MAX_SOURCE_BYTES / 1024} KiB" }
+        }
+        let before: Option<str> = if reader is .Some(old) && s.buffers.get(old.id) is .Some(b) {
+            .Some(b.editor().text())
+        } else { .None }
+        .Project { text: buffer.editor().text(), before: move before }
+    } else { .Fetch {} }
+    s.queue_web(move intent, move input, now)
+    false
+}
+
+fn Session.web_point(s: Session, id: den.buffers.Id, text: den.text_store.Text, landing: den.follow.Landing)
+    -> FollowPoint fails { den.follow.Error }
+{
+    let metadata: Option<view den.markdown.ReaderMetadata> = if s.markdown.by_reader(id) is .Some(i) {
+        .Some(s.markdown.readers[i].metadata)
+    } else { .None }
+    follow_point(text, metadata, landing, s.width_method)?
+}
+
+fn Session.land_web(mut s: Session, id: den.buffers.Id, point: FollowPoint, now: u64) {
+    if s.active.id != id {
+        s.select(id)
+        if point.offset is .Some(at) {
+            s.land_navigation(den.windows.Visit { item: id, position: den.windows.Position { cursor: at } })
+        }
+    } else { s.land_heading(point.offset, now) }
+    s.report_follow_clamp(point, now)
+}
+
+fn Session.refresh_web(mut s: Session, now: u64) {
+    let .Some(active) = s.buffers.get(s.active.id) else { return }
+    let .Some(meta) = active.web_info() else { return }
+    let source: Option<FollowBuffer> = if s.buffers.by_web(meta.url.text) is .Some(id) { s.web_version(id) } else { .None }
+    let reader = s.web_reader(meta.url.text)
+    let before_source: Option<str> = if source is .Some(found) && s.buffers.get(found.id) is .Some(b) {
+        .Some(b.editor().text())
+    } else { .None }
+    let before_reader: Option<str> = if reader is .Some(found) && s.buffers.get(found.id) is .Some(b) {
+        .Some(b.editor().text())
+    } else { .None }
+    let intent = WebIntent { origin: s.picker_origin(), terminal: .None, url: meta.url.clone(), source, reader,
+        render: reader.is_some(), action: .Refresh, landing: .Remembered }
+    s.queue_web(move intent, .Fetch { before_source: move before_source, before_reader: move before_reader }, now)
+}
+
+// A rendered snapshot can outlive its source after the source's tab closes.
+// Recover only via its in-memory URL, never via local file resolution.
+fn Session.restore_web_source(mut s: Session, url: std.url.Url, reader: den.buffers.Id, now: u64) {
+    if s.buffers.by_web(url.text) is .Some(id) && s.markdown.by_reader(reader) is .Some(i) {
+        s.markdown.readers[i].source = id
+        s.markdown.readers[i].revision = std.u64.MAX
+        s.markdown.readers[i].seen = std.u64.MAX
+        s.switch_markdown(id, reader, den.windows.Visit { item: id, position: s.reader_to_source(i, id) })
+        return
+    }
+    let intent = WebIntent { origin: s.picker_origin(), terminal: .None, url: url.clone(), source: .None,
+        reader: s.web_version(reader), render: false, action: .RestoreSource, landing: .Remembered }
+    s.queue_web(move intent, .Fetch {}, now)
+}
+
+fn Session.queue_web(mut s: Session, move intent: WebIntent, move input: WebInput, now: u64) {
+    s.web.serial += 1
+    let job = WebWork { serial: s.web.serial, deadline: now + den.web.FETCH_NS,
+        url: intent.url.clone(), render: intent.render, input: move input }
+    s.web.intent = .Some(move intent)
+    s.web.work = .Some(move job)
+}
+
+fn Session.cancel_web(mut s: Session, now: u64) {
+    if s.web.intent.is_none() { return }
+    s.web.serial += 1
+    s.web.intent = .None
+    s.web.work = .None
+    s.web.draining = true
+    s.notify("Web open canceled", now)
+}
+
+fn WebUi.deadline(ui: WebUi, now: u64) -> u64 {
+    if ui.draining || (ui.intent.is_some() && !ui.busy) { now }
+    else if ui.busy { now + WEB_POLL_NS }
+    else { 0 }
+}
+
+fn Session.pump_web(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<WebWork>, replies: std.sync.Channel<WebReply>,
+    generation: std.sync.Atomic<u64>, idle: bool, now: u64) -> bool needs { std.sys.Fs }
+{
+    generation.store(s.web.serial, .Release)
+    if !idle { return false }
+    // Never publish before draining the accepting/canceling input burst.
+    s.web.draining = false
+    if s.web.busy && move replies.try_recv() is .Ok(reply) {
+        s.web.busy = false
+        if reply.serial == s.web.serial && move s.web.intent.take() is .Some(intent) {
+            if s.picker_origin() != intent.origin || t.jobs.focused() != intent.terminal || s.document_mode() != .Normal {
+                s.notify("Web open canceled: focus changed", now)
+                return true
+            }
+            try {
+                match move reply.result {
+                    .Ok(payload) => s.commit_web(mut t, move intent, move payload, now)?,
+                    .Err(error) => s.notify(move error.message, now),
+                }
+            } catch { e => s.notify(move e.message, now) }
+            s.navigation.fence = false
+            return true
+        }
+    }
+    if !s.web.busy && move s.web.work.take() is .Some(job) {
+        s.web.busy = work.try_send(move job).is_ok()
+        if !s.web.busy { s.cancel_web(now); return true }
+    }
+    false
+}
+
+fn Session.commit_web(mut s: Session, mut t: TerminalUi, move intent: WebIntent, move payload: WebPayload, now: u64)
+    needs { std.sys.Fs } fails { den.follow.Error }
+{
+    let WebIntent { url, source, reader, action, landing, terminal, .. } = move intent
+    let WebPayload { snapshot, projection } = move payload
+    if source is .Some(stamp) && s.web_version(stamp.id) != source || reader is .Some(stamp) && s.web_version(stamp.id) != reader {
+        fail web_changed()
+    }
+    let point = if projection is .Some(rendered) {
+        follow_point(rendered.editor.source(), .Some(rendered.metadata), landing, s.width_method)?
+    } else if snapshot is .Some(ready) { follow_point(ready.editor.source(), .None, landing, s.width_method)? }
+    else { fail web_changed() }
+    let id = if move snapshot is .Some(ready) { s.install_web_source(url, source, move ready, now) }
+        else if source is .Some(stamp) { stamp.id } else { fail web_changed() }
+    if reader is .Some(stamp) && s.markdown.by_reader(stamp.id) is .Some(i) { s.markdown.readers[i].source = id }
+    if action is .RestoreSource && reader is .Some(stamp) && s.markdown.by_reader(stamp.id) is .Some(i) {
+        s.markdown.readers[i].revision = std.u64.MAX
+        s.markdown.readers[i].seen = std.u64.MAX
+        s.switch_markdown(id, stamp.id, den.windows.Visit { item: id, position: s.reader_to_source(i, id) })
+        return
+    }
+    let item = if move projection is .Some(rendered) {
+        let .Some(buffer) = s.buffers.get(id) else { assert false; return }
+        let .Some(i) = s.install_markdown(id, buffer.revision(), move rendered, now) else { assert false; return }
+        s.markdown.readers[i].reader
+    } else { id }
+    if action is .Refresh {
+        if item != id && s.active.id == item { s.workspace.enroll_reader(s.resumed_visit(id), item) }
+        s.notify("Web snapshot refreshed", now)
+        return
+    }
+    if item != id { s.workspace.enroll_reader(s.resumed_visit(id), item) }
+    s.land_web(item, point, now)
+    if terminal.is_some() { t.show_document() }
+}
+
+fn Session.install_web_source(mut s: Session, url: std.url.Url, source: Option<FollowBuffer>,
+    move ready: WebPrepared, now: u64) -> den.buffers.Id
+{
+    let WebPrepared { editor, fetched, shift } = move ready
+    let .Some(stamp) = source else { return s.buffers.insert_web(url, fetched, move editor) }
+    let id = stamp.id
+    if s.active.id == id { s.park_document() }
+    if shift is .Some(change) && s.buffers.get(id) is .Some(before) {
+        s.workspace.reposition_snapshot(id, .None, before.editor().source(), editor.source())
+        s.navigation.jumps.splice(id, change.start, change.old_end - change.start, change.new_end - change.start)
+    }
+    s.buffers.replace_snapshot(id, move editor)
+    s.buffers.stamp_web(id, url, fetched)
+    if s.active.id == id { s.resume_snapshot_view(id, now) }
+    id
+}
+
+fn Session.resume_snapshot_view(mut s: Session, id: den.buffers.Id, now: u64) {
+    let window = s.workspace.active()
+    s.active.viewport = window.current.position.viewport
+    let _ = s.buffers.jump_to(id, window.current.position.cursor)
+    s.search.view_state.forget_landing()
+    s.queue_search_refresh(now)
+}
+
+// The only allowed web-context Ex actions do not invoke local project tools
+// or write. Explicitly opening another local document still works.
+fn Session.web_command(mut s: Session, mut t: TerminalUi, draft: str, name: str, arg: str, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    if arg.is_empty() {
+        if name == "e" || name == "edit" { s.refresh_web(now); return }
+        if name == "render" { s.toggle_markdown(now); return }
+        if name == "buffers" { s.launch_picker(.Buffers, t.launch_dir, now); return }
+        if name == "copy" { s.clipboard_command(draft, now); return }
+        if name == "noh" || name == "nohlsearch" { s.search.view_state.hide(); return }
+        if name == "jumps" { s.show_jumps(document_body(t).height); return }
+        if name == "nearback" { s.nearby_back(now); return }
+        if line_address(name) is .Some(line) { s.address_jump(line); return }
+        if name.is_empty() { return }
+    }
+    if move den.windows.parse_command(draft) is .Some(command) {
+        s.window_command(command, document_body(t), now)
+    } else { s.notify("Web documents are read-only", now) }
+}

@@ -1,0 +1,35 @@
+namespace den.text_store;
+
+// Native release: blood bench -k text_store_edit_read --samples 9
+// Each step replaces one interior byte, maps its row, and reads 24 nearby
+// rows. Alternate contiguous and cross-piece viewports. Build and warm the
+// store before timing; no frontend, file I/O, undo, or wall-clock assertion.
+priv fn bench_edit_read(mut b: std.perf.Bencher, bytes: u64) -> u64 {
+    let unit = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\n"
+    let t = Text.new(std.text.repeat(unit, bytes / unit.len()))
+    let output = ""
+    let middle = bytes / 2
+    assert t.splice(Span { start: middle, end: middle + 1 }, "~")
+    assert t.splice(Span { start: middle, end: middle + 1 }, "0")
+    assert t.read_into(t.rows(t.line_of(middle) - 12, 24), mut output)
+    let turn = 0u64
+    let checksum = 0u64
+    while b.step() {
+        let at = if turn % 2 == 0 { middle } else { middle + TARGET / 2 }
+        let insert = if turn < 2 { "~" } else { "0" }
+        assert t.splice(Span { start: at, end: at + 1 }, insert)
+        let span = t.rows(t.line_of(at) - 12, 24)
+        let visible_byte = if t.view_range(span) is .Some(viewport) {
+            viewport.byte(at - span.start)
+        } else {
+            assert t.read_into(span, mut output)
+            output.byte(at - span.start)
+        }
+        checksum = (checksum + visible_byte.to_u64()).black_box()
+        turn = (turn + 1) % 4
+    }
+    checksum
+}
+
+pub fn bench_text_store_edit_read_1m(mut b: std.perf.Bencher) -> u64 { bench_edit_read(mut b, 1024 * 1024) }
+pub fn bench_text_store_edit_read_64m(mut b: std.perf.Bencher) -> u64 { bench_edit_read(mut b, 64 * 1024 * 1024) }

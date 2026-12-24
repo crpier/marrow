@@ -1,0 +1,280 @@
+namespace den.picker;
+
+fn draft_slot(mode: den.search.Mode) -> u64 { match mode { .Fuzzy => 0, .Regex => 1, .Exact => 2 } }
+
+// Appending to a plain term cannot bring back a rejected row. Do not reuse
+// results across grammar changes, smart-case changes, undo, or filter modes.
+fn narrows_filter(mode: den.search.Mode, old: str, query: str) -> bool {
+    if mode == .Regex || old.is_empty() || !query.starts_with(old) || !query.is_ascii() { return false }
+    if mode == .Exact && query.starts_with("\\") { return false }
+    let bytes: [u8] = query
+    if mode == .Fuzzy {
+        for byte in bytes {
+            if !(std.text.is_ascii_alpha(byte) || std.text.is_ascii_digit(byte)
+                || byte == '.' || byte == '/' || byte == '_' || byte == '-') { return false }
+        }
+    }
+    fuzzy.fold_of(.Smart, old) == fuzzy.fold_of(.Smart, bytes)
+}
+
+fn Picker.refilter(mut p: Picker, narrow: bool) {
+    if p.rejected_query { return }
+    p.cursor = 0
+    p.first = 0
+    p.filter_problem = ""
+    let mode = p.filter
+    let query = p.drafts[draft_slot(mode)]
+    try {
+        if query.is_empty() { source_order(mut p.matches, p.rows.len()) }
+        else {
+            match mode {
+                .Fuzzy => fuzzy_rows(p.rows, p.search_bytes, query, narrow, mut p.ranks, mut p.matches)?,
+                .Regex => regex_rows(p.rows, query, mut p.matches)?,
+                .Exact => exact_rows(p.rows, query, narrow, mut p.matches)?,
+            }
+        }
+    } catch { Error { message } => { p.matches.clear(); p.filter_problem = message.clone() } }
+    p.rank_marks()
+}
+
+fn source_order(mut matches: Vec<u64>, count: u64) {
+    matches.clear()
+    matches.reserve(count)
+    for id in 0..count { matches.push(id) }
+}
+
+@derive(Copy, Eq, Ord)
+struct FuzzyRank { cost: i64, length: u64, id: u64 }
+
+struct FuzzyTerm {
+    pattern: FuzzyPattern,
+    negate: bool,
+}
+
+enum FuzzyPattern { Loose(str, fuzzy.CaseFold), Anchored(fuzzy.AnchorSlot, fuzzy.Anchor) }
+
+fn prepare_terms(query: str) -> Vec<FuzzyTerm> {
+    let parsed = fuzzy.parse_terms(query, .Fuzzy)
+    let terms = Vec.with_capacity<FuzzyTerm>(parsed.len())
+    for term in move parsed {
+        let fold = fuzzy.fold_of(.Smart, term.text)
+        let pattern = match term.kind {
+            .Fuzzy => FuzzyPattern.Loose(move term.text, fold),
+            .Exact => FuzzyPattern.Anchored(fuzzy.AnchorSlot.new(term.text, fold), .Exact),
+            .Boundary => FuzzyPattern.Anchored(fuzzy.AnchorSlot.new(term.text, fold), .Boundary),
+            .Prefix => FuzzyPattern.Anchored(fuzzy.AnchorSlot.new(term.text, fold), .Prefix),
+            .Suffix => FuzzyPattern.Anchored(fuzzy.AnchorSlot.new(term.text, fold), .Suffix),
+            .Whole => FuzzyPattern.Anchored(fuzzy.AnchorSlot.new(term.text, fold), .Whole),
+        }
+        terms.push(FuzzyTerm { pattern: move pattern, negate: term.negate })
+    }
+    // Cheap conditions can reject a field before any subsequence scoring.
+    terms.sort_by_key(|term| {
+        match term.pattern { .Anchored(_, _) => 0u64, .Loose(_, _) => if term.negate { 1u64 } else { 2u64 } }
+    })
+    move terms
+}
+
+fn fuzzy_score(mut matcher: fuzzy.Matcher, terms: [FuzzyTerm], field: [u8]) -> Option<i64> {
+    let total = 0i64
+    for term in terms {
+        let score = match term.pattern {
+            .Loose(needle, fold) => if term.negate {
+                if fuzzy.is_subseq(needle, field, fold) { return .None }
+                continue
+            } else { matcher.score_only_folded(needle, field, fold) },
+            .Anchored(slot, anchor) => if term.negate {
+                if matcher.anchored_span(slot, field, anchor).is_some() { return .None }
+                continue
+            } else { matcher.anchored_score(slot, field, anchor) },
+        }
+        total += score?
+    }
+    .Some(total)
+}
+
+fn fuzzy_rows(rows: Vec<Candidate>, search_bytes: u64, query: str, narrow: bool,
+    mut ranks: Vec<FuzzyRank>, mut matches: Vec<u64>) fails { Error } {
+    // Keep the work limit on the full source, even when reusing survivors.
+    if search_bytes > (256u64 * 1024 * 1024) / query.len() {
+        fail Error { message: "Picker fuzzy filter exceeds its work limit" }
+    }
+    let terms = prepare_terms(query)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    // Keep survivor IDs in source order for the next edit and for stable ties.
+    let count = if narrow { ranks.len() } else { rows.len() }
+    if !narrow { ranks.clear() }
+    let kept = 0u64
+    for i in 0..count {
+        let id = if narrow { ranks[i].id } else { i }
+        let row = rows[id]
+        let best = fuzzy_score(mut matcher, terms.view_of(), row.label)
+        let length = row.label.len()
+        if !row.detail.is_empty() && fuzzy_score(mut matcher, terms.view_of(), row.detail) is .Some(detail) {
+            let label_score = best.unwrap_or(detail)
+            if best.is_none() || detail > label_score || (detail == label_score && row.detail.len() < length) {
+                best = .Some(detail)
+                length = row.detail.len()
+            }
+        }
+        // Rank the better field only. Score, shorter field, then source order.
+        if best is .Some(score) {
+            let rank = FuzzyRank { cost: -score, length, id }
+            if narrow { ranks[kept] = rank } else { ranks.push(rank) }
+            kept += 1
+        }
+    }
+    ranks.truncate(kept)
+    order_fuzzy(ranks.view_of(), mut matches)
+}
+
+fn order_fuzzy(ranks: [FuzzyRank], mut matches: Vec<u64>) {
+    matches.clear()
+    if ranks.len == 0 { return }
+    let min_cost = ranks[0].cost
+    let max_cost = min_cost
+    let min_length = ranks[0].length
+    let max_length = min_length
+    for rank in ranks {
+        min_cost = std.num.min(min_cost, rank.cost)
+        max_cost = std.num.max(max_cost, rank.cost)
+        min_length = std.num.min(min_length, rank.length)
+        max_length = std.num.max(max_length, rank.length)
+    }
+    // Broad filters tend to have repeated score/length keys. Scatter these in
+    // linear time, with at most one bucket per hit. For sparse or wide keys,
+    // sort only indices and leave the source-order survivors untouched.
+    let lengths = max_length - min_length + 1
+    let costs = (max_cost - min_cost).to_u64() + 1
+    matches.reserve(ranks.len)
+    if costs <= ranks.len / lengths {
+        let offsets = Vec.filled<u64>(costs * lengths, 0)
+        for rank in ranks {
+            let key = (rank.cost - min_cost).to_u64() * lengths + rank.length - min_length
+            offsets[key] += 1
+            matches.push(0)
+        }
+        let start = 0u64
+        for key in 0..offsets.len() {
+            let size = offsets[key]
+            offsets[key] = start
+            start += size
+        }
+        for rank in ranks {
+            let key = (rank.cost - min_cost).to_u64() * lengths + rank.length - min_length
+            matches[offsets[key]] = rank.id
+            offsets[key] += 1
+        }
+    } else {
+        for i in 0..ranks.len { matches.push(i) }
+        matches.sort_unstable_by(|a, b| std.Ord.cmp(ranks[a], ranks[b]))
+        for i in 0..matches.len() { matches[i] = ranks[matches[i]].id }
+    }
+}
+
+fn exact_rows(rows: Vec<Candidate>, query: str, narrow: bool, mut matches: Vec<u64>) fails { Error } {
+    let rule = den.search.Query.typed(.Exact, query, .Default)
+    let insensitive = try { rule.is_case_insensitive()? } catch {
+        den.search.SearchError { message } => fail Error { message: message.clone() },
+    }
+    let literal = if query.starts_with("\\\\C") { query[1..query.len()] }
+        else if query.starts_with("\\C") { query[2..query.len()] } else { query }
+    if literal.is_empty() { source_order(mut matches, rows.len()); return }
+    let slot = fuzzy.AnchorSlot.new(literal, if insensitive { .Fold } else { .Sensitive })
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let count = if narrow { matches.len() } else { rows.len() }
+    if !narrow { matches.clear() }
+    let kept = 0u64
+    for i in 0..count {
+        let id = if narrow { matches[i] } else { i }
+        let row = rows[id]
+        if matcher.anchored_span(slot, row.label, .Exact).is_some()
+            || (!row.detail.is_empty() && matcher.anchored_span(slot, row.detail, .Exact).is_some()) {
+            if narrow { matches[kept] = id } else { matches.push(id) }
+            kept += 1
+        }
+    }
+    matches.truncate(kept)
+}
+
+fn regex_rows(rows: Vec<Candidate>, query: str, mut matches: Vec<u64>) fails { Error } {
+    let matcher = try { regex.compile_pcre_with(query, regex.PcreOptions { need_captures: false })? } catch {
+        regex.Refused { from, why, .. } => fail Error { message: "Invalid filter at byte $from: $why" },
+    }
+    let scratch = matcher.scratch()
+    matches.clear()
+    // Per-match PCRE budgets complement the project (row and byte) limits.
+    for i in 0..rows.len() {
+        let hit = try {
+            matcher.try_find_at_scratch(rows[i].label, 0, mut scratch)?.is_some()
+                || (!rows[i].detail.is_empty() && matcher.try_find_at_scratch(rows[i].detail, 0, mut scratch)?.is_some())
+        } catch { regex.MatchLimitExceeded {} => fail Error { message: "Picker filter exceeded regex work limit" } }
+        if hit { matches.push(i) }
+    }
+}
+
+struct Trail { source: Source, anchors: Anchors, query: str, mode: den.search.Mode }
+struct Anchors { selected: Option<Target>, first: Option<Target>, marks: Vec<Target>, check: bool }
+
+fn Picker.anchors(p: Picker) -> Anchors {
+    if p.restore is .Some(saved) { return saved.clone() }
+    let selected = if p.review { p.filtered_cursor } else { p.cursor }
+    let first = if p.review { p.filtered_first } else { p.first }
+    let marks = Vec.with_capacity<Target>(p.marks.len())
+    for id in p.marks { marks.push(p.rows[id].target.clone()) }
+    Anchors { selected: anchor_at(p, selected), first: anchor_at(p, first), marks: move marks, check: p.anchor_check }
+}
+
+fn anchor_at(p: Picker, i: u64) -> Option<Target> {
+    let .Some(id) = p.matches.get_cloned(i) else { return .None }
+    .Some(p.rows[id].target.clone())
+}
+
+fn Picker.restore_anchors(mut p: Picker) {
+    let .Some(saved) = std.mem.replace(mut p.restore, Option<Anchors>.None) else { return }
+    let selected = ranked_identity(p, saved.selected)
+    let first = ranked_identity(p, saved.first)
+    let missing = saved.selected.is_some() && selected.is_none()
+    for mark in saved.marks {
+        if unique_id(p.rows, mark) is .Some(id) {
+            if p.members.insert(id) { p.marks.push(id) }
+        } else { missing = true }
+    }
+    p.cursor = selected ?? 0
+    p.first = std.num.min(first ?? 0, p.cursor)
+    p.rank_marks()
+    if missing || saved.check {
+        p.source_problem = "Results changed; check selection and marks"
+        // A dismissed fallback is not a new confirmed selection. Preserve the
+        // warning across another sr, but never resurrect missing marks.
+        p.anchor_check = p.active is .Some(.MarkdownHeadings(_) | .Quickfix | .Diagnostics)
+    }
+}
+
+fn ranked_identity(p: Picker, target: Option<Target>) -> Option<u64> {
+    let .Some(t) = target else { return .None }
+    let .Some(id) = unique_id(p.rows, t) else { return .None }
+    for i in 0..p.matches.len() { if p.matches[i] == id { return .Some(i) } }
+    .None
+}
+
+fn unique_id(rows: Vec<Candidate>, target: Target) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..rows.len() {
+        if same_identity(rows[i].target, target) {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn same_identity(now: Target, saved: Target) -> bool {
+    if now is .Pinned(a) && saved is .Pinned(b) { return a.key == b.key }
+    if now is .Heading(a) && saved is .Heading(b) && a.revision != b.revision {
+        // Never match a duplicate from either revision by ordinal, even if
+        // only one candidate survives the current filter (or the next edit).
+        return a.item == b.item && a.unique && b.unique && a.key == b.key
+    }
+    now == saved
+}

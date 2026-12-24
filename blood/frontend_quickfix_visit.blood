@@ -1,0 +1,380 @@
+namespace den.frontend
+
+const QUICKFIX_BATCH_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq)
+struct QuickfixVisit {
+    tab: den.windows.TabId,
+    origin: den.picker_ui.Origin,
+    pane: den.layout.PaneId,
+    item: den.buffers.Id,
+    pane_revision: u64,
+    reader_row: Option<u64>,
+    epoch: u64,
+    mode: den.picker.OpenMode,
+}
+
+@derive(Copy, Eq)
+struct QuickfixProof {
+    row: u64,
+    moved: Option<u64>,
+    offset: u64,
+    live: Option<FollowBuffer>,
+    disk: std.sys.Stat,
+}
+
+@derive(Eq)
+struct QuickfixOffer { visit: QuickfixVisit, proofs: Vec<QuickfixProof> }
+
+struct QuickfixSelection { row: u64, direct: Option<FollowBuffer> }
+struct QuickfixCheck { row: u64, target: den.files.FollowTarget, file: u64 }
+struct QuickfixFile { check: u64, live: Option<FollowBuffer>, read: Option<den.buffers.LspFile> = .None }
+struct QuickfixBatch { checks: Vec<QuickfixCheck>, files: Vec<QuickfixFile> }
+struct QuickfixRead { index: u64, target: den.files.FollowTarget }
+struct QuickfixPrepared { index: u64, file: den.buffers.LspFile }
+
+struct QuickfixWork { serial: u64, request: QuickfixRequest }
+
+enum QuickfixRequest {
+    Resolve(Vec<str>),
+    Review(den.files.ReviewPath),
+    Read { reads: Vec<QuickfixRead>, state: Option<str> },
+}
+
+enum QuickfixResult { Resolved(Vec<den.files.FollowTarget>), Read(Vec<QuickfixPrepared>) }
+struct QuickfixReply { serial: u64, result: Result<QuickfixResult, den.files.Error> }
+
+fn QuickfixWork.run(move work: QuickfixWork) -> QuickfixReply needs { std.sys.Fs, std.os.Libc } {
+    let QuickfixWork { serial, request } = move work
+    let result: Result<QuickfixResult, den.files.Error> = try {
+        match move request {
+            .Resolve(paths) => {
+                let targets = Vec.with_capacity<den.files.FollowTarget>(paths.len())
+                // Repeated entries for one spelling share the resolution, but
+                // each location is still checked before it can join the batch.
+                let seen = Map.new<str, u64>()
+                for path in move paths {
+                    if seen.get_view(path) is .Some(i) { targets.push(targets[i].clone()) }
+                    else {
+                        let target = den.files.local_target(path)?
+                        seen.insert(move path, targets.len())
+                        targets.push(move target)
+                    }
+                }
+                .Resolved(move targets)
+            },
+            .Review(path) => .Resolved([den.files.review_target(move path)?]),
+            .Read { reads, state } => {
+                let remaining = QUICKFIX_BATCH_BYTES
+                let undo_remaining = LSP_UNDO_BYTES
+                let files = Vec.with_capacity<QuickfixPrepared>(reads.len())
+                for read in move reads {
+                    let QuickfixRead { index, target } = move read
+                    let text = target.read(std.num.min(remaining, den.files.FOLLOW_READ_BYTES))?
+                    remaining -= text.len()
+                    let undo = if target.review.is_some() { undo_remaining + 1 } else { den.history.lsp_undo_size(state, target.canonical) }
+                    let use_history = undo <= undo_remaining
+                    if use_history { undo_remaining -= undo }
+                    let file = den.buffers.prepare_lsp_file(target.canonical, move text, target.observed,
+                        if use_history { state } else { .None })
+                    files.push(QuickfixPrepared { index, file: move file })
+                }
+                .Read(move files)
+            },
+        }
+    }
+    QuickfixReply { serial, result: move result }
+}
+
+fn Session.quickfix_visit(mut s: Session, row: u64, reader: bool, body: den.layout.Area, now: u64) {
+    try { s.start_quickfix_visit([row], reader, .Current, body)? }
+    catch { den.picker.Error { message } => s.notify("Quickfix: $message", now) }
+}
+
+fn Session.open_quickfix_picker(mut s: Session, move h: den.picker_ui.Handoff, body: den.layout.Area, now: u64) {
+    try {
+        if !s.completion.focused || !s.picker.control.can_commit(h, s.picker_origin(), picker_rows(body, s.picker.control)) {
+            fail picker_open_error("Selection no longer visible or current")
+        }
+        let .Open(plan) = h.intent else { fail picker_open_error("Not a Quickfix visit") }
+        let rows = Vec.with_capacity<u64>(plan.targets().len)
+        for target in plan.targets() {
+            let .Pinned(hit) = target else { fail picker_open_error("Not a Quickfix entry") }
+            rows.push(s.quickfix_row(hit.key) ?? fail picker_open_error("Quickfix entry changed; reopen the picker"))
+        }
+        s.start_quickfix_visit(rows.view_of(), false, plan.mode, body)?
+    } catch { den.picker.Error { message } => {
+        let _ = s.picker.control.finish(h, .Some(message.clone()))
+        s.quickfix.offer = .None
+        s.notify("Quickfix: $message", now)
+        return
+    } }
+    s.quickfix.handoff = .Some(move h)
+}
+
+fn Session.start_quickfix_visit(mut s: Session, rows: [u64], reader: bool, mode: den.picker.OpenMode,
+    body: den.layout.Area) fails { den.picker.Error } {
+    if rows.len == 0 || rows.len > 64 || s.quickfix.visit.is_some() { fail picker_open_error("Invalid Quickfix batch") }
+    let q = s.workspace.quickfix()
+    let .Some(list) = q.list else { fail picker_open_error("No Quickfix entries in this tab") }
+    if reader && !s.quickfix_has_row(body) { fail picker_open_error("Resize to read Quickfix entries") }
+    let pane: Option<den.layout.PaneId> = if reader { s.quickfix_editor() }
+        else if s.quickfix_pane(s.active.pane) { .Some(s.active.pane) } else { .None }
+    let .Some(target) = pane else { fail picker_open_error("No source editor in this tab") }
+    let .Some(window) = s.workspace.window(target) else { fail picker_open_error("Source window closed") }
+    let .Some(buffer) = s.buffers.get(window.current.item) else { fail picker_open_error("Source buffer closed") }
+    let axis = picker_open_axis(mode)
+    if axis.is_some() && !s.workspace.fits_picker_batch(axis, false, body) {
+        fail picker_open_error("Not enough room for the pane layout")
+    }
+    let review: Option<den.files.ReviewPath> = .None
+    let paths = Vec.with_capacity<str>(rows.len)
+    let selection = Vec.with_capacity<QuickfixSelection>(rows.len)
+    for row in rows {
+        let .Some(entry) = list.entries.get_view(row) else { fail picker_open_error("Quickfix entry changed") }
+        if entry.review is .Some(pin) {
+            if rows.len != 1 { fail picker_open_error("Pi review pins cannot open as a batch") }
+            if s.review_index(pin).is_none() { fail picker_open_error("Pi review changed or unavailable; refresh with :pireview") }
+            if pin.anchor.side is .Old { fail picker_open_error("Old-side Pi review; inspect the original diff in Roam") }
+            if pin.anchor.quote.trim_view().is_empty() { fail picker_open_error("Pi review has no source quote") }
+            review = .Some(pin.path())
+        }
+        selection.push(QuickfixSelection { row, direct: s.follow_loaded(entry.path) })
+        paths.push(entry.path.clone())
+    }
+    let visit = QuickfixVisit { tab: s.workspace.active_tab(), origin: s.picker_origin(), pane: target,
+        item: window.current.item, pane_revision: buffer.revision(), epoch: q.epoch, mode,
+        reader_row: if reader { .Some(list.row()) } else { .None } }
+    s.quickfix.serial += 1
+    s.quickfix.visit = .Some(visit)
+    s.quickfix.selection = move selection
+    s.quickfix.queued = .Some(QuickfixWork { serial: s.quickfix.serial, request: if move review is .Some(path) { .Review(move path) } else { .Resolve(move paths) } })
+}
+
+fn Session.cancel_quickfix_visit(mut s: Session, now: u64) {
+    s.finish_quickfix_visit(.Some("Quickfix visit canceled"), now)
+    s.quickfix.offer = .None
+    s.quickfix.queued = .None
+    s.quickfix.ready = .None
+    s.quickfix.draining = true
+}
+
+fn Session.finish_quickfix_visit(mut s: Session, move problem: Option<str>, now: u64) {
+    s.quickfix.visit = .None
+    s.quickfix.selection.clear()
+    s.quickfix.batch = .None
+    if move s.quickfix.handoff.take() is .Some(handoff) {
+        let _ = s.picker.control.finish(handoff, problem.clone())
+        if !s.picker.active() {
+            s.clear_picker_preview()
+            s.picker.path_from = .None
+            s.picker.ids.clear()
+        }
+    }
+    if problem is .Some(text) { s.notify(text.clone(), now) }
+}
+
+fn Session.quickfix_visit_current(s: Session, visit: QuickfixVisit, t: TerminalUi) -> bool {
+    if !s.completion.focused || t.jobs.focused().is_some() || t.confirm.is_some() || s.workspace.active_tab() != visit.tab ||
+        s.picker_origin() != visit.origin || s.quickfix.search.is_some() || s.command.is_some() ||
+        s.search.prompt.is_some() || s.review.is_some() || s.refactor.phase.is_some() ||
+        s.diff_list_focused() || s.lsp.inspection.is_some() || s.navigation.list.is_some() || s.document_mode() != .Normal {
+        return false
+    }
+    let q = s.workspace.quickfix()
+    if q.epoch != visit.epoch || q.focused != visit.reader_row.is_some() { return false }
+    let .Some(list) = q.list else { return false }
+    let body = document_body(t)
+    if visit.reader_row is .Some(row) && (list.row() != row || !s.quickfix_has_row(body)) { return false }
+    if s.quickfix.handoff is .Some(h) {
+        if !s.picker.control.can_commit(h, visit.origin, picker_rows(body, s.picker.control)) { return false }
+    } else if s.picker.active() { return false }
+    let .Some(window) = s.workspace.window(visit.pane) else { return false }
+    window.current.item == visit.item && s.quickfix_pane(visit.pane) &&
+        (s.buffers.get(visit.item) is .Some(b) && b.revision() == visit.pane_revision)
+}
+
+fn Session.finish_quickfix_work(mut s: Session, t: TerminalUi, now: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(reply) = move s.quickfix.ready.take() else { return false }
+    let .Some(visit) = s.quickfix.visit else { return false }
+    if reply.serial != s.quickfix.serial { return false }
+    try {
+        if !s.quickfix_visit_current(visit, t) { fail picker_open_error("Visit canceled: list or destination window changed") }
+        if s.workspace.quickfix().list is .Some(list) {
+            for choice in s.quickfix.selection {
+                if list.entries[choice.row].review is .Some(pin) && s.review_index(pin).is_none() {
+                    fail picker_open_error("Pi review changed while opening; refresh with :pireview")
+                }
+            }
+        }
+        match move reply.result {
+            .Ok(.Resolved(targets)) => {
+                let (batch, reads) = s.prepare_quickfix_batch(move targets)?
+                if reads.is_empty() { s.land_quickfix(visit, move batch, document_body(t), now)? }
+                else {
+                    s.quickfix.batch = .Some(move batch)
+                    s.quickfix.queued = .Some(QuickfixWork { serial: reply.serial,
+                        request: .Read { reads: move reads, state: s.navigation.root.clone() } })
+                    // The shared input pump ran before publication at idle.
+                    s.work_at = now
+                }
+            },
+            .Ok(.Read(files)) => {
+                let .Some(batch) = move s.quickfix.batch.take() else { fail picker_open_error("Open batch changed") }
+                for prepared in move files {
+                    let QuickfixPrepared { index, file } = move prepared
+                    batch.files[index].read = .Some(move file)
+                }
+                s.land_quickfix(visit, move batch, document_body(t), now)?
+            },
+            .Err(error) => fail picker_open_error(error.message()),
+        }
+    } catch { den.picker.Error { message } => {
+        s.quickfix.offer = .None
+        s.finish_quickfix_visit(.Some(message.clone()), now)
+    } }
+    true
+}
+
+fn Session.prepare_quickfix_batch(s: Session, move targets: Vec<den.files.FollowTarget>)
+    -> (QuickfixBatch, Vec<QuickfixRead>) fails { den.picker.Error } {
+    let checks = Vec.with_capacity<QuickfixCheck>(targets.len())
+    let files: Vec<QuickfixFile> = []
+    let reads: Vec<QuickfixRead> = []
+    let seen = Map.new<str, u64>()
+    for target in move targets {
+        let selected = s.quickfix.selection[checks.len()]
+        let live = s.follow_loaded(target.canonical)
+        if selected.direct.is_some() && selected.direct != live { fail picker_open_error("Open source changed") }
+        let previous = try seen.get(target.canonical)
+        let file = if previous is .Ok(i) { i } else {
+            let i = files.len()
+            seen.insert(target.canonical.clone(), i)
+            files.push(QuickfixFile { check: checks.len(), live })
+            if live.is_none() { reads.push(QuickfixRead { index: i, target: target.clone() }) }
+            i
+        }
+        checks.push(QuickfixCheck { row: selected.row, target: move target, file })
+    }
+    (QuickfixBatch { checks: move checks, files: move files }, move reads)
+}
+
+fn Session.check_quickfix_batch(s: Session, batch: QuickfixBatch) -> Vec<QuickfixProof>
+    needs { std.sys.Fs, std.os.Libc } fails { den.picker.Error } {
+    let .Some(list) = s.workspace.quickfix().list else { fail picker_open_error("List changed") }
+    let checked = Set.new<str>()
+    let proofs = Vec.with_capacity<QuickfixProof>(batch.checks.len())
+    for check in batch.checks {
+        let file = batch.files[check.file]
+        let target = check.target
+        let entry = list.entries[check.row]
+        if entry.review is .Some(pin) {
+            if target.review.is_none() || s.review_index(pin).is_none() {
+                fail picker_open_error("Pi review changed while opening; refresh with :pireview")
+            }
+            let checked = try { den.files.review_checkout(pin.scope.root, s.pi.directory)? } catch {
+                _ => fail picker_open_error("Pi review checkout unavailable"),
+            }
+            if checked != pin.scope.checkout { fail picker_open_error("Pi review checkout changed while opening") }
+        }
+        if checked.insert(target.requested.clone()) {
+            try { target.check_landing()? } catch { e => fail picker_open_error(e.message()) }
+        }
+        if target.observed != batch.checks[file.check].target.observed {
+            fail picker_open_error("File changed during open")
+        }
+        if s.follow_loaded(target.canonical) != file.live { fail picker_open_error("Open source changed") }
+        let result = if file.live is .Some(source) {
+            let .Some(b) = s.buffers.get(source.id) else { fail picker_open_error("Open source disappeared") }
+            if b.backing_identity() != target.observed.file_id() || b.read_only() || b.pi_private() || !s.workspace.reusable(source.id) {
+                fail picker_open_error("Open source no longer matches the file")
+            }
+            quickfix_landing(entry, b.editor().source())?
+        } else if file.read is .Some(prepared) && prepared.disk == target.observed { quickfix_landing(entry, prepared.editor.source())? }
+        else { fail picker_open_error("File changed during open") }
+        let (offset, moved) = match result {
+            .Exact(at) => (at, Option<u64>.None),
+            .Nearby { row, offset } => (offset, Option<u64>.Some(row)),
+            .Missing => fail picker_open_error("Stale entry; no nearby exact match"),
+            .Ambiguous => fail picker_open_error("Stale entry; multiple nearby matches"),
+            .Stale => fail picker_open_error("Stale entry; pin fresh results"),
+        }
+        proofs.push(QuickfixProof { row: check.row, moved, offset, live: file.live, disk: target.observed })
+    }
+    move proofs
+}
+
+fn Session.land_quickfix(mut s: Session, visit: QuickfixVisit, move batch: QuickfixBatch,
+    body: den.layout.Area, now: u64) needs { std.sys.Fs, std.os.Libc } fails { den.picker.Error } {
+    let axis = picker_open_axis(visit.mode)
+    let adds = batch.files.any(|f| !(f.live is .Some(source) && s.workspace.has_item(source.id)))
+    if !s.workspace.fits_picker_batch(axis, adds, body) { fail picker_open_error("Not enough room for the pane layout") }
+    let proofs = s.check_quickfix_batch(batch)?
+    let moves: Vec<(u64, u64)> = []
+    for proof in proofs { if proof.moved is .Some(row) { moves.push((proof.row, row)) } }
+    let primary = proofs[0]
+    if !moves.is_empty() {
+        let offer = QuickfixOffer { visit, proofs: move proofs }
+        if !(s.quickfix.offer is .Some(previous) && previous == offer) {
+            s.quickfix.offer = .Some(move offer)
+            let message = if moves.len() == 1 { "Quickfix line moved to ${moves[0].1 + 1}; repeat the visit to confirm" }
+                else { "${moves.len()} Quickfix lines moved; repeat the visit to confirm" }
+            s.finish_quickfix_visit(.Some(move message), now)
+            return
+        }
+    }
+
+    // No disk reads or position guesses after this point. Only this idle
+    // publication can expose a staged file, change the reader, or add a jump.
+    let picked = s.quickfix.handoff.is_some()
+    let warning = s.buffers.take_history_warning()
+    let ids = Vec.with_capacity<den.buffers.Id>(batch.files.len())
+    let added: Vec<den.buffers.Id> = []
+    for file in move batch.files {
+        if file.live is .Some(source) { ids.push(source.id) }
+        else {
+            let .Some(read) = move file.read else { assert false; return }
+            let id = s.buffers.adopt_lsp_file(move read)
+            added.push(id)
+            ids.push(id)
+        }
+    }
+    if picked {
+        try { s.publish_picker_batch(ids.view_of(), .Some(primary.offset), axis, adds, body)? }
+        catch { e => {
+            for id in added { assert s.buffers.close(id, false) == .Closed }
+            s.buffers.restore_picker_history_warning(move warning)
+            fail e
+        } }
+    } else {
+        if visit.reader_row.is_some() { s.leave_quickfix(false) }
+        if s.active.pane != visit.pane {
+            s.prepare_workspace()
+            assert s.workspace.focus(visit.pane)
+            s.activate_document()
+        }
+        let origin = s.here()
+        s.bind_navigation(ids[0])
+        s.land_navigation(den.windows.Visit { item: ids[0], position: den.windows.Position { cursor: primary.offset } })
+        s.record_jump(origin)
+        s.navigation.fence = false
+    }
+    s.buffers.keep_picker_history_warning(move warning)
+    let q = s.workspace.take_quickfix()
+    if move q.list.take() is .Some(list) {
+        list.visit_batch(primary.row, moves.view_of())
+        q.list = .Some(move list)
+    }
+    if !moves.is_empty() { q.epoch += 1 }
+    q.last_editor = .Some(s.active.pane)
+    s.workspace.put_quickfix(move q)
+    s.quickfix.offer = .None
+    s.finish_quickfix_visit(.None, now)
+}
+
+priv fn quickfix_landing(entry: den.quickfix.Entry, text: den.text_store.Text) -> den.quickfix.Landing fails { den.picker.Error } {
+    if entry.review is .Some(pin) {
+        return try { .Exact(pin.offset(text)?) } catch { den.roam.Error { message } => fail picker_open_error(message) }
+    }
+    entry.resolve(text)
+}

@@ -1,0 +1,340 @@
+namespace den.editing
+
+struct Rewrite { span: SelectedSpan, text: str }
+
+/// The ranges address the original document in ascending, nonoverlapping
+/// order. Apply only those ranges; normal multi-row edits share one undo node.
+fn Editor.rewrite_rows(mut e: Editor, rows: Vec<Rewrite>, caret: u64) -> bool {
+    let work = 0u64
+    let size = e.draft_len()
+    for row in rows {
+        if !e.explorer_allows(den.text_store.Span { start: row.span.start, end: row.span.end }, row.text) { return false }
+        if e.quote_capable && (row.text.contains(QUOTE_CELL) || row.text.contains(QUOTE_EDITED_CELL)) { return false }
+        if e.draft_state() is .Some(d) {
+            // Multi-row/rectangular replacements must not rewrite a fold or
+            // compose edits to either of its separators. Use a linear edit.
+            let first = d.lower_slot(row.span.start.saturating_sub(2))
+            if first < d.slots.len() && d.slots[first].at <= row.span.end { return false }
+        }
+        let removed = if e.draft_state() is .Some(d) { d.raw_at(row.span.end) - d.raw_at(row.span.start) }
+            else { row.span.end - row.span.start }
+        work += removed + row.text.len()
+        size = size - removed + row.text.len()
+    }
+    if size > e.byte_limit { return false }
+    if work == 0 || !e.charge_macro_edit(work, work + rows.len() * std.num.min(e.storage.len(), 16 * 1024)) { return false }
+    let inserting = e.mode is .Insert
+    let before_caret = e.cursor
+    let old_end = 0u64
+    let new_end = 0u64
+    let first = e.changes.len()
+    if inserting {
+        if e.mirror_spans.is_empty() {
+            e.mirror_spans.reserve(rows.len())
+            for _ in rows { e.mirror_spans.push(.None) }
+        }
+        assert e.mirror_spans.len() == rows.len()
+    } else { e.history.begin_group() }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let start = new_end + (row.span.start - old_end)
+        let end = start + (row.span.end - row.span.start)
+        let range = den.text_store.Span { start, end }
+        let same = e.storage.range_equals(range, row.text)
+        if inserting {
+            let prior = std.mem.replace(mut e.mirror_spans[i], .None)
+            if move prior is .Some(span) {
+                span.start = new_end + (span.start - old_end)
+                span.after_end = new_end + (span.after_end - old_end)
+                e.mirror_spans[i] = .Some(move span)
+            }
+            if same { continue }
+            let prior = std.mem.replace(mut e.mirror_spans[i], .None)
+            e.mirror_spans[i] = .Some(extend_span(e.storage, move prior, start, end, row.text.len()))
+            e.apply_splice(range, row.text)
+        } else {
+            if same { continue }
+            // Intermediate carets are not persisted; the final position is
+            // installed once the entire transaction has landed.
+            let removed = e.storage.slice(start, end)
+            e.apply_splice(range, row.text)
+            e.history.record_live_splice(start, move removed, row.text.clone(), before_caret, start, .Exact)
+            e.remember_explorer_row(start)
+        }
+        old_end = row.span.end
+        new_end = start + row.text.len()
+    }
+    let changed = e.changes.len() != first
+    if changed {
+        e.cursor = e.storage.caret(caret, inserting)
+        e.finish_splice(before_caret, .None)
+        if !inserting { e.clamp_normal(); e.history.finish_live_group(e.cursor); e.remember_quotes() }
+    } else if !inserting { e.history.end_group() }
+    changed
+}
+
+fn BlockSelection.capture(block: BlockSelection, text: den.text_store.Text) -> Register {
+    let value = ""
+    let row = block.top
+    loop {
+        let selected = block.row(text, row)
+        let column = selected.column
+        let at = selected.span.start
+        while at < selected.span.end {
+            let next = text.next(at)
+            let g = text.slice(at, next)
+            let width = cell_width(g, column)
+            if g == "\t" { value.push(std.text.repeat(" ", width)) } else { value.push(g) }
+            column += width
+            at = next
+        }
+        if row == block.bottom { break }
+        value.push("\n")
+        row = text.row_after(row)
+    }
+    Register { text: move value, kind: .Blockwise }
+}
+
+fn pad_to(goal: u64, actual: u64) -> u64 { if goal > actual { goal - actual } else { 0 } }
+
+fn Editor.run_block(mut e: Editor, action: VisualAction, block: BlockSelection, slot: u8, count: u64) -> bool {
+    let text = e.storage
+    let first = block.row(text, block.top).span.start
+    if e.draft_state() is .Some(d) {
+        for quote in d.slots {
+            if quote.at >= block.top && quote.at <= block.bottom {
+                e.clipboard.notice = .Some("Use a characterwise or linewise selection for source annotations")
+                if action is .Operate(.Change) | .BlockInsert(_) { e.refuse_snapshot_insert() }
+                return false
+            }
+        }
+    }
+    if action is .Operate(.Yank) {
+        let value = block.capture(text)
+        e.end_visual()
+        e.move_to(first)
+        e.store_yank(slot, move value)
+        return false
+    }
+    if action is .Put(preserve) { return e.replace_block(block, preserve, slot, count) }
+    let changing = action is .Operate(.Change)
+    let inserting = changing || action is .BlockInsert(_)
+    let append = action is .BlockInsert(true)
+    let value = if action is .Operate(_) { block.capture(text) } else { Register { text: "", kind: .Blockwise } }
+    let wire = if slot == CLIPBOARD && action is .Operate(op) {
+        let packet = e.prepare_clipboard_cut(op, value)
+        if packet.is_none() { return false }
+        packet
+    } else { Option<str>.None }
+    let text = e.storage
+    let patches: Vec<Rewrite> = []
+    let carets: Vec<MirrorRow> = []
+    let row = block.top
+    let removed: u64 = 0
+    let padding: u64 = 0
+    loop {
+        let selected = block.row(text, row)
+        let span = selected.span
+        let at = if append { if block.to_eol { text.row_end(row) } else { span.end } } else { span.start }
+        if inserting {
+            let pad = if append {
+                if block.to_eol { 0 } else { pad_to(block.right, text.column_at(row, at)) }
+            } else if span.start == span.end { pad_to(block.left, selected.column) } else { 0 }
+            padding += pad
+            if padding > MAX_EXPANSION_BYTES || carets.len() == MAX_COUNT {
+                // A refused block Insert/Change consumes its attempted body, so
+                // queued text cannot act as commands on the old selection.
+                e.fail_macro(.Limit)
+                e.end_visual()
+                e.mode = .Insert
+                return false
+            }
+            carets.push(MirrorRow { start: at - removed, at: at - removed, pad })
+        }
+        if action is .Operate(_) {
+            patches.push(Rewrite { span, text: "" })
+            removed += span.end - span.start
+        }
+        if row == block.bottom { break }
+        row = text.row_after(row)
+    }
+    let origin = e.cursor()
+    let caret = if inserting { carets[0].at } else { first }
+    e.end_visual()
+    if inserting {
+        e.begin_insert()
+        e.set_insert_origin(if changing { origin } else { caret })
+        if changing { e.previous_visual = .None }
+    }
+    let changed = e.rewrite_rows(patches, caret)
+    if changed { e.store_cut(slot, move value, move wire) }
+    if inserting {
+        e.mirror = .Some(Mirror { rows: move carets, changing })
+        e.align_mirror()
+    }
+    changed
+}
+
+fn Editor.replace_block(mut e: Editor, block: BlockSelection, preserve: bool, slot: u8, count: u64) -> bool {
+    let .Some(value) = e.registers.lookup(lower_slot(slot)) else { e.fail_macro(.Empty); return false }
+    if value.text.is_empty() { e.fail_macro(.Empty); return false }
+    if !value.notes.is_empty() { e.clipboard.notice = .Some("Source annotations cannot be put into a rectangle"); return false }
+    if value.text.len() > MAX_PUT_BYTES { e.fail_macro(.Limit); return false }
+    let .Some(parts) = move value.rows() else { e.fail_macro(.Limit); return false }
+    let text = e.storage
+    let removed = block.capture(text)
+    let patches: Vec<Rewrite> = []
+    let row = block.top
+    let left = MAX_PUT_BYTES
+    loop {
+        if patches.len() == MAX_COUNT { e.fail_macro(.Limit); return false }
+        let selected = block.row(text, row)
+        let span = selected.span
+        let bytes = parts[patches.len() % parts.len()]
+        let part: view str = value.text[bytes.start..bytes.end]
+        let pad = if !part.is_empty() && span.start == span.end { pad_to(block.left, selected.column) } else { 0 }
+        if pad > left || part.len() > (left - pad) / count { e.fail_macro(.Limit); return false }
+        left -= pad + part.len() * count
+        let inserted = std.text.repeat(" ", pad)
+        for _ in 0..count { inserted.push(part) }
+        patches.push(Rewrite { span, text: move inserted })
+        if row == block.bottom { break }
+        row = text.row_after(row)
+    }
+    let caret = patches[0].span.start
+    e.end_visual()
+    let changed = e.rewrite_rows(patches, caret)
+    if changed && !preserve { e.store_register(UNNAMED, move removed, false) }
+    changed
+}
+
+fn Editor.put_block(mut e: Editor, value: Register, placement: PutPlacement, count: u64, budget: u64) -> bool {
+    if value.text.is_empty() { e.fail_macro(.Empty); return false }
+    let budget = std.num.min(budget, e.byte_limit - e.draft_len())
+    if value.text.len() > budget / count { e.fail_macro(.Limit); return false }
+    let .Some(parts) = move value.rows() else { e.fail_macro(.Limit); return false }
+    let text = e.storage
+    let cursor = if placement.before { e.cursor() } else { text.horizontal(e.cursor(), true, 1) }
+    let row = text.row_start(cursor)
+    let column = text.column_at(row, cursor)
+    let block = BlockSelection { top: row, bottom: row, left: column, right: column + 1, to_eol: false }
+    let patches: Vec<Rewrite> = []
+    let left = budget
+    let total: u64 = 0
+    let past_eof = false
+    for bytes in parts {
+        let part: view str = value.text[bytes.start..bytes.end]
+        let selected = block.row(text, row)
+        let at = if past_eof { text.len() } else { selected.span.start }
+        let pad = if part.is_empty() { 0 } else if past_eof { column }
+            else if selected.span.start == selected.span.end { pad_to(column, selected.column) } else { 0 }
+        let prefix: view str = if past_eof { e.newline } else { "" }
+        let extra = prefix.len() + pad
+        if extra > left || part.len() > (left - extra) / count { e.fail_macro(.Limit); return false }
+        let added = extra + part.len() * count
+        left -= added
+        total += added
+        let body = prefix.to_owned()
+        body.push(std.text.repeat(" ", pad))
+        for _ in 0..count { body.push(part) }
+        patches.push(Rewrite { span: SelectedSpan { start: at, end: at }, text: move body })
+        let next = text.row_after(row)
+        if next == row || !text.at_line_start(next) { past_eof = true }
+        if !past_eof { row = next }
+    }
+    let caret = if placement.leave_after { patches[patches.len() - 1].span.start + total } else { patches[0].span.start }
+    e.rewrite_rows(patches, caret)
+}
+
+@derive(Copy)
+struct MirrorRow { start: u64, at: u64, pad: u64 }
+
+struct Mirror { rows: Vec<MirrorRow>, changing: bool, joined: bool = false }
+
+fn Editor.align_mirror(mut e: Editor) {
+    let old = std.mem.replace(mut e.mirror, .None)
+    if move old is .Some(m) {
+        for row in mut m.rows {
+            let end = e.storage.row_end(row.at)
+            let at = e.storage.caret(std.num.min(row.at, end), true)
+            if at != row.at { m.joined = true }
+            row.at = std.num.min(at, end)
+        }
+        e.cursor = m.rows[0].at
+        e.mirror = .Some(move m)
+    }
+}
+
+fn Editor.mirror_action(mut e: Editor, action: InsertAction) -> bool {
+    let input: view str = match action {
+        .Text(s) => {
+            if s.contains("\n") || s.contains("\r") { return false }
+            if s.is_empty() { return true }
+            s
+        },
+        .Newline | .Complete { .. } | .MoveArgument { .. } => return false,
+        _ => "",
+    }
+    let .Some(session) = e.mirror else { return false }
+    if input.len() > MAX_EXPANSION_BYTES / session.rows.len() { return false }
+    let next = session.clone()
+    let patches: Vec<Rewrite> = []
+    let budget = MAX_EXPANSION_BYTES - input.len() * session.rows.len()
+    let old_end: u64 = 0
+    let new_end: u64 = 0
+    for row in mut next.rows {
+        let a = row.at
+        let b = row.at
+        let text = e.storage
+        if a > row.start {
+            if action is .Backspace { a = std.num.max(row.start, text.prev(a)) }
+            if action is .DeleteWord { a = insert_word_start(text, a, row.start) }
+            if action is .DeleteToStart { a = row.start }
+        }
+        if action is .Delete && !text.at_line_end(b) { b = text.next(b) }
+        // Never consume an original glyph that merged with the inserted payload.
+        if !text.grapheme_boundary(a) { a = text.caret(a, true) }
+        let pad = if input.is_empty() { 0 } else { row.pad }
+        if pad > budget { return false }
+        budget -= pad
+        let body = std.text.repeat(" ", pad)
+        body.push(input)
+        let new_start = new_end + (a - old_end)
+        row.start = new_end + (std.num.min(row.start, a) - old_end) + pad
+        row.at = new_start + body.len()
+        row.pad -= pad
+        old_end = b
+        new_end = row.at
+        patches.push(Rewrite { span: SelectedSpan { start: a, end: b }, text: move body })
+    }
+    if e.rewrite_rows(patches, next.rows[0].at) {
+        e.mirror = .Some(move next)
+        e.align_mirror()
+    }
+    true
+}
+
+fn Editor.finish_mirror(mut e: Editor) {
+    let old = std.mem.replace(mut e.mirror, .None)
+    if move old is .Some(m) {
+        if !m.changing || m.joined { return }
+        let text = e.storage
+        let first = m.rows[0]
+        let last = m.rows[m.rows.len() - 1]
+        if first.at <= first.start { return }
+        let top = text.row_start(first.start)
+        let bottom = text.row_start(last.start)
+        let left = text.column_at(top, first.start)
+        let right = text.column_at(top, first.at)
+        if right <= left { return }
+        let block = BlockSelection { top, bottom, left, right, to_eol: false }
+        for row in m.rows {
+            let span = block.row(text, text.row_start(row.start)).span
+            if row.start >= row.at || span.start != row.start || span.end != row.at { return }
+        }
+        e.previous_visual = .Some(Selection {
+            kind: .Blockwise, anchor: first.start, head: text.prev(last.at),
+            anchor_column: .Some(left), head_column: .Some(right - 1),
+        })
+    }
+}

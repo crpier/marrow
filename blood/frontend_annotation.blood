@@ -1,0 +1,189 @@
+namespace den.frontend
+
+@derive(Copy)
+struct AnnotationTarget {
+    epoch: u64,
+    source: den.buffers.Id,
+    pane: den.layout.PaneId,
+    source_revision: u64,
+    draft: den.buffers.Id,
+    draft_revision: u64,
+}
+
+@derive(Copy)
+enum AnnotationAction { Excerpt, Reference }
+
+struct AnnotationChoice {
+    target: AnnotationTarget,
+    excerpt: Option<den.annotation.Content>,
+    reference: Option<den.annotation.Content>,
+    unsaved: bool,
+    shown: bool = false,
+    approved: Option<AnnotationAction> = .None,
+}
+
+fn Session.pi_annotate(mut s: Session, roam: den.roam.Client, now: u64) {
+    s.pi_fence()
+    let .Some(tab) = s.pi.tab else { s.notify("Open Pi before quoting a selection", now); return }
+    let .Some(owner) = roam.attachment() else { s.notify("Wait for a verified Pi recipient before quoting", now); return }
+    if !(roam.phase() is .Idle | .Running) || s.pi.epoch != .Some(owner.epoch) {
+        s.notify("Pi recipient not ready; selection kept", now)
+        return
+    }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if buffer.pi_private() && !buffer.pi_transcript() {
+        s.notify("Quote from a document or the Pi transcript", now)
+        return
+    }
+    let editor = buffer.editor()
+    let .Some(carets) = editor.visual_carets() else {
+        s.notify("Use a characterwise or linewise selection for a quote", now)
+        return
+    }
+    let .Some(draft) = s.buffers.get(tab.prompt) else { return }
+    let used = draft.editor().draft_len()
+    let room = annotation_room(used)
+    let source = editor.source()
+    let linewise = editor.mode() is .Visual(.Linewise)
+    let start = if linewise { source.row_start(carets.start) } else { carets.start }
+    if start == source.len() { s.notify("Select nonempty text to quote", now); return }
+    let last = if linewise { source.row_after(carets.end) - 1 }
+        else { std.num.min(carets.end, source.len() - 1) }
+    let lines = annotation_lines(source.line_of(start) + 1, source.line_of(last) + 1)
+    let path = buffer.path()
+    let local = !path.is_empty() && !buffer.read_only()
+    let label = if local { annotation_label(path) }
+        else if buffer.pi_transcript() {
+            "Pi transcript ${annotation_label(owner.identity.session)} / ${annotation_label(owner.identity.conversation)} (displayed)"
+        } else if buffer.read_only() { "${annotation_label(buffer.snapshot_label())} (displayed)" }
+        else { "Selected text" }
+    let from = "$label:$lines"
+    let target = AnnotationTarget { epoch: owner.epoch, source: s.active.id, pane: s.active.pane,
+        source_revision: buffer.revision(), draft: tab.prompt, draft_revision: draft.revision() }
+    let capture = capture_quote(source, start, carets.end, linewise, room)
+    if move full_quote(from, capture, room) is .Some(quote) {
+        s.append_annotation(roam, target, quote, now)
+        return
+    }
+    let excerpt = excerpt_quote(from, capture.text, room)
+    let unsaved = buffer.dirty()
+    // Real backing files only: a projected row or a never-saved path is not a
+    // usable file reference. Never reinterpret control bytes in a file path.
+    let reference: Option<den.annotation.Content> = if local && buffer.saved_baseline().is_some() && reference_path_safe(path) {
+        let text = if unsaved { "File: $label:$lines (live lines; unsaved edits omitted)\n" } else { "File: $label:$lines\n" }
+        if text.len() <= room { .Some(den.annotation.Content { text: move text }) } else { .None }
+    } else { .None }
+    if excerpt.is_none() && reference.is_none() {
+        s.notify("Quote won't fit Roam's 8 KiB limit; shorten the draft or selection", now)
+        return
+    }
+    s.pi.annotation = .Some(AnnotationChoice { target, excerpt: move excerpt, reference: move reference, unsaved })
+}
+
+fn reference_path_safe(path: str) -> bool {
+    for code in path.chars() {
+        if terminal.is_term_hazard(code) { return false }
+    }
+    true
+}
+
+fn Session.append_annotation(mut s: Session, roam: den.roam.Client, target: AnnotationTarget, content: den.annotation.Content, now: u64) {
+    if !(roam.phase() is .Idle | .Running) || s.pi.epoch != .Some(target.epoch) ||
+        !(roam.attachment() is .Some(owner) && owner.epoch == target.epoch) ||
+        s.active.id != target.source || s.active.pane != target.pane ||
+        !(s.buffers.get(target.source) is .Some(source) && source.revision() == target.source_revision) ||
+        !(s.pi.tab is .Some(tab) && tab.prompt == target.draft) {
+        s.notify("Pi recipient or source changed; quote canceled", now)
+        return
+    }
+    let .Some(draft) = s.buffers.get(target.draft) else { return }
+    let used = draft.editor().draft_len()
+    if draft.revision() != target.draft_revision || draft.editor().mode() != .Normal || content.text.len() > annotation_room(used) {
+        s.notify("Pi draft changed or is not ready; quote canceled", now)
+        return
+    }
+    let editor = draft.editor()
+    let caret = editor.cursor()
+    let at = editor.source().len()
+    let separator = annotation_separator(used)
+    let suffix = den.annotation.Content { text: separator.concat(content.text),
+        notes: [mark.shift(separator.len()) for mark in content.notes] }
+    if s.buffers.replace_quotes(target.draft, target.draft_revision, at, at, suffix, caret) {
+        s.notify("Quote added to Pi draft; nothing sent", now)
+    } else { s.notify("Could not append quote; draft kept", now) }
+}
+
+fn Session.annotation_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u64) {
+    // Cancel also owns the tail of a pending approval read. It never needs a
+    // visible dialog and cannot fall through as a source-buffer key.
+    if kind == terminal.KEY_RELEASE { return }
+    if cancel_key(code, mods) {
+        s.pi.annotation = .None
+        s.pi.draining = true
+        s.notify("Pi quote canceled; draft kept", now)
+        return
+    }
+    if !no_modifier(mods) { return }
+    let action: AnnotationAction = match code {
+        'e' => .Excerpt,
+        'r' => .Reference,
+        _ => return,
+    }
+    s.pi.annotation_keys |= annotation_key_bit(code)
+    if kind != terminal.KEY_PRESS || s.pi.draining { return }
+    if move s.pi.annotation.take() is .Some(choice) {
+        if choice.shown && (if action is .Excerpt { choice.excerpt.is_some() } else { choice.reference.is_some() }) {
+            choice.approved = .Some(action)
+            s.pi.draining = true
+        }
+        s.pi.annotation = .Some(move choice)
+    }
+}
+
+fn annotation_key_bit(code: u32) -> u8 { if code == 'e' { 1 } else if code == 'r' { 2 } else { 0 } }
+
+fn Session.finish_annotation(mut s: Session, roam: den.roam.Client, now: u64) -> bool {
+    if !(s.pi.annotation is .Some(choice) && choice.approved.is_some() && choice.shown) { return false }
+    let .Some(choice) = s.pi.annotation.take() else { return false }
+    let AnnotationChoice { target, excerpt, reference, approved, .. } = move choice
+    let content = if approved is .Some(.Excerpt) { move excerpt } else { move reference }
+    let .Some(text) = move content else { return false }
+    s.append_annotation(roam, target, text, now)
+    true
+}
+
+fn Session.invalidate_annotation_view(mut s: Session) {
+    if move s.pi.annotation.take() is .Some(choice) {
+        choice.shown = false
+        choice.approved = .None
+        s.pi.annotation = .Some(move choice)
+        s.pi.draining = true
+    }
+}
+
+fn Session.paint_annotation(mut s: Session, mut grid: terminal.Grid, area: den.layout.Area) {
+    let .Some(choice) = s.pi.annotation.take() else { return }
+    let rows: Vec<str> = ["Quote won't fit Roam's 8 KiB limit"]
+    if choice.excerpt.is_some() { rows.push("e  Add excerpt from start") }
+    if choice.reference.is_some() {
+        rows.push("r  Add file and lines only")
+        if choice.unsaved { rows.push("   Unsaved text omitted; lines may differ") }
+    }
+    rows.push("Esc  Cancel")
+    let width = 0u64
+    for row in rows { width = std.num.max(width, row.len()) }
+    width += 4
+    let height = rows.len() + 2
+    choice.shown = area.width >= width && area.height >= height
+    if choice.shown {
+        let x = area.x + (area.width - width) / 2
+        let y = area.y + (area.height - height) / 2
+        let bounds = terminal.rect(x, y, width, height)
+        let ink = terminal.style_fg_bg(row_color(s.theme.overlay_foreground), row_color(s.theme.overlay_background))
+        let border = terminal.style_fg_bg(row_color(s.theme.overlay_border), row_color(s.theme.overlay_background))
+        terminal.clear_rect(mut grid, bounds, ink)
+        terminal.draw_box(mut grid, bounds, .Rounded, border)
+        for i in 0..rows.len() { let _ = terminal.put_str_clipped(mut grid, x + 2, y + 1 + i, width - 4, rows[i], ink) }
+    }
+    s.pi.annotation = .Some(move choice)
+}

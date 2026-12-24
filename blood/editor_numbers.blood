@@ -1,0 +1,169 @@
+namespace den.editing
+
+@derive(Copy)
+struct NumberChange { subtract: bool, progressive: bool = false }
+
+@derive(Copy)
+priv enum NumberError { OutOfRange }
+
+fn Editor.adjust_number(mut e: Editor, change: NumberChange, selection: Option<Selection>, block: Option<BlockSelection>, count: u64) -> bool {
+    let rows = try { number_changes(e.storage, e.cursor(), change, selection, block, count)? } catch {
+        NumberError.OutOfRange => { e.fail_macro(.Refused); return false },
+    }
+    if selection.is_some() { e.end_visual() }
+    if rows.is_empty() { e.fail_macro(.Refused); return false }
+    let first = rows[0]
+    let caret = if selection.is_some() { first.span.start } else { first.span.start + first.text.len() - 1 }
+    e.rewrite_rows(rows, caret)
+}
+
+priv fn number_changes(text: den.text_store.Text, cursor: u64, change: NumberChange, selection: Option<Selection>, block: Option<BlockSelection>, count: u64) -> Vec<Rewrite> fails { NumberError } {
+    let current = text.row_start(cursor)
+    let top = current
+    let bottom = current
+    let bounds = SelectedSpan { start: current, end: text.row_end(current) }
+    if block is .Some(rect) {
+        top = rect.top
+        bottom = rect.bottom
+    } else if selection is .Some(s) {
+        top = text.row_start(std.num.min(s.anchor, s.head))
+        bottom = text.row_start(std.num.max(s.anchor, s.head))
+        bounds = s.range(text)
+    }
+    let row = top
+    let edits: Vec<Rewrite> = []
+    loop {
+        let span = if block is .Some(rect) { rect.row(text, row).span }
+            else { SelectedSpan { start: std.num.max(row, bounds.start), end: std.num.min(text.row_end(row), bounds.end) } }
+        if span.start < span.end {
+            let delta = count.saturating_mul(if change.progressive { edits.len() + 1 } else { 1 })
+            let stop = if selection.is_some() { 0u64 } else { cursor }
+            let edit = number_edit(text, span, stop, delta, change.subtract)?
+            if move edit is .Some(patch) { edits.push(move patch) }
+        }
+        if row == bottom { break }
+        row = text.row_after(row)
+    }
+    edits
+}
+
+priv fn digit_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() }
+    else if c >= 'a' && c <= 'f' { 10 + (c - 'a').to_u64() }
+    else if c >= 'A' && c <= 'F' { 10 + (c - 'A').to_u64() }
+    else { 16 }
+}
+
+priv fn number_edit(text: den.text_store.Text, row: SelectedSpan, cursor: u64, delta: u64, subtract: bool) -> Option<Rewrite> fails { NumberError } {
+    let at = row.start
+    while at < row.end {
+        let sign = at
+        if text.byte(at) == '-' && at + 1 < row.end && digit_value(text.byte(at + 1)) < 10 { at += 1 }
+        if digit_value(text.byte(at)) >= 10 { at += 1; continue }
+        let radix: u64 = 10
+        if text.byte(at) == '0' && row.end - at >= 3 {
+            let next = text.byte(at + 1)
+            let digit = digit_value(text.byte(at + 2))
+            if (next == 'x' || next == 'X') && digit < 16 { radix = 16 }
+            if (next == 'b' || next == 'B') && digit < 2 { radix = 2 }
+        }
+        let start = if radix == 10 { sign } else { at }
+        if radix != 10 { at += 2 }
+        let digits = at
+        while at < row.end && digit_value(text.byte(at)) < radix { at += 1 }
+        if cursor >= at || !text.grapheme_boundary(start) || !text.grapheme_boundary(at) { continue }
+        let raw = text.slice(digits, at)
+        let updated = if radix == 10 { decimal_change(raw, sign != digits, delta, subtract)? }
+            else { radix_change(raw, text.byte(start + 1) == 'X', radix, delta, subtract)? }
+        let replacement = ""
+        let negative = updated.byte(0) == '-'
+        let offset = if negative { 1u64 } else { 0u64 }
+        if negative { replacement.push("-") }
+        if radix != 10 { replacement.push(text.slice(start, digits)) }
+        let width = if radix != 10 || raw.byte(0) == '0' { raw.len() } else { 1u64 }
+        let length = updated.len() - offset
+        if width > length { replacement.push(std.text.repeat("0", width - length)) }
+        replacement.push(updated[offset..updated.len()])
+        return .Some(Rewrite { span: SelectedSpan { start, end: at }, text: move replacement })
+    }
+    .None
+}
+
+priv fn radix_change(raw: str, upper: bool, radix: u64, delta: u64, subtract: bool) -> str fails { NumberError } {
+    let value: u64 = 0
+    let uppercase = upper
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c >= 'A' && c <= 'F' { uppercase = true }
+        let next = digit_value(c)
+        if value > (std.u64.MAX - next) / radix { fail .OutOfRange }
+        value = value * radix + next
+    }
+    if subtract {
+        if value < delta { fail .OutOfRange }
+        value -= delta
+    } else {
+        if value > std.u64.MAX - delta { fail .OutOfRange }
+        value += delta
+    }
+    let alphabet = if uppercase { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let digits: Vec<u8> = []
+    loop {
+        digits.push(alphabet.byte(value % radix))
+        value /= radix
+        if value == 0 { break }
+    }
+    digits_string(digits)
+}
+
+priv fn greater_digits(a: str, b: str) -> bool {
+    if a.len() != b.len() { return a.len() > b.len() }
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) { return a.byte(i) > b.byte(i) }
+    }
+    false
+}
+
+// Blood has no i128 scalar. Only decimal addition/subtraction by a u64 delta
+// is needed: do grade-school arithmetic on bounded, unpadded magnitudes and
+// check the same asymmetric signed range before and after the operation.
+priv fn decimal_change(raw: str, negative: bool, delta: u64, subtract: bool) -> str fails { NumberError } {
+    let first: u64 = 0
+    while first + 1 < raw.len() && raw.byte(first) == '0' { first += 1 }
+    let magnitude: view str = raw[first..raw.len()]
+    let limit = if negative { "170141183460469231731687303715884105728" }
+        else { "170141183460469231731687303715884105727" }
+    if greater_digits(magnitude, limit) { fail .OutOfRange }
+    let step = "$delta"
+    let adding = negative == subtract
+    let swap = !adding && greater_digits(step, magnitude)
+    let a: view str = if swap { step } else { magnitude }
+    let b: view str = if swap { magnitude } else { step }
+    let result_negative = if swap { subtract } else { negative }
+    let carry: i64 = 0
+    let digits: Vec<u8> = []
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { digit_value(a.byte(a.len() - i - 1)).to_i64() } else { 0i64 }
+        let y = if i < b.len() { digit_value(b.byte(b.len() - i - 1)).to_i64() } else { 0i64 }
+        let sum = if adding { x + y + carry } else { x - y + carry }
+        carry = if sum < 0 { -1 } else if sum >= 10 { 1 } else { 0 }
+        digits.push((sum - carry * 10 + 48).to_u8())
+    }
+    if carry > 0 { digits.push('1') }
+    let result = digits_string(digits)
+    let bound = if result_negative { "170141183460469231731687303715884105728" }
+        else { "170141183460469231731687303715884105727" }
+    if greater_digits(result, bound) { fail .OutOfRange }
+    if result_negative && result != "0" { "-$result" } else { move result }
+}
+
+priv fn digits_string(digits: Vec<u8>) -> str {
+    let i = digits.len()
+    while i > 1 && digits[i - 1] == '0' { i -= 1 }
+    let text = ""
+    while i > 0 {
+        i -= 1
+        text.push(std.text.from_scalar(digits[i].to_u32()))
+    }
+    text
+}

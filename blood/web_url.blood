@@ -1,0 +1,110 @@
+namespace den.web
+
+const URL_LIMIT: u64 = 4096
+
+struct Target {
+    // Canonical requested URL, including its query but not its fragment.
+    url: std.url.Url,
+    fragment: Option<str>,
+}
+struct Error { message: str }
+
+fn looks_like_url(s: str) -> bool {
+    let colon = std.bytes.find_byte(s, 0, s.len(), ':')
+    if colon == s.len() { return false }
+    let scheme: view str = s[0..colon]
+    web_scheme(scheme) || (s[colon..].starts_with("://") && !scheme.contains("/"))
+}
+
+priv fn web_scheme(name: str) -> bool { std.text.ascii_lower_str(name) is "http" | "https" }
+
+fn http_candidate(s: str) -> bool {
+    let colon = std.bytes.find_byte(s, 0, std.num.min(s.len(), 6), ':')
+    colon < s.len() && s.byte(colon) == ':' && web_scheme(s[0..colon])
+}
+
+priv fn invalid() -> Error { Error { message: "Invalid HTTP(S) URL" } }
+
+priv fn safe_text(s: str, decoded: bool) -> bool {
+    for c in s.chars() {
+        if terminal.is_term_hazard(c) || c == '\\' || (!decoded && std.text.is_whitespace(std.text.Char(c))) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate(s: str) fails { Error } {
+    if s.is_empty() || s.len() > URL_LIMIT || !safe_text(s, false) || s.contains("\"") || s.contains("<") || s.contains(">") {
+        fail invalid()
+    }
+    if s.contains("%") {
+        let decoded: str = ""
+        try { std.url.decode_segment(s, mut decoded)? } catch { std.Malformed { .. } => fail invalid() }
+        if !safe_text(decoded, true) { fail invalid() }
+    }
+}
+
+priv fn parse_checked(s: str) -> std.url.Url fails { Error } {
+    validate(s)?
+    let colon = std.bytes.find_byte(s, 0, s.len(), ':')
+    if !web_scheme(s[0..colon]) || !s[colon..].starts_with("://") { fail invalid() }
+    let rest = s[colon + 3..]
+    let end = 0u64
+    while end < rest.len() && !(rest.byte(end) is '/' | '?' | '#') { end += 1 }
+    let authority = rest[0..end]
+    if authority.contains("@") { fail Error { message: "Credentials in URLs are not supported" } }
+    if authority.is_empty() || authority.contains("%") || authority.ends_with(":") { fail invalid() }
+    let url = try { std.url.parse(s)? } catch { std.Malformed { .. } => fail invalid() }
+    if url.host.is_empty() || !url.userinfo.is_empty() || url.port == .Some(0) || url.text.len() > URL_LIMIT {
+        fail invalid()
+    }
+    move url
+}
+
+fn parse(s: str) -> Target fails { Error } {
+    let url = parse_checked(s)?
+    let fragment = move url.fragment
+    let hash = std.bytes.find_byte(url.text, 0, url.text.len(), '#')
+    if hash < url.text.len() {
+        let prefix: view str = url.text[0..hash]
+        let request = prefix.to_owned()
+        url.text = move request
+    }
+    url.fragment = .None
+    Target { url: move url, fragment: move fragment }
+}
+
+fn resolve(base: std.url.Url, link: str) -> Target fails { Error } {
+    if looks_like_url(link) { return parse(link)? }
+    validate(link)?
+    // Never hand a file, opaque scheme, network-path reference or Windows
+    // path to the resolver as if it were a relative document reference.
+    let end = 0u64
+    while end < link.len() && !(link.byte(end) is '/' | '?' | '#') { end += 1 }
+    if link.starts_with("//") || link[0..end].contains(":") { fail invalid() }
+    let resolved = try { base.resolve(link)? } catch { std.Malformed { .. } => fail invalid() }
+    parse(resolved.text)?
+}
+
+fn github_raw(move target: Target) -> Target fails { Error } {
+    let Target { url, fragment } = move target
+    if url.host == "github.com" && url.port.is_none() {
+        let parts = url.path.split("/")
+        if parts.len() >= 6 && parts[3] == "blob" && !parts[1].is_empty() && !parts[2].is_empty() &&
+            !parts[4].is_empty() && !parts[5].is_empty() {
+            let raw = "https://raw.githubusercontent.com/${parts[1]}/${parts[2]}/${parts[4]}"
+            for i in 5..parts.len() { raw.push("/${parts[i]}") }
+            // GitHub page query options do not apply to the raw endpoint.
+            let mapped = parse_checked(raw)?
+            return Target { url: move mapped, fragment: move fragment }
+        }
+    }
+    Target { url: move url, fragment: move fragment }
+}
+
+fn label(url: std.url.Url, stamp: std.time.Timestamp) -> str {
+    let end = std.bytes.find_byte(url.text, 0, url.text.len(), '?')
+    let time = std.time.format_civil(std.time.utc(stamp), "%F %T UTC")
+    "${url.text[0..end]} · $time"
+}

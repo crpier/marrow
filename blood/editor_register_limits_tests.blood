@@ -1,0 +1,23 @@
+namespace den.editing
+
+test "register put permits more than one MiB and refuses oversized expansion before editing" {
+    let editor = Editor.new("x\r\n")
+    let value = Register { text: std.text.repeat("A", 8192), kind: .Characterwise }
+    editor.store_register('a', move value, true)
+    let before = editor.text_revision()
+    for ch in "\"a10000p".chars() { assert editor.handle(.Text(std.text.from_scalar(ch))) }
+    assert editor.text_revision() == before && editor.text() == "x\r\n"
+    for ch in "\"a130p".chars() { assert editor.handle(.Text(std.text.from_scalar(ch))) }
+    assert editor.source().len() == 3 + 130 * 8192
+    assert editor.handle(.Text("u"))
+    assert editor.text() == "x\r\n"
+}
+
+test "register rectangle rejects too many row splices without editing" {
+    let editor = Editor.new("x")
+    let value = Register { text: std.text.repeat("A\n", MAX_COUNT), kind: .Blockwise }
+    editor.store_register('a', move value, true)
+    let before = editor.text_revision()
+    assert editor.put_register('a') == .Refused
+    assert editor.text_revision() == before && editor.text() == "x"
+}

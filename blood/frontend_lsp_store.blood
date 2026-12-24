@@ -1,0 +1,48 @@
+namespace den.files
+
+/// Adopt bytes from a bounded, identity-checked regular read.
+fn captured_file(move path: str, move text: str, disk: std.sys.Stat) -> File {
+    File { location: move path, saved_text: move text, existed: true, identity: disk.file_id() }
+}
+
+namespace den.history
+
+fn lsp_undo_size(state: Option<str>, path: str) -> u64 needs { std.sys.Fs } {
+    let .Some(root) = state else { return 0 }
+    let (_, dir) = state_dirs(root)
+    let sidecar = sidecar_path(dir, path)
+    let observed = try std.sys.Fs.lstat(sidecar)
+    if observed is .Ok(st) && st.kind == .File { st.len } else { 0 }
+}
+
+namespace den.buffers
+
+/// A read-only disk preflight does not allocate a live buffer ID or change
+/// navigation, layout, or the real store's undo warning.
+pub struct LspFile {
+    file: den.files.File,
+    editor: den.editing.Editor,
+    warning: Option<HistoryWarning>,
+    disk: std.sys.Stat,
+}
+
+pub fn prepare_lsp_file(path: str, move text: str, disk: std.sys.Stat, state: Option<str>) -> LspFile needs { std.sys.Fs } {
+    let digest = std.crypto.sha256(text)
+    let pieces = den.text_store.Text.copy_open_text(text)
+    let warning = Option<HistoryWarning>.None
+    let history: Option<den.history.History> = if state is .Some(root) { restore_history(root, path, text, digest, mut warning) } else { .None }
+    let editor = den.editing.Editor.from_disk_snapshot(text, move pieces, history ?? den.history.History.from_root_digest(digest))
+    editor.set_file_path(path)
+    LspFile { file: den.files.captured_file(path.clone(), move text, disk), editor: move editor,
+        disk, warning: move warning }
+}
+
+/// The frontend has revalidated every target and split before publishing.
+pub fn Store.adopt_lsp_file(mut s: Store, move prepared: LspFile) -> Id {
+    let LspFile { file, editor, warning, .. } = move prepared
+    let id = Id { serial: s.next }
+    s.next += 1
+    s.entries.push(Buffer { id, file: move file, edit: move editor })
+    if warning.is_some() { s.history_warning = move warning }
+    id
+}

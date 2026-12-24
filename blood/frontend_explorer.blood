@@ -1,0 +1,227 @@
+namespace den.frontend
+
+struct ExplorerTree {
+    tab: den.windows.TabId,
+    item: den.buffers.Id,
+    root: den.explorer.Root,
+    list: den.explorer.Listing,
+    git: den.explorer.GitSnapshot,
+    expanded: Set<str>,
+    highlighted: str = "",
+    edited: Set<u64> = Set.new(),
+    naming: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+struct ExplorerFocus { tab: den.windows.TabId, pane: den.layout.PaneId, item: den.buffers.Id, body: den.layout.Area }
+
+struct ExplorerUi {
+    trees: Vec<ExplorerTree> = [],
+    serial: u64 = 0,
+    pending: Option<ExplorerIntent> = .None,
+    queued: Option<ExplorerWork> = .None,
+    busy: bool = false,
+    last: Option<ExplorerFocus> = .None,
+    changes_leader: bool = false,
+    review: Option<ExplorerReview> = .None,
+    release_drain: bool = false,
+}
+
+@derive(Copy)
+struct ExplorerLanding { pane: den.layout.PaneId, item: den.buffers.Id, revision: u64 }
+
+@derive(Copy)
+enum ExplorerAction { Show { left: bool }, Update(den.buffers.Id), Reveal(den.buffers.Id), Open(ExplorerLanding), Apply(den.buffers.Id) }
+
+@derive(Copy)
+struct ExplorerIntent {
+    serial: u64,
+    focus: ExplorerFocus,
+    origin: den.picker_ui.Origin,
+    action: ExplorerAction,
+}
+
+fn ExplorerIntent.passive(intent: ExplorerIntent) -> bool { intent.action is .Reveal(_) }
+
+fn ExplorerUi.index(ui: ExplorerUi, id: den.buffers.Id) -> Option<u64> {
+    for i in 0..ui.trees.len() { if ui.trees[i].item == id { return .Some(i) } }
+    .None
+}
+
+fn ExplorerUi.forget(mut ui: ExplorerUi, id: den.buffers.Id) {
+    if ui.index(id) is .Some(i) { let _ = ui.trees.try_remove(i) }
+}
+
+fn ExplorerUi.applying(ui: ExplorerUi) -> bool {
+    ui.pending is .Some(intent) && intent.action is .Apply(_)
+}
+
+fn ExplorerUi.approval_wait(ui: ExplorerUi) -> bool {
+    ui.release_drain || (ui.review is .Some(review) && review.consent is .Drain | .Approved)
+}
+
+fn ExplorerUi.deadline(ui: ExplorerUi, now: u64) -> u64 {
+    if ui.busy || ui.pending.is_some() { now + EXPLORER_POLL_NS } else { 0 }
+}
+
+fn Session.explorer_focus(s: Session, body: den.layout.Area) -> ExplorerFocus {
+    ExplorerFocus { tab: s.workspace.active_tab(), pane: s.active.pane, item: s.active.id, body }
+}
+
+fn Session.project_explorer(s: Session) -> Option<u64> {
+    if s.explorer.trees.is_empty() { return .None }
+    if s.explorer.index(s.active.id) is .Some(i) { return .Some(i) }
+    if s.workspace.explorer_sidebar() is .Some(pane) && s.workspace.window(pane) is .Some(window) &&
+        s.explorer.index(window.current.item) is .Some(i) { return .Some(i) }
+    let tab = s.workspace.active_tab()
+    for i in 0..s.explorer.trees.len() {
+        let tree = s.explorer.trees[i]
+        if tree.tab == tab && s.workspace.is_displayed(tree.item) { return .Some(i) }
+    }
+    .None
+}
+
+fn Session.visible_explorer(s: Session, body: den.layout.Area) -> Option<u64> {
+    let geometry = s.workspace.geometry(body)
+    let sidebar = s.workspace.explorer_sidebar()
+    let first: Option<u64> = .None
+    for p in geometry.panes {
+        if p.area.width == 0 || p.area.height == 0 { continue }
+        if s.workspace.window(p.id) is .Some(window) && s.explorer.index(window.current.item) is .Some(i) {
+            if sidebar == .Some(p.id) { return .Some(i) }
+            if first.is_none() { first = .Some(i) }
+        }
+    }
+    first
+}
+
+fn Session.queue_explorer(mut s: Session, move job: ExplorerJob, action: ExplorerAction, body: den.layout.Area, now: u64) {
+    s.explorer.serial += 1
+    let serial = s.explorer.serial
+    s.explorer.pending = .Some(ExplorerIntent { serial, action, focus: s.explorer_focus(body), origin: s.picker_origin() })
+    s.explorer.queued = .Some(ExplorerWork { serial, job: move job })
+    if !(action is .Reveal(_) | .Apply(_)) { s.notify("Reading Explorer…", now) }
+}
+
+fn Session.cancel_explorer(mut s: Session, now: u64) {
+    if s.explorer.applying() {
+        // A queued Apply has not entered the worker. Once handed off, do
+        // not lose its report or pretend an irreversible call can cancel.
+        if s.explorer.queued.is_none() { return }
+        s.explorer.release_drain = true
+    }
+    if s.explorer.pending is .Some(intent) {
+        if !intent.passive() { s.notify("Explorer request canceled", now) }
+        s.explorer.pending = .None
+        s.explorer.queued = .None
+    }
+}
+
+fn Session.explore(mut s: Session, left: bool, launch: str, body: den.layout.Area, now: u64) {
+    let facts = s.project_facts(launch)
+    // Opening from a file should follow that file's checkout, not the old
+    // sidebar's root; a pin always wins. On a non-file item reuse its scope.
+    if !facts.source.is_empty() { facts.explorer = "" }
+    else if s.active_diff() is .Some(i) { facts.explorer = s.diff.views[i].root.clone() }
+    else if s.explorer.index(s.active.id) is .Some(i) { facts.explorer = s.explorer.trees[i].root.path().to_owned() }
+    s.queue_explorer(.Resolve(move facts), .Show { left }, body, now)
+}
+
+fn Session.explorer_refresh(mut s: Session, discard: bool, body: den.layout.Area, now: u64) {
+    let .Some(i) = s.explorer.index(s.active.id) else { return }
+    let tree = s.explorer.trees[i]
+    if !discard && !tree.edited.is_empty() { s.notify("Explorer has a pending plan · :w review · :e! discard", now); return }
+    let request = ExplorerScan { root: tree.root.clone(), expanded: tree.expanded.clone(), refresh: true, discard }
+    s.queue_explorer(.Scan(move request), .Update(s.active.id), body, now)
+}
+
+fn Session.explorer_right(s: Session, body: den.layout.Area) -> Option<den.layout.PaneId> {
+    let geometry = s.workspace.geometry(body)
+    let area = pane_area(geometry, s.active.pane)?
+    let caret = s.focus_caret(body)
+    let best: Option<den.layout.PaneId> = .None
+    let distance = std.u64.MAX
+    let y = area.y + caret.row
+    for p in geometry.panes {
+        if p.area.x <= area.x || p.area.width == 0 || p.area.height == 0 { continue }
+        let .Some(window) = s.workspace.window(p.id) else { continue }
+        if s.buffers.get(window.current.item) is .Some(b) && (b.explorer() || b.staged_comparison() || b.pi_private()) { continue }
+        let dy = if y < p.area.y { p.area.y - y } else { y.saturating_sub(p.area.y + p.area.height - 1) }
+        let score = dy * (body.width + 1) + p.area.x
+        if score < distance { distance = score; best = .Some(p.id) }
+    }
+    best
+}
+
+fn Session.explorer_enter(mut s: Session, body: den.layout.Area, now: u64) {
+    let .Some(i) = s.explorer.index(s.active.id) else { return }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let row = buffer.editor().source().line_of(buffer.editor().cursor())
+    if row >= s.explorer.trees[i].list.rows.len() { s.notify("Explorer has no entry here", now); return }
+    let tree = s.explorer.trees[i]
+    let entry = tree.list.rows[row].entry
+    if entry.creation.is_some() { s.notify("Apply the Explorer plan before opening this entry", now); return }
+    if entry.directory {
+        let expanded = tree.expanded.clone()
+        if expanded.contains_str(entry.path) { let _ = expanded.remove(entry.path) }
+        else {
+            if expanded.len() >= den.explorer.ROW_LIMIT { s.notify("Explorer expansion limit reached", now); return }
+            let _ = expanded.insert(entry.path.clone())
+        }
+        let request = ExplorerScan { root: tree.root.clone(), expanded: move expanded, branch: .Some(entry.clone()) }
+        s.queue_explorer(.Scan(move request), .Update(s.active.id), body, now)
+        return
+    }
+    let pane: Option<den.layout.PaneId> = if s.workspace.explorer_sidebar() == .Some(s.active.pane) { s.explorer_right(body) } else { .Some(s.active.pane) }
+    let .Some(pane) = pane else { s.notify("Explorer needs a visible editor window to its right", now); return }
+    let .Some(window) = s.workspace.window(pane) else { return }
+    let item = window.current.item
+    let .Some(target) = s.buffers.get(item) else { return }
+    let file = den.explorer.File { root: tree.root.clone(), entry: entry.clone() }
+    let live = s.follow_loaded(file.path())
+    let landing = ExplorerLanding { pane, item, revision: target.revision() }
+    s.queue_explorer(.Open { file: move file, live }, .Open(landing), body, now)
+}
+
+fn Session.explorer_gf(mut s: Session, now: u64) {
+    let .Some(i) = s.explorer.index(s.active.id) else { return }
+    let tree = s.explorer.trees[i]
+    let .Some(row) = tree.list.row(tree.highlighted) else { s.notify("No file revealed in Explorer", now); return }
+    let .Some(b) = s.buffers.get(s.active.id) else { return }
+    let start = b.editor().source().line_start(row) ?? 0
+    s.land_navigation(den.windows.Visit { item: s.active.id, position: den.windows.Position { cursor: start } })
+}
+
+fn Session.explorer_follow_focus(mut s: Session, t: TerminalUi) -> bool {
+    if s.explorer.trees.is_empty() || t.jobs.focused().is_some() || s.workspace.quickfix().focused || s.diff_list_focused() ||
+        s.picker.active() || s.command.is_some() || s.search.prompt.is_some() || s.explorer.pending.is_some() || s.explorer.review.is_some() { return false }
+    let focus = s.explorer_focus(t.frame)
+    if s.explorer.last == .Some(focus) { return false }
+    s.explorer.last = .Some(focus)
+    let body = document_body(t)
+    let .Some(i) = s.visible_explorer(body) else { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    if buffer.path().is_empty() || buffer.read_only() { return false }
+    let tree = s.explorer.trees[i]
+    let path: view str = den.explorer.relative(tree.root.path(), buffer.path()) ?? ""
+    if path == tree.highlighted { return false }
+    if !den.explorer.safe_relative(path) || tree.git.hides(path) {
+        let changed = !tree.highlighted.is_empty()
+        s.explorer.trees[i].highlighted = ""
+        return changed
+    }
+    if tree.list.row(path).is_some() {
+        s.explorer.trees[i].highlighted = path.to_owned()
+        return true
+    }
+    if !tree.edited.is_empty() {
+        let changed = !tree.highlighted.is_empty()
+        s.explorer.trees[i].highlighted = ""
+        return changed
+    }
+    let item = tree.item
+    let scan = ExplorerScan { root: tree.root.clone(), expanded: tree.expanded.clone(), reveal: path.to_owned() }
+    s.explorer.trees[i].highlighted = ""
+    s.queue_explorer(.Scan(move scan), .Reveal(item), body, 0)
+    true
+}

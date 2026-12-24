@@ -1,0 +1,240 @@
+namespace den.terminals
+
+priv fn sh(mut terms: Terminals, script: str, size: vt.GridSize, placement: Placement) -> TerminalId
+    needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { Error } {
+    let args: [str; 2] = ["-c", script.clone()]
+    terms.open_program("/bin/sh", args[0..2], "", size, placement)?
+}
+
+priv fn key(code: u32, mods: u8 = 0u8) -> terminal.Event {
+    .Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn wait_row(mut terms: Terminals, id: TerminalId, row: u64, text: str)
+    needs { pty.PtySys, std.os.Libc, std.sys.SleepSys } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 5_000_000_000u64
+    loop {
+        if terms.row_text(id, row) is .Some(line) && line.contains(text) { return }
+        let now = std.perf.now_ns()
+        if now >= deadline || terms.state(id).is_none() {
+            fail std.sys.io(.TimedOut, text)
+        }
+        let _ = terms.pump(now)
+        let _ = std.sys.SleepSys.usleep(2000)
+    }
+}
+
+priv fn wait_notice(mut terms: Terminals) -> Turn
+    needs { pty.PtySys, std.os.Libc, std.sys.SleepSys } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 5_000_000_000u64
+    loop {
+        let now = std.perf.now_ns()
+        let turn = terms.pump(now)
+        if turn.notices.len() > 0 { return turn }
+        if now >= deadline || turn.deadline == 0 { fail std.sys.io(.TimedOut, "terminal notice") }
+        let _ = std.sys.SleepSys.usleep(2000)
+    }
+}
+
+test "terminals: configured bottom shell, hide/reopen, retained state and clean retirement" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let root = std.r#test.TempDir.with_prefix("den terminal config ")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let cwd = std.sys.Fs.resolve(root.path())?
+        let config_dir = root.join("den")?
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.write_text(root.join("den/config.toml")?, "shell = '/bin/sh'\n")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", cwd)
+        std.sys.Env.Test.set("PS1", "DEN-READY> ")
+        let config = den.config.Config.load()?
+        let size = vt.GridSize.new(8, 200)
+        let terms = Terminals.new()
+        defer Terminals.shutdown(move terms)
+        let ctrl_slash = key('_', terminal.MOD_CTRL)
+        assert terms.handle(ctrl_slash, "")? == .ToggleBottom
+        let .Some(id) = terms.toggle_bottom(config, cwd, size)? else {
+            fail std.sys.io(.Invalid, "expected bottom shell")
+        }
+        assert terms.mode() == .Some(.Input)
+        wait_row(mut terms, id, 0, "DEN-READY>")?
+        let command = r#"VAR=preserved; printf 'cwd=%s\n' "$PWD""#
+        assert terms.handle(.Paste { span: std.bytes.Span { off: 2, len: command.len().to_u32() } }, "!!$command")? == .Handled
+        assert terms.handle(key(terminal.KEY_ENTER), "")? == .Handled
+        assert terms.handle(ctrl_slash, "")? == .ToggleBottom
+        assert terms.toggle_bottom(config, cwd, size)? == .None
+        assert terms.focused().is_none() && terms.visible(.Bottom).is_none()
+        wait_row(mut terms, id, 1, "cwd=$cwd")?
+        assert terms.handle(key('/', terminal.MOD_CTRL), "")? == .ToggleBottom
+        assert terms.toggle_bottom(config, cwd, size)? == .Some(id)
+        assert terms.mode() == .Some(.Input)
+        let quit = r#"[ "$VAR" = preserved ] || exit 91; exit 0"#
+        let _ = terms.handle(.Paste { span: std.bytes.Span { off: 0, len: quit.len().to_u32() } }, quit)?
+        let _ = terms.handle(key(terminal.KEY_ENTER), "")?
+        let turn = wait_notice(mut terms)?
+        assert turn.notices.len() == 1
+        assert (turn.notices[0] is .ClosedCleanly(ended) && ended == id)
+        assert turn.redraw && turn.deadline == 0
+        assert terms.ids().is_empty() && terms.visible(.Bottom).is_none() && terms.mode().is_none()
+        assert terms.pump(std.perf.now_ns()).notices.len() == 0
+    }
+}
+
+test "terminals: inspection and guarded quit reserve keys without losing ordinary PTY input" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let terms = Terminals.new()
+        defer Terminals.shutdown(move terms)
+        let program = r#"
+            stty raw -echo min 0 time 50 || exit 90
+            printf '\033[6 qready'
+            got=$(dd bs=1 count=6 2>/dev/null)
+            if [ "$got" != "$(printf 'Z\034x\034ok')" ]; then exit 91; fi
+            printf '\033[2;1Hinput-ok'
+            exit 7
+        "#
+        let size = vt.GridSize.new(4, 30)
+        let id = sh(mut terms, program, size, .Full)?
+        wait_row(mut terms, id, 0, "ready")?
+        let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 40, 10)
+        let area = terminal.rect(3, 5, size.cols, size.rows)
+        let colors = den.terminal_view.Colors {}
+        assert terms.paint(id, mut screen, area, colors) == .Some(den.terminal_view.ScreenCaret { col: 8, row: 5, shape: .Bar })
+        let ctrl = terminal.MOD_CTRL
+        let prefix = key('\\', ctrl)
+        assert terms.handle(key('Z', terminal.MOD_SHIFT), "")? == .Handled
+        assert terms.handle(prefix, "")? == .Handled
+        assert terms.handle(key('n', ctrl), "")? == .Redraw
+        assert terms.mode() == .Some(.Normal)
+        assert terms.handle(key('h'), "")? == .Redraw
+        assert terms.paint(id, mut screen, area, colors) == .Some(den.terminal_view.ScreenCaret { col: 7, row: 5, shape: .Block })
+        assert terms.handle(key(':'), "")? == .Pass
+        assert terms.handle(key('i'), "")? == .Redraw
+        assert terms.handle(key('4', ctrl), "")? == .Handled
+        assert terms.handle(key('q', ctrl), "")? == .GuardedQuit
+        // The frontend refuses the quit (e.g. unsaved edits); the terminal stays inspectable.
+        assert terms.mode() == .Some(.Normal)
+        assert terms.handle(key('x'), "")? == .Handled
+        assert terms.handle(key('a'), "")? == .Redraw
+        assert terms.handle(key('/', ctrl), "")? == .Redraw
+        assert terms.mode() == .Some(.Normal) && terms.visible(.Full) == .Some(id)
+        assert terms.handle(key('a'), "")? == .Redraw
+        assert terms.handle(prefix, "")? == .Handled
+        assert terms.handle(key('x'), "")? == .Handled
+        assert terms.handle(prefix, "")? == .Handled
+        assert terms.handle(prefix, "")? == .Handled
+        assert terms.handle(.Paste { span: std.bytes.Span { off: 1, len: 2 } }, "?ok!")? == .Handled
+        let turn = wait_notice(mut terms)?
+        assert turn.notices[0] is .Failed(ended, .Exited(7u32)) && ended == id
+        assert turn.redraw && turn.deadline == 0
+        assert terms.state(id) == .Some(.Failed(.Exited(7u32)))
+        assert terms.row_text(id, 1) == .Some("input-ok")
+        assert terms.mode() == .Some(.Normal)
+        assert terms.handle(key('i'), "")? == .Handled
+        assert terms.close(id) && !terms.close(id)
+    }
+}
+
+test "terminals: hidden flood and quiet child both progress; only the visible pane requests redraw" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let terms = Terminals.new()
+        defer Terminals.shutdown(move terms)
+        let size = vt.GridSize.new(4, 30)
+        let loud = sh(mut terms, "while :; do printf 'flood\\n'; done", size, .Full)?
+        let quiet = sh(mut terms, "printf 'quiet\\n'; exec /bin/sleep 30", size, .Bottom)?
+        assert terms.hide(.Full)
+        assert terms.visible(.Bottom) == .Some(quiet)
+        wait_row(mut terms, quiet, 0, "quiet")?
+        wait_row(mut terms, loud, 0, "flood")?
+        assert terms.hide(.Bottom)
+        let turn = terms.pump(std.perf.now_ns())
+        assert !turn.redraw && turn.deadline > 0
+        assert terms.show(loud) && terms.mode() == .Some(.Input)
+        assert terms.focus(.None) && terms.mode().is_none()
+        assert terms.focus(.Some(loud)) && terms.mode() == .Some(.Input)
+        assert terms.close(loud)
+        assert terms.close(quiet)
+        assert terms.pump(std.perf.now_ns()).deadline == 0
+    }
+}
+
+test "terminals: resize reaches child and scrollback retains failed output and style" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let terms = Terminals.new()
+        defer Terminals.shutdown(move terms)
+        let program = r#"
+            stty -echo || exit 90
+            printf 'ready\n'
+            IFS= read -r line || exit 91
+            printf '\033[38;2;1;2;3mgeometry=%s\033[0m\n' "$(stty size)"
+            i=0
+            while [ "$i" -lt 12 ]; do
+                printf 'line-%s\n' "$i"
+                i=$((i + 1))
+            done
+            exit 9
+        "#
+        let id = sh(mut terms, program, vt.GridSize.new(3, 25), .Full)?
+        wait_row(mut terms, id, 0, "ready")?
+        assert terms.resize(id, vt.GridSize.new(4, 32))?
+        assert !terms.resize(id, vt.GridSize.new(4, 32))?
+        assert terms.handle(key(terminal.KEY_ENTER), "")? == .Handled
+        let turn = wait_notice(mut terms)?
+        assert turn.notices[0] is .Failed(ended, .Exited(9u32)) && ended == id
+        let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 40, 8)
+        let area = terminal.rect(3, 2, 32, 4)
+        let colors = den.terminal_view.Colors {}
+        assert terms.handle(key('g'), "")? == .Handled
+        assert terms.handle(key('g'), "")? == .Redraw
+        assert terms.row_text(id, 1) == .Some("geometry=4 32")
+        let caret = terms.paint(id, mut screen, area, colors)
+        assert caret == .Some(den.terminal_view.ScreenCaret { col: 3, row: 2, shape: .Block })
+        assert terminal.cell_text(screen.grid, 3, 3) == "g"
+        assert terminal.cell_style(screen.grid, 3, 3).fg == terminal.rgb(1, 2, 3)
+        assert terms.handle(key(terminal.KEY_PAGE_DOWN), "")? == .Redraw
+        assert terms.row_text(id, 1) != .Some("geometry=4 32")
+        assert terms.handle(key('G', terminal.MOD_SHIFT), "")? == .Redraw
+        assert terms.row_text(id, 2) == .Some("line-11")
+    }
+}
+
+test "terminals: capacity, rejected spawn, stale IDs, and explicit ownership transfer" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let terms = Terminals.new()
+        defer Terminals.shutdown(move terms)
+        let size = vt.GridSize.new(2, 20)
+        let first = sh(mut terms, "exec /bin/sleep 30", size, .Bottom)?
+        let spawn_failed = try {
+            let _ = terms.open_program("/no-den-terminal-fixture", [], "", size, .Full)?
+            false
+        } catch { e => e is .Io(_) }
+        assert spawn_failed && terms.focused() == .Some(first) && terms.ids().len() == 1
+        let duplicate = den.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
+        let attempted = terms.attach(.Bottom, move duplicate)
+        match move attempted {
+            .Ok(_) => fail std.sys.io(.Invalid, "accepted a second bottom terminal"),
+            .Err((error, rejected)) => {
+                let status = den.shell.Session.shutdown(move rejected)
+                assert status == .Signaled(std.sys.SIGKILL.to_u32())
+                assert error is .BottomExists
+            },
+        }
+        assert terms.visible(.Bottom) == .Some(first)
+        for _ in 1u64..MAX_TERMINALS { let _ = sh(mut terms, "exec /bin/sleep 30", size, .Full)? }
+        let hit_limit = try { let _ = sh(mut terms, "exit 0", size, .Full)?; false } catch { e => e is .Limit }
+        assert hit_limit && terms.ids().len() == MAX_TERMINALS
+        assert terms.close(first) && terms.visible(.Bottom).is_none()
+        let session = den.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
+        let result = terms.attach(.Bottom, move session)
+        let id = match move result {
+            .Ok(id) => id,
+            .Err((error, rejected)) => {
+                let _ = den.shell.Session.shutdown(move rejected)
+                fail move error
+            },
+        }
+        assert id != first && !terms.close(first) && terms.visible(.Bottom) == .Some(id)
+        let detached = terms.detach(id)
+        let .Some(session) = move detached else { fail std.sys.io(.Invalid, "expected detached session") }
+        assert den.shell.Session.shutdown(move session) == .Signaled(std.sys.SIGKILL.to_u32())
+        assert terms.state(id).is_none()
+    }
+}

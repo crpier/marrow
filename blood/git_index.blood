@@ -1,0 +1,417 @@
+namespace den.git;
+
+const INDEX_LIMIT: u64 = 64 * 1024 * 1024;
+
+struct Disk { stat: std.sys.Stat, data: std.bytes.Bytes }
+
+/// One undoable in-memory edit. `apply_to` refuses a different source snapshot.
+pub struct Edit {
+    priv bytes: Span,
+    priv replacement: str,
+    priv expected: str,
+}
+
+pub fn Edit.range(edit: Edit) -> Span { edit.bytes }
+pub fn Edit.replacement(edit: Edit) -> view str { edit.replacement }
+
+pub fn Edit.apply_to(edit: Edit, live: str) -> str fails { Error } {
+    if live != edit.expected { fail Error { message: "Buffer changed since the Git hunk was shown" } }
+    let out = std.text.with_capacity(live.len() - span_len(edit.bytes) + edit.replacement.len())
+    out.push(live[0..edit.bytes.start])
+    out.push(edit.replacement)
+    out.push(live[edit.bytes.end..live.len()])
+    move out
+}
+
+/// A reset restores index rows into the current buffer, never to disk. Pass
+/// the same `live` snapshot again when applying the edit, and group it as one undo.
+pub fn Comparison.reset_plan(diff: Comparison, selection: Selection, live: str) -> Edit
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    if diff.side != .Unstaged || !diff.old.present || !diff.new.present {
+        fail Error { message: "Git hunk reset requires a working buffer and a tracked baseline" }
+    }
+    if diff.new.source != live { fail Error { message: "Buffer changed since the Git hunk was shown" } }
+    let now = std.sys.Clock.now()
+    check_index(diff, now)?
+    edit_for(diff, selection, true)?
+}
+
+/// Saved text, or None for a missing file. This does not substitute live text.
+pub fn File.disk_text(file: File) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let disk = read_disk(file)?
+    if disk.is_none() { .None } else { .Some(saved_text(disk)?) }
+}
+
+/// Explicit index mutation only: .Unstaged stages, .Staged unstages. The
+/// caller supplies the current working-buffer text for staging (or None for a
+/// deleted path). For unstaging, pass the independently expected saved text
+/// or None for an expected missing file. Re-read the comparison on success.
+pub fn Comparison.update_index(diff: Comparison, selection: Selection, expected_disk: Option<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let reverse = diff.side == .Staged
+    if !reverse && (diff.new.present != expected_disk.is_some() || diff.new.source != (expected_disk ?? "")) {
+        fail Error { message: "Save the current buffer and refresh before staging" }
+    }
+    let edit = edit_for(diff, selection, reverse)?
+    let next = edit.apply_to(if reverse { diff.new.source } else { diff.old.source })?
+    require_text(next)?
+    let whole = selection == .All || diff.changes.len() == 1
+    let present = if reverse { diff.old.present } else { diff.new.present }
+    let deletion = whole && !present
+    let now = std.sys.Clock.now()
+    let disk = read_disk(diff.file)?
+    verify_disk(disk, expected_disk)?
+    check_index(diff, now)?
+    check_index_flags(diff.index)?
+    if reverse {
+        if diff.base is .Some(base) && diff.index is .Some(index) && base.mode != index.mode {
+            fail Error { message: "File mode also changed; use Git to unstage this file" }
+        }
+        if head(diff.file.repo, now)? != diff.commit { fail Error { message: "Git HEAD changed; refresh before unstaging" } }
+    } else {
+        if disk is .Some(saved) && diff.index is .Some(index) && index.mode != git_mode(saved.stat) {
+            fail Error { message: "File mode also changed; use Git to stage this file" }
+        }
+        if diff.index.is_none() && ignored(diff.file, now)? { fail Error { message: "File is ignored by Git" } }
+        if !deletion { no_conversion(diff.file, now)? }
+    }
+    let mode = if diff.index is .Some(e) { e.mode.clone() }
+        else if reverse && diff.base is .Some(e) { e.mode.clone() }
+        else if disk is .Some(saved) { git_mode(saved.stat) }
+        else { "100644" }
+    publish_index(diff, next, mode, deletion, disk, expected_disk, now)?
+}
+
+fn edit_for(diff: Comparison, selection: Selection, reverse: bool) -> Edit fails { Error } {
+    if diff.changes.len() == 0 { fail Error { message: "No Git text hunks to act on" } }
+    if reverse { selected_edit(diff.new, diff.old, diff.changes, selection, true)? }
+    else { selected_edit(diff.old, diff.new, diff.changes, selection, false)? }
+}
+
+fn selected_edit(a: Text, b: Text, changes: [Hunk], selection: Selection, reverse: bool) -> Edit fails { Error } {
+    match selection {
+        .All => Edit { bytes: Span { start: 0, end: a.source.len() }, replacement: b.source.clone(), expected: a.source.clone() },
+        .Hunk { index } => {
+            if index >= changes.len { fail Error { message: "No Git hunk at that position" } }
+            let h = changes[index]
+            // Reversed edits apply the same hunk with its coordinates swapped.
+            let left = if reverse { h.new_rows } else { h.old_rows }
+            let right = if reverse { h.old_rows } else { h.new_rows }
+            Edit { bytes: Span { start: a.offsets[left.start], end: a.offsets[left.end] },
+                replacement: b.source[b.offsets[right.start]..b.offsets[right.end]].clone(), expected: a.source.clone() }
+        },
+    }
+}
+
+fn check_index(diff: Comparison, now: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    if index_path(diff.file.repo, now)? != diff.index_path || index_entry(diff.file, .None, now)? != diff.index {
+        fail Error { message: "Git index changed; refresh the comparison and try again" }
+    }
+}
+
+fn check_index_flags(index: Option<Entry>) fails { Error } {
+    if index is .Some(e) && (e.flags & (INTENT_TO_ADD | SKIP_WORKTREE | ASSUME_UNCHANGED)) != 0 {
+        fail Error { message: "Git hunk updates do not support intent-to-add, skip-worktree or assume-unchanged entries" }
+    }
+}
+
+fn git_mode(st: std.sys.Stat) -> str { if (st.mode & 64u16) != 0 { "100755" } else { "100644" } }
+
+fn index_path(repo: Repository, now: u64) -> std.path.OsPath
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    check_worktree(repo, now)?
+    let out = run(repo.directory, ["rev-parse", "--path-format=absolute", "--git-path", "index"], PATH_LIMIT + 1, now)?
+    if !exited(out, 0) { fail git_error("Git index path", out) }
+    let path = std.path.OsPath.from_bytes(lf_record(out.stdout)?)
+    if !path.is_absolute() || path.has_nul() { fail malformed("Git index path") }
+    move path
+}
+
+fn publish_index(diff: Comparison, next: str, mode: str, deletion: bool, disk: Option<Disk>, expected: Option<str>, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let lock_name = std.bytes.Bytes.with_capacity(diff.index_path.len() + 5)
+    lock_name.push_bytes(diff.index_path.view_of())
+    lock_name.push_str(".lock")
+    let lock = std.path.OsPath.from_owned_bytes(move lock_name)
+    let original = stat_optional(diff.index_path)?
+    let permissions = if original is .Some(st) { st.mode.to_u32() & 511 } else { 420 }
+    let fd = try { std.sys.Fs.open_mode_os(lock, .CreateNew, permissions)? } catch {
+        std.sys.IoError { kind, .. } => fail io_error("Cannot acquire Git index lock", kind),
+    }
+    // Keep the descriptor open through cleanup so its file ID cannot be reused.
+    defer std.sys.close_quiet(move fd)
+    // After a successful rename another Git writer can immediately acquire .lock.
+    try {
+        write_locked(diff, next, mode, deletion, disk, expected, lock, original, fd, now)?
+        std.sys.Fs.rename_os(lock, diff.index_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail failed_publication(lock, fd, io_error("Publish Git index", kind)),
+        e => fail failed_publication(lock, fd, move e),
+    }
+}
+
+fn failed_publication(lock: std.path.OsPath, fd: std.os.Fd, move primary: Error) -> Error needs { std.sys.Fs } {
+    // Cleanup is best effort. Keep the primary failure first, even if a lock
+    // we could not clean up might need attention before retrying.
+    let cleanup = try remove_owned_lock(lock, fd)
+    if cleanup is .Err(err) {
+        return Error { message: "${primary.message}; Git index lock cleanup: ${err.kind.message()}" }
+    }
+    move primary
+}
+
+fn remove_owned_lock(path: std.path.OsPath, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(id) = std.sys.Fs.stat_fd(fd)?.file_id() else { return }
+    try {
+        // lstat, not stat: a replacement symlink is not our lock. This check and
+        // unlink are separate calls; a writer bypassing the lock protocol can race.
+        let current = std.sys.Fs.stat_os(path)?
+        if current.kind == .File && current.file_id() == .Some(id) { std.sys.Fs.remove_os(path)? }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+}
+
+fn write_locked(diff: Comparison, next: str, mode: str, deletion: bool, disk: Option<Disk>, expected: Option<str>,
+    lock: std.path.OsPath, original: Option<std.sys.Stat>, fd: std.os.Fd, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let repo = diff.file.repo
+    check_index(diff, now)?
+    if stat_optional(diff.index_path)? != original || stat_optional(lock)? != .Some(std.sys.Fs.stat_fd(fd)?) {
+        fail Error { message: "Git index or lock changed before the update" }
+    }
+    let split = run(repo.directory, ["rev-parse", "--shared-index-path"], PATH_LIMIT, now)?
+    if !exited(split, 0) { fail git_error("Git split index query", split) }
+    if split.stdout.len() != 0 || bool_config(repo, "index.sparse", now)? {
+        fail Error { message: "Git hunk updates do not support split or sparse indexes" }
+    }
+    let temp = std.r#test.TempDir.with_prefix("den-git-index")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let private = temp.join("index")?
+    let old = read_regular(diff.index_path, INDEX_LIMIT)?
+    if move old is .Some(saved) {
+        std.sys.Fs.write(private, std.bytes.Bytes.into_vec(move saved.data))?
+        // Git uses the source index mtime to detect racily clean stat entries.
+        std.sys.Fs.set_times(private, .Omit, .At { value: saved.stat.modified })?
+    }
+    if diff.index.is_none() && !deletion { check_index_shape(diff.file, now)? }
+    let oid = if deletion { zero_oid(repo, now)? } else {
+        let content = temp.join("blob")?
+        std.sys.write_text(content, next)?
+        let out = run(repo.directory, ["hash-object", "-w", "--no-filters", "--", move content], PATH_LIMIT, now)?
+        if !exited(out, 0) { fail git_error("Git blob write", out) }
+        let raw = lf_record(out.stdout)?
+        if !valid_oid(raw) { fail malformed("Git blob ID") }
+        utf8(raw, "Git blob ID")?
+    }
+    let record = std.bytes.Bytes.with_capacity(diff.file.name.len() + 72)
+    record.push_str(if deletion { "0" } else { mode })
+    record.push_str(" $oid\t")
+    record.push_bytes(diff.file.name.view_of())
+    record.push_byte(0)
+    let cmd = command(repo.directory, ["-c", "core.splitIndex=false", "update-index", "-z", "--index-info"], now)?
+    with_private_index(mut cmd, private)
+    let updated = run_input(cmd, record, PATH_LIMIT)?
+    if !exited(updated, 0) { fail git_error("Git selective index update", updated) }
+    let want: Option<Entry> = if deletion { .None } else { .Some(Entry { mode: mode.clone(), oid }) }
+    let got = index_entry(diff.file, .Some(private.clone()), now)?
+    if got != want { fail Error { message: "Private Git index did not contain the requested update" } }
+    let .Some(image) = read_regular(std.path.OsPath.from_str(private), INDEX_LIMIT)? else {
+        fail Error { message: "Private Git index was not written" }
+    }
+    std.sys.Fs.write_all(fd, image.data)?
+    // Git's lock excludes cooperating index writers; worktree files and HEAD
+    // cannot be locked here. Keep their final checks next to publication.
+    if diff.side == .Staged && head(repo, now)? != diff.commit {
+        fail Error { message: "Git HEAD changed; refresh before unstaging" }
+    }
+    if diff.side == .Unstaged && !deletion {
+        no_conversion(diff.file, now)?
+        if diff.index.is_none() && ignored(diff.file, now)? { fail Error { message: "File is ignored by Git" } }
+    }
+    if index_path(repo, now)? != diff.index_path || stat_optional(diff.index_path)? != original {
+        fail Error { message: "Git index changed while preparing the update" }
+    }
+    let current = read_disk(diff.file)?
+    verify_disk(current, expected)?
+    if disk is .Some(old) && current is .Some(fresh) && old.stat != fresh.stat {
+        fail Error { message: "Working file changed while preparing the index update" }
+    }
+    if stat_optional(lock)? != .Some(std.sys.Fs.stat_fd(fd)?) {
+        fail Error { message: "Git index lock changed while preparing the update" }
+    }
+}
+
+// update-index --index-info can silently replace a tracked ancestor when
+// creating a path (for example file `a` replaced by directory `a/b`). A
+// selective operation must not touch those other entries.
+fn check_index_shape(file: File, now: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let name = file.name.view_of()
+    if std.bytes.find_byte(name, 0, name.len, 47) == name.len { return }
+    let out = run(file.repo.directory, ["ls-files", "--cached", "-z"], RECORD_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Git index path check", out) }
+    let raw = out.stdout.view_of()
+    let at = 0u64
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, 0)
+        if end == raw.len || end == at { fail malformed("Git index paths") }
+        let len = end - at
+        if len < name.len && name[len] == 47 && std.bytes.eq(raw[at..end], name[0..len]) {
+            fail Error { message: "A parent path is tracked as a file; use Git to replace it with a directory" }
+        }
+        at = end + 1
+    }
+}
+
+fn zero_oid(repo: Repository, now: u64) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let out = run(repo.directory, ["rev-parse", "--show-object-format"], 64, now)?
+    if !exited(out, 0) { fail git_error("Git object format", out) }
+    let kind = lf_record(out.stdout)?
+    if std.bytes.eq(kind, "sha1") { return "0000000000000000000000000000000000000000" }
+    if std.bytes.eq(kind, "sha256") { return "0000000000000000000000000000000000000000000000000000000000000000" }
+    fail malformed("Git object format")
+}
+
+fn verify_disk(disk: Option<Disk>, expected: Option<str>) fails { Error } {
+    if disk is .Some(saved) && expected is .Some(text) && std.bytes.eq(saved.data, text) { return }
+    if disk.is_none() && expected.is_none() { return }
+    fail Error { message: "File changed on disk; reload before updating the Git index" }
+}
+
+fn stat_optional(path: std.path.OsPath) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.sys.Fs.stat_os(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, .. } => fail io_error("Git file metadata", kind),
+    }
+}
+
+fn unsupported_disk() -> Error { Error { message: "Git text comparison requires a regular working file" } }
+
+fn check_ancestors(file: File) needs { std.sys.Fs } fails { Error } {
+    // Refuse to traverse a symlink underneath the captured worktree root.
+    let raw = file.name.view_of()
+    let at = 0u64
+    loop {
+        let end = std.bytes.find_byte(raw, at, raw.len, 47)
+        if end == raw.len { break }
+        let part = std.path.OsPath.from_str(file.repo.directory).join(raw[0..end])
+        let .Some(st) = stat_optional(part)? else { break }
+        if st.kind != .Dir { fail Error { message: "Git working path traverses a non-directory or symlink" } }
+        at = end + 1
+    }
+}
+
+fn read_disk(file: File) -> Option<Disk> needs { std.sys.Fs } fails { Error } {
+    check_ancestors(file)?
+    read_regular(file.full_path, TEXT_LIMIT)?
+}
+
+fn saved_text(disk: Option<Disk>) -> str fails { Error } {
+    let .Some(saved) = disk else { return "" }
+    require_text(saved.data)?
+    utf8(saved.data, "Working file")?
+}
+
+fn read_regular(path: std.path.OsPath, limit: u64) -> Option<Disk> needs { std.sys.Fs } fails { Error } {
+    let .Some(before) = stat_optional(path)? else { return .None }
+    if before.kind != .File { fail unsupported_disk() }
+    if before.len > limit { fail Error { message: "Git file exceeded its read limit" } }
+    try {
+        let fd = std.sys.Fs.open_os(path, .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != before { fail Error { message: "File changed before Git read" } }
+        let data = std.bytes.Bytes.with_capacity(before.len)
+        while data.len() <= limit {
+            if std.sys.Fs.read_some_max(fd, mut data, std.num.min(limit + 1 - data.len(), 65536u64))? == 0 { break }
+        }
+        if data.len() > limit { fail Error { message: "Git file exceeded its read limit" } }
+        if data.len() != before.len || stat_optional(path)? != .Some(before) || std.sys.Fs.stat_fd(fd)? != before {
+            fail Error { message: "File changed during Git read" }
+        }
+        .Some(Disk { stat: before, data })
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Git file read", kind), _ => ? }
+}
+
+fn ignored(file: File, now: u64) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = command(file.repo.directory, ["check-ignore", "-z", "--stdin"], now)?
+    // Prefix './' so check-ignore doesn't interpret a leading colon as magic.
+    let raw = std.bytes.Bytes.with_capacity(file.name.len() + 3)
+    raw.push_str("./")
+    raw.push_bytes(file.name.view_of())
+    raw.push_byte(0)
+    let out = run_input(cmd, raw, PATH_LIMIT + 1)?
+    if exited(out, 0) && std.bytes.eq(out.stdout, raw) { return true }
+    if exited(out, 1) && out.stdout.len() == 0 { return false }
+    fail git_error("Git ignore check", out)
+}
+
+fn no_conversion(file: File, now: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let autocrlf = run(file.repo.directory, ["config", "--get", "core.autocrlf"], PATH_LIMIT, now)?
+    if exited(autocrlf, 0) {
+        let value = lf_record(autocrlf.stdout)?
+        if std.bytes.eq(value, "input") || bool_config(file.repo, "core.autocrlf", now)? { fail filtered() }
+    } else if !exited(autocrlf, 1) { fail git_error("Git config core.autocrlf", autocrlf) }
+    let attrs: Vec<str> = ["filter", "text", "crlf", "eol", "working-tree-encoding", "ident"]
+    let args: Vec<str> = ["check-attr", "-z", "--stdin"]
+    for key in attrs { args.push(key.clone()) }
+    let cmd = command(file.repo.directory, args, now)?
+    let out = run_input(cmd, terminated_name(file), 8 * PATH_LIMIT)?
+    if !exited(out, 0) { fail git_error("Git attribute check", out) }
+    let raw = out.stdout.view_of()
+    let at = 0u64
+    for key in attrs {
+        let a = std.bytes.find_byte(raw, at, raw.len, 0)
+        if a == raw.len || !file.name.eq_bytes(raw[at..a]) { fail malformed("Git attributes") }
+        let b = std.bytes.find_byte(raw, a + 1, raw.len, 0)
+        if b == raw.len || !std.bytes.eq(raw[a + 1..b], key) { fail malformed("Git attributes") }
+        let c = std.bytes.find_byte(raw, b + 1, raw.len, 0)
+        if c == raw.len { fail malformed("Git attributes") }
+        let value = raw[b + 1..c]
+        if !std.bytes.eq(value, "unspecified") && !std.bytes.eq(value, "unset") { fail filtered() }
+        at = c + 1
+    }
+    if at != raw.len { fail malformed("Git attributes") }
+}
+
+fn bool_config(repo: Repository, key: str, now: u64) -> bool
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let out = run(repo.directory, ["config", "--type=bool", "--get", key.clone()], PATH_LIMIT, now)?
+    if exited(out, 1) { return false }
+    if !exited(out, 0) { fail git_error("Git config $key", out) }
+    let value = lf_record(out.stdout)?
+    if std.bytes.eq(value, "true") { return true }
+    if std.bytes.eq(value, "false") { return false }
+    fail malformed("Git boolean config")
+}
+
+fn filtered() -> Error { Error { message: "Git hunk staging does not apply filters or line-ending conversion; stage this file in Git" } }
+
+fn terminated_name(file: File) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(file.name.len() + 1)
+    out.push_bytes(file.name.view_of())
+    out.push_byte(0)
+    move out
+}
+
+// Only small Git control records go down this pipe. Neither stream inherits a
+// terminal; Git's progress or content cannot inject terminal control sequences.
+fn run_input(cmd: std.sys.Command, input: [u8], limit: u64) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { Error } {
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        let bytes = std.bytes.Bytes.new()
+        try {
+            child.write_all(input)?
+            child.close_stdin()
+            while child.read_stdout_some(mut bytes)? != 0 {
+                if bytes.len() > limit { fail Error { message: "Git exceeded its output limit" } }
+            }
+        } catch { e => { child.abort(); fail move e } }
+        let status = child.wait()?
+        std.sys.BytesOutput { status, stdout: std.bytes.Bytes.into_vec(move bytes) }
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Git", kind), _ => ? }
+}

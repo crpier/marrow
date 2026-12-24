@@ -1,0 +1,112 @@
+namespace den.files
+
+const REVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq)
+struct ReviewCheckout { device: u64, directory: u64, git_device: u64, git: u64 }
+
+struct ReviewPath { root: str, relative: str, checkout: ReviewCheckout }
+
+priv fn review_path_error() -> Error { problem("", "Pi review path or checkout changed, is missing, or crosses a symlink") }
+
+// Each hop is relative to the already pinned directory. No realpath, preflight
+// then following absolute path, or reopening a symlinked parent.
+priv fn review_dir(dir: std.os.DirFd, parts: [view str], exclude_nested: bool) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { std.os.Errno, Error } {
+    if parts.len == 0 { return dir.open_dir_at_nofollow(".")? }
+    let next = dir.open_dir_at_nofollow(parts[0])?
+    errdefer std.os.DirFd.close_quiet(move next)
+    if exclude_nested {
+        let marker = try next.fstatat(".git", std.os.AT_SYMLINK_NOFOLLOW)
+        if !(marker is .Err(std.os.Errno { code }) && code == std.os.ENOENT) { fail review_path_error() }
+    }
+    if parts.len == 1 { return move next }
+    let result = review_dir(next, parts[1..parts.len], exclude_nested)?
+    std.os.DirFd.close_quiet(move next)
+    move result
+}
+
+priv fn checkout_at(dir: std.os.DirFd) -> ReviewCheckout needs { std.os.Libc } fails { std.os.Errno, Error } {
+    let st = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let git = dir.fstatat(".git", std.os.AT_SYMLINK_NOFOLLOW)?
+    let kind = std.sys.stat_mode(git) & 0xf000
+    if kind != 0x4000 && kind != 0x8000 { fail review_path_error() }
+    ReviewCheckout { device: std.sys.stat_dev(st), directory: std.sys.stat_ino(st), git_device: std.sys.stat_dev(git), git: std.sys.stat_ino(git) }
+}
+
+priv fn open_checkout(root: str) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno, Error } {
+    if !root.starts_with("/") || !den.roam.review_relative(root[1..]) { fail review_path_error() }
+    let start = std.os.DirFd.open_dir_nofollow("/")?
+    defer std.os.DirFd.close_quiet(move start)
+    let relative = root[1..].clone()
+    let parts = std.text.split_views(relative, "/")
+    review_dir(start, parts.view_of(), false)?
+}
+
+fn review_checkout(root: str, directory: str) -> ReviewCheckout needs { std.os.Libc } fails { Error } {
+    try {
+        let checked = open_checkout(root)?
+        defer std.os.DirFd.close_quiet(move checked)
+        if directory != root {
+            if !directory.starts_with("$root/") || !den.roam.review_relative(directory[root.len() + 1..]) { fail review_path_error() }
+            let relative = directory[root.len() + 1..].clone()
+            let parts = std.text.split_views(relative, "/")
+            let child = review_dir(checked, parts.view_of(), true)?
+            std.os.DirFd.close_quiet(move child)
+        }
+        checkout_at(checked)?
+    } catch { std.os.Errno { .. } => fail review_path_error(), _ => ? }
+}
+
+fn ReviewPath.pin(path: ReviewPath) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    if !std.os.linux() { fail problem("", "Safe Pi review visits require Linux procfs") }
+    if !den.roam.review_relative(path.relative) { fail review_path_error() }
+    try {
+        let checked = open_checkout(path.root)?
+        defer std.os.DirFd.close_quiet(move checked)
+        if checkout_at(checked)? != path.checkout { fail review_path_error() }
+        let parts = std.text.split_views(path.relative, "/")
+        let parent = review_dir(checked, parts.view_of()[0..parts.len() - 1], true)?
+        defer std.os.DirFd.close_quiet(move parent)
+        parent.open_at_bytes(parts[parts.len() - 1], LINUX_O_PATH | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+    } catch { std.os.Errno { .. } => fail review_path_error(), _ => ? }
+}
+
+fn review_target(move source: ReviewPath) -> FollowTarget needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let fd = source.pin()?
+    defer std.os.close_quiet(move fd)
+    let observed = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail review_path_error() }
+    if observed.kind != .File || observed.file_id().is_none() { fail review_path_error() }
+    if observed.len > REVIEW_FILE_BYTES { fail problem("", "Pi review source exceeds 4 MiB") }
+    let path = "${source.root}/${source.relative}"
+    FollowTarget { requested: path.clone(), canonical: move path, entry: observed, observed, review: .Some(move source) }
+}
+
+fn FollowTarget.check_landing(target: FollowTarget) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if target.review is .Some(source) {
+        let fd = source.pin()?
+        defer std.os.close_quiet(move fd)
+        let observed = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail review_path_error() }
+        if observed != target.observed { fail review_path_error() }
+    } else { target.check()? }
+}
+
+// Deleted anchors remain inspectable/actionable; a symlink is not a deletion.
+fn ReviewPath.check_action(path: ReviewPath) needs { std.os.Libc } fails { Error } {
+    try {
+        let checked = open_checkout(path.root)?
+        defer std.os.DirFd.close_quiet(move checked)
+        if checkout_at(checked)? != path.checkout || !den.roam.review_relative(path.relative) { fail review_path_error() }
+        let parts = std.text.split_views(path.relative, "/")
+        try {
+            let parent = review_dir(checked, parts.view_of()[0..parts.len() - 1], true)?
+            defer std.os.DirFd.close_quiet(move parent)
+            let leaf = parent.fstatat(parts[parts.len() - 1], std.os.AT_SYMLINK_NOFOLLOW)?
+            if std.sys.stat_mode(leaf) & 0xf000 != 0x8000 { fail review_path_error() }
+        } catch {
+            // A missing component is allowed for old/deleted discussion.
+            std.os.Errno { code } if code == std.os.ENOENT => return,
+            _ => ?,
+        }
+    } catch { std.os.Errno { .. } => fail review_path_error(), _ => ? }
+}

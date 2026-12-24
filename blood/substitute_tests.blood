@@ -1,0 +1,156 @@
+namespace den.search
+
+// A frontend uses the same original-coordinate edits to apply a single undo transaction.
+fn apply_fixture(source: str, batch: SubstituteBatch) -> str {
+    let out = std.text.Builder.new()
+    let at = 0u64
+    for edit in batch.edits {
+        out.push_str_range(source, at, edit.span.start - at)
+        out.push_str(edit.text)
+        at = edit.span.end
+    }
+    out.push_str_range(source, at, source.len() - at)
+    std.text.Builder.finish(move out)
+}
+
+test "substitute current row, every match, whole buffer, and reversed Visual scope" {
+    let text = "foo foo\r\nfoo bar foo\nfoo foo\r\nend"
+    let repeat = RepeatSearch.new()
+    let line = preview_substitute(text, 4, "s/foo/bar", 12, .None, repeat)?
+    assert line.matched() == 1
+    assert line.project(text, 4)?.text == "foo foo\r\nbar bar foo\nfoo foo\r\nend"
+    let global = preview_substitute(text, 4, ":s/foo/bar/g", 12, .None, repeat)?
+    assert global.matched() == 2
+    assert global.project(text, 4)?.text == "foo foo\r\nbar bar bar\nfoo foo\r\nend"
+    let all = preview_substitute(text, 4, " : %s/foo/bar/", 12, .None, repeat)?
+    assert all.matched() == 3
+    assert all.project(text, 4)?.text == "bar foo\r\nbar bar foo\nbar foo\r\nend"
+    let visual = preview_substitute(text, 4, "'<,'>s/foo/pear/g", 23, .Some(12), repeat)?
+    assert visual.matched() == 4
+    assert visual.project(text, 4)?.text == "foo foo\r\npear bar pear\npear pear\r\nend"
+    assert visual.cancel() == 23
+}
+
+test "substitute expansion, escaped delimiters, and projected byte highlights" {
+    let text = "foo/é foo/b\r\nfoo/c\r\n"
+    let repeat = RepeatSearch.new()
+    let plan = preview_substitute(text, 4, "%s/foo\\/\\p{L}/[&]\\/\\&\\\\\\t/g", 0, .None, repeat)?
+    assert plan.matched() == 3
+    let projection = plan.project(text, 4)?
+    assert projection.text == "[foo/é]/&\\\t [foo/b]/&\\\t\r\n[foo/c]/&\\\t\r\n"
+    assert projection.highlights[0] == Span { start: 0, end: 12 }
+    assert projection.highlights[1] == Span { start: 13, end: 24 }
+    assert projection.highlights[2] == Span { start: 26, end: 37 }
+    let result = plan.accept(4)?
+    let .Apply(batch) = move result else { assert false; return }
+    assert batch.edits.len() == 3
+    assert batch.edits[1].span == Span { start: 7, end: 12 }
+    assert apply_fixture(text, batch) == projection.text
+    let removed = preview_substitute("a!b!", 0, "s#!##g", 0, .None, repeat)?.project("a!b!", 0)?
+    assert removed.text == "ab"
+    assert removed.highlights[0] == Span { start: 1, end: 1 }
+    assert removed.highlights[1] == Span { start: 2, end: 2 }
+}
+
+test "substitute zero-width matches progress and do not create an Ex row at final LF" {
+    let text = "é\r\n\nx\n"
+    let repeat = RepeatSearch.new()
+    let plan = preview_substitute(text, 5, "%s#^|$#>#g", 0, .None, repeat)?
+    assert plan.matched() == 5
+    assert plan.project(text, 5)?.text == ">é>\r\n>\n>x>\n"
+    let empty = preview_substitute("", 0, "%s/^/blank/g", 0, .None, repeat)?
+    assert empty.matched() == 1
+    assert empty.project("", 0)?.text == "blank"
+    let only_line = preview_substitute("é\r\n", 0, "%s/(?=.)/X/g", 0, .None, repeat)?
+    assert only_line.matched() == 1
+    assert only_line.project("é\r\n", 0)?.text == "Xé\r\n"
+}
+
+test "substitute uses the prior exact case policy or regex, and rejects fuzzy reuse" {
+    let text = "a.b A.B axb\na.b"
+    let view_state = SearchView.new()
+    let repeat = RepeatSearch.new()
+    assert (try preview_substitute(text, 0, "%s//X/g", 0, .None, repeat)).is_err()
+    view_state.begin(0, .Forward, 1)
+    assert view_state.preview(text, 0, Query.typed(.Exact, "a.b", .Default))?.is_some()
+    assert view_state.accept(text, 0, mut repeat)?.is_some()
+    let exact = preview_substitute(text, 0, "%s//X/g", 0, .None, repeat)?
+    assert exact.project(text, 0)?.text == "X X axb\nX"
+    view_state.begin(0, .Forward, 1)
+    assert view_state.preview(text, 0, Query.typed(.Regex, "a.b", .Default))?.is_some()
+    assert view_state.accept(text, 0, mut repeat)?.is_some()
+    let regex_plan = preview_substitute(text, 0, "%s//X/g", 0, .None, repeat)?
+    assert regex_plan.project(text, 0)?.text == "X A.B X\nX"
+    let insensitive = preview_substitute(text, 0, "%s/(?i)a.b/X/g", 0, .None, repeat)?
+    assert insensitive.project(text, 0)?.text == "X X X\nX"
+    view_state.begin(0, .Forward, 1)
+    assert view_state.preview(text, 0, Query.typed(.Fuzzy, "ab", .Default))?.is_some()
+    assert view_state.accept(text, 0, mut repeat)?.is_some()
+    assert (try preview_substitute(text, 0, "%s//X/g", 0, .None, repeat)).is_err()
+}
+
+test "substitute confirmation is ordered and atomic; canceled choices publish nothing" {
+    let text = "a a\r\na"
+    let repeat = RepeatSearch.new()
+    let draft = preview_substitute(text, 0, "%s/a/b/cg", 2, .None, repeat)?
+    let submission = draft.accept(0)?
+    let .Review(review) = move submission else { assert false; return }
+    assert review.current(0).is_some()
+    assert review.position(0) == .Some(Position { current: .Some(1), total: 3 })
+    assert review.choose(0, .Yes)?.is_none()
+    assert review.choose(0, .No)?.is_none()
+    assert review.position(0) == .Some(Position { current: .Some(3), total: 3 })
+    assert review.cancel() == 2
+    let fresh = preview_substitute(text, 1, "%s/a/b/cg", 2, .None, repeat)?.accept(1)?
+    let .Review(review) = move fresh else { assert false; return }
+    assert review.choose(1, .Yes)?.is_none()
+    assert review.choose(1, .No)?.is_none()
+    let decision = review.choose(1, .All)?
+    let .Some(batch) = move decision else { assert false; return }
+    assert batch.revision == 1
+    assert batch.edits.len() == 2
+    assert batch.edits[0].span.start == 0 && batch.edits[1].span.start == 5
+    assert apply_fixture(text, batch) == "b a\r\nb"
+    assert review.choose(1, .All)?.is_none()
+}
+
+test "substitute matched counts include unchanged review candidates but applied counts do not" {
+    let text = "A a"
+    let repeat = RepeatSearch.new()
+    let plan = preview_substitute(text, 2, "%s/(?i)a/a/g", 0, .None, repeat)?
+    assert plan.matched() == 2
+    let view = plan.project(text, 2)?
+    assert view.text == "a a" && view.highlights.len() == 1
+    let result = plan.accept(2)?
+    let .Apply(batch) = move result else { assert false; return }
+    assert batch.edits.len() == 1
+    let plain = preview_substitute(text, 2, "%s/a/&/g", 0, .None, repeat)?.accept(2)?
+    let .Apply(no_changes) = move plain else { assert false; return }
+    assert no_changes.edits.len() == 0
+}
+
+test "substitute rejects stale, unsupported, invalid, and partial-grapheme plans" {
+    let repeat = RepeatSearch.new()
+    let original = "a a"
+    assert !is_substitute(":split foo")
+    assert !is_substitute(":stop")
+    assert is_substitute("%s")
+    assert is_substitute(" '<,'>s/foo/")
+    for bad in ["%s/[a/x/g", "%s/a/x/ge", "%s/a/x/gg", "%s/a/\\1/g", "%s/a", "%s/q/z/g", "'<,'>s/a/b/"] {
+        assert (try preview_substitute(original, 1, bad, 0, .None, repeat)).is_err()
+    }
+    assert (try preview_substitute("e\u{301}", 1, "%s/e/x/g", 0, .None, repeat)).is_err()
+    assert (try preview_substitute("👩‍💻", 1, "%s/💻/x/g", 0, .None, repeat)).is_err()
+    assert (try preview_substitute("e\r\nf", 1, "%s/\\R/x/g", 0, .None, repeat)).is_err()
+    let plan = preview_substitute(original, 1, "%s/a/x/gc", 0, .None, repeat)?
+    assert (try plan.project("b", 2)).is_err()
+    let result = plan.accept(1)?
+    let .Review(review) = move result else { assert false; return }
+    assert review.current(2).is_none()
+    assert (try review.choose(2, .All)).is_err()
+    assert review.cancel() == 0
+    let unapplied = preview_substitute(original, 1, "%s/a/x/g", 0, .None, repeat)?
+    assert (try unapplied.accept(2)).is_err()
+    let dense = std.text.repeat("a", 4097)
+    assert (try preview_substitute(dense, 1, "%s/a/x/g", 0, .None, repeat)).is_err()
+}

@@ -1,0 +1,64 @@
+namespace den.explorer
+
+shareable extern service RenameSys {
+    @target(os: "linux")
+    priv fn renameat2(old_dir: i32, old_name: std.ffi.CStr, new_dir: i32, new_name: std.ffi.CStr, flags: u32) -> i32
+        fails { std.os.Errno } = "renameat2"
+}
+
+priv const RENAME_NOREPLACE: u32 = 1
+
+fn rename_supported() -> bool { std.os.target() is .Linux }
+
+// Only single names under one checked, borrowed parent reach libc.
+// This must never fall back to renameat (which overwrites the destination).
+priv fn rename_noreplace(parent: std.os.DirFd, source: str, target: str) needs { RenameSys } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        if !safe_component(source) || !safe_component(target) { fail std.os.Errno { code: std.os.EINVAL } }
+        provide { std.mem.Arena } {
+            try {
+                let from_name = std.ffi.CStr.from_str(source)?
+                let to_name = std.ffi.CStr.from_str(target)?
+                let fd = parent.raw_fd()
+                let _ = RenameSys.renameat2(fd, from_name, fd, to_name, RENAME_NOREPLACE)?
+            } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL }, _ => ? }
+        }
+        return
+    }
+    fail std.os.Errno { code: std.os.ENOSYS }
+}
+
+priv fn rename_unavailable() -> Error { Error { message: "Atomic no-replace rename unavailable on this system or filesystem" } }
+
+priv fn publish_rename(c: Change, parent: std.os.DirFd, root: Identity) -> Option<Entry>
+    needs { std.os.Libc, RenameSys } fails { Error, std.os.Errno }
+{
+    if !rename_supported() { fail rename_unavailable() }
+    let .Some(snapshot) = c.observed else { fail path_error() }
+    let .Some(expected) = snapshot.file_id() else { fail path_error() }
+    // Pin without reading the file; keeping this descriptor open also prevents
+    // inode reuse from making a replacement look like our file after the rename.
+    let source = parent.open_at_bytes(c.leaf, den.files.LINUX_O_PATH | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+    defer std.os.close_quiet(move source)
+    if std.sys.stat_meta(source.fstat()?) != snapshot { fail Error { message: "Source changed: ${c.path(c.leaf)}" } }
+    try { rename_noreplace(parent, c.leaf, c.target)? } catch {
+        std.os.Errno { code } if code == std.os.EEXIST => fail Error { message: "Destination exists: ${c.path(c.target)}" },
+        std.os.Errno { code } if code == std.os.ENOSYS || code == std.os.EINVAL || code == std.os.ENOTSUP => fail rename_unavailable(),
+        _ => ?,
+    }
+    renamed_entry(c, parent, expected, root)
+}
+
+priv fn renamed_entry(c: Change, parent: std.os.DirFd, expected: std.sys.FileId, root: Identity) -> Option<Entry>
+    needs { std.os.Libc }
+{
+    // Publication already succeeded. An absent, unreadable, or unrelated target
+    // must not be added to the listing or turn this into a retryable operation.
+    let observed = try { observe_child(parent, c.target)? } catch { std.os.Errno { .. } => .None }
+    let .Some(st) = observed else { return .None }
+    if st.kind != .File || st.file_id() != .Some(expected) { return .None }
+    let owner = if c.lineage.is_empty() { root } else { c.lineage[c.lineage.len() - 1] }
+    let path = c.path(c.target)
+    .Some(Entry { name_at: path.len() - c.target.len(), depth: c.lineage.len(), path: move path, directory: false,
+        identity: Identity { device: st.dev, inode: st.inode }, parent: owner, observed })
+}

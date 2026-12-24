@@ -1,0 +1,260 @@
+namespace den.quickfix
+
+const MAX_ENTRIES: u64 = 4096
+const MAX_LINE_BYTES: u64 = 4096
+const RELOCATION_RADIUS: u64 = 50
+const MAX_HISTORY: u64 = 8
+const MAX_HISTORY_ENTRIES: u64 = 8192
+const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024
+
+/// Coordinates are zero-based UTF-8 byte positions, independent of display.
+/// None means the source intentionally supplied no line evidence (e.g. sf).
+struct Entry {
+    path: str,
+    label: str,
+    line: u64 = 0,
+    column: u64 = 0,
+    captured: Option<str> = .None,
+    excerpt: str = "",
+    review: Option<ReviewPin> = .None,
+}
+
+@derive(Copy, Eq)
+enum Landing { Exact(u64), Nearby { row: u64, offset: u64 }, Missing, Ambiguous, Stale }
+
+priv fn Entry.matches(e: Entry, text: den.text_store.Text, row: u64) -> bool {
+    let .Some(line) = text.line(row) else { return false }
+    let .Some(expected) = e.captured else { return false }
+    text.range_equals(den.text_store.Span { start: line.start, end: line.end }, expected)
+}
+
+priv fn Entry.offset(e: Entry, text: den.text_store.Text, row: u64) -> Option<u64> {
+    let line = text.line(row)?
+    if e.column > line.end - line.start || !text.is_boundary(line.start + e.column) { return .None }
+    .Some(line.start + e.column)
+}
+
+fn Entry.resolve(e: Entry, text: den.text_store.Text) -> Landing {
+    if e.review.is_some() { return .Stale }
+    if e.captured.is_none() || e.matches(text, e.line) {
+        return if e.offset(text, e.line) is .Some(at) { .Exact(at) } else { .Stale }
+    }
+    let .Some(expected) = e.captured else { return .Stale }
+    if expected.len() > MAX_LINE_BYTES || expected.trim_view().is_empty() { return .Stale }
+    let first = e.line.saturating_sub(RELOCATION_RADIUS)
+    let end = std.num.min(e.line.saturating_add(RELOCATION_RADIUS + 1), text.line_count())
+    let found: Option<u64> = .None
+    if first < end {
+        for row in first..end {
+            if !e.matches(text, row) { continue }
+            if found.is_some() { return .Ambiguous }
+            found = .Some(row)
+        }
+    }
+    let .Some(row) = found else { return .Missing }
+    if e.offset(text, row) is .Some(offset) { .Nearby { row, offset } } else { .Stale }
+}
+
+@derive(Copy)
+enum Current { First, Visited(u64), Gap(u64) }
+
+@derive(Copy)
+enum Motion { Next, Previous, First, Last }
+
+fn motion(prefix: u8, suffix: u32) -> Motion {
+    if prefix == '[' { if suffix == 'Q' { .First } else { .Previous } }
+    else { if suffix == 'Q' { .Last } else { .Next } }
+}
+
+/// A row number is mutable; an entry identity is not reused within its list.
+@derive(Copy, Eq)
+struct Key { tab: den.windows.TabId, list: u64, entry: u64 }
+
+struct List {
+    entries: Vec<Entry>,
+    identity: u64,
+    ids: Vec<u64>,
+    current: Current = .First,
+    editor: den.editing.Editor,
+    viewport: den.view.Viewport = den.view.Viewport.new(),
+    repeat: den.search.RepeatSearch = den.search.RepeatSearch.new(),
+    search: den.search.SearchView = den.search.SearchView.new(),
+    revision: u64 = 0,
+    paint: Vec<den.syntax.Span> = [],
+    bytes: u64 = 0,
+    // These chord prefixes are local, never forwarded to the editor behind us.
+    prefix: u8 = 0,
+}
+
+fn List.new(move entries: Vec<Entry>, identity: u64 = 0) -> List {
+    let (editor, paint) = projection(entries.view_of())
+    let bytes = editor.source().len()
+    for e in entries { bytes += e.captured_bytes() }
+    let ids = [row for row in 0..entries.len()]
+    List { entries: move entries, identity, ids: move ids, editor: move editor, paint: move paint, bytes }
+}
+
+fn List.find(l: List, key: Key) -> Option<u64> {
+    if key.list != l.identity { return .None }
+    let low = 0u64
+    let high = l.ids.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let id = l.ids[mid]
+        if id == key.entry { return .Some(mid) }
+        if id < key.entry { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+fn List.row(l: List) -> u64 { l.editor.source().line_of(l.editor.cursor()) }
+
+fn List.marker(l: List) -> Option<u64> {
+    match l.current { .First if !l.entries.is_empty() => .Some(0), .Visited(row) => .Some(row), _ => .None }
+}
+
+/// Counted navigation measures from the last successful visit or the gap it
+/// left, not the inspection caret. Running off either edge is a refusal.
+fn List.step(l: List, by: Motion, count: u64) -> Option<u64> {
+    let n = l.entries.len()
+    if count == 0 || count > n { return .None }
+    let row = match by {
+        .First => count - 1,
+        .Last => n - count,
+        .Next => match l.current { .First => count - 1, .Visited(at) => at + count, .Gap(at) => at + count - 1 },
+        .Previous => {
+            let at = match l.current { .First => n, .Visited(at) | .Gap(at) => at }
+            if count > at { return .None }
+            at - count
+        },
+    }
+    if row < n { .Some(row) } else { .None }
+}
+
+fn List.caret(mut l: List, row: u64) {
+    l.editor.jump_to(l.editor.source().line_start(row) ?? 0)
+}
+
+fn List.remove(mut l: List, row: u64) {
+    if row >= l.entries.len() { return }
+    let .Some(entry) = move l.entries.try_remove(row) else { return }
+    let _ = l.ids.try_remove(row)
+    l.bytes -= entry.captured_bytes()
+    l.current = match l.current {
+        .Visited(at) if at == row => .Gap(row),
+        .Visited(at) if at > row => .Visited(at - 1),
+        .Gap(at) if at > row => .Gap(at - 1),
+        other => other,
+    }
+    l.rebuild(std.num.min(row, l.entries.len().saturating_sub(1)))
+}
+
+fn List.visit(mut l: List, row: u64, line: Option<u64>) {
+    let moves: Vec<(u64, u64)> = if line is .Some(at) { [(row, at)] } else { [] }
+    l.visit_batch(row, moves.view_of())
+}
+
+fn List.visit_batch(mut l: List, primary: u64, moves: [(u64, u64)]) {
+    l.current = .Visited(primary)
+    for (row, line) in moves { l.entries[row].line = line }
+    if !moves.is_empty() { l.rebuild(primary) }
+    else if l.row() != primary { l.caret(primary) }
+}
+
+priv fn List.rebuild(mut l: List, row: u64) {
+    let (editor, paint) = projection(l.entries.view_of())
+    l.bytes = l.bytes - l.editor.source().len() + editor.source().len()
+    l.editor = move editor
+    l.paint = move paint
+    l.revision += 1
+    l.caret(row)
+}
+
+priv fn Entry.captured_bytes(e: Entry) -> u64 {
+    e.path.len() + e.label.len() + e.excerpt.len() + (if e.captured is .Some(text) { text.len() } else { 0 }) +
+        (if e.review is .Some(pin) { pin.bytes() } else { 0 })
+}
+
+priv fn projection(entries: [Entry]) -> (den.editing.Editor, Vec<den.syntax.Span>) {
+    let text = std.text.with_capacity(entries.len * 72)
+    let styles = Vec.with_capacity<den.syntax.Span>(entries.len * 2)
+    for e in entries {
+        if !text.is_empty() { text.push("\n") }
+        let start = text.len()
+        text.push(e.label)
+        styles.push(den.syntax.Span { start, end: text.len(), role: .Function })
+        text.push("|")
+        let at = text.len()
+        std.text.push_u64(mut text, e.line + 1)
+        text.push(" col ")
+        std.text.push_u64(mut text, e.column + 1)
+        styles.push(den.syntax.Span { start: at, end: text.len(), role: .Type })
+        text.push("|")
+        let display: Option<view str> = if !e.excerpt.is_empty() { Option<view str>.Some(e.excerpt) } else if e.captured is .Some(full) { .Some(full) } else { .None }
+        if display is .Some(full) {
+            let excerpt = full.trim_start_view()
+            if excerpt.is_empty() { continue }
+            text.push(" ")
+            let indent = full.len() - excerpt.len()
+            let start = if !e.excerpt.is_empty() { 0 } else { std.num.min(excerpt.len(), e.column.saturating_sub(80 + indent)) }
+            let from = start
+            while from > 0 && !excerpt.is_char_boundary(from) { from -= 1 }
+            if from > 0 { text.push("…") }
+            let count = 0u64
+            for c in excerpt[from..excerpt.len()].chars() {
+                if count == 512 { break }
+                std.text.push_scalar(mut text, if c < 32 && c != 9 || c >= 127 && c <= 159 { 0xfffd } else { c })
+                count += 1
+            }
+        }
+    }
+    (den.editing.Editor.reader(move text, []), move styles)
+}
+
+/// Owned by a tab, not a document ID. A hidden reader keeps its independent
+/// list, caret and previous editor; it cannot be selected as a workspace item.
+struct State {
+    list: Option<List> = .None,
+    older: Vec<List> = [],
+    newer: Vec<List> = [],
+    visible: bool = false,
+    focused: bool = false,
+    last_editor: Option<den.layout.PaneId> = .None,
+    epoch: u64 = 0,
+}
+
+fn State.pin(mut q: State, move entries: Vec<Entry>) {
+    q.newer.clear()
+    if move q.list.take() is .Some(old) && !old.entries.is_empty() { q.older.push(move old) }
+    q.epoch += 1
+    q.list = .Some(List.new(move entries, q.epoch))
+    q.trim_history()
+}
+
+@derive(Copy)
+enum History { Older, Newer, Swap }
+
+fn State.history(mut q: State, how: History) -> bool {
+    let next = if how is .Newer { q.newer.try_pop() } else { q.older.try_pop() }
+    let .Some(list) = move next else { return false }
+    if move q.list.take() is .Some(old) {
+        if how is .Older { q.newer.push(move old) } else { q.older.push(move old) }
+    }
+    q.list = .Some(move list)
+    q.epoch += 1
+    q.trim_history()
+    true
+}
+
+priv fn State.trim_history(mut q: State) {
+    let total = 0u64
+    let bytes = 0u64
+    for list in q.older { total += list.entries.len(); bytes += list.bytes }
+    for list in q.newer { total += list.entries.len(); bytes += list.bytes }
+    while q.older.len() + q.newer.len() > MAX_HISTORY || total > MAX_HISTORY_ENTRIES || bytes > MAX_HISTORY_BYTES {
+        let removed = if q.older.is_empty() { q.newer.try_remove(0) } else { q.older.try_remove(0) }
+        let .Some(list) = move removed else { break }
+        total -= list.entries.len()
+        bytes -= list.bytes
+    }
+}

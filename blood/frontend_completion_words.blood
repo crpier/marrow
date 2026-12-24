@@ -1,0 +1,68 @@
+namespace den.frontend
+
+const COMPLETION_PREFIX: u64 = 192
+const WORD_NEIGHBORHOOD: u64 = 2048
+const WORD_CANDIDATES: u64 = 384
+
+struct WordPrefix { start: u64, text: str }
+struct NearbyWord { label: str, distance: u64 }
+
+fn word_scalar(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
+
+fn completion_prefix(source: den.text_store.Text, at: u64) -> Option<WordPrefix> {
+    if at < source.len() && word_scalar(source.decode(at).c) { return .None }
+    let floor = at - std.num.min(at, COMPLETION_PREFIX + 8)
+    let start = floor
+    while !source.is_boundary(start) { start += 1 }
+    let tail = source.slice(start, at)
+    let first = tail.len()
+    while first > 0 {
+        let prior = tail.prev_grapheme(first)
+        if !word_scalar(std.text.decode_char(tail, prior).c) { break }
+        first = prior
+    }
+    // Do not truncate a long identifier or replace half of a grapheme.
+    if tail.len() - first > COMPLETION_PREFIX || (first == 0 && start != 0) { return .None }
+    .Some(WordPrefix { start: start + first, text: tail[first..tail.len()].clone() })
+}
+
+fn nearby_words(source: den.text_store.Text, prefix: WordPrefix, at: u64) -> Vec<NearbyWord> {
+    let words: Vec<NearbyWord> = []
+    let left = prefix.start - std.num.min(prefix.start, WORD_NEIGHBORHOOD)
+    let right = std.num.min(source.len(), at + WORD_NEIGHBORHOOD)
+    while !source.is_boundary(left) { left += 1 }
+    while !source.is_boundary(right) { right -= 1 }
+    let before = source.slice(left, prefix.start)
+    let after = source.slice(at, right)
+    collect_words(mut words, before, true, left != 0)
+    collect_words(mut words, after, false, right != source.len())
+    words.sort_by(|a, b| a.distance.cmp(b.distance))
+    let seen: Set<str> = Set.new()
+    words.retain(|entry| seen.insert(entry.label.clone()))
+    words.truncate(WORD_CANDIDATES)
+    words
+}
+
+priv fn collect_words(mut words: Vec<NearbyWord>, text: str, backwards: bool, clipped: bool) {
+    let start = 0u64
+    let at = 0u64
+    while at < text.len() {
+        start = at
+        let decoded = std.text.decode_char(text, at)
+        if !word_scalar(decoded.c) { at += decoded.len; continue }
+        // Scan ASCII identifiers by scalar; use graphemes for non-ASCII
+        // words so a combining accent stays with its base.
+        loop {
+            let next = if text.byte(at) < 128 && (at + 1 == text.len() || text.byte(at + 1) < 128) {
+                at + 1
+            } else { text.next_grapheme(at) }
+            at = next
+            if at == text.len() || !word_scalar(std.text.decode_char(text, at).c) { break }
+        }
+        if at - start > COMPLETION_PREFIX || (clipped && (if backwards { start == 0 } else { at == text.len() })) { continue }
+        let label: view str = text[start..at]
+        if terminal.has_term_hazard(label) { continue }
+        words.push(NearbyWord { label: label.to_owned(),
+            distance: if backwards { text.len() - at } else { start } })
+    }
+}

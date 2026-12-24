@@ -1,0 +1,119 @@
+namespace den.history
+
+/// Position-only description of one applied splice. Byte and row coordinates
+/// address the source *immediately before* this splice, not the final text.
+@derive(Copy)
+pub struct LiveSplice {
+    start: u64,
+    removed: u64,
+    inserted: u64,
+    first_row: Option<u64>,
+    removed_lines: u64,
+    inserted_lines: u64,
+    at_line_start: bool,
+    removes_line_end: bool,
+}
+
+fn LiveSplice.before(text: den.text_store.Text, span: den.text_store.Span, inserted: str) -> LiveSplice {
+    let removed = span.end - span.start
+    let lf = std.bytes.count_byte(inserted, 10)
+    let row = if lf == 0 && removed == 0 { 0u64 } else { text.line_of(span.start) }
+    let gone = if removed == 0 { 0u64 } else { text.line_of(span.end) - row }
+    LiveSplice { start: span.start, removed, inserted: inserted.len(),
+        first_row: if gone == 0 && lf == 0 { .None } else { .Some(row) }, removed_lines: gone, inserted_lines: lf,
+        at_line_start: lf != 0 && removed == 0 && text.at_line_start(span.start),
+        removes_line_end: gone != 0 && text.byte(span.end - 1) == 10 }
+}
+
+@derive(Copy)
+priv struct LiveEdge { id: u64, forward: bool }
+
+@derive(Copy)
+priv struct AppliedChange { id: u64, index: u64, forward: bool }
+
+/// The editor owns both the current text and this tree. For external callers
+/// keep using authenticated History.visit. Validate each exact preimage and
+/// the source and destination scalar carets; roll back the completed prefix
+/// on refusal without changing the route, current revision or published deltas.
+fn History.visit_storage(mut h: History, mut text: den.text_store.Text, target: u64,
+    mut edits: Vec<LiveSplice>) -> Option<u64> fails { Error }
+{
+    if h.grouping { fail Error.Invalid }
+    if target >= h.len() || target == h.current { return .None }
+    let from = h.current
+    let to = target
+    let up: Vec<LiveEdge> = []
+    let down: Vec<LiveEdge> = []
+    while from != to {
+        if from > to {
+            up.push(LiveEdge { id: from, forward: false })
+            from = h.nodes[from].parent
+        } else {
+            down.push(LiveEdge { id: to, forward: true })
+            to = h.nodes[to].parent
+        }
+    }
+    for i in 0..down.len() { up.push(down[down.len() - 1 - i]) }
+    let applied: Vec<AppliedChange> = []
+    let base = edits.len()
+    let caret = 0u64
+    for edge in up {
+        let n = h.nodes[edge.id]
+        if !text.is_boundary(if edge.forward { n.before } else { n.after }) {
+            rollback_route(h, mut text, applied)
+            edits.truncate(base)
+            fail Error.Invalid
+        }
+        for i in 0..n.changes.len() {
+            let index = if edge.forward { i } else { n.changes.len() - 1 - i }
+            let change = n.changes[index]
+            let expected: view str = if edge.forward { change.removed } else { change.inserted }
+            let replacement: view str = if edge.forward { change.inserted } else { change.removed }
+            if change.start > text.len() || expected.len() > text.len() - change.start {
+                rollback_route(h, mut text, applied)
+                edits.truncate(base)
+                fail Error.Invalid
+            }
+            let span = den.text_store.Span { start: change.start, end: change.start + expected.len() }
+            if !text.range_equals(span, expected) {
+                rollback_route(h, mut text, applied)
+                edits.truncate(base)
+                fail Error.StaleText
+            }
+            if expected == replacement { continue }
+            let patch = LiveSplice.before(text, span, replacement)
+            let changed = text.splice(span, replacement)
+            assert changed
+            edits.push(patch)
+            applied.push(AppliedChange { id: edge.id, index, forward: edge.forward })
+        }
+        caret = if edge.forward { n.after } else { n.before }
+        if !text.is_boundary(caret) {
+            rollback_route(h, mut text, applied)
+            edits.truncate(base)
+            fail Error.Invalid
+        }
+    }
+    for child in down { h.nodes[h.nodes[child.id].parent].preferred = child.id }
+    h.current = target
+    h.digest = .None
+    .Some(caret)
+}
+
+priv fn rollback_route(h: History, mut text: den.text_store.Text, applied: Vec<AppliedChange>) {
+    for i in 0..applied.len() {
+        let patch = applied[applied.len() - 1 - i]
+        let c = h.nodes[patch.id].changes[patch.index]
+        let added: view str = if patch.forward { c.inserted } else { c.removed }
+        let gone: view str = if patch.forward { c.removed } else { c.inserted }
+        let span = den.text_store.Span { start: c.start, end: c.start + added.len() }
+        assert text.range_equals(span, added)
+        let reverted = text.splice(span, gone)
+        assert reverted
+    }
+}
+
+fn History.finish_live_group(mut h: History, caret: u64) {
+    if h.group_node != 0 { h.nodes[h.group_node].after = caret }
+    h.end_group()
+}

@@ -1,0 +1,183 @@
+namespace den.frontend
+
+struct Inspection {
+    origin: den.picker_ui.Origin,
+    content: InspectionContent,
+    focused: bool = false,
+    prefix: bool = false,
+    width: u64 = 0,
+    rows: Vec<den.view.InspectionRow> = [],
+    height: u64 = 0,
+    row: u64 = 0,
+    column: u64 = 0,
+    top: u64 = 0,
+}
+
+enum InspectionContent { Symbol(str), Link(str), Diagnostics(Vec<den.view.InspectionText>) }
+
+fn safe_inspection_text(text: str, multiline: bool) -> str {
+    let clean = std.bytes.Bytes.with_capacity(text.len())
+    terminal.push_sanitized(mut clean, text, multiline)
+    std.bytes.Bytes.into_str_lossy(move clean)
+}
+
+fn hover_text(move hover: den.lsp.Hover) -> str {
+    let out = std.bytes.Bytes.new()
+    let budget = 8192u64
+    let den.lsp.Hover { parts, .. } = move hover
+    for part in move parts {
+        let (raw, markdown) = match move part {
+            .Markdown(value) => (move value, true), .Plain(value) => (move value, false),
+            .Code { value, .. } => (move value, false),
+        }
+        let end = raw.floor_char_boundary(std.num.min(raw.len(), budget))
+        budget -= end
+        // Sanitize the entire bounded section so an OSC/DCS spanning lines
+        // cannot leave its payload on screen as though it were documentation.
+        let clean = safe_inspection_text(raw[0..end], true)
+        let text = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < clean.len() {
+            let stop = ending_lf(clean, at) ?? clean.len()
+            let line: view str = clean[at..stop]
+            let trimmed = line.trim_start_view()
+            if !markdown || !(trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+                text.push_str(line)
+                if stop < clean.len() { text.push_byte('\n') }
+            }
+            at = stop + 1
+        }
+        let clean_part = std.bytes.Bytes.into_str_lossy(move text).trim()
+        if !clean_part.is_empty() {
+            if out.len() != 0 { out.push_str("\n\n") }
+            out.push_str(clean_part)
+        }
+        if budget < 5 { break }
+        budget -= 2
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn Session.keep_hover_request(s: Session, event: terminal.Event) -> bool {
+    s.lsp.query is .Some(query) && query.command == .Hover &&
+        event is .Key { code: 'K', mods, .. } && no_modifier(mods)
+}
+
+/// The preview owns input only after its binding is repeated. An unfocused
+/// `g` waits for `;`, but any other suffix still reaches the editor with its
+/// original pending `g`. Global shortcuts, paste and edits cannot leak from
+/// a focused read-only preview into a document, shell or prompt.
+fn Session.inspection_input(mut s: Session, event: terminal.Event) -> bool {
+    let .Some(box) = s.lsp.inspection.take() else { return false }
+    if s.picker_origin() != box.origin { return false }
+    let .Key { code, mods, kind, .. } = event else {
+        if box.focused { s.lsp.inspection = .Some(move box); return true }
+        return false
+    }
+    let symbol = box.content is .Symbol(_) | .Link(_)
+    let repeat = no_modifier(mods) && ((symbol && code == 'K') || (!symbol && box.prefix && code == ';'))
+    if cancel_key(code, mods) {
+        if box.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
+        return true
+    }
+    if box.focused {
+        if no_modifier(mods) && code == 'q' { return true }
+        box.scroll(code, mods)
+    } else if repeat {
+        if kind == terminal.KEY_PRESS {
+            if box.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
+            // No hidden focus when the current pane is too small to draw it.
+            if box.height != 0 { box.focused = true }
+            box.prefix = false
+        }
+    } else if !symbol && !box.prefix && no_modifier(mods) && code == 'g' && kind == terminal.KEY_PRESS {
+        box.prefix = true
+        s.lsp.inspection = .Some(move box)
+        return false
+    } else { return false }
+    s.lsp.inspection = .Some(move box)
+    true
+}
+
+fn Inspection.scroll(mut box: Inspection, code: u32, mods: u8) {
+    if box.rows.is_empty() { return }
+    let page = std.num.max(1, box.height / 2)
+    let last = box.rows.len() - 1
+    if mods == terminal.MOD_CTRL && code == 'u' { box.row -= std.num.min(page, box.row) }
+    else if mods == terminal.MOD_CTRL && code == 'd' { box.row = std.num.min(last, box.row + page) }
+    else if no_modifier(mods) {
+        if code == 'j' || code == terminal.KEY_DOWN { box.row = std.num.min(last, box.row + 1) }
+        else if code == 'k' || code == terminal.KEY_UP { box.row -= std.num.min(1, box.row) }
+        else if code == 'h' || code == terminal.KEY_LEFT { box.column -= std.num.min(1, box.column) }
+        else if code == 'l' || code == terminal.KEY_RIGHT { box.column += 1 }
+    }
+    box.fit_cursor()
+}
+
+fn Inspection.fit_cursor(mut box: Inspection) {
+    if box.rows.is_empty() { return }
+    box.row = std.num.min(box.row, box.rows.len() - 1)
+    let width = box.rows[box.row].width
+    box.column = std.num.min(box.column, if width == 0 { 0 } else { width - 1 })
+    box.top = std.num.min(box.top, box.row)
+    if box.height > 0 && box.row - box.top >= box.height { box.top = box.row - box.height + 1 }
+    box.top = std.num.min(box.top, box.rows.len() - std.num.min(box.rows.len(), box.height))
+}
+
+fn Inspection.wrap(mut box: Inspection, grid: terminal.Grid, width: u64) {
+    if width == box.width { return }
+    box.width = width
+    box.rows.clear()
+    match box.content {
+        .Symbol(text) | .Link(text) => den.view.inspection_rows(grid, text, width, 0, mut box.rows),
+        .Diagnostics(items) => for i in 0..items.len() {
+            den.view.inspection_rows(grid, items[i].text, width, i, mut box.rows)
+        },
+    }
+}
+
+fn Session.paint_inspection(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area,
+    caret: den.view.ScreenCaret) -> Option<den.view.ScreenCaret>
+{
+    let .Some(box) = s.lsp.inspection.take() else { return .None }
+    if s.picker_origin() != box.origin { return .None }
+    let pane = pane_area(s.workspace.geometry(body), box.origin.pane) ?? den.layout.Area { width: 0, height: 0 }
+    let height = 0u64
+    let focused: Option<den.view.ScreenCaret> = .None
+    if pane.width >= 12 {
+        box.wrap(grid, std.num.min(72, pane.width) - 2)
+        if den.view.inspection_box(pane, caret, box.rows.len() + 2) is .Some(area) {
+            height = area.height - 2
+            box.height = height
+            box.fit_cursor()
+            let (title, tint): (str, Option<den.view.DiagnosticLevel>) = match box.content {
+                .Symbol(_) => ("Symbol help", .None),
+                .Link(_) => ("Link destination", .None),
+                .Diagnostics(items) => {
+                    let level = den.view.DiagnosticLevel.Hint
+                    for item in items { if item.level is .Some(color) && color.rank() < level.rank() { level = color } }
+                    ("Diagnostics", .Some(level))
+                },
+            }
+            den.view.inspection_border(mut grid, area, title, tint, box.rows.len() > height, s.theme)
+            for i in box.top..std.num.min(box.rows.len(), box.top + height) {
+                let row = box.rows[i]
+                let y = area.y + 1 + i - box.top
+                match box.content {
+                    .Symbol(text) | .Link(text) => den.view.inspection_row(mut grid, area, y, text, row, .None, s.theme),
+                    .Diagnostics(items) => {
+                        let item = items[row.section]
+                        den.view.inspection_row(mut grid, area, y, item.text, row, item.level, s.theme)
+                    },
+                }
+                if box.focused && box.row == i {
+                    focused = .Some(den.view.ScreenCaret { x: area.x + 1 + box.column, y })
+                }
+            }
+        }
+    }
+    if height == 0 { box.focused = false }
+    box.height = height
+    s.lsp.inspection = .Some(move box)
+    focused
+}

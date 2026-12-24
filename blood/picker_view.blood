@@ -1,0 +1,317 @@
+/// Draw the picker into Blood's terminal grid without replacing any pane.
+namespace den.picker_view;
+
+pub struct Geometry {
+    pub body: den.layout.Area,
+    pub main: den.layout.Area = empty(),
+    pub side: den.layout.Area = empty(),
+    pub input: den.layout.Area = empty(),
+    pub rule: den.layout.Area = empty(),
+    pub list: den.layout.Area = empty(),
+    pub preview_rule: den.layout.Area = empty(),
+    pub preview: den.layout.Area = empty(),
+    pub bordered: bool = false,
+}
+
+/// The supplied editing area excludes the global status row. Use this same
+/// geometry for hit eligibility and rendering; pass `for_grid` to honor an
+/// existing scissor or a frame area extending past the grid's dimensions.
+@derive(Copy)
+pub enum Footprint { Preview, FullList }
+
+pub fn geometry(body: den.layout.Area, grep_prompt: bool, footprint: Footprint = .Preview) -> Geometry {
+    if body.width == 0 || body.height == 0 { return Geometry { body } }
+    if grep_prompt {
+        let width = std.num.min(52, body.width)
+        let bordered = width >= 4 && body.height >= 3
+        let height = if bordered { 3u64 } else { 1u64 }
+        let main = centered(body, width, height)
+        main.y = body.y + std.num.min(body.height / 4, body.height - height)
+        let input = if bordered { inset(main) } else { main }
+        return Geometry { body, main, input, bordered }
+    }
+    let wide = body.width >= 120
+    let width = if wide { std.num.max(120, body.width * 4 / 5) } else { std.num.max(80, body.width / 2) + 2 }
+    let height = std.num.max(if wide { 5u64 } else { 32u64 }, (body.height + 1) * 4 / 5)
+    let panel = centered(body, std.num.min(width, std.num.max(body.width.saturating_sub(2), std.num.min(body.width, 4))),
+        std.num.min(height, std.num.max(body.height.saturating_sub(2), std.num.min(body.height, 5))))
+    let bordered = panel.width >= 4 && panel.height >= 5
+    let side_by_side = footprint is .Preview && wide && bordered
+    let main = if side_by_side { den.layout.Area { width: panel.width / 2, ..panel } } else { panel }
+    let inner = if bordered { inset(main) } else { main }
+    let input = den.layout.Area { height: 1, ..inner }
+    let rule = if bordered { den.layout.Area { y: input.y + 1, ..input } } else { empty() }
+    let list = den.layout.Area { y: input.y + 1 + rule.height, height: inner.height - 1 - rule.height, ..inner }
+    if list.width < 4 { list.height = 0 }
+    let layout = Geometry { body, main, input, rule, list, bordered }
+    if side_by_side {
+        layout.side = den.layout.Area { x: main.x + main.width, width: panel.width - main.width, ..panel }
+        layout.preview = inset(layout.side)
+    } else if footprint is .Preview && bordered && inner.width >= 4 && panel.height >= 14 {
+        let rows = panel.height * 2 / 5
+        layout.list.height -= rows + 1
+        let y = layout.list.y + layout.list.height
+        layout.preview_rule = den.layout.Area { y, height: 1, ..inner }
+        layout.preview = den.layout.Area { y: y + 1, height: rows, ..inner }
+    }
+    move layout
+}
+
+pub fn for_grid(g: terminal.Grid, body: den.layout.Area, controller: den.picker_ui.Controller, path_only: bool = false) -> Geometry {
+    let a = terminal.rect_intersect(rect(body), terminal.clip_rect(g))
+    let actual = den.layout.Area { x: a.x.to_u64(), y: a.y.to_u64(), width: a.w.to_u64(), height: a.h.to_u64() }
+    let full = path_only || controller.picker().source() is .Some(source) && source.pi_choices()
+    geometry(actual, controller.grep_prompt().is_some(), if full { .FullList } else { .Preview })
+}
+
+priv fn empty() -> den.layout.Area { den.layout.Area { x: 0, y: 0, width: 0, height: 0 } }
+
+priv fn centered(a: den.layout.Area, width: u64, height: u64) -> den.layout.Area {
+    den.layout.Area { x: a.x + (a.width - width) / 2, y: a.y + (a.height - height) / 2, width, height }
+}
+
+priv fn inset(a: den.layout.Area) -> den.layout.Area {
+    den.layout.Area { x: a.x + 1, y: a.y + 1, width: a.width - 2, height: a.height - 2 }
+}
+
+fn rect(a: den.layout.Area) -> ui.tokens.Area { terminal.rect(a.x, a.y, a.width, a.height) }
+
+@derive(Copy)
+pub struct Drawing {
+    pub caret: Option<den.view.ScreenCaret> = .None,
+    pub shape: terminal.CursorShape = .Block,
+}
+
+/// Paint after the editor panes and before the global chrome. Supply only a
+/// preview checked against this selection and the current backing snapshot.
+/// The caller passes the returned caret/shape and `controller.status()` to
+/// `den.view.draw_chrome_themed`; do not keep the document's caret as fallback.
+pub fn draw(mut g: terminal.Grid, layout: Geometry, controller: den.picker_ui.Controller,
+    preview: Option<view den.picker.Preview>, theme: den.theme.Theme) -> Drawing {
+    if !controller.active() || layout.input.width == 0 { return Drawing {} }
+    terminal.push_clip(mut g, rect(layout.body))
+    defer { terminal.pop_clip(mut g) }
+    if layout.side.width != 0 || (layout.body.width >= 120 && controller.picker().source() is .Some(source) && source.pi_choices()) {
+        backdrop(mut g, layout.body)
+    }
+    panel(mut g, layout.main, layout.bordered, theme)
+    let p = controller.picker()
+    if controller.grep_prompt() is .Some(prompt) {
+        if layout.bordered { title(mut g, edge(layout.main), den.picker_ui.grep_name(prompt.pattern),
+            den.picker_ui.case_name(prompt.casing), theme) }
+    } else {
+        if layout.bordered { title(mut g, edge(layout.main), heading(p), den.picker_ui.filter_name(p.mode()), theme) }
+        if layout.rule.width > 0 {
+            let controls = separator(p, layout.rule.width)
+            rule(mut g, layout.rule, controls, theme)
+        }
+        if layout.list.height > 0 {
+            paint_results(mut g, layout.list, controller, theme)
+        }
+        let preview_name = if p.selected() is .Some(row) { row.label.clone() } else { "Preview" }
+        if layout.side.width != 0 {
+            panel(mut g, layout.side, true, theme)
+            title(mut g, edge(layout.side), preview_name, "", theme)
+        } else if layout.preview_rule.width != 0 {
+            rule(mut g, layout.preview_rule, preview_name, theme)
+        }
+        if layout.preview.height > 0 {
+            if p.selected() is .Some(row) { paint_preview(mut g, layout.preview, preview, row, p, theme) }
+        }
+    }
+    let e = controller.editor()
+    let caret = paint_query(mut g, layout.input, controller, theme)
+    Drawing { caret, shape: den.view.cursor_shape(e.mode(), e.pending()) }
+}
+
+priv fn edge(a: den.layout.Area) -> den.layout.Area {
+    den.layout.Area { x: a.x + 1, width: a.width - 2, height: 1, ..a }
+}
+
+priv fn panel(mut g: terminal.Grid, area: den.layout.Area, bordered: bool, theme: den.theme.Theme) {
+    terminal.clear_rect(mut g, rect(area), ink(theme.overlay_foreground, theme.overlay_background))
+    if bordered { terminal.draw_box(mut g, rect(area), .Rounded, ink(theme.overlay_border, theme.overlay_background)) }
+}
+
+priv fn rule(mut g: terminal.Grid, row: den.layout.Area, text: str, theme: den.theme.Theme) {
+    terminal.hline(mut g, row.x, row.y, row.width, .Single, ink(theme.overlay_border, theme.overlay_background))
+    title(mut g, row, text, "", theme)
+}
+
+priv fn title(mut g: terminal.Grid, row: den.layout.Area, text: str, badge: str, theme: den.theme.Theme) {
+    if row.width < 5 || text.is_empty() { return }
+    let clean = visible(text)
+    let badge_text = if badge.is_empty() { "" } else { " $badge " }
+    let name_width = row.width.saturating_sub(badge_text.len() + 4)
+    if name_width == 0 { return }
+    let name = ui.tokens.fit_with(clean, name_width, .Middle, g.width_method)
+    let label = " $name "
+    let used = width(g, label) + badge_text.len()
+    let x = row.x + (row.width - used) / 2
+    let x = terminal.put_str_clipped(mut g, x, row.y, row.width, label, ink(theme.picker_title, theme.overlay_background))
+    let _ = terminal.put_str_clipped(mut g, x, row.y, badge_text.len(), badge_text, ink(theme.overlay_background, theme.overlay_border))
+}
+
+priv fn heading(p: den.picker.Picker) -> str {
+    if p.reviewing() { return "Marked results" }
+    match p.source() {
+        .Some(.Files(_)) => "Git Files", .Some(.Filesystem(_)) => "Filesystem",
+        .Some(.Changed(_)) => "Changed Files", .Some(.Buffers) => "Open Buffers · Ctrl-o focus",
+        .Some(.Recent) => "Recent Files", .Some(.Quickfix) => "Quickfix", .Some(.Locations) => "Locations",
+        .Some(.LanguageLocations(kind)) => kind.title(), .Some(.Diagnostics) => "Diagnostics",
+        .Some(.MarkdownHeadings(_)) => "Markdown headings",
+        .Some(.PiSessions(all)) => if all { "Pi sessions · All local" } else { "Pi sessions · This folder" },
+        .Some(.PiAgents) => "Pi agents", .Some(.Registers) => "Registers",
+        .Some(.Grep(req)) => {
+            let casing = den.picker_ui.case_name(req.casing)
+            let scope = if req.disk_only { "Disk" } else { "Disk + edits" }
+            "Filter · $casing · $scope"
+        },
+        .None => "Picker",
+    }
+}
+
+priv fn separator(p: den.picker.Picker, columns: u64) -> str {
+    if p.source() is .Some(.PiSessions(_)) { return "Enter: attach · Ctrl-f: scope · Ctrl-c: cancel" }
+    if p.source() is .Some(.PiAgents) { return "Enter: select · Ctrl-c: cancel" }
+    if p.source() is .Some(.Registers) {
+        return if columns >= 46 { "Enter put · Ctrl-d clear · Esc cancel" }
+            else if columns >= 28 { "Enter put · Ctrl-d clear" } else { "^D clear" }
+    }
+    if p.reviewing() { return "Ctrl-g back · Tab unmark" }
+    if p.source() is .Some(.MarkdownHeadings(_)) && p.mark_count() > 0 {
+        return "Choose one heading · Ctrl-g review · Ctrl-z clear"
+    }
+    if p.mark_count() > 0 {
+        let files = Set.new<std.path.OsPath>()
+        let buffers: Vec<den.buffers.Id> = []
+        let pins = 0u64
+        for i in 0..p.mark_count() {
+            let .Some(row) = p.pin_row(i) else { continue }
+            match row.target {
+                .File(path) => { let _ = files.insert(path.clone()); pins += 1 },
+                .Location(loc) => { let _ = files.insert(loc.path.clone()); pins += 1 },
+                .Buffer(id) => if !buffers.contains(id) { buffers.push(id) },
+                .Pinned(hit) => { let _ = files.insert(hit.location.path.clone()) },
+                .Diagnostic(hit) => { let _ = files.insert(hit.location.path.clone()); pins += 1 },
+                .Heading(_) | .PiChoice { .. } | .Register(_) => (),
+            }
+        }
+        let n = files.len() + buffers.len()
+        let text = if pins == 0 || p.source() is .Some(.Quickfix) { "Enter: $n items" }
+            else { "Enter: $n files · Ctrl-q: $pins pins" }
+        let full = "$text · Ctrl-g review · Ctrl-z clear"
+        return if full.len() + 2 <= columns { move full } else { move text }
+    }
+    match p.source() {
+        .Some(.Grep(_)) => "Ctrl-o query · Ctrl-y case · Ctrl-d disk",
+        .Some(.Files(scope)) if scope.checkout().is_none() => "Ctrl-f filesystem",
+        .Some(.Files(_) | .Filesystem(_) | .Changed(_) | .Recent) => "Insert path · Ctrl-y",
+        _ => "",
+    }
+}
+
+priv fn paint_query(mut g: terminal.Grid, row: den.layout.Area, c: den.picker_ui.Controller,
+    theme: den.theme.Theme) -> Option<den.view.ScreenCaret> {
+    let p = c.picker()
+    let fg = ink(theme.overlay_foreground, theme.overlay_background)
+    let muted = ink(theme.picker_muted, theme.overlay_background)
+    let accent = ink(theme.picker_accent, theme.overlay_background)
+    let end = row.x + row.width
+    let x = row.x
+    if c.grep_prompt() is .Some(prompt) {
+        if row.width >= 26 {
+            let casing = den.picker_ui.case_name(prompt.casing)
+            let source = if prompt.disk_only { "Disk" } else { "Disk + edits" }
+            let controls = "$casing · $source "
+            end -= width(g, controls)
+            let _ = terminal.put_str(mut g, end, row.y, controls, muted)
+        }
+    } else {
+        let matched = p.count()
+        let total = c.total()
+        let marked = p.mark_count()
+        let shown = 0u64
+        if marked > 0 {
+            for i in 0..matched {
+                if p.is_marked(i) { shown += 1 }
+                if shown == marked { break }
+            }
+        }
+        let hidden = marked - shown
+        let count = "$matched/$total"
+        let marks = if marked > 0 { "$marked marked · $hidden hidden" } else { "" }
+        let numbers = if marks.is_empty() { count.clone() }
+            else if width(g, marks) + count.len() + 8 < row.width { "$marks · $count" } else { marks.clone() }
+        let count_width = width(g, numbers)
+        if count_width + 4 <= row.width {
+            end -= count_width + 1
+            let _ = terminal.put_str(mut g, end, row.y, numbers, muted)
+        }
+        if p.source() is .Some(.Grep(req)) && end - x >= 23 {
+            let clean = visible(req.query)
+            x = terminal.put_str_fit(mut g, x, row.y, (end - x) / 3, clean, muted, .Right) + 1
+        }
+    }
+    if end - x >= 3 { x = terminal.put_str_clipped(mut g, x, row.y, 1, "", accent) + 1 }
+    if p.reviewing() && c.grep_prompt().is_none() { return .None }
+    let e = c.editor()
+    let text = e.text()
+    let at = e.cursor()
+    let available = end - x
+    if available == 0 { return .None }
+    let from = at
+    let span = if at < text.len() { std.num.max(1, cluster_width(g, text, at, text.next_grapheme(at))) } else { 1 }
+    let used = std.num.min(span, available)
+    while from > 0 {
+        let prev = text.prev_grapheme(from)
+        let cells = cluster_width(g, text, prev, from)
+        if used + cells > available { break }
+        used += cells
+        from = prev
+    }
+    let style = TextStyle { ink: fg, visual_bg: color(theme.picker_selection), roles: [], matches: [] }
+    let selection = e.selected_spans()
+    let _ = paint_text(mut g, den.layout.Area { x, y: row.y, width: available, height: 1 }, text, from,
+        style, selection.view_of())
+    .Some(den.view.ScreenCaret { x: x + used - std.num.min(span, available), y: row.y, span: std.num.min(span, available) })
+}
+
+priv fn backdrop(mut g: terminal.Grid, area: den.layout.Area) {
+    let a = Vec.with_capacity<u64>(area.width)
+    let b = Vec.with_capacity<u64>(area.width)
+    for y in area.y..area.y + area.height {
+        let left = area.x
+        let right = area.x + area.width
+        // Leave any glyph crossing the caller's scissor alone.
+        while left < right && terminal.cell_width(g, left, y) == 0 { left += 1 }
+        while left < right && right < g.cols && terminal.cell_width(g, right, y) == 0 { right -= 1 }
+        a.clear()
+        b.clear()
+        for x in left..right {
+            let cell = terminal.cell(g, x, y)
+            let ink = terminal.unpack_style(cell.a, cell.b)
+            let attr = if ink.fg is .Rgb { ink.attr } else { terminal.attr_with(ink.attr, terminal.ATTR_DIM) }
+            a.push(terminal.pack_cell_a_flags(terminal.unpack_glyph(cell.a), attr, terminal.unpack_width(cell.a), terminal.unpack_flags(cell.a)))
+            b.push(terminal.pack_cell_b(dim(ink.fg), dim(ink.bg)))
+        }
+        let _ = terminal.put_lanes(mut g, y, left, a.view_of(), b.view_of())
+    }
+}
+
+priv fn dim(ink: terminal.Color) -> terminal.Color {
+    match ink {
+        .Rgb { r, g, b } => terminal.rgb((r.to_u16() * 3 / 5).to_u8(), (g.to_u16() * 3 / 5).to_u8(), (b.to_u16() * 3 / 5).to_u8()),
+        _ => ink,
+    }
+}
+
+fn color(theme: den.theme.ThemeColor) -> terminal.Color {
+    match theme { .Terminal => .Default, .Rgb { r, g, b } => terminal.rgb(r, g, b) }
+}
+fn ink(fg: den.theme.ThemeColor, bg: den.theme.ThemeColor) -> terminal.Style { terminal.style_fg_bg(color(fg), color(bg)) }
+fn width(g: terminal.Grid, s: str) -> u64 { ui.tokens.str_width_with(s, g.width_method) }
+fn cluster_width(g: terminal.Grid, s: str, from: u64, to: u64) -> u64 {
+    ui.tokens.cluster_width_with(s, from, to, g.width_method)
+}
+fn visible(s: str) -> str { if terminal.has_term_hazard(s) { terminal.sanitize_visible(s) } else { s.clone() } }

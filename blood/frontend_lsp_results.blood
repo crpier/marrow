@@ -1,0 +1,192 @@
+namespace den.frontend
+
+struct LspRow {
+    location: den.picker.Location,
+    label: str,
+    source: Option<LspRevision> = .None,
+    disk: Option<std.sys.Stat> = .None,
+}
+
+const LSP_LINE_BYTES: u64 = 8192
+const LSP_DESTINATION_BYTES: u64 = 16 * 1024 * 1024
+const LSP_UNDO_BYTES: u64 = 32 * 1024 * 1024
+
+@derive(Copy)
+struct LspLines { row: u64 = 0, start: u64 = 0 }
+
+fn ending_lf(text: str, at: u64) -> Option<u64> {
+    try { .Some(text.find_from("\n", at)?) } catch { std.NotFound {} => .None }
+}
+
+fn LspLines.seek(mut lines: LspLines, text: str, row: u64) -> bool {
+    while lines.row < row {
+        let .Some(end) = ending_lf(text, lines.start) else { return false }
+        lines.start = end + 1
+        lines.row += 1
+    }
+    true
+}
+
+fn LspLines.end(lines: LspLines, text: str) -> u64 {
+    let .Some(end) = ending_lf(text, lines.start) else { return text.len() }
+    if end > lines.start && text.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+struct LspPoint { path: str, position: den.lsp.Position }
+
+fn inspection_reply(server: Server, query: LspQuery, ticket: den.lsp.Ticket, move result: den.lsp.LookupResult,
+    generation: std.sync.Atomic<u64>, state: Option<str>) -> LspReply needs { std.sys.Fs } {
+    let (rows, files) = match move result {
+        .Locations(locations) => lsp_location_rows(server, locations.view_of(), ticket.encoding, query.generation, generation, state),
+        .Symbols(symbols) => (lsp_symbol_rows(server, ticket.path, symbols.view_of()), Vec.new<den.buffers.LspFile>()),
+        .Hover(help) => return .Help { query, text: if move help is .Some(hover) { hover_text(move hover) } else { "" } },
+        .TimedOut => return .Result { query, rows: [], problem: "Language server lookup timed out" },
+        .ServerError(_) => return .Result { query, rows: [], problem: "Language server rejected the lookup" },
+        _ => return .Result { query, rows: [], problem: "Invalid language server reply" },
+    }
+    .Result { query, rows: move rows, files: move files }
+}
+
+fn lsp_location_rows(server: Server, locations: [den.lsp.Location], encoding: den.lsp.Encoding, token: u64,
+    generation: std.sync.Atomic<u64>, state: Option<str>) -> (Vec<LspRow>, Vec<den.buffers.LspFile>) needs { std.sys.Fs } {
+    let points: Vec<LspPoint> = []
+    for loc in locations {
+        if token != generation.load(.Acquire) { return ([], []) }
+        // Canonicalize aliases before deduplication and before checking for an
+        // unsaved snapshot. No URI other than a local file reached this point.
+        let path = if server.session.synced_text(loc.path).is_some() { loc.path.clone() }
+            else {
+                let resolved = resolve_lsp_path(loc.path)
+                let .Some(path) = resolved else { continue }
+                move path
+            }
+        if terminal.has_term_hazard(path) { continue }
+        points.push(LspPoint { path: move path, position: loc.range.start })
+    }
+    points.sort_by(|a, b| {
+        let paths = std.text.cmp(a.path, b.path)
+        if paths != .Equal { paths }
+        else if a.position.line != b.position.line { a.position.line.cmp(b.position.line) }
+        else { a.position.character.cmp(b.position.character) }
+    })
+    let rows: Vec<LspRow> = []
+    let files: Vec<den.buffers.LspFile> = []
+    let remaining = LSP_DESTINATION_BYTES
+    let undo_budget = LSP_UNDO_BYTES
+    let i = 0u64
+    while i < points.len() {
+        if token != generation.load(.Acquire) { return ([], []) }
+        let path = points[i].path
+        let first = i
+        i += 1
+        while i < points.len() && points[i].path == path { i += 1 }
+        let group = points.view_of()[first..i]
+        if server.session.synced_text(path) is .Some(text) {
+            add_location_rows(mut rows, path, text, group, encoding, lsp_stamp(server, path), .None)
+        } else {
+            let .Some(stat) = regular_entry(path) else { continue }
+            if files.len() == 64 || stat.len > remaining || stat.len > den.lsp.MAX_SOURCE_BYTES { continue }
+            let undo_bytes = den.history.lsp_undo_size(state, path)
+            if undo_bytes > undo_budget { continue }
+            undo_budget -= undo_bytes
+            remaining -= stat.len
+            if move lsp_destination_text(path, stat) is .Some(text) {
+                let count = rows.len()
+                add_location_rows(mut rows, path, text, group, encoding, .None, .Some(stat))
+                if rows.len() != count && token == generation.load(.Acquire) {
+                    files.push(den.buffers.prepare_lsp_file(path, move text, stat, state))
+                }
+            }
+        }
+    }
+    (move rows, move files)
+}
+
+fn resolve_lsp_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path) { .Ok(resolved) => .Some(move resolved), .Err(_) => .None }
+}
+
+fn lsp_destination_text(path: str, stat: std.sys.Stat) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let content = std.sys.Fs.read_regular_bounded_nofollow(path, stat.len)?
+        let text = content.to_str()?
+        if regular_entry(path) != .Some(stat) || text.contains("\0") { .None } else { .Some(move text) }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+fn lsp_stamp(server: Server, path: str) -> Option<LspRevision> {
+    for stamp in server.sent { if stamp.path == path { return .Some(stamp.source) } }
+    .None
+}
+
+fn add_location_rows(mut rows: Vec<LspRow>, path: str, text: str, points: [LspPoint], encoding: den.lsp.Encoding,
+    source: Option<LspRevision>, disk: Option<std.sys.Stat>) {
+    // Den rows follow LF/CRLF. Do not silently interpret lone CR as LF, or
+    // map the subsequent LSP rows to the wrong lines in the editor.
+    if lone_cr(text) { return }
+    let lines = LspLines {}
+    let previous: Option<(u64, u64)> = .None
+    let name = std.path.file_name_in(.Posix, path) ?? path.clone()
+    for point in points {
+        let row = point.position.line
+        if !lines.seek(text, row) { break }
+        let end = lines.end(text)
+        let expected: view str = text[lines.start..end]
+        let .Some(column) = encoding.byte_offset(expected, den.lsp.Position { line: 0, character: point.position.character }, true) else { continue }
+        if previous == .Some((row, column)) { continue }
+        previous = .Some((row, column))
+        rows.push(LspRow { location: lsp_picker_location(path, row, column, expected),
+            label: "$name:${row + 1}", source, disk })
+    }
+}
+
+priv fn lsp_picker_location(path: str, row: u64, column: u64, text: str) -> den.picker.Location {
+    let end = text.floor_char_boundary(std.num.min(text.len(), LSP_LINE_BYTES))
+    den.picker.Location { path: std.path.OsPath.from_str(path), line: row, column,
+        expected: text[..end].clone(), complete: end == text.len() }
+}
+
+fn lone_cr(text: str) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let found = try { text.find_from("\r", at)? } catch { std.NotFound {} => return false }
+        if found + 1 == text.len() || text.byte(found + 1) != '\n' { return true }
+        at = found + 2
+    }
+    false
+}
+
+struct LspSymbol { label: str, offset: u64 }
+
+fn flatten_lsp_symbols(mut out: Vec<LspSymbol>, symbols: [den.lsp.Symbol], scope: str) {
+    for symbol in symbols {
+        let container = symbol.container ?? scope
+        let label = if container.is_empty() { symbol.name.clone() } else { "$container::${symbol.name}" }
+        out.push(LspSymbol { label: label.clone(), offset: symbol.selection.start })
+        flatten_lsp_symbols(mut out, symbol.children.view_of(), label)
+    }
+}
+
+fn lsp_symbol_rows(server: Server, path: str, symbols: [den.lsp.Symbol]) -> Vec<LspRow> {
+    let .Some(text) = server.session.synced_text(path) else { return [] }
+    let .Some(stamp) = lsp_stamp(server, path) else { return [] }
+    if lone_cr(text) || terminal.has_term_hazard(path) { return [] }
+    let names: Vec<LspSymbol> = []
+    flatten_lsp_symbols(mut names, symbols, "")
+    names.sort_by(|a, b| a.offset.cmp(b.offset))
+    let rows: Vec<LspRow> = []
+    let lines = LspLines {}
+    let next = ending_lf(text, 0) ?? text.len()
+    for symbol in move names {
+        while next < symbol.offset {
+            lines.row += 1
+            lines.start = next + 1
+            next = ending_lf(text, lines.start) ?? text.len()
+        }
+        let end = if next > lines.start && text.byte(next - 1) == '\r' { next - 1 } else { next }
+        if symbol.offset > end { continue }
+        rows.push(LspRow { label: move symbol.label, source: .Some(stamp),
+            location: lsp_picker_location(path, lines.row, symbol.offset - lines.start, text[lines.start..end]) })
+    }
+    rows
+}

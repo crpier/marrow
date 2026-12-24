@@ -1,0 +1,55 @@
+namespace den.buffers
+
+// Store.index is file-private in Blood 0.0.20.
+priv fn Store.clipboard_index(s: Store, id: Id) -> Option<u64> {
+    for i in 0..s.entries.len() { if s.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Ex commands use the same workspace bank that Store.handle installs for keys.
+pub fn Store.clipboard_command(mut s: Store, id: Id, command: str) -> bool {
+    let .Some(i) = s.clipboard_index(id) else { return false }
+    if s.bank_owner != .Some(id) {
+        if s.bank_owner is .Some(owner) && s.clipboard_index(owner) is .Some(old) {
+            s.parked_bank = s.entries[old].edit.swap_bank(den.editing.Bank.new())
+        }
+        let bank = std.mem.replace(mut s.parked_bank, den.editing.Bank.new())
+        let _ = s.entries[i].edit.swap_bank(move bank)
+        s.bank_owner = .Some(id)
+    }
+    s.entries[i].edit.clipboard_command(command)
+}
+
+pub struct ClipboardEvents {
+    pub request: Option<den.clipboard.Request>,
+    pub notice: Option<str>,
+}
+
+/// The frontend drains effects and notices after routing input, even when the
+/// editor refused the requested edit and there is no request to perform.
+pub fn Store.take_clipboard_events(mut s: Store) -> Option<ClipboardEvents> {
+    let i = s.clipboard_index(s.bank_owner?)?
+    .Some(ClipboardEvents { request: s.entries[i].edit.take_clipboard_request(),
+        notice: s.entries[i].edit.take_clipboard_message() })
+}
+
+/// Settle a request wherever the workspace bank now lives. Only its original,
+/// still-current editor can apply a paste; the caller checks window ownership.
+pub fn Store.finish_clipboard(mut s: Store, target: Option<Id>, request: u64,
+    completion: den.clipboard.Completion) -> Option<str>
+{
+    if s.bank_owner is .Some(owner) && s.clipboard_index(owner) is .Some(i) {
+        if target != .Some(owner) { s.entries[i].edit.cancel_clipboard_paste() }
+        if !s.entries[i].edit.finish_clipboard(request, completion) { return .None }
+        return s.entries[i].edit.take_clipboard_message()
+    }
+    // Following reload/close, the parked bank still owns the canceled job.
+    // Do not install it in an unrelated editor merely to consume the result.
+    let placeholder = den.editing.Editor.new("")
+    let empty = placeholder.swap_bank(std.mem.replace(mut s.parked_bank, den.editing.Bank.new()))
+    placeholder.cancel_clipboard_paste()
+    let settled = placeholder.finish_clipboard(request, completion)
+    let notice = if settled { placeholder.take_clipboard_message() } else { .None }
+    s.parked_bank = placeholder.swap_bank(move empty)
+    notice
+}

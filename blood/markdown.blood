@@ -1,0 +1,383 @@
+/// Terminal-independent, read-only Markdown projection. No filesystem, network or media decoding.
+namespace den.markdown;
+
+pub const MAX_SOURCE_BYTES: u64 = 512 * 1024
+pub const MAX_RENDERED_BYTES: u64 = 2 * 1024 * 1024
+priv const MAX_HIGHLIGHTED_FENCES: u64 = 128
+
+@derive(Copy, Eq, std.Show)
+pub struct TooLarge { pub limit: u64 }
+
+/// Half-open UTF-8 byte coordinates in the indicated text, never terminal cells.
+@derive(Copy, Eq, std.Show)
+pub struct Range { pub start: u64, pub end: u64 }
+
+@derive(Copy, Eq, std.Show)
+pub struct Marks {
+    pub heading: bool = false,
+    pub strong: bool = false,
+    pub emphasis: bool = false,
+    pub code: bool = false,
+    pub link: bool = false,
+    pub quote: bool = false,
+    pub strike: bool = false,
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct StyleSpan { pub range: Range, pub marks: Marks }
+
+pub struct Link { pub range: Range, pub destination: str }
+
+@derive(Copy, Eq, std.Show)
+pub enum MediaKind { Image, Video }
+
+pub struct Media {
+    pub range: Range,
+    pub kind: MediaKind,
+    pub standalone: bool,
+    /// A local reference only. The caller must enforce its own filesystem policy before opening it.
+    pub destination: Option<str>,
+}
+
+pub struct Heading {
+    pub source: Range,
+    pub rendered: Range,
+    pub level: u8,
+    pub title: str,
+    pub anchor: str,
+    /// Index into the same outline (the nearest preceding heading of a lower level).
+    pub parent: Option<u64>,
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct Fence { pub range: Range, pub language: den.syntax.Language }
+
+@derive(Copy, Eq, std.Show)
+pub struct RowOrigin { pub source: u64, pub rendered: u64 }
+
+/// All projected ranges index `text`; source ranges and rows index the retained `source`.
+/// Marks and syntax are independent layers. This snapshot does not edit the source or wrap rows.
+pub struct Snapshot {
+    pub source: str,
+    pub text: str,
+    pub spans: Vec<StyleSpan>,
+    pub syntax: Vec<den.syntax.Span>,
+    pub links: Vec<Link>,
+    pub media: Vec<Media>,
+    pub headings: Vec<Heading>,
+    pub fences: Vec<Fence>,
+    pub verbatim: Vec<Range>,
+    pub tables: Vec<Table>,
+    /// Sorted, deduplicated (source line, rendered line) pairs. Decorative rows and hidden
+    /// markup are omitted. These are row origins, not an inline character/citation map.
+    pub origins: Vec<RowOrigin>,
+    priv anchors: Map<str, u64>,
+    priv source_starts: Vec<u64>,
+    priv rendered_starts: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct Origin { source: Range, rendered: u64 }
+
+priv struct Fragment {
+    text: std.bytes.Bytes,
+    spans: Vec<StyleSpan>,
+    links: Vec<Link>,
+    media: Vec<Media>,
+    origins: Vec<Origin>,
+    overflow: bool,
+}
+
+priv fn fragment() -> Fragment {
+    Fragment { text: std.bytes.Bytes.new(), spans: [], links: [], media: [], origins: [], overflow: false }
+}
+
+priv fn control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+/// The md events are already decoded UTF-8. Replace terminal controls before retaining text.
+priv fn write(mut out: Fragment, bytes: [u8], marks: Marks, cell: bool) {
+    if out.overflow || bytes.len == 0 { return }
+    let start = out.text.len()
+    if bytes.len > MAX_RENDERED_BYTES - start { out.overflow = true; return }
+    let at = 0u64
+    let copied = 0u64
+    while at < bytes.len {
+        let b = bytes[at]
+        if (b < 32 && b != '\n' && b != '\t') || b == 127 || (b == 0xC2 && at + 1 < bytes.len && bytes[at + 1] >= 128 && bytes[at + 1] <= 159) || (cell && (b == '\n' || b == '\t')) {
+            out.text.push_bytes(bytes[copied..at])
+            if cell && (b == '\n' || b == '\t') { out.text.push_byte(' ') }
+            else {
+                out.text.push_str("�")
+                if b == 0xC2 { at += 1 }
+            }
+            copied = at + 1
+            if out.text.len() > MAX_RENDERED_BYTES { out.overflow = true; return }
+        }
+        at += 1
+    }
+    out.text.push_bytes(bytes[copied..])
+    if out.text.len() > MAX_RENDERED_BYTES { out.overflow = true; return }
+    add_style(mut out.spans, Range { start, end: out.text.len() }, marks)
+}
+
+priv fn add_style(mut spans: Vec<StyleSpan>, range: Range, marks: Marks) {
+    if range.start >= range.end || marks == (Marks {}) { return }
+    let n = spans.len()
+    if n > 0 && spans[n - 1].range.end == range.start && spans[n - 1].marks == marks {
+        spans[n - 1].range.end = range.end
+    } else { spans.push(StyleSpan { range, marks }) }
+}
+
+priv fn shift(range: Range, by: u64) -> Range { Range { start: range.start + by, end: range.end + by } }
+priv fn raw_range(span: md.Span) -> Range { Range { start: span.start, end: span.end } }
+
+priv fn merge(mut out: Fragment, move part: Fragment) {
+    if out.overflow { return }
+    let by = out.text.len()
+    if part.overflow || part.text.len() > MAX_RENDERED_BYTES - by { out.overflow = true; return }
+    out.text.push_bytes(part.text.view_of())
+    for span in part.spans { add_style(mut out.spans, shift(span.range, by), span.marks) }
+    for link in move part.links { out.links.push(Link { range: shift(link.range, by), destination: move link.destination }) }
+    for media in move part.media {
+        out.media.push(Media {
+            range: shift(media.range, by), kind: media.kind, standalone: media.standalone,
+            destination: move media.destination,
+        })
+    }
+    for origin in part.origins { out.origins.push(Origin { source: origin.source, rendered: origin.rendered + by }) }
+}
+
+priv struct Projection {
+    body: Fragment,
+    headings: Vec<Heading>,
+    fences: Vec<Fence>,
+    verbatim: Vec<Range>,
+    tables: Vec<Table>,
+    anchors: Map<str, u64>,
+    anchor_counts: Map<str, u64>,
+    gap: u64,
+    media_tail: bool,
+    extension_end: u64,
+}
+
+priv fn projection() -> Projection {
+    Projection { body: fragment(), headings: [], fences: [], verbatim: [], tables: [], anchors: Map.new(), anchor_counts: Map.new(), gap: 0, media_tail: false, extension_end: 0 }
+}
+
+/// Space blocks lazily: a standalone label replaces decorative paragraph space, but not a
+/// literal empty line inside a code block. No gaps are emitted after the last block.
+priv fn begin_block(mut p: Projection, media_head: bool) {
+    let gap = if p.media_tail || media_head { std.num.min(p.gap, 1) } else { p.gap }
+    let n = p.body.text.len()
+    if n > 0 && gap > 0 {
+        let bytes = p.body.text.view_of()
+        let present = if bytes[n - 1] != '\n' { 0u64 } else if n > 1 && bytes[n - 2] == '\n' { 2u64 } else { 1u64 }
+        if present < gap { write(mut p.body, if present + 1 == gap { "\n" } else { "\n\n" }, Marks {}, false) }
+    }
+    p.media_tail = false
+    p.gap = 0
+}
+
+priv fn request_gap(mut p: Projection, rows: u64) { p.gap = std.num.max(p.gap, rows) }
+
+/// Render one complete document or Pi message. Parse messages independently so an unfinished
+/// fence or reference definition in one cannot affect any other message.
+pub fn render(source: str) -> Snapshot fails { TooLarge } { render_owned(source.clone())? }
+
+fn render_owned(move source: str) -> Snapshot fails { TooLarge } {
+    if source.len() > MAX_SOURCE_BYTES { fail TooLarge { limit: MAX_SOURCE_BYTES } }
+    let p = projection()
+    md.parse_events(source, .Gfm) { batch, mut inlines =>
+        if !p.body.overflow { blocks(batch, mut inlines, source, mut p) }
+    }
+    if p.body.overflow { fail TooLarge { limit: MAX_RENDERED_BYTES } }
+    let bytes = p.body.text.view_of()
+    let end = bytes.len
+    while end > 0 && bytes[end - 1] == '\n' { end -= 1 }
+    p.body.text.truncate(end)
+    let text = p.body.text.into_str() ?? ""
+    let source_starts = line_starts(source)
+    let rendered_starts = line_starts(text)
+    let origins = resolve_origins(p.body.origins.view_of(), source_starts.view_of(), rendered_starts.view_of(), text.len())
+    let spans: Vec<StyleSpan> = []
+    for span in p.body.spans {
+        if span.range.start < end {
+            spans.push(StyleSpan { range: Range { start: span.range.start, end: std.num.min(span.range.end, end) }, marks: span.marks })
+        }
+    }
+    let verbatim: Vec<Range> = []
+    for r in p.verbatim {
+        if r.start < end { verbatim.push(Range { start: r.start, end: std.num.min(r.end, end) }) }
+    }
+    let fences: Vec<Fence> = []
+    let syntax: Vec<den.syntax.Span> = []
+    for f in p.fences {
+        if f.range.start >= end { continue }
+        let stop = std.num.min(f.range.end, end)
+        fences.push(Fence { range: Range { start: f.range.start, end: stop }, language: f.language })
+        if syntax.len() >= den.syntax.MAX_SPANS { continue }
+        let highlights = den.syntax.highlight(f.language, text[f.range.start..stop])
+        if highlights.len() <= den.syntax.MAX_SPANS - syntax.len() {
+            for span in highlights {
+                syntax.push(den.syntax.Span { start: f.range.start + span.start, end: f.range.start + span.end, role: span.role })
+            }
+        }
+    }
+    let links: Vec<Link> = []
+    for link in move p.body.links {
+        if link.range.start < end {
+            links.push(Link {
+                range: Range { start: link.range.start, end: std.num.min(link.range.end, end) },
+                destination: move link.destination,
+            })
+        }
+    }
+    for h in mut p.headings { h.rendered.end = std.num.min(h.rendered.end, end) }
+    clamp_tables(mut p.tables, end)
+    Snapshot {
+        source: move source, text: move text, spans: move spans, syntax: move syntax,
+        links: move links, media: move p.body.media, headings: move p.headings,
+        fences: move fences, verbatim: move verbatim, tables: move p.tables,
+        origins: move origins, anchors: move p.anchors,
+        source_starts: move source_starts, rendered_starts: move rendered_starts,
+    }
+}
+
+priv fn pandoc_slot(raw: str, start: u64, event: md.Block, top_level: bool) -> bool {
+    top_level && (event is .Para { .. } | .Rule) && (start == 0 || raw.byte(start - 1) == '\n')
+}
+
+priv fn blocks(batch: md.Batch, mut parser: md.Inlines, raw: str, mut p: Projection) {
+    // Container events close within their batch. A top-level separator can be pending across batches.
+    let quotes = 0u64
+    let lists = 0u64
+    let item_prefix_end: Option<u64> = .None
+    for i in 0..batch.events.len {
+        if p.body.overflow { return }
+        let event = batch.events[i]
+        let source = raw_range(batch.sources[i])
+        if source.start < p.extension_end { continue }
+        if pandoc_slot(raw, source.start, event, quotes == 0 && lists == 0) && project_pandoc(mut p, raw, source.start) {
+            continue
+        }
+        let marks = Marks { quote: quotes > 0 }
+        match event {
+            .Quote { count } => {
+                separate_from_item_prose(mut p, lists, item_prefix_end)
+                quotes += count
+            }
+            .EndQuote { count } => { quotes -= count; request_gap(mut p, 2) }
+            .Item { kind, position, task } => {
+                if position is .First { .. } { lists += 1 }
+                request_gap(mut p, 1)
+                begin_block(mut p, false)
+                let from = p.body.text.len()
+                for _ in 1..std.num.min(lists, 16) { write(mut p.body, "  ", marks, false) }
+                match kind {
+                    .Bullet => write(mut p.body, "• ", marks, false),
+                    .Ordered { start } => write(mut p.body, "$start. ", marks, false),
+                }
+                match task {
+                    .Checked => write(mut p.body, "[x] ", marks, false),
+                    .Unchecked => write(mut p.body, "[ ] ", marks, false),
+                    .None => (),
+                }
+                p.body.origins.push(Origin { source: Range { start: source.start, end: source.start + 1 }, rendered: from })
+                item_prefix_end = .Some(p.body.text.len())
+            }
+            .EndItem => { item_prefix_end = .None; request_gap(mut p, 1) }
+            .EndList { count, .. } => {
+                lists -= count
+                item_prefix_end = .None
+                request_gap(mut p, if lists == 0 { 2 } else { 1 })
+            }
+            .Para { text, .. } => {
+                if project_video(mut p, text.slice(batch.text), raw_range(batch.source_span(text)), marks) { continue }
+                append_inline(mut p, project_inline(batch, text, mut parser, marks, false))
+                if !md.is_tight_para(batch.events, i) { request_gap(mut p, 2) }
+            }
+            .Heading { level, text } => {
+                separate_from_item_prose(mut p, lists, item_prefix_end)
+                let head_marks = marks
+                head_marks.heading = true
+                let part = project_inline(batch, text, mut parser, head_marks, false)
+                let title = normalize_title(part.text.view_of())
+                let start = append_inline(mut p, move part)
+                let end = p.body.text.len()
+                if start < end && title.len() > 0 {
+                    add_heading(mut p, source, Range { start, end }, level.to_u8(), move title)
+                }
+                request_gap(mut p, 2)
+            }
+            .Rule => {
+                request_gap(mut p, 1)
+                begin_block(mut p, false)
+                p.body.origins.push(Origin { source, rendered: p.body.text.len() })
+                write(mut p.body, "───", marks, false)
+                request_gap(mut p, 2)
+            }
+            .Table { text, layout } => project_table(mut p, batch, text, layout, mut parser, marks),
+            .Code { text, info } => {
+                separate_from_item_prose(mut p, lists, item_prefix_end)
+                let tag = fence_tag(info.slice(batch.text))
+                project_literal(mut p, batch, text, den.syntax.Language.for_fence(tag), marks)
+            }
+            .Raw { text } => {
+                separate_from_item_prose(mut p, lists, item_prefix_end)
+                if !project_video(mut p, text.slice(batch.text), raw_range(batch.source_span(text)), marks) {
+                    project_literal(mut p, batch, text, .Plain, marks)
+                }
+            }
+        }
+    }
+}
+
+priv fn separate_from_item_prose(mut p: Projection, lists: u64, prefix_end: Option<u64>) {
+    if lists > 0 && prefix_end != .Some(p.body.text.len()) { request_gap(mut p, 1) }
+}
+
+priv fn fence_tag(raw: [u8]) -> str {
+    let start = 0u64
+    while start < raw.len && (raw[start] == ' ' || raw[start] == '\t') { start += 1 }
+    let end = start
+    while end < raw.len && raw[end] != ' ' && raw[end] != '\t' { end += 1 }
+    if end - start > 12 { return "" }
+    std.bytes.to_str(raw[start..end]) ?? ""
+}
+
+priv fn project_literal(mut p: Projection, batch: md.Batch, span: md.Span, language: den.syntax.Language, marks: Marks) {
+    begin_block(mut p, false)
+    let code = marks
+    code.code = true
+    let start = p.body.text.len()
+    let at = span.start
+    while at < span.end && !p.body.overflow {
+        let lf = std.bytes.find_byte(batch.text, at, span.end, '\n')
+        let end = if lf < span.end { lf + 1 } else { lf }
+        p.body.origins.push(Origin {
+            source: raw_range(batch.source_span(md.Span { start: at, end })), rendered: p.body.text.len(),
+        })
+        write(mut p.body, batch.text[at..end], code, false)
+        at = end
+    }
+    let range = Range { start, end: p.body.text.len() }
+    if range.start < range.end {
+        p.verbatim.push(range)
+        if !(language is .Plain) && p.fences.len() < MAX_HIGHLIGHTED_FENCES { p.fences.push(Fence { range, language }) }
+    }
+    request_gap(mut p, 2)
+}
+
+priv fn append_inline(mut p: Projection, move part: Fragment) -> u64 {
+    if part.text.len() == 0 && !part.overflow { return p.body.text.len() }
+    let media = part.media.view_of()
+    let media_head = media.len > 0 && media[0].standalone && media[0].range.start == 0
+    let media_tail = media.len > 0 && media[media.len - 1].standalone && media[media.len - 1].range.end == part.text.len()
+    begin_block(mut p, media_head)
+    let start = p.body.text.len()
+    // A label sharing an existing rendered line (for instance with a list prefix) is inline.
+    if start > 0 && p.body.text.view_of()[start - 1] != '\n' && media_head { part.media[0].standalone = false }
+    p.media_tail = media_tail && (part.media.len() > 1 || part.media[0].standalone)
+    merge(mut p.body, move part)
+    start
+}

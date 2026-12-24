@@ -1,0 +1,52 @@
+namespace den.display_rows
+
+test "indexed wrap keeps logical columns, fits complete clusters, and preserves bytes" {
+    let text = den.text_store.Text.new("  ab\t界e\u{301}\x1b!\r\nq")
+    let space = Space { width: 7 }
+    let scratch = ""
+    let first = Walker.at(text, space, Start {})
+    let a = first.next(text, space, .None, mut scratch)
+    let b = first.next(text, space, .None, mut scratch)
+    assert text.slice(a.start.byte, a.end) == "  ab\t"
+    assert text.slice(b.start.byte, b.end) == "界e\u{301}\x1b!"
+    assert b.start.column == 6 && b.indent == 0 && b.last
+    assert destination(text, space, b, 1, false, mut scratch).byte == b.start.byte
+    assert destination(text, space, b, 2, false, mut scratch).byte == b.start.byte + 3
+    assert first.next(text, space, .None, mut scratch).start.row == 1
+    let hazard = glyph("\x1b", 0, 1, 0, .Unicode)
+    assert hazard.scalar == .Some(0xfffd) && hazard.width == 1
+}
+
+test "backward projection retains a nearby checkpoint on a long logical line" {
+    let body = "0123456789".repeat(10_000)
+    let text = den.text_store.Text.new(move body)
+    let space = Space { width: 10 }
+    let scratch = ""
+    let tail = containing(text, space, 95_305, .None, .None, mut scratch)
+    let back = before(text, space, tail.start, 3, .None, .None, mut scratch)
+    assert back.start.byte == 95_270
+    assert back.checkpoint.byte == 94_630
+    let one = before(text, space, back.start, 1, .None, .Some(back.checkpoint), mut scratch)
+    assert one.start.byte == 95_260
+    assert one.checkpoint == back.checkpoint
+}
+
+test "word flow is optional and its ranges include the separator" {
+    let text = den.text_store.Text.new("aa bbbbbbbbb z")
+    let literal = Space { width: 6, flow: .Literal }
+    let prose = Space { width: 6, flow: .Prose }
+    let scratch = ""
+    let source = Walker.at(text, literal, Start {})
+    let reader = Walker.at(text, prose, Start {})
+    assert source.next(text, literal, .None, mut scratch).end == 6
+    assert reader.next(text, prose, .None, mut scratch).end == 3
+    assert reader.next(text, prose, .None, mut scratch).end == 9
+
+    let indented = den.text_store.Text.new("  abcdefghijklmnopqrstuv tail")
+    let source_space = Space { width: 22 }
+    let code_space = Space { width: 22, flow: .Literal }
+    let source_row = containing(indented, source_space, 22, .None, .None, mut scratch)
+    let code_row = containing(indented, code_space, 22, .None, .None, mut scratch)
+    assert source_row.indent == 2 && code_row.indent == 0
+    assert source_row.start.byte == 22 && source_row.start == code_row.start
+}

@@ -1,0 +1,274 @@
+namespace den.frontend
+
+struct PiSessions {
+    ticket: den.picker.Ticket,
+    directory: str,
+    epoch: Option<u64>,
+    all: bool = false,
+    rows: Vec<den.roam.SessionRow> = [],
+    check: Option<den.roam.SessionRow> = .None,
+    due: u64,
+    started: bool = false,
+    loaded: bool = false,
+}
+
+struct PiAgents {
+    ticket: den.picker.Ticket,
+    epoch: u64,
+    rows: Vec<den.roam.Agent> = [],
+}
+
+fn Session.pi_sessions(mut s: Session, t: TerminalUi, now: u64) needs { std.sys.Env, std.sys.Fs } {
+    if s.pi_tab() && !s.pi.directory.is_empty() {
+        let directory = s.pi.directory.clone()
+        s.begin_picker_input(now)
+        s.pi_begin_sessions(directory, now)
+    } else if std.sys.which("git", .BinaryOnly).is_some() {
+        s.resolve_picker(.PiSessions, t.launch_dir, now)
+    } else {
+        let directory = pi_directory_without_git(s.project_facts(t.launch_dir))
+        s.begin_picker_input(now)
+        s.pi_begin_sessions(directory, now)
+    }
+}
+
+// Live transcript refreshes can move its revision and tail without
+// moving input ownership. Only the original pane and item own this choice.
+fn Session.pi_picker_origin(s: Session) -> den.picker_ui.Origin {
+    den.picker_ui.Origin { pane: s.active.pane, item: .Some(s.active.id) }
+}
+
+fn Session.pi_begin_sessions(mut s: Session, directory: str, now: u64) {
+    let pick = s.picker.control.begin(.PiSessions(false), s.pi_picker_origin())
+    s.pi.agent_picker = .None
+    s.pi.sessions = .Some(PiSessions { ticket: pick.ticket, directory: directory.clone(), epoch: s.pi.epoch, due: now })
+}
+
+fn Session.pi_list_deadline(s: Session) -> u64 {
+    if s.pi.sessions is .Some(list) { list.due } else { 0 }
+}
+
+fn Session.pi_toggle_scope(mut s: Session, height: u64) {
+    let .Some(list) = move s.pi.sessions.take() else { return }
+    if list.check.is_none() {
+        list.all = !list.all
+        s.picker.control.pi_scope(list.ticket, list.all)
+        if list.loaded { s.pi_session_rows(list) }
+        s.picker.control.fit(height)
+    }
+    s.pi.sessions = .Some(move list)
+}
+
+fn Session.pi_session_rows(mut s: Session, list: PiSessions) {
+    let rows: Vec<den.picker.Candidate> = []
+    for row in list.rows {
+        if !list.all && row.directory != list.directory { continue }
+        let name = safe_inspection_text(row.name, false)
+        let explicit = !name.trim_view().is_empty() && name != "New session"
+        let label = if explicit { move name } else { "Unnamed session" }
+        let detail = "${safe_inspection_text(row.directory, false)} · ${safe_inspection_text(row.id, false)}"
+        rows.push(den.picker.Candidate { target: .PiChoice { key: row.id.clone(), accent: explicit }, label: move label, detail })
+    }
+    let empty = rows.is_empty()
+    let _ = s.picker.control.install(list.ticket, move rows)
+    if empty {
+        let why = if list.all { "No accessible local Pi sessions" } else { "No Pi sessions in this folder · Ctrl-f: all local" }
+        let _ = s.picker.control.reject(list.ticket, why)
+    }
+}
+
+fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    let .Some(list) = move s.pi.sessions.take() else { return false }
+    if !(s.picker.control.picker().source() is .Some(.PiSessions(_))) {
+        roam.cancel_sessions()
+        return false
+    }
+    if list.due == 0 || now < list.due {
+        s.pi.sessions = .Some(move list)
+        return false
+    }
+    let reply: den.roam.ListUpdate = if !list.started {
+        try {
+            roam.list_sessions(pi_config()?)?
+            list.started = true
+            .Waiting
+        } catch { e => .Failed(move e) }
+    } else { roam.poll_sessions() }
+    list.due = 0
+    list.started = false
+    let redraw = true
+    match move reply {
+        .Waiting => { list.due = now + PI_POLL_NS; list.started = true; redraw = false },
+        .Sessions(rows) => {
+            if list.check is .Some(target) {
+                let found = for row in rows {
+                    if row.id == target.id && row.directory == target.directory { break true }
+                } else { false }
+                let height = picker_rows(document_body(t), s.picker.control)
+                s.picker.control.fit(height)
+                let picked = s.picker.control.pi_choice(height, s.pi_picker_origin())
+                if !found || !(picked is .Some(key) && key == target.id) || list.epoch != s.pi.epoch || s.pi.attaching() {
+                    s.picker.feedback = "Session or attachment changed; reopen :pisessions"
+                    list.check = .None
+                } else {
+                    s.picker.control.close()
+                    s.picker_action(.Closed, now)
+                    s.pi_open_at(mut t, mut roam, target.directory, .Some(target.id.clone()), .Some(target.directory.clone()), now)
+                    s.navigation.fence = false // Dispatched only after the input queue was idle.
+                    return true
+                }
+            } else {
+                list.rows = move rows
+                list.loaded = true
+                s.pi_session_rows(list)
+            }
+        },
+        .Failed(error) => {
+            let why = safe_inspection_text(error.message, false)
+            if list.check.is_some() {
+                list.check = .None
+                s.picker.feedback = move why
+            } else { let _ = s.picker.control.reject(list.ticket, why) }
+        },
+        .Finished => {
+            list.check = .None
+            let _ = s.picker.control.reject(list.ticket, "Roam session list ended before its reply")
+        },
+    }
+    s.pi.sessions = .Some(move list)
+    redraw
+}
+
+fn Session.pi_agents(mut s: Session, roam: den.roam.Client, now: u64) {
+    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
+    s.begin_picker_input(now)
+    let pick = s.picker.control.begin(.PiAgents, s.pi_picker_origin())
+    s.pi.agent_picker = .Some(PiAgents { ticket: pick.ticket, epoch })
+    let _ = s.pi_install_agents(roam)
+}
+
+fn Session.pi_install_agents(mut s: Session, roam: den.roam.Client) -> bool {
+    if !(s.picker.control.picker().source() is .Some(.PiAgents)) || !s.picker.control.picker().pending() { return false }
+    let .Some(pick) = move s.pi.agent_picker.take() else { return false }
+    let roster = roam.agents()
+    let current = roam.attachment()
+    let changed = false
+    if current is .Some(a) && a.epoch == pick.epoch && !roster.is_empty() {
+        let rows: Vec<den.picker.Candidate> = []
+        // Main does not depend on the ordering of the wire roster.
+        for main in [true, false] {
+            for agent in roster {
+                if agent.main != main { continue }
+                let selected = a.identity.conversation == agent.key
+                let status = if !agent.local && selected { "Current · Remote (unsupported)" }
+                    else if !agent.local { "Remote (unsupported)" }
+                    else if selected { "Current" } else { "" }
+                let label = if main { "@main" } else { "@${safe_inspection_text(agent.name, false)}" }
+                rows.push(den.picker.Candidate { target: .PiChoice { key: agent.key.clone(), accent: selected },
+                    label, detail: "${safe_inspection_text(agent.status, false)} · ${safe_inspection_text(agent.key, false)}", status })
+                pick.rows.push(agent.clone())
+            }
+        }
+        changed = s.picker.control.install(pick.ticket, move rows)
+    }
+    s.pi.agent_picker = .Some(move pick)
+    changed
+}
+
+fn Session.pi_roster_status(mut s: Session, roam: den.roam.Client) {
+    s.pi.subagents = 0
+    s.pi.agents_working = 0
+    for agent in roam.agents() {
+        if !agent.main {
+            s.pi.subagents += 1
+            if agent.status == "Working" && (roam.attachment() is .Some(a) && a.identity.conversation != agent.key) {
+                s.pi.agents_working += 1
+            }
+        }
+    }
+}
+
+fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, event: terminal.Event, now: u64) -> bool
+    needs { std.sys.Clock }
+{
+    let .Some(source) = s.picker.control.picker().source() else { return false }
+    if !source.pi_choices() { return false }
+    let sessions = source is .PiSessions(_)
+    let .Key { code, mods, kind, .. } = event else { return false }
+    if mods == terminal.MOD_CTRL && code is 'y' | 'g' { return true }
+    if code != terminal.KEY_ENTER || !no_modifier(mods) { return false }
+    if kind != terminal.KEY_PRESS { return true }
+    let height = picker_rows(document_body(t), s.picker.control)
+    s.picker.control.fit(height)
+    let .Some(key) = move s.picker.control.pi_choice(height, s.pi_picker_origin()) else { return true }
+    s.pi_fence()
+    if sessions {
+        let .Some(list) = move s.pi.sessions.take() else { return true }
+        if list.check.is_none() {
+            if list.epoch != s.pi.epoch || s.pi.attaching() {
+                s.picker.feedback = "Attachment changed; reopen :pisessions"
+            } else if s.pi.pending {
+                s.picker.feedback = "Wait for the pending Roam request before switching"
+            } else {
+                list.check = for row in list.rows {
+                    if row.id == key { break .Some(row.clone()) }
+                } else { .None }
+                if list.check.is_some() {
+                    list.due = now
+                    s.picker.feedback = "Checking session · Esc cancels"
+                }
+            }
+        }
+        s.pi.sessions = .Some(move list)
+    } else if s.pi.agent_picker is .Some(pick) {
+        let epoch = pick.epoch
+        let expected: Option<den.roam.Agent> = for row in pick.rows { if row.key == key { break .Some(row.clone()) } } else { .None }
+        if expected is .Some(row) && !row.local {
+            s.picker.feedback = "Remote agents are unsupported in Den; open this agent in Pi Roam"
+            return true
+        }
+        if !(roam.attachment() is .Some(a) && a.epoch == epoch && s.pi.epoch == .Some(epoch)) ||
+            !(for row in roam.agents() { if row.key == key && row.local && expected is .Some(old) && row.main == old.main { break true } } else { false }) {
+            s.picker.feedback = "Conversation changed; reopen :piagents"
+            return true
+        }
+        try {
+            s.pi_sync(mut roam)?
+            roam.select_agent(epoch, key)?
+        } catch { e => { s.picker.feedback = safe_inspection_text(e.message, false); return true } }
+        s.picker.control.close()
+        s.picker_action(.Closed, now)
+        s.pi.agent_picker = .None
+        s.pi_control_started(mut t, roam, now)
+    }
+    true
+}
+
+fn Session.pi_control_started(mut s: Session, mut t: TerminalUi, roam: den.roam.Client, now: u64) {
+    s.pi.phase = roam.phase()
+    s.pi.poll_at = now
+    if s.pi.attaching() {
+        s.pi.open_from = if s.pi_tab() { .None } else { .Some(s.picker_origin()) }
+    } else if !s.pi_tab() { s.pi_focus(mut t, true, now) }
+    s.pi_fence()
+}
+
+fn Session.pi_main(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) needs { std.sys.Clock } {
+    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
+    try {
+        s.pi_sync(mut roam)?
+        roam.select_main(epoch)?
+    } catch { e => { s.notify(safe_inspection_text(e.message, false), now); return } }
+    s.pi_control_started(mut t, roam, now)
+}
+
+fn Session.pi_new(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) needs { std.sys.Clock } {
+    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
+    try {
+        s.pi_sync(mut roam)?
+        roam.new_session(epoch)?
+    } catch { e => { s.notify(safe_inspection_text(e.message, false), now); return } }
+    s.pi_control_started(mut t, roam, now)
+}

@@ -1,0 +1,374 @@
+namespace den.frontend
+
+const TERMINAL_PASTE_BYTES: u64 = 64 * 1024
+
+struct PasteConfirmation {
+    id: den.terminals.TerminalId,
+    bytes: Vec<u8>,
+}
+
+struct TerminalUi {
+    config: den.config.Config,
+    launch_dir: str,
+    jobs: den.terminals.Terminals = den.terminals.Terminals.new(),
+    fulls: Vec<den.terminals.TerminalId> = [],
+    last_full: Option<den.terminals.TerminalId> = .None,
+    frame: den.layout.Area = den.layout.Area { width: 0, height: 0 },
+    deadline: u64 = 0,
+    confirm: Option<PasteConfirmation> = .None,
+}
+
+@derive(Copy, Eq)
+struct TerminalOwner {
+    id: Option<den.terminals.TerminalId>,
+    input: bool,
+}
+
+fn TerminalUi.owner(t: TerminalUi) -> TerminalOwner {
+    TerminalOwner { id: t.jobs.focused(), input: t.jobs.mode() == .Some(.Input) }
+}
+
+fn TerminalUi.show_document(mut t: TerminalUi) {
+    let _ = t.jobs.hide(.Full)
+    let _ = t.jobs.focus(.None)
+}
+
+fn TerminalUi.show_last_full(mut t: TerminalUi) -> bool {
+    if t.last_full is .Some(id) { t.jobs.show(id) } else { false }
+}
+
+fn TerminalUi.forget(mut t: TerminalUi, id: den.terminals.TerminalId) {
+    for i in 0u64..t.fulls.len() {
+        if t.fulls[i] == id { let _ = t.fulls.try_remove(i); break }
+    }
+    if t.last_full == .Some(id) {
+        t.last_full = if t.fulls.is_empty() { .None } else { .Some(t.fulls[t.fulls.len() - 1]) }
+    }
+}
+
+fn TerminalUi.cycle_full(mut t: TerminalUi, current: den.terminals.TerminalId, forward: bool) {
+    for i in 0u64..t.fulls.len() {
+        if t.fulls[i] != current { continue }
+        if (forward && i + 1 == t.fulls.len()) || (!forward && i == 0) {
+            t.show_document()
+        } else {
+            let id = t.fulls[if forward { i + 1 } else { i - 1 }]
+            if t.jobs.show(id) { t.last_full = .Some(id) }
+        }
+        return
+    }
+    // The bottom shell is not part of the top window's buffer cycle.
+    let _ = t.jobs.hide(.Bottom)
+}
+
+fn alternate_key(code: u32, mods: u8) -> bool {
+    (code == '^' || code == '6') && (mods & ~terminal.MOD_SHIFT) == terminal.MOD_CTRL
+}
+
+fn next_deadline(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) }
+}
+
+fn Session.tick(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let redraw = false
+    if s.notice_until != 0 && now >= s.notice_until {
+        s.notice = ""
+        s.notice_until = 0
+        redraw = true
+    }
+    if s.search.refresh_at != 0 && now >= s.search.refresh_at {
+        s.refresh_search(now)
+        redraw = true
+    }
+    if t.deadline != 0 && now >= t.deadline {
+        let before = t.owner()
+        let turn = t.jobs.pump(now)
+        t.deadline = turn.deadline
+        if before.id != t.jobs.focused() && before.id.is_some() {
+            // A prompt opened from terminal inspection never becomes a
+            // document command when that terminal exits in the background.
+            s.close_command()
+        }
+        if t.confirm is .Some(pending) &&
+            (t.jobs.focused() != .Some(pending.id) || t.jobs.mode() != .Some(.Input)) {
+            t.confirm = .None
+            redraw = true
+        }
+        for notice in turn.notices {
+            match notice {
+                .ClosedCleanly(id) | .TransportFailed(id, _) => t.forget(id),
+                .Failed(_, _) => {},
+            }
+            s.notify(notice.message(), now)
+            redraw = true
+        }
+        redraw = redraw || turn.redraw
+    }
+    // Open/save succeeded independently of undo persistence. Keep the
+    // warning pending while a prompt or confirmation owns the feedback.
+    if s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() && t.confirm.is_none()
+        && s.refactor.phase.is_none() && !s.picker.active() {
+        if move s.buffers.take_history_warning() is .Some(warning) {
+            s.notify(warning.message(), now)
+            redraw = true
+        }
+    }
+    redraw
+}
+
+fn Session.open_terminal(mut s: Session, mut t: TerminalUi, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+{
+    let body = den.view.body_area(t.frame)
+    let layout = terminal_geometry(t.frame, t.jobs.visible(.Bottom).is_some(), TOP_PANE)
+    let area = pane_area(layout, TOP_PANE) ?? body
+    if area.width == 0 || area.height == 0 { s.notify("No room for a terminal", now); return }
+    let id = try {
+        t.jobs.open_shell(t.config, t.launch_dir, t.launch_dir,
+            grid_size(area), .Full)?
+    } catch { e => { s.notify(e.message(), now); return } }
+    t.fulls.push(id)
+    t.last_full = .Some(id)
+    t.deadline = now
+}
+
+fn Session.toggle_bottom(mut s: Session, mut t: TerminalUi, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+{
+    if t.jobs.hide(.Bottom) { return }
+    let layout = terminal_geometry(t.frame, true, TOP_PANE)
+    let .Some(area) = pane_area(layout, BOTTOM_PANE) else {
+        s.notify("No room for the bottom terminal", now)
+        return
+    }
+    try {
+        let _ = t.jobs.toggle_bottom(t.config, t.launch_dir, grid_size(area))?
+        t.deadline = now
+    } catch { e => s.notify(e.message(), now) }
+}
+
+// :term is always a new shell in the top window; shell text is never an Ex argument.
+fn Session.submit_terminal(mut s: Session, mut t: TerminalUi, name: str, arg: str, now: u64) -> Option<bool>
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+{
+    if name == "term" || name == "terminal" {
+        if !arg.is_empty() {
+            s.notify(":term takes no arguments; set shell in config.toml", now)
+            return .Some(false)
+        }
+        s.open_terminal(mut t, now)
+        return .Some(true)
+    }
+    let .Some(id) = t.jobs.focused() else { return .None }
+    match name {
+        "" => {},
+        "qa" | "qall" | "q" | "quit" | "qa!" | "qall!" | "q!" | "quit!" | "wa" | "wall" => return .None,
+        "hide" if arg.is_empty() => {
+            let _ = t.jobs.hide(if t.jobs.visible(.Bottom) == .Some(id) { .Bottom } else { .Full })
+        },
+        "stop" | "bd" | "bdelete" | "bd!" | "bdelete!" if arg.is_empty() => {
+            let _ = t.jobs.close(id)
+            t.forget(id)
+            s.notify("Terminal closed", now)
+        },
+        "bn" | "bnext" | "bp" | "bprevious" if arg.is_empty() => {
+            t.cycle_full(id, name == "bn" || name == "bnext")
+        },
+        "e" | "edit" if !arg.is_empty() => {
+            if !s.open(arg, now) { return .Some(false) }
+            t.show_document()
+        },
+        "enew" if arg.is_empty() => {
+            if !s.open("", now) { return .Some(false) }
+            t.show_document()
+        },
+        "w" | "write" | "wq" | "e" | "edit" | "e!" | "edit!" => {
+            s.notify("Terminal buffers are read-only", now)
+            return .Some(false)
+        },
+        _ => { s.notify("Unknown terminal command", now); return .Some(false) },
+    }
+    .Some(true)
+}
+
+fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, event: terminal.Event, input: [u8], now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
+{
+    if s.explorer_review_input(t, event, now) { return }
+    if s.inbox.report.is_some() { s.review_report_input(event); return }
+    if s.pi.quote.is_some() { s.quote_input(roam, event, input, now); return }
+    if s.picker.guard_register_repeats && event is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_REPEAT && s.picker.register_fresh != .Some((code, mods)) { return }
+        if kind == terminal.KEY_PRESS { s.picker.register_fresh = .Some((code, mods)) }
+    }
+    if s.pi.quote_repeat_guard && event is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_REPEAT && s.pi.quote_fresh != .Some((code, mods)) { return }
+        if kind == terminal.KEY_PRESS { s.pi.quote_fresh = .Some((code, mods)) }
+    }
+    if s.pi.annotation.is_some() {
+        if event is .Key { code, mods, kind, .. } { s.annotation_key(code, mods, kind, now) }
+        return
+    }
+    if s.pi.annotation_keys != 0 && event is .Key { code, mods, kind, .. } && no_modifier(mods) {
+        // A held approval must not become a source edit after the overlay
+        // closes. Only a fresh press of that same unmodified key clears it.
+        let bit = annotation_key_bit(code)
+        if s.pi.annotation_keys & bit != 0 {
+            if kind == terminal.KEY_REPEAT { return }
+            s.pi.annotation_keys &= ~bit
+        }
+    }
+    if s.web.intent.is_some() {
+        if event is .Key { code, mods, .. } && cancel_key(code, mods) { s.cancel_web(now) }
+        return
+    }
+    if s.explorer.pending is .Some(intent) && !intent.passive() {
+        if event is .Key { code, mods, .. } && cancel_key(code, mods) {
+            s.cancel_explorer(now)
+            s.navigation.fence = true
+        }
+        return
+    }
+    if s.follow.pending.is_some() {
+        if event is .Key { code, mods, .. } && cancel_key(code, mods) { s.cancel_follow(now) }
+        return
+    }
+    if s.quickfix_input(mut t, mut roam, event, input, now) { return }
+    if s.markdown.pending.is_some() {
+        s.cancel_markdown(now)
+        if event is .Key { code, mods, .. } && cancel_key(code, mods) { return }
+    }
+    // A refused Insert or Change owns the entire attempted body, including
+    // paste and global shortcuts. Only the editor can end it.
+    if s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().discarding_insert_body() {
+        if event is .Key { code, mods, .. } && cancel_key(code, mods) {
+            s.document_input(.Cancel, now)
+        }
+        return
+    }
+    // An explicit index transaction pins the saved buffer through publication.
+    // Do not admit edits, reloads or pane switches behind an in-flight write.
+    if s.git.writing || s.diff_pending_input(event, now) { return }
+    if t.jobs.focused().is_none() && s.diff_list_input(event, document_body(t), t.launch_dir, now) { return }
+    if s.refactor_input(event, input, now) { return }
+    if s.git.preview.is_some() && s.git_preview_input(event) { return }
+    if s.lsp.inspection.is_some() && s.inspection_input(event) { return }
+    if s.navigation.list.is_some() {
+        if event is .Key { code, mods, .. } { s.jump_list_key(code, mods, document_body(t).height) }
+        return
+    }
+    if s.pi.chord != .Idle || s.picker.prefix != 0 || s.window_keys.pending() || s.item_prefix != 0 || s.lsp.prefix {
+        // A pending chord owns the suffix even if it's a terminal shortcut.
+        // Paste cannot supply the suffix.
+        if event is .Key { code, mods, kind, .. } { s.key(mut t, mut roam, code, mods, kind, now) }
+        return
+    }
+    if s.picker.active() {
+        if s.pi_picker_event(mut t, mut roam, event, now) { return }
+        s.picker_event(event, input, document_body(t), now)
+        return
+    }
+    if s.quickfix.offer.is_some() && event is .Key { code, mods, .. } &&
+        !(no_modifier(mods) && (code is '[' | ']' | 'q' | 'Q' || code >= '0' && code <= '9')) {
+        s.quickfix.offer = .None
+    }
+    if t.confirm.is_some() {
+        s.confirm_terminal_paste(mut t, event, now)
+        return
+    }
+    if s.command.is_none() && s.review.is_none() && s.search.prompt.is_none() {
+        if t.jobs.focused().is_some() {
+            if t.jobs.mode() == .Some(.Normal) &&
+                event is .Key { code, mods, kind, .. } && alternate_key(code, mods) {
+                if kind == terminal.KEY_PRESS { t.show_document() }
+                return
+            }
+            if event is .Paste { span } {
+                if t.jobs.mode() != .Some(.Input) || s.check_terminal_paste(mut t, input, span, now) { return }
+            }
+            s.route_terminal(mut t, event, input, now)
+            return
+        }
+        if s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && !buffer.pi_private() && buffer.editor().mode() == .Normal &&
+            buffer.editor().pending().is_empty() && s.route_terminal(mut t, event, input, now) { return }
+    }
+    match event {
+        .Key { code, mods, kind, .. } => s.key(mut t, mut roam, code, mods, kind, now),
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end <= input.len() { s.paste(input[start..end], now) }
+        },
+        _ => {},
+    }
+}
+
+fn Session.route_terminal(mut s: Session, mut t: TerminalUi, event: terminal.Event, input: [u8], now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+{
+    let route = try { t.jobs.handle(event, input)? } catch {
+        std.sys.IoError { kind, .. } => { s.notify("Terminal input: ${kind.message()}", now); return true },
+    }
+    match route {
+        .ToggleBottom => s.toggle_bottom(mut t, now),
+        .GuardedQuit => s.quit_clean(now),
+        .Redraw | .Handled => {},
+        .Pass => {
+            if t.jobs.focused().is_none() { return false }
+            if event is .Key { code: ':', kind, .. } && kind == terminal.KEY_PRESS {
+                s.begin_command("")
+            }
+        },
+    }
+    // Flush newly queued input and continue pumping even when no key arrives.
+    if t.jobs.mode() == .Some(.Input) { t.deadline = now }
+    true
+}
+
+// True means this paste was rejected or intercepted for confirmation.
+fn Session.check_terminal_paste(mut s: Session, mut t: TerminalUi, input: [u8], span: std.bytes.Span, now: u64) -> bool {
+    let first = span.off.to_u64()
+    let len = span.len.to_u64()
+    if len == 0 { return true }
+    if len > TERMINAL_PASTE_BYTES || first + len > input.len() {
+        s.notify("Terminal paste limited to 64 KiB", now)
+        return true
+    }
+    let bytes = input[first..first + len]
+    let text = try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => { s.notify("Paste is not UTF-8", now); return true },
+    }
+    let multiline = false
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' { multiline = true }
+        else if ch != '\t' && terminal.is_term_hazard(ch) {
+            s.notify("Terminal paste contains control characters", now)
+            return true
+        }
+    }
+    if !multiline { return false }
+    if t.jobs.focused() is .Some(id) {
+        t.confirm = .Some(PasteConfirmation { id, bytes: bytes.to_vec() })
+    }
+    true
+}
+
+fn Session.confirm_terminal_paste(mut s: Session, mut t: TerminalUi, event: terminal.Event, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+{
+    let .Key { code, mods, kind, .. } = event else { return }
+    if kind != terminal.KEY_PRESS { return }
+    let accepts = mods == 0 && code == 'y'
+    if !accepts && !cancel_key(code, mods) { return }
+    let pending = t.confirm.take()
+    if move pending is .Some(paste) {
+        if !accepts { s.notify("Terminal paste canceled", now); return }
+        if t.jobs.focused() != .Some(paste.id) || t.jobs.mode() != .Some(.Input) ||
+            t.jobs.state(paste.id) != .Some(.Running) {
+            s.notify("Terminal no longer accepts paste", now)
+            return
+        }
+        let bytes = paste.bytes.view_of()
+        let _ = s.route_terminal(mut t, .Paste { span: std.bytes.Span { off: 0, len: bytes.len().to_u32() } }, bytes, now)
+    }
+}

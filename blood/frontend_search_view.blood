@@ -1,0 +1,26 @@
+namespace den.search
+
+// The frontend validates the worker's request serial and document identity
+// before giving us this checked draft. Accepted hits stay in the live view.
+fn SearchView.install_preview(mut current: SearchView, move preview: SearchView) {
+    current.draft = move preview.draft
+}
+
+// Empty Enter reuses the accepted matcher with this prompt's direction. On a
+// cache hit it needs only the live range source for grapheme/caret alignment.
+fn SearchView.accept_repeated(mut current: SearchView, text: den.text_store.Text, revision: u64,
+    mut repeat: RepeatSearch) -> Option<Target> fails { SearchError }
+{
+    let .Some(draft) = current.draft else { return .None }
+    let .Some(saved) = repeat.accepted else { fail SearchError { message: "No previous search" } }
+    let direction = draft.direction
+    let count = draft.count
+    let origin = draft.origin
+    let reverse = saved.direction != direction
+    let parked = current.draft.take()
+    let hit = try { current.repeat_in(text, revision, origin, count, reverse, repeat)? } catch {
+        e => { current.draft = move parked; fail e },
+    }
+    repeat.accepted = .Some(Accepted { query: saved.query.clone(), direction })
+    hit
+}

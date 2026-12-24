@@ -1,0 +1,28 @@
+namespace den.syntax
+
+fn exact_storage_color(cache: StorageSyntax, editor: den.editing.Editor) -> bool {
+    let want = highlight(.Rust, editor.text())
+    let got = cache.spans()
+    if want.len() != got.len { return false }
+    for i in 0..got.len { if got[i] != want[i] { return false } }
+    true
+}
+
+test "range syntax: exact deltas preserve a converged suffix and missed batches rebuild without stale colors" {
+    let row = "    let a = \"é\"; // unchanged\r\n"
+    let lead = std.text.repeat(row, 292)
+    let text = "${lead}/* comment\r\nlet a = 1;\r\n*/\r\n${lead}"
+    let edit = den.editing.Editor.new(text.clone())
+    let cache = StorageSyntax {}
+    cache.refresh(edit, .Rust)
+    assert exact_storage_color(cache, edit)
+    assert edit.replace_range(lead.len(), lead.len() + 2, "//", lead.len())
+    cache.refresh(edit, .Rust)
+    assert exact_storage_color(cache, edit)
+    assert edit.handle(.Text("u")) && edit.text() == text
+    cache.refresh(edit, .Rust)
+    assert exact_storage_color(cache, edit)
+    assert edit.handle(.Text("i")) && edit.handle(.Text("_")) && edit.handle(.Enter) && edit.handle(.Escape)
+    cache.refresh(edit, .Rust)
+    assert exact_storage_color(cache, edit)
+}

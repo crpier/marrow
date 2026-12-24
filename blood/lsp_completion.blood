@@ -1,0 +1,476 @@
+namespace den.lsp
+
+pub enum CompletionTrigger { Invoked, Character(str), Incomplete }
+
+@derive(Copy)
+pub struct TabStop { index: u64, span: ByteSpan }
+pub struct Snippet { stops: Vec<TabStop>, exit: u64 }
+
+pub struct CompletionList { items: Vec<CompletionItem>, incomplete: bool }
+pub struct CompletionItem {
+    label: str,
+    kind: Option<u64>,
+    detail: Option<str>,
+    documentation: Option<HoverPart>,
+    import_hint: Option<str>,
+    sort_text: Option<str>,
+    filter_text: Option<str>,
+    requires_resolve: bool,
+    priv primary: TextEdit,
+    priv additional: Vec<TextEdit>,
+    priv snippet: Option<Snippet>,
+    priv resolve_params: str,
+    priv resolve_call: bool = false,
+    priv origin: (u32, u64, u64),
+}
+
+/// One undoable same-buffer transaction. Snippet stops are relative to the primary
+/// insertion; preview translates them to final-buffer coordinates after other edits.
+pub struct CompletionEdit {
+    edits: Vec<TextEdit>,
+    primary_index: u64,
+    snippet: Option<Snippet>,
+    insertion: u64,
+    inserted_bytes: u64,
+    priv path: str,
+    priv revision: u64,
+    priv version: u64,
+    priv connection: (u32, u64),
+    priv generation: u64,
+}
+pub struct CompletionPreview { text: str, cursor: u64, stops: Vec<TabStop>, exit: u64 }
+
+pub fn CompletionItem.can_resolve(item: CompletionItem) -> bool { !item.resolve_params.is_empty() }
+
+/// A prefix-wide plain name is the only server insertion reusable after
+/// verified typing. Do not retain imports, snippets or deferred call edits.
+pub fn CompletionItem.refilter_text(item: CompletionItem, prefix: ByteSpan) -> Option<str> {
+    if item.primary.span != prefix || item.snippet.is_some() || !item.additional.is_empty() || item.wants_resolve() ||
+        !identifier(item.primary.text) { return .None }
+    .Some(item.primary.text.clone())
+}
+
+pub fn CompletionItem.wants_resolve(item: CompletionItem) -> bool {
+    item.requires_resolve || item.resolve_call
+}
+
+/// Only use after checking the editor's unchanged window, caret and input generation.
+/// No usable edit is returned for an unresolved external name.
+pub fn CompletionItem.edit(item: CompletionItem, s: Session, ticket: Ticket) -> Option<CompletionEdit> {
+    if item.requires_resolve || item.origin != ticket_key(ticket) || !ticket.is_current(s) { return .None }
+    let edits = item.additional.clone()
+    edits.push(item.primary.clone())
+    if !order_edits(mut edits, true) { return .None }
+    let insertion = item.primary.span.start
+    let primary_index = 0u64
+    for e in edits {
+        if e.span == item.primary.span { break }
+        primary_index += 1
+        insertion = insertion - (e.span.end - e.span.start) + e.text.len()
+    }
+    .Some(CompletionEdit { edits: move edits, primary_index, insertion, inserted_bytes: item.primary.text.len(), snippet: item.snippet.clone(),
+        path: ticket.path.clone(), revision: ticket.revision, version: ticket.version, connection: ticket.connection, generation: ticket.generation })
+}
+
+pub fn CompletionEdit.preview(edit: CompletionEdit, s: Session) -> Option<CompletionPreview> {
+    if s.connection != edit.connection || s.generation != edit.generation || !s.is_current(edit.path, edit.revision, edit.version) { return .None }
+    let .Some(doc) = s.documents.get_view(edit.path) else { return .None }
+    let text = edited_text(doc.text, edit.edits)?
+    let stops: Vec<TabStop> = []
+    let exit = edit.insertion + edit.inserted_bytes
+    if edit.snippet is .Some(snippet) {
+        exit = edit.insertion + snippet.exit
+        for stop in snippet.stops {
+            let start = edit.insertion + stop.span.start
+            let end = edit.insertion + stop.span.end
+            if !grapheme_edge(text, start) || !grapheme_edge(text, end) { return .None }
+            stops.push(TabStop { index: stop.index, span: ByteSpan { start, end } })
+        }
+        if !grapheme_edge(text, exit) { return .None }
+    } else if !grapheme_edge(text, exit) { return .None }
+    let cursor = if stops.is_empty() { exit } else { stops[0].span.start }
+    .Some(CompletionPreview { text: move text, cursor, stops: move stops, exit })
+}
+
+priv fn completions(value: std.json.Cursor, map: SourceMap, fallback: ByteSpan, language: Language, resolve: bool, key: (u32, u64, u64))
+    -> CompletionList fails { std.json.Bad } {
+    let items: Vec<CompletionItem> = []
+    if value.kind()? is .Null { return CompletionList { items: move items, incomplete: false } }
+    let list = value.kind()? is .Object
+    let incomplete = if list { value.bool_or("isIncomplete", false)? } else { false }
+    let cursor = if list { value.field("items")? } else { value }
+    if !(cursor.kind()? is .Array) { fail bad_reply() }
+    let defaults: Option<std.json.Cursor> = if list { value.opt_field("itemDefaults")? } else { .None }
+    for _ in 0..256 {
+        let .Some(item) = cursor.next_elem()? else { break }
+        let entry = try { completion(item, defaults, map, fallback, language, resolve, key)? } catch { std.json.Bad { .. } => .None }
+        if entry is .Some(usable) { items.push(move usable) }
+    }
+    CompletionList { items: move items, incomplete }
+}
+
+priv fn completion(item: std.json.Cursor, defaults: Option<std.json.Cursor>, map: SourceMap, fallback: ByteSpan,
+    language: Language, resolve: bool, origin: (u32, u64, u64)) -> Option<CompletionItem> fails { std.json.Bad } {
+    if item.opt_field("command")?.is_some() { return .None }
+    let label = item.field("label")?.as_str()?
+    if label.trim().is_empty() || label.len() > 512 || controls(label, false) { return .None }
+    let kind = item.opt_u64("kind")?
+    let detail = short_field(item, "detail", 1024, true)
+    let hint = completion_import(item, language, kind, detail)?
+    let format = item.opt_u64("insertTextFormat")? ?? default_number(defaults, "insertTextFormat", 1)?
+    let insert_mode = item.opt_u64("insertTextMode")? ?? default_number(defaults, "insertTextMode", 1)?
+    if insert_mode != 1 { return .None }
+    let span = fallback
+    let raw = ""
+    if item.opt_field("textEdit")? is .Some(ed) {
+        span = completion_span(ed, map, fallback.end, true)?
+        raw = ed.field("newText")?.as_str()?
+    } else if default_field(defaults, "editRange") is .Some(range) {
+        span = completion_span(range, map, fallback.end, false)?
+        raw = item.opt_str("textEditText")? ?? (item.opt_str("insertText")? ?? label.clone())
+    } else {
+        if item.opt_field("textEditText")?.is_some() { return .None }
+        raw = item.opt_str("insertText")? ?? label.clone()
+    }
+    if raw.is_empty() || raw.len() > 4096 || terminal.has_term_hazard(raw) || !grapheme_edge(map.text, span.start) { return .None }
+    let snippet: Option<Snippet> = .None
+    let replacement = raw
+    if format == 2 {
+        let .Some((expanded, template)) = expand_snippet(replacement) else { return .None }
+        if !call_snippet(expanded, template) { return .None }
+        replacement = move expanded
+        snippet = .Some(move template)
+    } else if format != 1 { return .None }
+    let already_call = before_call(map.text, span.end)
+    if already_call && (snippet.is_some() || ((kind == .Some(2) || kind == .Some(3)) && replacement.contains("("))) {
+        let .Some(name) = simple_call_name(replacement) else { return .None }
+        replacement = move name
+        snippet = .None
+    }
+    let callable = !already_call && replacement == label && kind == .Some(3) && (language is .Python | .JsTs)
+    if callable && snippet.is_none() && detail is .Some(signature) {
+        if call_from_detail(language, label, signature) is .Some((text, stops)) {
+            replacement = move text
+            snippet = .Some(move stops)
+        }
+    }
+    let primary = TextEdit { span, text: move replacement }
+    let additional = completion_extras(item, map, primary)?
+    let resolve_params = if resolve { completion_params(item, defaults)? } else { "" }
+    let requires_resolve = hint.is_some() && additional.is_empty()
+    let resolve_call = callable && snippet.is_none() && !resolve_params.is_empty()
+    if (requires_resolve && resolve_params.is_empty()) || (!additional.is_empty() && hint.is_none()) { return .None }
+    .Some(CompletionItem { label: move label, kind, detail: move detail, documentation: documentation(item)?,
+        import_hint: move hint, sort_text: short_field(item, "sortText", 512, false), filter_text: short_field(item, "filterText", 512, false),
+        requires_resolve, primary: move primary, additional: move additional, snippet: move snippet,
+        resolve_params: move resolve_params, resolve_call, origin })
+}
+
+priv fn default_field(defaults: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> {
+    let c = defaults?
+    field_cursor(c, key)
+}
+
+priv fn default_number(defaults: Option<std.json.Cursor>, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    let .Some(c) = defaults else { return fallback }
+    c.u64_or(key, fallback)?
+}
+
+priv fn short_field(c: std.json.Cursor, key: str, max: u64, multiline: bool) -> Option<str> {
+    let text = field_text(c, key)?
+    if text.len() > max || text.trim().is_empty() || controls(text, multiline) { return .None }
+    .Some(move text)
+}
+
+priv fn completion_import(item: std.json.Cursor, language: Language, kind: Option<u64>, detail: Option<str>)
+    -> Option<str> fails { std.json.Bad } {
+    if item.opt_field("labelDetails")? is .Some(labels) {
+        if labels.opt_str("detail")? is .Some(d) {
+            let hint = d.trim()
+            let start = if hint.starts_with("(use ") { 5u64 } else if hint.starts_with("(import ") { 8u64 } else { 0u64 }
+            if start != 0 {
+                if !hint.ends_with(")") || hint[start..hint.len() - 1].trim().is_empty() ||
+                    hint.len() > 512 || controls(hint, false) { fail bad_reply() }
+                return .Some(move hint)
+            }
+        }
+    }
+    if language is .JsTs {
+        let tagged = if item.opt_str("sortText")? is .Some(sort) { sort.starts_with("\u{ffff}") } else { false }
+        let declaration = if detail is .Some(text) { text.starts_with("function ") } else { false }
+        if tagged || (kind != .Some(17) && !declaration && item.opt_field("detail")?.is_some()) {
+            let .Some(module) = detail else { fail bad_reply() }
+            if controls(module, false) { fail bad_reply() }
+            return .Some("(import $module)")
+        }
+    }
+    if item.opt_field("data")? is .Some(data) && data.kind()? is .Object && data.opt_field("imports")? is .Some(imports) {
+        let cursor = imports
+        if !(cursor.kind()? is .Array) || cursor.next_elem()?.is_some() { fail bad_reply() }
+    }
+    .None
+}
+
+priv fn completion_span(edit: std.json.Cursor, map: SourceMap, caret: u64, wrapped: bool) -> ByteSpan fails { std.json.Bad } {
+    let range: Option<std.json.Cursor> = if wrapped { edit.opt_field("range")? } else if edit.opt_field("insert")?.is_none() { .Some(edit) } else { .None }
+    if wrapped {
+        if range.is_some() { fields_only(edit, ["range", "newText"])? } else { fields_only(edit, ["insert", "replace", "newText"])? }
+    } else if range.is_some() { fields_only(edit, ["start", "end"])? } else { fields_only(edit, ["insert", "replace"])? }
+    let insert = range_from_json(if range is .Some(r) { r } else { edit.field("insert")? })
+    let .Some(r) = insert else { fail bad_reply() }
+    let .Some(span) = source_span(map, r) else { fail bad_reply() }
+    if r.start.line != r.end.line || span.end != caret { fail bad_reply() }
+    if range.is_none() {
+        let .Some(replace) = range_from_json(edit.field("replace")?) else { fail bad_reply() }
+        let .Some(replaced) = source_span(map, replace) else { fail bad_reply() }
+        if replace.start != r.start || replace.end.line != r.end.line || replaced.end < span.end { fail bad_reply() }
+    }
+    span
+}
+
+priv fn completion_extras(item: std.json.Cursor, map: SourceMap, primary: TextEdit) -> Vec<TextEdit> fails { std.json.Bad } {
+    let edits: Vec<TextEdit> = []
+    let .Some(extra) = item.opt_field("additionalTextEdits")? else { return edits }
+    let cursor = extra
+    if !(cursor.kind()? is .Array) { fail bad_reply() }
+    let budget = 8192u64
+    while cursor.next_elem()? is .Some(e) {
+        if edits.len() >= 8 { fail bad_reply() }
+        fields_only(e, ["range", "newText"])?
+        let span = checked_span(e.field("range")?, map)?
+        if span.end - span.start > budget { fail bad_reply() }
+        budget -= span.end - span.start
+        let raw = e.field("newText")?.as_str()?
+        // Tab and paired/newline separators are the only controls allowed in
+        // an import. A bare CR would create a different logical row in LSP.
+        for c in raw.chars() {
+            if terminal.is_term_hazard(c) && c != 9 && c != 10 && c != 13 { fail bad_reply() }
+        }
+        if raw.replace("\r\n", "\n").contains("\r") { fail bad_reply() }
+        let text = checked_replacement(raw, map, span, budget)?
+        let prepend = span.start == 0 && span.end == 0 && primary.span.start == 0 && primary.span.end > 0 && text.ends_with("\n")
+        if !prepend && span.end >= primary.span.start && span.start <= primary.span.end { fail bad_reply() }
+        if text.is_empty() && span.start == span.end { fail bad_reply() }
+        budget -= text.len()
+        edits.push(TextEdit { span, text: move text })
+    }
+    let combined = edits.clone()
+    combined.push(primary.clone())
+    if !order_edits(mut combined, true) { fail bad_reply() }
+    edits
+}
+
+priv fn completion_params(item: std.json.Cursor, defaults: Option<std.json.Cursor>) -> str fails { std.json.Bad } {
+    let raw = item.raw()?
+    if raw.len > 16384 { return "" }
+    let bytes = std.bytes.Bytes.new()
+    if item.get_field("data")?.is_none() && default_field(defaults, "data") is .Some(data) {
+        let extra = data.raw()?
+        if extra.len + raw.len > 16384 { return "" }
+        bytes.push_bytes(raw[0..raw.len - 1])
+        bytes.push_str(",\"data\":")
+        bytes.push_bytes(extra)
+        bytes.push_byte('}')
+    } else { bytes.push_bytes(raw) }
+    try { bytes.to_str()? } catch { std.Malformed { .. } => fail bad_reply() }
+}
+
+priv fn ticket_key(ticket: Ticket) -> (u32, u64, u64) {
+    (ticket.connection.0, ticket.connection.1, ticket.id)
+}
+
+priv fn resolved_completion(value: std.json.Cursor, map: SourceMap, item: CompletionItem, ticket: Ticket, language: Language)
+    -> Option<CompletionItem> fails { std.json.Bad } {
+    if value.kind()? is .Null || value.opt_field("command")?.is_some() || field_text(value, "label") != .Some(item.label.clone()) ||
+        !resolved_identity(value, item, ticket.path, language)? { return .None }
+    let additional = if item.additional.is_empty() { completion_extras(value, map, item.primary)? } else { item.additional.clone() }
+    if (item.import_hint.is_some() && additional.is_empty()) || (item.import_hint.is_none() && !additional.is_empty()) { return .None }
+    let detail = short_field(value, "detail", 1024, true)
+    let primary = item.primary.clone()
+    let snippet = item.snippet.clone()
+    if snippet.is_none() && item.primary.text == item.label && item.kind == .Some(3) && !before_call(map.text, primary.span.end) &&
+        detail is .Some(signature) {
+        if call_from_detail(language, item.label, signature) is .Some((text, stops)) {
+            primary.text = move text
+            snippet = .Some(move stops)
+        }
+    }
+    .Some(CompletionItem { label: item.label.clone(), kind: item.kind, detail: (if detail.is_some() { move detail } else { item.detail.clone() }),
+        documentation: (if documentation(value)? is .Some(doc) { .Some(move doc) } else { item.documentation.clone() }), import_hint: item.import_hint.clone(),
+        sort_text: item.sort_text.clone(), filter_text: item.filter_text.clone(), requires_resolve: false,
+        primary: move primary, additional: move additional, snippet: move snippet, resolve_params: "", origin: ticket_key(ticket) })
+}
+
+priv fn resolved_identity(value: std.json.Cursor, item: CompletionItem, path: str, language: Language) -> bool fails { std.json.Bad } {
+    if language is .JsTs && field_text(value, "detail") is .Some(detail) && detail.starts_with("Auto import from ") {
+        let .Some(module) = item.detail else { return false }
+        let end = try { detail.find("\n")? } catch { std.NotFound { .. } => detail.len() }
+        let tag = detail[0..end].trim()
+        if tag != "Auto import from '$module'" && tag != "Auto import from \"$module\"" { return false }
+    }
+    let .Some(data) = value.opt_field("data")? else { return true }
+    let raw = data.raw()?
+    if raw.len > 16384 { return false }
+    let original = std.json.Cursor.new(item.resolve_params)
+    if original.opt_field("data")? is .Some(expected) {
+        if std.json.decode_value_bytes(raw, 16)? == std.json.decode_value_bytes(expected.raw()?, 16)? { return true }
+    }
+    // typescript-language-server may replace its opaque cache ID with tsserver
+    // lookup arguments. Check the echoed file and single entry, not cache formatting.
+    if language != .JsTs || !(data.kind()? is .Object) { return false }
+    if data.opt_str("file")? is .Some(file) && file != path { return false }
+    let entries = data.field("entryNames")?
+    let .Some(entry) = entries.next_elem()? else { return false }
+    let name = if entry.kind()? is .Str { entry.as_str()? } else { entry.field("name")?.as_str()? }
+    name == item.label && entries.next_elem()?.is_none()
+}
+
+priv fn before_call(text: str, at: u64) -> bool {
+    let i = at
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+        // If a line has a pathological run of whitespace, prefer a name to
+        // generating another call we cannot cheaply rule out.
+        if i - at == 256 { return true }
+        i += 1
+    }
+    i < text.len() && text.byte(i) == '('
+}
+
+/// ty and tsserver can supply a plain name with a declaration rather than a snippet.
+/// Only simple positional parameters become stops; all other details stay display-only.
+priv fn call_from_detail(language: Language, name: str, detail: str) -> Option<(str, Snippet)> {
+    if !identifier(name) { return .None }
+    let signature = detail.clone()
+    if language is .JsTs && detail.starts_with("Auto import from ") {
+        signature = try { detail.split_once("\n")?.after } catch { std.NotFound { .. } => return .None }
+    }
+    let prefix = match language { .Python => "def $name(", .JsTs => "function $name(", _ => return .None }
+    if !signature.starts_with(prefix) { return .None }
+    let remainder = signature[prefix.len()..signature.len()]
+    let parts = try { remainder.split_once(")")? } catch { std.NotFound { .. } => return .None }
+    let returns = if language is .Python { " -> " } else { ": " }
+    if !parts.after.starts_with(returns) || parts.after.len() == returns.len() || parts.after.contains("(") || parts.after.contains(")") { return .None }
+    let text = std.bytes.Bytes.new()
+    text.push_str(name)
+    text.push_byte('(')
+    let stops: Vec<TabStop> = []
+    if !parts.before.trim().is_empty() {
+        for param in std.text.split_views(parts.before, ",") {
+            if stops.len() >= 8 { return .None }
+            let arg = try {
+                let binding = std.text.split_once(param, ":")?
+                let ty = binding.after.trim()
+                for token in std.text.split_views(ty, ".") { if !identifier(token) { return .None } }
+                binding.before.trim()
+            } catch {
+                std.NotFound { .. } => if language is .Python { param.trim() } else { return .None },
+            }
+            if !identifier(arg) || arg == "self" || arg == "cls" || arg == "this" { return .None }
+            if !stops.is_empty() { text.push_str(", ") }
+            let start = text.len()
+            text.push_str(arg)
+            stops.push(TabStop { index: stops.len() + 1, span: ByteSpan { start, end: text.len() } })
+        }
+    }
+    text.push_byte(')')
+    let exit = text.len()
+    let expanded = try { text.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some((move expanded, Snippet { stops: move stops, exit }))
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    let at = 0u64
+    while at < name.len() {
+        let c = std.text.decode_char(name, at)
+        if !(c.c == 95 || std.text.is_alphabetic(c.c) || (at > 0 && std.text.is_alphanumeric(c.c))) { return false }
+        at += c.len
+    }
+    true
+}
+
+priv fn simple_call_name(value: str) -> Option<str> {
+    let at = try { value.find("(")? } catch { std.NotFound { .. } => return .None }
+    let name: view str = value[0..at]
+    let bare: view str = if name.ends_with("!") { name[0..name.len() - 1] } else { name }
+    if identifier(bare) { .Some(name.to_owned()) } else { .None }
+}
+
+/// The snippet grammar is broader than Insert completion. Only a call (or
+/// Rust macro call), with literal argument defaults and optional semicolon,
+/// may turn those placeholders into an editing session.
+priv fn call_snippet(text: str, snippet: Snippet) -> bool {
+    let .Some(name) = simple_call_name(text) else { return false }
+    if !text.ends_with(")") && !text.ends_with(");") { return false }
+    let open = name.len() + 1
+    let close = text.len() - (if text.ends_with(";") { 2 } else { 1 })
+    if close < open { return false }
+    for stop in snippet.stops { if stop.span.start < open || stop.span.end > close { return false } }
+    for i in open..close {
+        let c = text.byte(i)
+        if c != ',' && c != ' ' && !snippet.stops.any(|stop| i >= stop.span.start && i < stop.span.end) { return false }
+    }
+    true
+}
+
+/// Deliberately small snippet grammar: literal text and unique numbered tab stops,
+/// optional literal defaults and $0. No variables, choice lists, transforms or mirrors.
+priv fn expand_snippet(text: str) -> Option<(str, Snippet)> {
+    let bytes = std.bytes.Bytes.new()
+    let stops: Vec<TabStop> = []
+    let final: Option<u64> = .None
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '\\' {
+            i = snippet_escape(text, i, mut bytes)?
+        } else if c == '$' {
+            let brace = i < text.len() && text.byte(i) == '{'
+            if brace { i += 1 }
+            let first = i
+            let index = 0u64
+            while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+                index = index * 10 + (text.byte(i) - '0').to_u64()
+                if index > 99 || i - first >= 2 { return .None }
+                i += 1
+            }
+            if first == i { return .None }
+            let start = bytes.len()
+            if brace {
+                if i < text.len() && text.byte(i) == ':' {
+                    if index == 0 { return .None }
+                    i += 1
+                    while i < text.len() && text.byte(i) != '}' {
+                        let c = text.byte(i)
+                        i += 1
+                        if c == '$' { return .None }
+                        if c == '\\' { i = snippet_escape(text, i, mut bytes)? } else { bytes.push_byte(c) }
+                    }
+                }
+                if i == text.len() || text.byte(i) != '}' { return .None }
+                i += 1
+            }
+            if index == 0 {
+                if final.is_some() { return .None }
+                final = .Some(start)
+            } else {
+                if stops.len() >= 16 { return .None }
+                for old in stops { if old.index == index { return .None } }
+                stops.push(TabStop { index, span: ByteSpan { start, end: bytes.len() } })
+            }
+        } else { bytes.push_byte(c) }
+    }
+    let value = try { bytes.to_str()? } catch { std.Malformed { .. } => return .None }
+    if value.is_empty() { return .None }
+    stops.sort_by(|a, b| if a.index < b.index { .Less } else { .Greater })
+    .Some((move value, Snippet { stops: move stops, exit: final ?? bytes.len() }))
+}
+
+priv fn snippet_escape(text: str, at: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    if at == text.len() { return .None }
+    let c = text.byte(at)
+    if c != '$' && c != '}' && c != '\\' { return .None }
+    out.push_byte(c)
+    .Some(at + 1)
+}

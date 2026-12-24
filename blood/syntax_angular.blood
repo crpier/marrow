@@ -1,0 +1,108 @@
+namespace den.syntax;
+
+priv fn angular_line(mut state: ExtraState, line: str, base: u64, mut out: Vec<Span>) {
+    let at: u64 = 0
+    while at < line.len() && out.len() <= MAX_SPANS {
+        if state is .HtmlComment || (!(state is .HtmlTag | .HtmlQuote { .. }) && at_text(line, at, "<!--")) {
+            let start = if state is .HtmlComment { at } else { at + 4 }
+            let close = find_from(line, start, "-->")
+            let end = if close == line.len() { close } else { close + 3 }
+            comment(line, base, at, end, mut out)
+            state = if end == close { .HtmlComment } else { .Normal }
+            at = end
+            continue
+        }
+        if state is .HtmlQuote { byte } {
+            at = html_quote(mut state, line, base, at, at, byte, mut out)
+            continue
+        }
+        let b = line.byte(at)
+        if state is .HtmlTag {
+            if b == '>' {
+                emit(mut out, base + at, base + at + 1, .Punctuation)
+                state = .Normal
+            } else if b is '"' | '\'' {
+                at = html_quote(mut state, line, base, at, at + 1, b, mut out)
+                continue
+            } else if b == '=' {
+                emit(mut out, base + at, base + at + 1, .Operator)
+            } else if b is '[' | ']' | '(' | ')' | '/' {
+                emit(mut out, base + at, base + at + 1, .Punctuation)
+            } else if name_start(b) || (b is '*' | '#' && at + 1 < line.len() && name_start(line.byte(at + 1))) {
+                let end = html_name_end(line, at + 1)
+                let role = if at > 0 && line.byte(at - 1) == '(' { Role.Function }
+                    else if at > 0 && line.byte(at - 1) == '[' { Role.Property }
+                    else { Role.Attribute }
+                emit(mut out, base + at, base + end, role)
+                at = end
+                continue
+            }
+        } else if b == '<' {
+            let start = if at_text(line, at, "</") { at + 2 } else { at + 1 }
+            if start < line.len() && name_start(line.byte(start)) {
+                let end = html_name_end(line, start + 1)
+                emit(mut out, base + at, base + start, .Punctuation)
+                emit(mut out, base + start, base + end, .Type)
+                state = .HtmlTag
+                at = end
+                continue
+            }
+        } else if b == '@' {
+            let end = name_end(line, at + 1)
+            if line[at + 1..end] is "if" | "else" | "for" | "empty" | "switch" | "case" | "default"
+                | "defer" | "placeholder" | "loading" | "error" | "let" {
+                emit(mut out, base + at, base + end, .Keyword)
+            }
+            at = end
+            continue
+        } else if b == '{' && at_text(line, at, "{{") {
+            at = angular_interpolation(line, base, at, mut out)
+            continue
+        }
+        at = next_scalar(line, at)
+    }
+}
+
+priv fn html_name_end(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() && (name_byte(line.byte(at)) || (line.byte(at) is '-' | ':' | '.')) { at += 1 }
+    at
+}
+
+priv fn html_quote(mut state: ExtraState, line: str, base: u64, start: u64, body: u64, byte: u8, mut out: Vec<Span>) -> u64 {
+    let close = std.bytes.find_byte(line, body, line.len(), byte)
+    let end = close
+    if close == line.len() {
+        state = .HtmlQuote { byte }
+    } else {
+        state = .HtmlTag
+        end += 1
+    }
+    emit(mut out, base + start, base + end, .String)
+    end
+}
+
+/// Lex the common single-line `{{ expression }}` form, keeping quotes opaque to braces.
+priv fn angular_interpolation(line: str, base: u64, start: u64, mut out: Vec<Span>) -> u64 {
+    let at = start + 2
+    emit(mut out, base + start, base + at, .Interpolation)
+    while at < line.len() && out.len() <= MAX_SPANS {
+        if at_text(line, at, "}}") {
+            emit(mut out, base + at, base + at + 2, .Interpolation)
+            return at + 2
+        }
+        let b = line.byte(at)
+        if b is '\'' | '"' {
+            let end = quote_end(line, at + 1, b, 1, .Lua) ?? line.len()
+            emit(mut out, base + at, base + end, .String)
+            at = end
+        } else if name_byte(b) {
+            let end = name_end(line, at)
+            let after = space_end(line, end)
+            if digit(b) { emit(mut out, base + at, base + end, .Literal) }
+            else if after < line.len() && line.byte(after) == '(' { emit(mut out, base + at, base + end, .Function) }
+            at = end
+        } else { at = next_scalar(line, at) }
+    }
+    at
+}

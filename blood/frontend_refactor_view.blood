@@ -1,0 +1,82 @@
+namespace den.frontend
+
+fn Session.invalidate_refactor_view(mut s: Session) {
+    if !(s.refactor.phase is .Some(.Preview(_) | .Group(_))) { return }
+    let .Some(phase) = s.refactor.phase.take() else { return }
+    match move phase {
+        .Preview(review) => {
+            review.cursor.shown = false
+            s.refactor.phase = .Some(.Preview(move review))
+        },
+        .Group(cursor) => s.refactor.phase = .Some(.Group(ReviewCursor { shown: false, ..cursor })),
+        _ => (),
+    }
+}
+
+fn Session.paint_refactor(mut s: Session, mut grid: terminal.Grid, area: den.layout.Area) {
+    if !(s.refactor.phase is .Some(.Preview(_) | .Group(_))) { return }
+    let .Some(phase) = s.refactor.phase.take() else { return }
+    match move phase {
+        .Preview(review) => {
+            let rename = review.query.command == .Rename
+            let count = if rename { review.proposals[0].rows.len() } else { review.proposals.len() }
+            let title = if rename { "Rename preview · $count edits" } else { "Code actions · $count" }
+            let help = if rename { "j/k · Enter apply · Esc cancel" } else { "↑/↓ · Enter apply · Esc cancel" }
+            let cursor = review.cursor
+            let box = refactor_box(mut grid, area, if rename { 104u64 } else { 64u64 }, title, help, count, mut cursor, s.theme)
+            if box is .Some(rows) {
+                for i in cursor.top..std.num.min(count, cursor.top + rows.height) {
+                    let label = if rename { review.proposals[0].rows[i].clone() }
+                        else { "${i + 1}. ${review.proposals[i].title}" }
+                    paint_refactor_row(mut grid, rows, i - cursor.top, label, i == cursor.selected, s.theme)
+                }
+            }
+            review.cursor = cursor
+            s.refactor.phase = .Some(.Preview(move review))
+        },
+        .Group(cursor) => {
+            let count = s.refactor.group.len()
+            let box = refactor_box(mut grid, area, 88, "Rename review · $count buffers",
+                "j/k · Enter visit · u undo · s save · Esc hide", count, mut cursor, s.theme)
+            if box is .Some(rows) {
+                for i in cursor.top..std.num.min(count, cursor.top + rows.height) {
+                    paint_refactor_row(mut grid, rows, i - cursor.top, s.rename_member_label(i), i == cursor.selected, s.theme)
+                }
+            }
+            s.refactor.phase = .Some(.Group(cursor))
+        },
+        _ => (),
+    }
+}
+
+fn refactor_box(mut grid: terminal.Grid, area: den.layout.Area, max_width: u64, title: str, help: str,
+    count: u64, mut cursor: ReviewCursor, theme: den.theme.Theme) -> Option<den.layout.Area> {
+    cursor.shown = false
+    if count == 0 || area.width < 18 || area.height < 3 { return .None }
+    let width = std.num.min(max_width, area.width)
+    let height = 2 + std.num.min(count, std.num.min(16, area.height - 2))
+    let x = area.x + (area.width - width) / 2
+    let y = area.y + (area.height - height) / 2
+    let fill = terminal.style_fg_bg(row_color(theme.overlay_foreground), row_color(theme.overlay_background))
+    let border = terminal.style_fg_bg(row_color(theme.overlay_border), row_color(theme.overlay_background))
+    let rect = terminal.rect(x, y, width, height)
+    terminal.clear_rect(mut grid, rect, fill)
+    terminal.draw_box(mut grid, rect, .Rounded, border)
+    let _ = terminal.put_str_clipped(mut grid, x + 1, y, width - 2, " $title ", border)
+    let _ = terminal.put_str_clipped(mut grid, x + 1, y + height - 1, width - 2, " $help ", border)
+    let rows = height - 2
+    cursor.top = std.num.min(cursor.top, count - std.num.min(count, rows))
+    if cursor.selected < cursor.top { cursor.top = cursor.selected }
+    if cursor.selected - cursor.top >= rows { cursor.top = cursor.selected - rows + 1 }
+    cursor.shown = true
+    .Some(den.layout.Area { x: x + 1, y: y + 1, width: width - 2, height: rows })
+}
+
+fn paint_refactor_row(mut grid: terminal.Grid, rows: den.layout.Area, offset: u64, label: str, selected: bool,
+    theme: den.theme.Theme) {
+    let bg = if selected { theme.picker_selection } else { theme.overlay_background }
+    let ink = terminal.style_fg_bg(row_color(theme.overlay_foreground), row_color(bg))
+    let y = rows.y + offset
+    terminal.clear_rect(mut grid, terminal.rect(rows.x, y, rows.width, 1), ink)
+    let _ = terminal.put_str_fit(mut grid, rows.x, y, rows.width, label, ink, .Right)
+}

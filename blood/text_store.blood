@@ -1,0 +1,502 @@
+namespace den.text_store;
+
+priv const TARGET: u64 = 8192
+priv const LOW: u64 = TARGET / 2 - 3
+priv const HIGH: u64 = TARGET + TARGET / 2
+
+/// A half-open range of global UTF-8 byte offsets.
+@derive(Copy, Eq)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// A logical row: body is `start..end`, separator is `end..next`.
+@derive(Copy)
+pub struct Line { pub start: u64, pub end: u64, pub next: u64 }
+
+/// Mutable UTF-8 storage. One AVL node per bounded piece, with subtree byte
+/// and LF counts for byte/line seeks. Views borrow the owner against edits.
+/// Slot zero is nil; discarded slots are reused and drop their byte payloads.
+pub struct Text {
+    priv nodes: Vec<Node>,
+    priv root: u64 = 0,
+    priv free: u64 = 0,
+    priv spare: str = "",
+}
+
+priv struct Node {
+    text: str = "",
+    left: u64 = 0,
+    right: u64 = 0,
+    parent: u64 = 0,
+    bytes: u64 = 0,
+    breaks: u64 = 0,
+    own_breaks: u64 = 0,
+    height: u64 = 0,
+}
+
+/// Take owned UTF-8. Larger strings are repacked; use read for streamed input.
+pub fn Text.new(move input: str) -> Text {
+    let t = Text { nodes: [Node {}] }
+    if input.is_empty() { return move t }
+    if input.len() <= HIGH { t.root = t.node(move input) }
+    else { t.set_root(t.pack(input, "", "")) }
+    move t
+}
+
+pub fn Text.len(t: Text) -> u64 { t.nodes[t.root].bytes }
+pub fn Text.line_count(t: Text) -> u64 { t.nodes[t.root].breaks + 1 }
+
+// Streamed opening appends already validated, bounded pieces from left to right.
+priv fn append_piece(mut t: Text, move piece: str) {
+    let n = t.node(move piece)
+    t.set_root(t.join(t.root, n, 0))
+}
+
+// AVL helpers temporarily detach subtrees. Backlinks are authoritative only
+// after the new root is installed and all child links have been reattached.
+priv fn Text.set_root(mut t: Text, root: u64) {
+    t.root = root
+    if root != 0 { t.nodes[root].parent = 0 }
+}
+
+priv fn Text.node(mut t: Text, move piece: str) -> u64 {
+    let count = count_lf(piece)
+    let len = piece.len()
+    let n = Node { text: move piece, bytes: len, breaks: count, own_breaks: count, height: 1 }
+    if t.free == 0 {
+        let i = t.nodes.len()
+        t.nodes.push(move n)
+        return i
+    }
+    let i = t.free
+    t.free = t.nodes[i].left
+    t.nodes[i] = move n
+    i
+}
+
+priv fn Text.recycle(mut t: Text, i: u64) {
+    if i == 0 { return }
+    t.recycle(t.nodes[i].left)
+    t.recycle(t.nodes[i].right)
+    t.nodes[i] = Node { left: t.free }
+    t.free = i
+}
+
+priv fn Text.link(mut t: Text, n: u64, left: u64, right: u64) {
+    t.nodes[n].left = left
+    t.nodes[n].right = right
+    if left != 0 { t.nodes[left].parent = n }
+    if right != 0 { t.nodes[right].parent = n }
+    t.nodes[n].bytes = t.nodes[left].bytes + t.nodes[n].text.len() + t.nodes[right].bytes
+    t.nodes[n].breaks = t.nodes[left].breaks + t.nodes[n].own_breaks + t.nodes[right].breaks
+    t.nodes[n].height = 1 + std.num.max(t.nodes[left].height, t.nodes[right].height)
+}
+
+priv fn Text.balance(mut t: Text, n: u64, left: u64, right: u64) -> u64 {
+    let lh = t.nodes[left].height
+    let rh = t.nodes[right].height
+    if lh > rh + 1 {
+        let a = t.nodes[left].left
+        let b = t.nodes[left].right
+        if t.nodes[a].height < t.nodes[b].height {
+            t.link(left, a, t.nodes[b].left)
+            t.link(n, t.nodes[b].right, right)
+            t.link(b, left, n)
+            return b
+        }
+        t.link(n, b, right)
+        t.link(left, a, n)
+        return left
+    }
+    if rh > lh + 1 {
+        let a = t.nodes[right].left
+        let b = t.nodes[right].right
+        if t.nodes[b].height < t.nodes[a].height {
+            t.link(right, t.nodes[a].right, b)
+            t.link(n, left, t.nodes[a].left)
+            t.link(a, n, right)
+            return a
+        }
+        t.link(n, left, a)
+        t.link(right, n, b)
+        return right
+    }
+    t.link(n, left, right)
+    n
+}
+
+// Join trees around a detached pivot. Descend only the taller spine.
+priv fn Text.join(mut t: Text, left: u64, n: u64, right: u64) -> u64 {
+    let lh = t.nodes[left].height
+    let rh = t.nodes[right].height
+    if lh > rh + 1 {
+        let inner = t.join(t.nodes[left].right, n, right)
+        return t.balance(left, t.nodes[left].left, inner)
+    }
+    if rh > lh + 1 {
+        let inner = t.join(left, n, t.nodes[right].left)
+        return t.balance(right, inner, t.nodes[right].right)
+    }
+    t.link(n, left, right)
+    n
+}
+
+// Split ONLY at piece edges (the splice first resolves its enclosing pieces).
+priv fn Text.split(mut t: Text, n: u64, at: u64) -> (u64, u64) {
+    if at == 0 { return (0, n) }
+    if at == t.nodes[n].bytes { return (n, 0) }
+    let l = t.nodes[n].left
+    let r = t.nodes[n].right
+    let start = t.nodes[l].bytes
+    let end = start + t.nodes[n].text.len()
+    if at <= start {
+        let (before, tail) = t.split(l, at)
+        return (before, t.join(tail, n, r))
+    }
+    assert at >= end
+    let (head, after) = t.split(r, at - end)
+    (t.join(l, n, head), after)
+}
+
+priv fn Text.pull_last(mut t: Text, n: u64) -> (u64, u64) {
+    let r = t.nodes[n].right
+    let l = t.nodes[n].left
+    if r == 0 { return (l, n) }
+    let (head, last) = t.pull_last(r)
+    (t.balance(n, l, head), last)
+}
+
+priv fn Text.concat(mut t: Text, left: u64, right: u64) -> u64 {
+    if left == 0 { return right }
+    if right == 0 { return left }
+    let (head, pivot) = t.pull_last(left)
+    t.join(head, pivot, right)
+}
+
+@derive(Copy)
+priv struct Location { node: u64, start: u64 }
+
+// For EOF choose the last piece; an empty tree resolves to nil.
+priv fn locate(t: Text, at: u64) -> Location {
+    let n = t.root
+    let origin: u64 = 0
+    while n != 0 {
+        let l = t.nodes[n].left
+        let start = origin + t.nodes[l].bytes
+        if at < start { n = l; continue }
+        let end = start + t.nodes[n].text.len()
+        let r = t.nodes[n].right
+        if at < end || r == 0 { return Location { node: n, start } }
+        n = r
+        origin = end
+    }
+    Location { node: 0, start: 0 }
+}
+
+pub fn Text.byte_at(t: Text, at: u64) -> Option<u8> {
+    if at >= t.len() { return .None }
+    let p = locate(t, at)
+    .Some(t.nodes[p.node].text.byte(at - p.start))
+}
+
+/// Scalar (not grapheme) boundary. EOF is valid; out-of-range bytes are not.
+pub fn Text.is_boundary(t: Text, at: u64) -> bool {
+    if at >= t.len() { return at == t.len() }
+    let p = locate(t, at)
+    t.nodes[p.node].text.is_char_boundary(at - p.start)
+}
+
+priv fn Text.valid(t: Text, s: Span) -> bool {
+    s.start <= s.end && t.is_boundary(s.start) && t.is_boundary(s.end)
+}
+
+/// Borrow an already contiguous range. None also covers invalid spans.
+pub fn Text.view_range(t: Text, s: Span) -> Option<view str> {
+    if s.start > s.end || s.end > t.len() { return .None }
+    let p = locate(t, s.start)
+    let text: view str = t.nodes[p.node].text
+    let a = s.start - p.start
+    let b = s.end - p.start
+    if b > text.len() || !text.is_char_boundary(a) || !text.is_char_boundary(b) { return .None }
+    .Some(text[a..b])
+}
+
+/// Validated, allocation-free range iterator. Backlinks give an in-order walk
+/// in O(pieces + log n), borrowing its source against intervening edits.
+@derive(Copy)
+pub struct Pieces {
+    priv source: view Text,
+    priv node: u64 = 0,
+    priv at: u64,
+    priv stop: u64,
+    priv local: u64 = 0,
+}
+
+pub fn Text.pieces(t: Text, s: Span) -> Option<Pieces> {
+    if !t.valid(s) { return .None }
+    if s.start == s.end { return .Some(Pieces { source: t, at: s.start, stop: s.end }) }
+    let p = locate(t, s.start)
+    .Some(Pieces { source: t, at: s.start, stop: s.end, node: p.node, local: s.start - p.start })
+}
+
+pub fn Pieces.next(mut p: Pieces) -> Option<view str> from p {
+    if p.at == p.stop { return .None }
+    let n = p.node
+    let lo = p.local
+    let hi = lo + std.num.min(p.stop - p.at, p.source.nodes[n].text.len() - lo)
+    p.at += hi - lo
+    p.local = 0
+    if p.at < p.stop { p.node = successor(p.source, n) }
+    let text: view str = p.source.nodes[n].text
+    .Some(text[lo..hi])
+}
+
+priv fn successor(t: Text, n: u64) -> u64 {
+    let child = t.nodes[n].right
+    if child != 0 {
+        while t.nodes[child].left != 0 { child = t.nodes[child].left }
+        return child
+    }
+    let child = n
+    let parent = t.nodes[child].parent
+    while parent != 0 && t.nodes[parent].right == child {
+        child = parent
+        parent = t.nodes[child].parent
+    }
+    assert parent != 0 // The caller has more bytes in the validated range.
+    parent
+}
+
+/// Replace reusable output with exactly the requested bytes; invalid span is a no-op.
+pub fn Text.read_into(t: Text, s: Span, mut out: str) -> bool {
+    if t.view_range(s) is .Some(chunk) {
+        out.clear()
+        out.push(chunk)
+        return true
+    }
+    let .Some(p) = move t.pieces(s) else { return false }
+    out.clear()
+    out.reserve(s.end - s.start)
+    loop {
+        let .Some(chunk) = p.next() else { break }
+        out.push(chunk)
+    }
+    true
+}
+
+/// Compare an undo preimage without allocating or flattening the document.
+pub fn Text.range_equals(t: Text, s: Span, expected: str) -> bool {
+    if s.start > s.end || s.end - s.start != expected.len() { return false }
+    if t.view_range(s) is .Some(piece) { return piece == expected }
+    let .Some(p) = move t.pieces(s) else { return false }
+    let bytes: [u8] = expected
+    let at = 0u64
+    loop {
+        let .Some(piece) = p.next() else { break }
+        if !std.bytes.eq(piece, bytes[at..at + piece.len()]) { return false }
+        at += piece.len()
+    }
+    true
+}
+
+/// Checked scalar splice. The editor decides which commands require grapheme
+/// alignment. Undo can legitimately reverse a splice inside a newly merged cluster.
+/// Refuses invalid spans and leaves identical text unchanged.
+pub fn Text.splice(mut t: Text, s: Span, insert: str) -> bool {
+    if !t.valid(s) || t.range_equals(s, insert) { return false }
+    if t.len() - (s.end - s.start) > u64.MAX - insert.len() { return false }
+    let a = locate(t, s.start)
+    let b = if s.start == s.end { a } else { locate(t, s.end - 1) }
+    let last = b.start + t.nodes[b.node].text.len()
+    let size = (s.start - a.start) + insert.len() + (last - s.end)
+    if a.node == b.node && size <= HIGH && (size >= LOW || t.nodes[a.node].text.len() == t.len()) {
+        if size == 0 {
+            t.recycle(t.root)
+            t.root = 0
+        } else if a.node == 0 {
+            t.root = t.node(insert.clone())
+        } else {
+            let lo = s.start - a.start
+            let hi = s.end - a.start
+            let old: view str = t.nodes[a.node].text
+            let breaks = t.nodes[a.node].own_breaks - count_lf(old[lo..hi]) + count_lf(insert)
+            t.spare.clear()
+            t.spare.reserve(size)
+            t.spare.push(old[0..lo])
+            t.spare.push(insert)
+            t.spare.push(old[hi..old.len()])
+            let changed = size != old.len() || breaks != t.nodes[a.node].own_breaks
+            let text = std.mem.take(mut t.spare)
+            t.spare = std.mem.replace(mut t.nodes[a.node].text, move text)
+            t.nodes[a.node].own_breaks = breaks
+            if changed { t.recount(t.root, a.start) }
+        }
+        return true
+    }
+
+    // Repack only the surviving edges and inserted bytes. If they'd leave a
+    // tiny leaf, absorb one neighbor. Unchanged interior leaves aren't copied.
+    let a = a
+    let b = b
+    if size < LOW {
+        if a.start > 0 { a = locate(t, a.start - 1) }
+        else if last < t.len() { b = locate(t, last) }
+    }
+    let last = b.start + t.nodes[b.node].text.len()
+    let pre = ""
+    let post = ""
+    let _ = t.read_into(Span { start: a.start, end: s.start }, mut pre)
+    let _ = t.read_into(Span { start: s.end, end: last }, mut post)
+    let (left, rest) = t.split(t.root, a.start)
+    let (dropped, right) = t.split(rest, last - a.start)
+    t.recycle(dropped)
+    let middle = t.pack(pre, insert, post)
+    let later = t.concat(middle, right)
+    t.set_root(t.concat(left, later))
+    true
+}
+
+priv fn Text.recount(mut t: Text, n: u64, at: u64) {
+    let l = t.nodes[n].left
+    let r = t.nodes[n].right
+    let start = t.nodes[l].bytes
+    if at < start { t.recount(l, at) }
+    else if at > start { t.recount(r, at - start - t.nodes[n].text.len()) }
+    t.link(n, l, r)
+}
+
+// Partition a virtual concatenation without allocating a contiguous insert.
+// Fill each leaf near 8 KiB, sharing any tail evenly rather than creating a
+// one-byte leaf. UTF-8 rounding moves the proposed cut back at most 3 bytes.
+priv fn Text.pack(mut t: Text, pre: str, insert: str, post: str) -> u64 {
+    let root = 0u64
+    let buf = ""
+    let remaining = pre.len() + insert.len() + post.len()
+    let goal = pack_size(remaining)
+    for part in 0..3 {
+        let input: view str = if part == 0 { pre } else if part == 1 { insert } else { post }
+        let at = 0u64
+        while at < input.len() {
+            let end = at + std.num.min(goal - buf.len(), input.len() - at)
+            let full = end - at == goal - buf.len()
+            while !input.is_char_boundary(end) { end -= 1 }
+            buf.push(input[at..end])
+            remaining -= end - at
+            at = end
+            if full {
+                let n = t.node(std.mem.take(mut buf))
+                root = t.join(root, n, 0)
+                goal = pack_size(remaining)
+            }
+        }
+    }
+    if !buf.is_empty() { let n = t.node(move buf); root = t.join(root, n, 0) }
+    root
+}
+
+priv fn pack_size(remaining: u64) -> u64 {
+    if remaining <= HIGH { remaining }
+    else if remaining <= 2 * TARGET { remaining / 2 }
+    else { TARGET }
+}
+
+priv fn count_lf(text: str) -> u64 { count_lf_bytes(text) }
+
+priv fn after_lf(text: str, wanted: u64) -> u64 {
+    let bytes: [u8] = text
+    let at = 0u64
+    let left = wanted
+    let lf = std.simd.u8x32.splat('\n')
+    while bytes.len - at >= 32 {
+        let mask = (std.simd.u8x32.load(bytes, at) == lf).bitmask()
+        let count = mask.popcount().to_u64()
+        if count >= left {
+            for _ in 1..left { mask &= mask - 1 }
+            return at + mask.trailing_zeros().to_u64() + 1
+        }
+        left -= count
+        at += 32
+    }
+    while at < bytes.len {
+        if bytes[at] == '\n' { left -= 1; if left == 0 { return at + 1 } }
+        at += 1
+    }
+    assert false // caller found a piece with at least this many LFs
+    at
+}
+
+/// Number of LF bytes strictly preceding `byte`; offsets beyond EOF clamp.
+pub fn Text.line_of(t: Text, byte: u64) -> u64 {
+    let at = std.num.min(byte, t.len())
+    let row = 0u64
+    let n = t.root
+    while n != 0 {
+        let l = t.nodes[n].left
+        let before = t.nodes[l].bytes
+        if at < before { n = l; continue }
+        row += t.nodes[l].breaks
+        at -= before
+        let text: view str = t.nodes[n].text
+        if at < text.len() {
+            let bytes: [u8] = text
+            return row + count_lf_bytes(bytes[0..at])
+        }
+        row += t.nodes[n].own_breaks
+        at -= text.len()
+        n = t.nodes[n].right
+    }
+    row
+}
+
+priv fn count_lf_bytes(bytes: [u8]) -> u64 {
+    let at = 0u64
+    let n = 0u64
+    let lf = std.simd.u8x32.splat('\n')
+    while bytes.len - at >= 32 {
+        n += (std.simd.u8x32.load(bytes, at) == lf).bitmask().popcount().to_u64()
+        at += 32
+    }
+    while at < bytes.len { if bytes[at] == '\n' { n += 1 }; at += 1 }
+    n
+}
+
+/// Start of a zero-based logical row; None past the last editable row.
+pub fn Text.line_start(t: Text, row: u64) -> Option<u64> {
+    if row == 0 { return .Some(0) }
+    if row >= t.line_count() { return .None }
+    let left = row
+    let base = 0u64
+    let n = t.root
+    while n != 0 {
+        let l = t.nodes[n].left
+        if left <= t.nodes[l].breaks { n = l; continue }
+        left -= t.nodes[l].breaks
+        base += t.nodes[l].bytes
+        let text: view str = t.nodes[n].text
+        if left <= t.nodes[n].own_breaks { return .Some(base + after_lf(text, left)) }
+        left -= t.nodes[n].own_breaks
+        base += text.len()
+        n = t.nodes[n].right
+    }
+    .None
+}
+
+/// `end` excludes LF and an immediately preceding CR (even across pieces).
+/// `next` includes the separator. EOF following LF is an editable line.
+pub fn Text.line(t: Text, row: u64) -> Option<Line> {
+    let .Some(start) = t.line_start(row) else { return .None }
+    let .Some(next) = t.line_start(row + 1) else {
+        return .Some(Line { start, end: t.len(), next: t.len() })
+    }
+    let end = next - 1
+    if end > start && t.byte_at(end - 1) == .Some(13) { end -= 1 }
+    .Some(Line { start, end, next })
+}
+
+/// Whole logical lines, clamped to EOF. Consumers should further clip long
+/// unwrapped rows by display width; materializing this span is optional.
+pub fn Text.rows(t: Text, first: u64, count: u64) -> Span {
+    let start = t.line_start(first) ?? t.len()
+    let available = t.line_count() - std.num.min(first, t.line_count())
+    let end = if count >= available { t.len() } else { t.line_start(first + count) ?? t.len() }
+    Span { start, end }
+}

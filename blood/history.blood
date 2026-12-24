@@ -1,0 +1,293 @@
+namespace den.history;
+
+@derive(Copy)
+pub enum Error {
+    Invalid, Limit, StaleText, Unsaved, InvalidPath, UnsafeStorage,
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid => "Invalid or unsupported undo history",
+        .Limit => "Undo history exceeds persistence limits",
+        .StaleText => "Text does not match the current undo revision",
+        .Unsaved => "Undo history can only be persisted at the saved revision",
+        .InvalidPath => "Undo history needs absolute state and document paths",
+        .UnsafeStorage => "Undo history storage must be private and must not be a symlink",
+    }
+}
+
+priv struct Change {
+    start: u64,
+    removed: str,
+    inserted: str,
+}
+
+priv struct Revision {
+    parent: u64 = 0,
+    preferred: u64 = 0, // Zero is the root, never a child.
+    before: u64 = 0,
+    after: u64 = 0,
+    changes: Vec<Change> = [],
+}
+
+pub struct History {
+    priv nodes: Vec<Revision>,
+    priv current: u64 = 0,
+    priv saved: u64 = 0,
+    priv root_digest: [u8; 32],
+    // External snapshot callers can reuse a validated current digest. The
+    // owning editor supplies exact splices, so its live tree needs no rehash.
+    priv digest: Option<[u8; 32]> = .None,
+    priv grouping: bool = false,
+    priv group_node: u64 = 0,
+}
+
+@derive(Copy)
+pub struct Entry {
+    id: u64,
+    parent: Option<u64>,
+    preferred_child: Option<u64>,
+    current: bool,
+    saved: bool,
+}
+
+pub struct Landing {
+    text: str,
+    caret: u64,
+}
+
+pub fn History.new(text: str) -> History {
+    History.from_root_digest(std.crypto.sha256(text))
+}
+
+// Open can reuse the digest it computed over the exact initial bytes.
+fn History.from_root_digest(digest: [u8; 32]) -> History {
+    History { nodes: [Revision {}], root_digest: digest }
+}
+
+pub fn History.len(h: History) -> u64 { h.nodes.len() }
+pub fn History.current_id(h: History) -> u64 { h.current }
+pub fn History.saved_id(h: History) -> u64 { h.saved }
+pub fn History.is_dirty(h: History) -> bool { h.current != h.saved }
+
+/// A closed, saved revision whose exact bytes can be verified against an opened document.
+pub fn History.matches_saved_text(h: History, text: str) -> bool {
+    if h.grouping || h.is_dirty() { return false }
+    try { h.authenticate(text)?; true } catch {
+        // This is an adoption gate: neither a mismatch nor a validation error can install history.
+        Error.StaleText | Error.Invalid | Error.Limit => false,
+        Error.Unsaved | Error.InvalidPath | Error.UnsafeStorage => false,
+    }
+}
+
+pub fn History.entry(h: History, id: u64) -> Option<Entry> {
+    if id >= h.len() { return .None }
+    let n = h.nodes[id]
+    .Some(Entry {
+        id,
+        parent: if id == 0 { .None } else { .Some(n.parent) },
+        preferred_child: if n.preferred == 0 { .None } else { .Some(n.preferred) },
+        current: id == h.current,
+        saved: id == h.saved,
+    })
+}
+
+pub fn History.redo_branches(h: History) -> Vec<u64> {
+    let branches: Vec<u64> = []
+    for id in (h.current + 1)..h.len() {
+        if h.nodes[id].parent == h.current { branches.push(id) }
+    }
+    branches
+}
+
+pub fn History.choose_redo_branch(mut h: History, id: u64) -> bool {
+    if id <= h.current || id >= h.len() || h.nodes[id].parent != h.current { return false }
+    h.nodes[h.current].preferred = id
+    true
+}
+
+/// Start a fresh edit transaction. Consecutive records share its first before
+/// caret and last after caret. For an already-grouped snapshot pair, call only
+/// record_change. Navigation and marking a save end an open group.
+pub fn History.begin_group(mut h: History) {
+    h.grouping = true
+    h.group_node = 0
+}
+
+pub fn History.end_group(mut h: History) {
+    h.grouping = false
+    h.group_node = 0
+}
+
+/// Call only after a successful backing-file save, not when exporting a copy.
+pub fn History.mark_saved(mut h: History) {
+    h.end_group()
+    h.saved = h.current
+}
+
+/// Mark a sealed revision captured by a backing-file write. Unlike mark_saved,
+/// this does not alter the current revision or interrupt a later open group.
+pub fn History.mark_saved_revision(mut h: History, id: u64) -> bool {
+    if id >= h.len() || (h.grouping && id != 0 && id == h.group_node) { return false }
+    h.saved = id
+    true
+}
+
+priv fn valid_caret(text: str, at: u64) -> bool {
+    at <= text.len() && text.is_char_boundary(at)
+}
+
+// The byte prefix/suffix may straddle a UTF-8 scalar with shared leading or
+// continuation bytes. Enlarge the changed range to scalar boundaries in both texts.
+priv fn derive_change(before: str, after: str) -> Change {
+    let start = std.bytes.common_prefix_len(before, after)
+    while !valid_caret(before, start) || !valid_caret(after, start) { start -= 1 }
+    let before_end = before.len()
+    let after_end = after.len()
+    while before_end > start && after_end > start && before.byte(before_end - 1) == after.byte(after_end - 1) {
+        before_end -= 1
+        after_end -= 1
+    }
+    while !valid_caret(before, before_end) || !valid_caret(after, after_end) {
+        before_end += 1
+        after_end += 1
+    }
+    let removed: view str = before[start..before_end]
+    let inserted: view str = after[start..after_end]
+    Change { start, removed: removed.to_owned(), inserted: inserted.to_owned() }
+}
+
+/// Record one change from the editor's exact before and after bytes. An unchanged
+/// pair adds no node. Carets are UTF-8 byte offsets, including EOF.
+pub fn History.record_change(mut h: History, before: str, before_caret: u64, after: str, after_caret: u64) -> bool
+    fails { Error } {
+    if !valid_caret(before, before_caret) || !valid_caret(after, after_caret) { fail Error.Invalid }
+    h.authenticate(before)?
+    if before == after { return false }
+    h.append(derive_change(before, after), before_caret, after_caret)
+    h.digest = .Some(std.crypto.sha256(after))
+    true
+}
+
+@derive(Copy)
+enum SpliceRecord { Exact, Compact }
+
+// Package-internal: this is only for the Editor that owns both the text and
+// its tree. Public snapshot entry points must authenticate supplied bytes.
+fn History.record_live_splice(mut h: History, start: u64, move removed: str, move inserted: str,
+    before_caret: u64, after_caret: u64, record: SpliceRecord = .Compact) {
+    // A group can put some original bytes back. Trim those common edges so
+    // a small net change does not consume a large part of the sidecar budget.
+    let shares_edge = record is .Compact && !removed.is_empty() && !inserted.is_empty()
+        && (removed.byte(0) == inserted.byte(0) || removed.byte(removed.len() - 1) == inserted.byte(inserted.len() - 1))
+    let change = if shares_edge {
+        let compact = derive_change(removed, inserted)
+        compact.start += start
+        move compact
+    } else { Change { start, removed: move removed, inserted: move inserted } }
+    h.append(move change, before_caret, after_caret)
+    h.digest = .None
+}
+
+priv fn History.append(mut h: History, move change: Change, before_caret: u64, after_caret: u64) {
+    if h.grouping && h.group_node != 0 {
+        h.nodes[h.current].changes.push(move change)
+        h.nodes[h.current].after = after_caret
+    } else {
+        let id = h.len()
+        let changes: Vec<Change> = []
+        changes.push(move change)
+        h.nodes.push(Revision { parent: h.current, before: before_caret, after: after_caret, changes: move changes })
+        h.nodes[h.current].preferred = id
+        h.current = id
+        if h.grouping { h.group_node = id }
+    }
+}
+
+// A supplied snapshot must be authenticated even if no live digest was
+// computed. Inverting the exact, checked patches authenticates every byte,
+// including untouched regions, against the independently known root hash.
+priv fn History.authenticate(h: History, text: str) fails { Error } {
+    if h.digest is .Some(expected) {
+        if expected != std.crypto.sha256(text) { fail Error.StaleText }
+    } else if h.current == 0 {
+        if h.root_digest != std.crypto.sha256(text) { fail Error.StaleText }
+    } else {
+        let src = ReplayInput { nodes: h.nodes, text }
+        let replay = new_replay(src.text.len, ReplayBudget {})?
+        try { UndoReplay.rewind(mut replay, src, h.current)? } catch {
+            // Rewind validates the supplied snapshot's splice bytes and carets.
+            Error.Invalid => fail Error.StaleText,
+            _ => ?,
+        }
+        if UndoReplay.digest(mut replay, src)? != h.root_digest { fail Error.StaleText }
+    }
+}
+
+fn History.parent(h: History) -> Option<u64> {
+    if h.current == 0 { .None } else { .Some(h.nodes[h.current].parent) }
+}
+
+fn History.preferred_child(h: History) -> Option<u64> {
+    let child = h.nodes[h.current].preferred
+    if child == 0 { .None } else { .Some(child) }
+}
+
+pub fn History.undo(mut h: History, text: str) -> Option<Landing> fails { Error } {
+    h.end_group()
+    if h.current == 0 { return .None }
+    h.visit(text, h.nodes[h.current].parent)?
+}
+
+pub fn History.redo(mut h: History, text: str) -> Option<Landing> fails { Error } {
+    h.end_group()
+    let id = h.nodes[h.current].preferred
+    if id == 0 { return .None }
+    h.visit(text, id)?
+}
+
+/// Navigate via the common ancestor. On descent, select each traversed child
+/// for future redo. An upward-only visit lands at the last undone before caret.
+/// Return None for an unknown revision or a visit to the current revision.
+pub fn History.visit(mut h: History, text: str, target: u64) -> Option<Landing> fails { Error } {
+    h.end_group()
+    if target >= h.len() || target == h.current { return .None }
+    h.authenticate(text)?
+    let .Some(landing) = move h.visit_live(text, target)? else { return .None }
+    h.digest = .Some(std.crypto.sha256(landing.text))
+    .Some(move landing)
+}
+
+fn History.visit_live(mut h: History, text: str, target: u64) -> Option<Landing> fails { Error } {
+    if target >= h.len() || target == h.current { return .None }
+    let from = h.current
+    let to = target
+    let down: Vec<u64> = []
+    // Parents always precede their children, so moving the greater id up
+    // cannot skip the common ancestor.
+    while from != to {
+        if from > to { from = h.nodes[from].parent } else {
+            down.push(to)
+            to = h.nodes[to].parent
+        }
+    }
+    let src = ReplayInput { nodes: h.nodes, text }
+    let replay = new_replay(src.text.len, ReplayBudget {})?
+    let caret = 0u64
+    let id = h.current
+    while id != from {
+        UndoReplay.apply(mut replay, src, id, false)?
+        caret = h.nodes[id].before
+        id = h.nodes[id].parent
+    }
+    for i in 0..down.len() {
+        let child = down[down.len() - 1 - i]
+        UndoReplay.apply(mut replay, src, child, true)?
+        caret = h.nodes[child].after
+    }
+    let text = UndoReplay.materialize(replay, src)?
+    for child in down { h.nodes[h.nodes[child].parent].preferred = child }
+    h.current = target
+    h.digest = .None
+    .Some(Landing { text: move text, caret })
+}

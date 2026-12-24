@@ -1,0 +1,108 @@
+namespace den.prompt
+
+test "command history admits only accepted non-sensitive submissions and never repeats restored entries" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-command-history")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("state")?
+        let legacy = temp.join("state/den/prompt/commands")?
+        let dir = temp.join("state/den/prompt-blood-v1")?
+        let path = temp.join("state/den/prompt-blood-v1/commands")?
+        let lock = temp.join("state/den/prompt-blood-v1/commands.lock")?
+        let a = Commands.load(root)?
+        let b = Commands.load(root)?
+        a.record("not-a-command", .Rejected)
+        a.record("edit argument classified elsewhere", .Sensitive)
+        a.save(root)?
+        assert !std.sys.Fs.exists(root)?
+        std.sys.Fs.make_dir_all(temp.join("state/den/prompt")?)?
+        std.sys.write_text(legacy, "rust state")?
+        let p = Prompt.new(.Command, "edit résumé.txt")
+        if p.handle(.Enter) is .Submit(text) { a.record(text, .Accepted) }
+        assert a.last() is .Some("edit résumé.txt")
+        a.record("bad!", .Rejected)
+        assert a.last() is .Some("edit résumé.txt")
+        a.record("  pireply private prose  ", .Accepted)
+        assert a.last().is_none()
+        a.record("piresolve", .Accepted)
+        a.record("pireopen", .Accepted)
+        let cancelled = Prompt.new(.Command, "quit!")
+        assert cancelled.handle(.Cancel) is .Dismiss
+        a.record("write", .Accepted)
+        a.save(root)?
+        b.record("quit", .Accepted)
+        b.record("write", .Accepted)
+        b.save(root)?
+        let loaded = Commands.load(root)?
+        let entries = loaded.entries()
+        assert entries.len == 3 && entries[0] == "write" && entries[1] == "quit" && entries[2] == "edit résumé.txt"
+        assert loaded.last().is_none()
+        assert std.sys.Fs.read_text(path)? == "write\nquit\nedit résumé.txt\n"
+        assert std.sys.Fs.read_text(legacy)? == "rust state"
+        assert std.sys.Fs.stat(dir)?.mode & 0o777u16 == 0o700u16
+        assert std.sys.Fs.stat(path)?.mode & 0o777u16 == 0o600u16
+        assert std.sys.Fs.stat(lock)?.mode & 0o777u16 == 0o600u16
+    }
+}
+
+test "overlapping sessions merge their deltas and cap the snapshot" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-command-concurrent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let old = Commands.new()
+        for i in 0..70 { old.record("edit old-$i.txt", .Accepted) }
+        old.save(root)?
+        let a = Commands.load(root)?
+        let b = Commands.load(root)?
+        a.record("edit a.txt", .Accepted)
+        b.record("edit b.txt", .Accepted)
+        a.save(root)?
+        b.save(root)?
+        let loaded = Commands.load(root)?
+        let entries = loaded.entries()
+        assert entries.len == 64
+        assert entries[0] == "edit b.txt" && entries[1] == "edit a.txt"
+        assert entries[2] == "edit old-69.txt" && entries[63] == "edit old-8.txt"
+    }
+}
+
+test "command history preserves malformed or oversized existing state and rejects symlinks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-command-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let c = Commands.new()
+        c.record("edit local", .Accepted)
+        c.save(temp.path())?
+        let path = temp.join("den/prompt-blood-v1/commands")?
+        let lock = temp.join("den/prompt-blood-v1/commands.lock")?
+        {
+            let fd = std.sys.Fs.open(path, .Truncate)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, [0xffu8])?
+        }
+        let invalid = try { c.save(temp.path())?; false } catch { StoreError.InvalidHistory => true, _ => ? }
+        assert invalid
+        assert std.sys.Fs.stat(path)?.len == 1
+        let bytes = std.sys.Fs.read(path)?
+        assert bytes[0] == 0xffu8
+        {
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, STATE_BYTES + 1)?
+        }
+        let too_large = try { c.save(temp.path())?; false } catch { StoreError.Limit => true, _ => ? }
+        assert too_large && std.sys.Fs.stat(path)?.len == STATE_BYTES + 1
+        let outside = temp.join("outside")?
+        std.sys.write_text(outside, "untouched")?
+        std.sys.Fs.remove(lock)?
+        std.sys.Fs.symlink(outside, lock)?
+        let bad_lock = try { c.save(temp.path())?; false } catch { StoreError.UnsafeStorage => true, _ => ? }
+        assert bad_lock
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(outside, path)?
+        let bad_file = try { let _ = Commands.load(temp.path())?; false }
+            catch { StoreError.UnsafeStorage => true, _ => ? }
+        assert bad_file && std.sys.Fs.read_text(outside)? == "untouched"
+    }
+}

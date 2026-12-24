@@ -1,0 +1,308 @@
+namespace den.git;
+
+pub struct Error { pub message: str }
+
+const TEXT_LIMIT: u64 = 1024 * 1024;
+const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
+const PATH_LIMIT: u64 = 16 * 1024;
+const JOB_NS: u64 = 5 * 1000 * 1000 * 1000;
+
+pub struct Repository { priv directory: str }
+
+pub struct File {
+    priv repo: Repository,
+    priv name: std.path.OsPath,
+    priv full_path: std.path.OsPath,
+}
+
+pub struct Context {
+    pub root: std.path.OsPath,
+    /// A local branch, including an unborn branch. None for detached HEAD.
+    pub branch: Option<str>,
+    /// Full commit ID; None before the first commit.
+    pub head: Option<str>,
+}
+
+/// Resolve the worktree containing `directory`, independent of project pins.
+pub fn discover(directory: str) -> Option<Repository>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let start = try { std.sys.Fs.resolve(directory)? } catch {
+        std.sys.IoError { kind, .. } => fail io_error("Git directory", kind),
+    }
+    let scope = try { den.project.Facts { launch: start.clone(), pin: start }.resolve()? } catch {
+        e => fail Error { message: e.message.clone() },
+    }
+    let .Some(root) = scope.checkout() else { return .None }
+    .Some(Repository { directory: utf8(root.view_of(), "Git worktree path")? })
+}
+
+pub fn Repository.root(repo: Repository) -> view str { repo.directory }
+
+/// Reuse the project source for a read-only list of saved changed paths.
+pub fn Repository.changed(repo: Repository) -> Vec<den.project.Entry>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    try {
+        let scope = den.project.Facts { launch: repo.directory.clone(), pin: repo.directory.clone() }.resolve()?
+        let .Some(root) = scope.checkout() else { fail Error { message: "Git worktree disappeared" } }
+        if !root.eq_bytes(repo.directory) { fail Error { message: "Git worktree changed" } }
+        den.project.changed(scope)?
+    } catch { den.project.Error { message } => fail Error { message }, _ => ? }
+}
+
+pub fn Repository.context(repo: Repository) -> Context needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    check_worktree(repo, now)?
+    let branch = run(repo.directory, ["symbolic-ref", "--quiet", "--short", "HEAD"], PATH_LIMIT, now)?
+    let name: Option<str> = if exited(branch, 0) { .Some(utf8(lf_record(branch.stdout)?, "Git branch name")?) }
+        else if exited(branch, 1) { .None }
+        else { fail git_error("Git branch", branch) }
+    Context { root: std.path.OsPath.from_str(repo.directory), branch: move name, head: head(repo, now)? }
+}
+
+/// Check a normalized raw repository-relative filename (not an absolute path or pathspec).
+pub fn Repository.file(repo: Repository, relative: std.path.OsPath) -> File fails { Error } {
+    let raw = relative.view_of()
+    if relative.is_empty() || relative.len() > PATH_LIMIT || relative.is_absolute() || relative.has_nul()
+        || relative.normalize() != relative || raw[raw.len - 1] == 47 {
+        fail Error { message: "Git needs a normalized worktree-relative file path" }
+    }
+    let at = 0u64
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, 47)
+        let part = raw[at..end]
+        if part.len == 0 || std.bytes.eq(part, ".") || std.bytes.eq(part, "..") || git_metadata(part) {
+            fail Error { message: "Git file path escapes the worktree or names Git metadata" }
+        }
+        at = end + 1
+    }
+    File { repo: Repository { directory: repo.directory.clone() }, name: relative.clone(),
+        full_path: std.path.OsPath.from_str(repo.directory).join_path(relative) }
+}
+
+/// Convenience for the editor's resolved UTF-8 backing path in an existing directory.
+pub fn resolve_file(path: str) -> Option<File>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let full = std.path.OsPath.from_str(path)
+    let .Some(parent) = full.parent() else { fail Error { message: "No directory for Git file" } }
+    let .Some(leaf) = full.file_name() else { fail Error { message: "No Git filename" } }
+    if full.has_nul() { fail Error { message: "Invalid Git filename" } }
+    let dir = try { std.sys.Fs.resolve(utf8(parent, "Git file directory")?)? } catch {
+        std.sys.IoError { kind, .. } => fail io_error("Git file directory", kind), _ => ?,
+    }
+    let .Some(repo) = discover(dir)? else { return .None }
+    let resolved = std.path.OsPath.from_str(dir).join(leaf)
+    let root_len = repo.directory.len()
+    let raw = resolved.view_of()
+    if raw.len <= root_len || !resolved.starts_with_bytes(repo.directory) {
+        fail Error { message: "File is outside the Git worktree" }
+    }
+    let from = if repo.directory.ends_with("/") { root_len }
+        else if raw[root_len] == 47 { root_len + 1 }
+        else { fail Error { message: "File is outside the Git worktree" } }
+    .Some(repo.file(std.path.OsPath.from_bytes(raw[from..raw.len]))?)
+}
+
+pub fn File.path(file: File) -> view std.path.OsPath { file.full_path }
+pub fn File.relative(file: File) -> view std.path.OsPath { file.name }
+
+fn git_metadata(part: [u8]) -> bool {
+    part.len == 4 && part[0] == 46 && (part[1] == 103 || part[1] == 71)
+        && (part[2] == 105 || part[2] == 73) && (part[3] == 116 || part[3] == 84)
+}
+
+fn io_error(label: str, kind: std.sys.IoKind) -> Error { Error { message: "$label: ${kind.message()}" } }
+fn malformed(label: str) -> Error { Error { message: "Malformed $label output" } }
+fn utf8(bytes: [u8], label: str) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail Error { message: "$label is not UTF-8" } }
+}
+
+fn lf_record(bytes: [u8]) -> [u8] fails { Error } {
+    if bytes.len < 2 || bytes[bytes.len - 1] != 10 { fail malformed("Git record") }
+    bytes[0..bytes.len - 1]
+}
+
+fn command(dir: str, args: [str], now: u64) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Clock } fails { Error } {
+    let elapsed = std.sys.Clock.now().saturating_sub(now)
+    if elapsed >= JOB_NS { fail Error { message: "Git operation timed out" } }
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = JOB_NS - elapsed
+    cmd.args = ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
+        "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.hooksPath=/dev/null"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    // Never use an inherited worktree, pathspec mode, index or config injection.
+    let env: Vec<str> = ["LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"]
+    for (name, value) in std.sys.Env.vars() {
+        // These exact values can only suppress configuration, never select
+        // a different working tree, index, helper, or config file.
+        if (name == "GIT_CONFIG_NOSYSTEM" && value == "1") ||
+            (name == "GIT_CONFIG_GLOBAL" && value == "/dev/null") ||
+            (!name.starts_with("GIT_") && name != "LC_ALL") { env.push("$name=$value") }
+    }
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+fn run(dir: str, args: [str], limit: u64, now: u64) -> std.sys.BytesOutput
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    run_command(command(dir, args, now)?, limit)?
+}
+
+fn run_command(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
+    let out = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { kind, .. } => fail io_error("Git", kind) }
+    if out.truncated { fail Error { message: "Git exceeded its output limit" } }
+    if out.timed_out { fail Error { message: "Git operation timed out" } }
+    move out
+}
+
+fn exited(out: std.sys.BytesOutput, want: u8) -> bool { out.status is .Code { code } && code == want }
+fn git_error(task: str, out: std.sys.BytesOutput) -> Error {
+    let end = std.bytes.find_byte(out.stderr, 0, out.stderr.len(), 10)
+    let detail = std.path.OsPath.from_bytes(out.stderr.view_of()[0..std.num.min(end, 200u64)])
+    let label = den.project.path_label(detail)
+    Error { message: if label.is_empty() { "$task failed" } else { "$task failed: $label" } }
+}
+
+fn checked(task: str, out: std.sys.BytesOutput) -> Vec<u8> fails { Error } {
+    if !exited(out, 0) { fail git_error(task, out) }
+    out.stdout.clone()
+}
+
+fn valid_oid(raw: [u8]) -> bool {
+    if raw.len != 40 && raw.len != 64 { return false }
+    for byte in raw {
+        if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return false }
+    }
+    true
+}
+
+fn check_worktree(repo: Repository, now: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let out = run(repo.directory, ["rev-parse", "--show-toplevel"], PATH_LIMIT + 1, now)?
+    if !exited(out, 0) { fail git_error("Git worktree", out) }
+    if !std.bytes.eq(lf_record(out.stdout)?, repo.directory) { fail Error { message: "Git worktree changed" } }
+}
+
+fn head(repo: Repository, now: u64) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let out = run(repo.directory, ["rev-parse", "--verify", "--quiet", "HEAD"], PATH_LIMIT, now)?
+    if exited(out, 1) { return .None }
+    if !exited(out, 0) { fail git_error("Git HEAD", out) }
+    let raw = lf_record(out.stdout)?
+    if !valid_oid(raw) { fail malformed("Git HEAD") }
+    .Some(utf8(raw, "Git object ID")?)
+}
+
+@derive(Eq)
+struct Entry { mode: str, oid: str, flags: u64 = 0 }
+
+const INTENT_TO_ADD: u64 = 0x20000000;
+const SKIP_WORKTREE: u64 = 0x40000000;
+const ASSUME_UNCHANGED: u64 = 0x8000;
+
+fn is_intent(e: Option<Entry>) -> bool { e is .Some(item) && (item.flags & INTENT_TO_ADD) != 0 }
+
+fn entry(mode: [u8], oid: [u8], flags: u64) -> Entry fails { Error } {
+    if !std.bytes.eq(mode, "100644") && !std.bytes.eq(mode, "100755") {
+        fail Error { message: "Git text comparison requires a regular file" }
+    }
+    if !valid_oid(oid) { fail malformed("Git object ID") }
+    Entry { mode: utf8(mode, "Git mode")?, oid: utf8(oid, "Git object ID")?, flags }
+}
+
+// v0.0.20 has no deadline on RawCommand. For non-UTF-8 filenames, use a
+// bounded, NUL-delimited listing and match exact bytes instead of lossy argv.
+fn index_entry(file: File, alternate: Option<str>, now: u64, reject_directory: bool = true) -> Option<Entry>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = command(file.repo.directory, ["--literal-pathspecs", "ls-files", "--stage", "--debug", "-z", "--"], now)?
+    if file.name.is_valid_utf8() { cmd.args.push(utf8(file.name.view_of(), "Git file path")?) }
+    if alternate is .Some(path) { with_private_index(mut cmd, path) }
+    let out = run_command(cmd, RECORD_LIMIT)?
+    if !exited(out, 0) { fail git_error("Git index lookup", out) }
+    parse_index(file.name, out.stdout, reject_directory)?
+}
+
+fn parse_index(name: std.path.OsPath, raw: [u8], reject_directory: bool = true) -> Option<Entry> fails { Error } {
+    let at = 0u64
+    let found: Option<Entry> = .None
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, 0)
+        let tab = std.bytes.find_byte(raw, at, end, 9)
+        if end == raw.len || tab == end { fail malformed("Git index") }
+        // After the NUL path, --debug emits five LF-ended metadata lines.
+        let meta = end + 1
+        let cursor = meta
+        let last = meta
+        for _ in 0..5 {
+            last = cursor
+            cursor = std.bytes.find_byte(raw, last, raw.len, 10)
+            if cursor == raw.len { fail malformed("Git index metadata") }
+            cursor += 1
+        }
+        if name.eq_bytes(raw[tab + 1..end]) {
+            let first = std.bytes.find_byte(raw, at, tab, 32)
+            let second = std.bytes.find_byte(raw, std.num.min(first + 1, tab), tab, 32)
+            if found.is_some() || second + 2 != tab || raw[second + 1] != 48 {
+                fail Error { message: "File has unresolved Git index stages" }
+            }
+            let start = std.bytes.find(raw, last, cursor, "\tflags: ")
+            if start == cursor { fail malformed("Git index flags") }
+            let pos = start + 8
+            let flags = try { std.bytes.parse_u64(raw[0..cursor - 1], 16, mut pos)? } catch {
+                _ => fail malformed("Git index flags"),
+            }
+            if pos + 1 != cursor { fail malformed("Git index flags") }
+            found = .Some(entry(raw[at..first], raw[first + 1..second], flags)?)
+        } else if reject_directory && end > tab + 1 + name.len() && std.bytes.eq(raw[tab + 1..tab + 1 + name.len()], name.view_of())
+            && raw[tab + 1 + name.len()] == 47 {
+            fail Error { message: "The Git index path is a directory" }
+        }
+        at = cursor
+    }
+    move found
+}
+
+fn tree_entry(file: File, commit: str, now: u64) -> Option<Entry>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let args: Vec<str> = ["--literal-pathspecs", "ls-tree", "-r", "-z", commit.clone(), "--"]
+    if file.name.is_valid_utf8() { args.push(utf8(file.name.view_of(), "Git file path")?) }
+    let out = run(file.repo.directory, args, RECORD_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Git tree lookup", out) }
+    let raw = out.stdout.view_of()
+    let at = 0u64
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, 0)
+        let tab = std.bytes.find_byte(raw, at, end, 9)
+        if end == raw.len || tab == end { fail malformed("Git tree") }
+        if file.name.eq_bytes(raw[tab + 1..end]) {
+            let a = std.bytes.find_byte(raw, at, tab, 32)
+            let b = std.bytes.find_byte(raw, std.num.min(a + 1, tab), tab, 32)
+            if b == tab || !std.bytes.eq(raw[a + 1..b], "blob") {
+                fail Error { message: "Git text comparison requires a regular file at HEAD" }
+            }
+            return .Some(entry(raw[at..a], raw[b + 1..tab], 0)?)
+        }
+        at = end + 1
+    }
+    .None
+}
+
+fn blob(repo: Repository, item: Option<Entry>, now: u64) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let .Some(e) = item else { return "" }
+    let out = run(repo.directory, ["cat-file", "blob", e.oid.clone()], TEXT_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Git blob lookup", out) }
+    require_text(out.stdout)?
+    utf8(out.stdout, "Git blob")?
+}
+
+fn require_text(raw: [u8]) fails { Error } {
+    if raw.len > TEXT_LIMIT { fail Error { message: "Git text comparison is limited to 1 MiB per side" } }
+    if std.bytes.find_byte(raw, 0, raw.len, 0) != raw.len { fail Error { message: "Git text comparison does not support binary files" } }
+}
+
+fn with_private_index(mut cmd: std.sys.Command, path: str) {
+    // All callers construct an explicit, sanitized environment first.
+    let env = cmd.env.take() ?? Vec.new<str>()
+    env.push("GIT_INDEX_FILE=$path")
+    cmd.env = .Some(move env)
+}

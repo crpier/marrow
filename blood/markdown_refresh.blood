@@ -1,0 +1,27 @@
+namespace den.markdown
+
+/// The unchanged prefix and suffix give a cheap anchor across projections.
+/// Inside a changed passage retain the relative byte, clamped to the new passage.
+@derive(Copy)
+struct ReaderShift { start: u64, old_end: u64, new_end: u64 }
+
+fn ReaderShift.between(before: str, after: str) -> ReaderShift {
+    let shared = std.num.min(before.len(), after.len())
+    let start = 0u64
+    while start < shared && before.byte(start) == after.byte(start) { start += 1 }
+    start = before.floor_char_boundary(start)
+    let tail = 0u64
+    while tail < shared - start && before.byte(before.len() - tail - 1) == after.byte(after.len() - tail - 1) {
+        tail += 1
+    }
+    while !before.is_char_boundary(before.len() - tail) || !after.is_char_boundary(after.len() - tail) {
+        tail -= 1
+    }
+    ReaderShift { start, old_end: before.len() - tail, new_end: after.len() - tail }
+}
+
+fn ReaderShift.map(shift: ReaderShift, at: u64) -> u64 {
+    if at < shift.start { at }
+    else if at >= shift.old_end { shift.new_end + at - shift.old_end }
+    else { std.num.min(at, shift.new_end) }
+}

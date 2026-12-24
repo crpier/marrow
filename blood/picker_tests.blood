@@ -1,0 +1,351 @@
+namespace den.picker;
+
+fn file_candidate(path: str) -> Candidate {
+    Candidate { target: .File(std.path.OsPath.from_str(path)), label: path.clone() }
+}
+
+fn visible_labels(p: Picker) -> Vec<str> {
+    let labels: Vec<str> = []
+    for i in 0..p.count() {
+        if p.row(i) is .Some(row) { labels.push(row.label.clone()) }
+    }
+    move labels
+}
+
+fn file_suffix(target: Target, path: str) -> bool {
+    target is .File(file) && file.ends_with_bytes(path)
+}
+
+test "picker query modes have independent drafts and invalid filters cannot act on older rows" {
+    let p = Picker.new()
+    let ticket = p.begin(.Recent)
+    assert p.pending() && p.plan(.Current).is_none() && !p.toggle_mark()
+    p.set_query("a.b")
+    assert p.install(ticket, [file_candidate("alpha/A.B"), file_candidate("other/axb"), file_candidate("z")])
+    assert p.count() == 1 && p.mode() == .Fuzzy
+    p.cycle_filter()
+    assert p.mode() == .Regex && p.query() == "" && p.count() == 3
+    p.set_query("(?i)a.b$")
+    assert visible_labels(p) == ["alpha/A.B", "other/axb"]
+    assert p.toggle_mark()
+    p.set_query("[")
+    assert p.count() == 0 && p.plan(.Current).is_none() && p.pin_targets().is_empty()
+    assert p.problem().contains("Invalid filter")
+    p.cycle_filter()
+    assert p.mode() == .Exact && p.query() == ""
+    p.set_query("a.b")
+    assert visible_labels(p) == ["alpha/A.B"]
+    p.set_query("\\Ca.b")
+    assert p.count() == 0
+    p.cycle_filter()
+    assert p.query() == "a.b" && p.mode() == .Fuzzy
+    let .Some(plan) = p.plan(.Current) else { assert false; return }
+    p.cycle_filter()
+    assert p.mode() == .Regex && p.query() == "[" && !p.is_current(plan)
+    p.close()
+    let .Some(rerun) = p.resume() else { assert false; return }
+    assert p.mode() == .Regex && p.query() == "["
+    assert p.install(rerun, [file_candidate("one")])
+    p.cycle_filter()
+    assert p.query().is_empty()
+}
+
+test "picker fuzzy ranking uses the best separate field and keeps the scorer's ties across edits" {
+    let rows: Vec<Candidate> = [
+        Candidate { target: .File(std.path.OsPath.from_str("/a")), label: "src/terminal_view.blood", detail: "let tv = open()" },
+        Candidate { target: .File(std.path.OsPath.from_str("/b")), label: "tests/terminal_view.blood", detail: "terminal fixture" },
+        Candidate { target: .File(std.path.OsPath.from_str("/c")), label: "pkg/other.blood", detail: "terminal_view.blood" },
+        Candidate { target: .File(std.path.OsPath.from_str("/d")), label: "src/terminal_view.blood", detail: "let tv = open()" },
+        Candidate { target: .File(std.path.OsPath.from_str("/e")), label: "terminal file.blood", detail: "^ready$" },
+        Candidate { target: .File(std.path.OsPath.from_str("/f")), label: "vendor/Kernel/ſession.rs", detail: "café Σ and α" },
+        Candidate { target: .File(std.path.OsPath.from_str("/g")), label: "src/kernel/session.rs", detail: "TERMINAL debug" },
+        Candidate { target: .File(std.path.OsPath.from_str("/h")), label: "a", detail: "b" },
+    ]
+    let fields: Vec<str> = []
+    let targets: Vec<Target> = []
+    for row in rows {
+        fields.push(row.label.clone())
+        fields.push(row.detail.clone())
+        targets.push(row.target.clone())
+    }
+    let p = Picker.new()
+    let ticket = p.begin(.Recent)
+    assert p.install(ticket, move rows)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    for query in ["t", "tv", "tvi", "tview", "tvie", "tviE", "xyz", "xyzr", "xyz$", "t", "terminal .blood$ !^tests/",
+        "^src/", "^a$", "'terminal", "'terminal'", "!terminal", "!'tv", "terminal\\ file", "a b", "!", "k", "ke", "ker", "ſe", "σ", "café"] {
+        let expected = Vec.with_capacity<Target>(targets.len())
+        let seen = Set.new<u64>()
+        for hit in matcher.rank_lines(query, fields.view_of(), 0, .Fuzzy) {
+            let id = hit.index / 2
+            if seen.insert(id) { expected.push(targets[id].clone()) }
+        }
+        p.set_query(query)
+        assert p.pin_targets() == expected
+    }
+}
+
+test "picker exact refinement keeps source order, literal escapes and Unicode smart case" {
+    let p = Picker.new()
+    let ticket = p.begin(.Recent)
+    assert p.install(ticket, [
+        file_candidate("BETA/Foo.bar"), file_candidate("alpha/foo.bar"), file_candidate("fooXbar"),
+        file_candidate("a/Kelvin"), file_candidate("b/kelvin"), file_candidate("\\Cfoo"),
+        Candidate { target: .File(std.path.OsPath.from_str("/line.txt")), label: "line.txt", detail: "foo.bar fooBaz" },
+    ])
+    p.cycle_filter()
+    p.cycle_filter()
+    p.set_query("fo")
+    p.set_query("foo")
+    p.set_query("foo.")
+    p.set_query("foo.bar")
+    assert visible_labels(p) == ["BETA/Foo.bar", "alpha/foo.bar", "line.txt"]
+    p.set_query("foo")
+    p.set_query("fooB")
+    assert visible_labels(p) == ["line.txt"]
+    p.set_query("\\Cfoo.bar")
+    assert visible_labels(p) == ["alpha/foo.bar", "line.txt"]
+    p.set_query("\\\\Cf")
+    p.set_query("\\\\Cfoo")
+    assert visible_labels(p) == ["\\Cfoo"]
+    p.set_query("k")
+    p.set_query("ke")
+    assert visible_labels(p) == ["a/Kelvin", "b/kelvin"]
+    p.set_query("K")
+    assert visible_labels(p) == ["a/Kelvin"]
+}
+
+test "picker narrowing leaves hidden mark slots and invalidates earlier plans" {
+    let p = Picker.new()
+    let ticket = p.begin(.Recent)
+    assert p.install(ticket, [file_candidate("nest/aaafoo.txt"), file_candidate("hidden.txt"), file_candidate("foo.txt")])
+    assert p.toggle_mark() && p.toggle_mark() && p.toggle_mark()
+    let .Some(before) = p.plan(.Current) else { assert false; return }
+    p.set_query("f")
+    p.set_query("fo")
+    assert !p.is_current(before)
+    assert visible_labels(p) == ["foo.txt", "nest/aaafoo.txt"]
+    assert p.toggle_review()
+    assert visible_labels(p) == ["foo.txt", "hidden.txt", "nest/aaafoo.txt"]
+    assert p.toggle_review()
+    let .Some(plan) = p.plan(.Current) else { assert false; return }
+    assert plan.targets().len == 3 && file_suffix(plan.targets()[1], "hidden.txt")
+}
+
+test "picker fuzzy work limit counts the full source even when narrowing an empty result" {
+    let label = std.text.with_capacity(65537)
+    for _ in 0..65537 { label.push("a") }
+    let p = Picker.new()
+    let ticket = p.begin(.Recent)
+    assert p.install(ticket, [Candidate { target: .File(std.path.OsPath.from_str("/large")), label: move label }])
+    p.set_query("x")
+    assert p.count() == 0 && p.problem() == ""
+    let query = std.text.with_capacity(MAX_FILTER_BYTES)
+    for _ in 0..MAX_FILTER_BYTES { query.push("x") }
+    p.set_query(query)
+    assert p.count() == 0 && p.problem().contains("work limit") && p.plan(.Current).is_none()
+    p.set_query("a")
+    assert p.count() == 1 && p.problem() == ""
+}
+
+test "picker marks follow rank, survive a filter hiding all rows, and review restores selection" {
+    let p = Picker.new()
+    let ticket = p.begin(.Recent)
+    assert p.install(ticket, [file_candidate("aaafoo.txt"), file_candidate("foo.txt"), file_candidate("third")])
+    p.set_query("foo")
+    assert visible_labels(p) == ["foo.txt", "aaafoo.txt"]
+    p.step(false)
+    assert p.selection() == .Some(1u64)
+    assert p.toggle_mark() && p.toggle_mark()
+    assert p.mark_count() == 2 && p.selection() == .Some(1u64)
+    p.set_query("absent")
+    assert p.count() == 0 && p.mark_count() == 2
+    let .Some(plan) = p.plan(.Right) else { assert false; return }
+    let pins = p.pin_targets()
+    assert plan.mode == .Right && plan.targets().len == 2 && pins.len() == 2
+    assert file_suffix(plan.targets()[0], "foo.txt") && file_suffix(plan.targets()[1], "aaafoo.txt")
+    assert plan.targets()[0] == pins[0] && p.plan(.Existing).is_none()
+    assert p.toggle_review() && p.reviewing() && p.count() == 2 && !p.is_current(plan)
+    assert p.toggle_mark() && p.count() == 1 && p.is_marked(0)
+    assert p.toggle_review() && !p.reviewing() && p.count() == 0
+    p.clear_marks()
+    assert p.plan(.Below).is_none()
+}
+
+test "picker refresh restores by identity, not offset, and rejects stale tickets and ambiguous marks" {
+    let p = Picker.new()
+    let old = p.begin(.Recent)
+    let now = p.begin(.Recent)
+    assert !p.install(old, [file_candidate("stale")]) && !p.reject(old, "stale failure")
+    assert p.install(now, [file_candidate("foo"), file_candidate("bar"), file_candidate("baz")])
+    assert p.toggle_mark()
+    p.select(2)
+    p.scroll_to(1)
+    p.close()
+    assert !p.install(now, []) && p.source().is_none()
+    let sources = [Source.Locations, Source.LanguageLocations(.Definition)]
+    for source in move sources {
+        let transient = p.begin(move source)
+        assert p.install(transient, [])
+        p.close()
+    }
+    let .Some(reload) = p.resume() else { assert false; return }
+    assert p.source() is .Some(.Recent)
+    assert p.install(reload, [file_candidate("bar"), file_candidate("new"), file_candidate("baz"),
+        file_candidate("foo"), file_candidate("foo")])
+    assert p.selection() == .Some(2u64) && p.first() == 0 && p.mark_count() == 0
+    assert p.problem().contains("Results changed")
+    let .Some(selected) = p.selected() else { assert false; return }
+    assert selected.label == "baz"
+}
+
+test "picker oversized pending filter is not replaced by a late discovery result" {
+    let p = Picker.new()
+    let ticket = p.begin(.Recent)
+    let query = std.text.with_capacity(MAX_FILTER_BYTES + 1)
+    for _ in 0..MAX_FILTER_BYTES + 1 { query.push("x") }
+    p.set_query(query)
+    assert p.install(ticket, [file_candidate("some file")])
+    assert p.problem().contains("4 KiB") && p.count() == 0 && p.plan(.Current).is_none()
+    p.set_query("")
+    assert p.count() == 1 && p.problem() == ""
+}
+
+test "picker buffer rows distinguish scratch and hidden documents and preview the live text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-buffers")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let path = std.path.join(root, "loaded.txt")
+        let alias = tmp.join("alias")?
+        std.sys.write_text(path, "disk\nsecond\n")?
+        std.sys.Fs.symlink("loaded.txt", alias)?
+        let store = den.buffers.Store.new()
+        let id = store.open(path)?
+        let scratch1 = store.open("")?
+        let scratch2 = store.open("")?
+        let .Some(initial) = store.get(id) else { assert false; return }
+        assert store.replace_range(id, initial.revision(), 0, 4, "live", 0)
+        let ids = buffer_ids(store, id)
+        assert ids == [id, scratch1, scratch2]
+        let p = Picker.new()
+        let active = p.begin(.Buffers)
+        assert p.install(active, buffer_rows(store, ids))
+        assert visible_labels(p) == [path.clone(), "[No Name]", "[No Name]"]
+        let .Some(plan) = p.plan(.Existing) else { assert false; return }
+        let ready = plan.prepare(store, ids)?
+        assert ready.len() == 1 && ready[0].buffer == .Some(id) && ready[0].is_current(store, ids)
+        let before = store.get(id)
+        let target = Target.File(std.path.OsPath.from_str(alias))
+        let preview = target.preview(store, ids, 2)?
+        assert preview.modified && preview.lines == ["live", "second"]
+        assert before is .Some(buffer) && buffer.editor().text() == "live\nsecond\n"
+        assert std.sys.Fs.read_text(path)? == "disk\nsecond\n"
+        assert p.toggle_mark() && p.toggle_mark() && p.plan(.Existing).is_none()
+        assert store.close(scratch1, false) == .Closed
+        let .Some(stale_batch) = p.plan(.Below) else { assert false; return }
+        assert (try stale_batch.prepare(store, ids)).is_err()
+        assert buffer_ids(store, id).len() == 2
+    }
+}
+
+test "picker checks location bytes against disk or unsaved text, never landing on stale rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-locations")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a:file\nα")?
+        std.sys.write_text(path, "head\r\nα needle\r\nlast")?
+        let loc = Location { path: std.path.OsPath.from_str(path), line: 1, column: 3, expected: "α needle" }
+        let p = Picker.new()
+        let t = p.begin(.Locations)
+        assert p.install(t, [Candidate { target: .Location(loc.clone()), label: "a:file", detail: "α needle" }])
+        p.set_query("needle")
+        let .Some(plan) = p.plan(.Below) else { assert false; return }
+        let store = den.buffers.Store.new()
+        let preview = plan.targets()[0].preview(store, [], 3)?
+        assert preview.first == 0 && preview.focus == .Some(1u64) && preview.lines == ["head", "α needle", "last"]
+        let .Some(request) = p.preview_request() else { assert false; return }
+        let reply = request.read(store, [], 3)?
+        assert p.preview_is_current(reply, store, []) && reply.preview.lines == preview.lines
+        let disk = plan.prepare(store, [])?
+        assert disk.len() == 1 && disk[0].offset == .Some(9u64) && disk[0].is_current(store, [])
+        let id = store.open(path)?
+        assert !disk[0].is_current(store, [id]) && !p.preview_is_current(reply, store, [id])
+        let current = request.read(store, [id], 3)?
+        assert p.preview_is_current(current, store, [id])
+        let live = plan.prepare(store, [id])?
+        assert live[0].buffer == .Some(id) && live[0].offset == .Some(9u64)
+        let .Some(buffer) = store.get(id) else { assert false; return }
+        assert store.replace_range(id, buffer.revision(), 9, 15, "server", 9)
+        assert !live[0].is_current(store, [id]) && !p.preview_is_current(current, store, [id])
+        assert (try plan.prepare(store, [id])).is_err()
+        assert (try plan.targets()[0].preview(store, [id], 3)).is_err()
+        assert std.sys.Fs.read_text(path)? == "head\r\nα needle\r\nlast"
+        assert store.close(id, true) == .Closed
+        std.sys.Fs.remove(path)?
+        assert !disk[0].is_current(store, []) && (try plan.prepare(store, [])).is_err()
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "picker previews and prepares a raw byte path with another buffer open" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-raw-path")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let other = tmp.join("other.txt")?
+        std.sys.write_text(other, "open buffer\n")?
+        let store = den.buffers.Store.new()
+        let id = store.open(other)?
+        let raw = std.path.OsPath.from_str(tmp.path()).join([102u8, 255u8, 10u8, 58u8])
+        std.sys.Fs.write_os(raw, std.bytes.of_str("raw path\n"))?
+
+        let p = Picker.new()
+        let ticket = p.begin(.Recent)
+        let target = Target.File(raw.clone())
+        assert p.install(ticket, [Candidate { target: target.clone(), label: "raw file" }])
+        p.set_query("r")
+        p.set_query("ra")
+        let .Some(request) = p.preview_request() else { assert false; return }
+        let reply = request.read(store, [id], 1)?
+        assert reply.preview.lines == ["raw path"] && p.preview_is_current(reply, store, [id])
+        let .Some(plan) = p.plan(.Current) else { assert false; return }
+        let ready = plan.prepare(store, [id])?
+        assert ready.len() == 1 && ready[0].target == target && ready[0].buffer.is_none()
+        assert ready[0].is_current(store, [id])
+        std.sys.Fs.remove_os(raw)?
+        assert !p.preview_is_current(reply, store, [id]) && !ready[0].is_current(store, [id])
+    }
+}
+
+test "picker resumes real grep in its captured scope and discards a mark on changed text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-resume")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let left = std.path.join(root, "left")
+        let right = std.path.join(root, "right")
+        std.sys.Fs.make_dir_all(left)?
+        std.sys.Fs.make_dir_all(right)?
+        let a = std.path.join(left, "a.txt")
+        std.sys.write_text(a, "needle before\n")?
+        std.sys.write_text(std.path.join(right, "b.txt"), "needle elsewhere\n")?
+        let facts = den.project.Facts { launch: root, pin: left.clone() }
+        let p = Picker.new()
+        let t = p.begin(.Grep(den.project.Grep { scope: facts.resolve()?, query: "needle" }))
+        let .Some(source) = p.source() else { assert false; return }
+        let initial = source.discover([])?
+        assert p.install(t, move initial) && visible_labels(p) == ["a.txt"]
+        p.set_query("a.txt")
+        assert p.toggle_mark()
+        p.close()
+        facts.pin = right.clone()
+        assert facts.resolve()?.directory() == right
+        std.sys.write_text(a, "needle after\n")?
+        let .Some(next) = p.resume() else { assert false; return }
+        let .Some(saved) = p.source() else { assert false; return }
+        let updated = saved.discover([])?
+        assert p.install(next, move updated) && visible_labels(p) == ["a.txt"]
+        assert p.query() == "a.txt" && p.mark_count() == 0 && p.problem().contains("Results changed")
+        assert p.selected() is .Some(row) && row.detail == "needle after"
+    }
+}

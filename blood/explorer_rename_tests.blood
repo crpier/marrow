@@ -1,0 +1,58 @@
+namespace den.explorer
+
+test "Explorer rename primitive never replaces a file or dangling symlink" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let tmp = std.r#test.TempDir.with_prefix("den-rename")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = tmp.join("old.txt")?
+        let target = tmp.join("new.txt")?
+        let link = tmp.join("dangling")?
+        std.sys.write_text(source, "before\r\n\0")?
+        std.sys.write_text(target, "not ours")?
+        std.sys.Fs.symlink("missing", link)?
+        let dir = std.os.DirFd.open_dir_nofollow(tmp.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        let before = observe_child(dir, "old.txt")?
+        let existing = observe_child(dir, "new.txt")?
+        let symlink = observe_child(dir, "dangling")?
+        let expected = if rename_supported() { std.os.EEXIST } else { std.os.ENOSYS }
+        // Bypass both preflight and the immediate pre-publish check. This
+        // models the destination being bound after every user-space check.
+        for name in ["new.txt", "dangling"] {
+            let outcome = try rename_noreplace(dir, "old.txt", name)
+            assert outcome is .Err(std.os.Errno { code }) && code == expected
+        }
+        assert observe_child(dir, "old.txt")? == before
+        assert observe_child(dir, "new.txt")? == existing
+        assert observe_child(dir, "dangling")? == symlink
+        assert std.sys.Fs.read_text(source)? == "before\r\n\0"
+        assert std.sys.Fs.read_text(target)? == "not ours"
+    }
+}
+
+test "Explorer rename observes only the original identity at the new name" {
+    if !rename_supported() { return }
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let tmp = std.r#test.TempDir.with_prefix("den-renamed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join("old.txt")?, "original")?
+        let dir = std.os.DirFd.open_dir_nofollow(tmp.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        let observed = observe_child(dir, "old.txt")?
+        let .Some(snapshot) = observed else { fail path_error() }
+        let .Some(expected) = snapshot.file_id() else { fail path_error() }
+        let root = dir_identity(dir)?
+        let c = Change { key: "old.txt", parent: "", lineage: [], leaf: "old.txt", target: "new.txt", operation: .Rename, observed }
+        let entry = publish_rename(c, dir, root)?
+        assert entry is .Some(row) && row.path == "new.txt" && row.parent == root &&
+            row.observed == observe_child(dir, "new.txt")? && row.observed is .Some(stat) && stat.file_id() == .Some(expected)
+        assert observe_child(dir, "old.txt")?.is_none()
+        rename_noreplace(dir, "new.txt", "moved-again.txt")?
+        assert renamed_entry(c, dir, expected, root).is_none()
+        std.sys.Fs.symlink("moved-again.txt", tmp.join("new.txt")?)?
+        assert renamed_entry(c, dir, expected, root).is_none()
+        dir.unlink_at("new.txt", 0)?
+        std.sys.write_text(tmp.join("new.txt")?, "different file")?
+        assert renamed_entry(c, dir, expected, root).is_none()
+    }
+}

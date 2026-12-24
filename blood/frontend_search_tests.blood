@@ -1,0 +1,205 @@
+namespace den.frontend
+
+fn fixture(path: str) -> Session needs { std.sys.Fs } fails { den.buffers.Error } {
+    let buffers = den.buffers.Store.new()
+    let id = buffers.open(path)?
+    Session.new(move buffers, id)
+}
+
+fn text_at(s: Session, id: den.buffers.Id) -> str {
+    match s.buffers.get(id) { .Some(buffer) => buffer.editor().text(), .None => "" }
+}
+
+// Create a batch in source coordinates the same way a normal :%s submission does.
+fn plan(s: Session, origin: SearchOrigin) -> den.search.SubstituteBatch fails { den.search.SearchError } {
+    let draft = den.search.preview_substitute(text_at(s, origin.id), origin.revision,
+        "%s/foo/bar/g", origin.cursor, .None, s.search.repeat_state)?
+    let submitted = den.search.SubstitutePlan.accept(move draft, origin.revision)?
+    if move submitted is .Apply(batch) { return move batch }
+    fail den.search.SearchError { message: "expected a direct batch" }
+}
+
+test "frontend substitutes refuse the same revision in another open buffer or a reopened file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-search-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("first.txt")?
+        let other = dir.join("other.txt")?
+        std.sys.Fs.write(first, std.bytes.of_str("foo foo"))?
+        std.sys.Fs.write(other, std.bytes.of_str("foo foo"))?
+        let s = fixture(first)?
+        let .Some(origin) = s.search_origin() else { assert false; return }
+        let batch = plan(s, origin)?
+        let second = s.buffers.open(other)?
+        s.select(second)
+        let .Some(current) = s.search_origin() else { assert false; return }
+        assert current.revision == origin.revision
+        s.apply_substitute(origin, batch, 1)
+        assert s.notice == "Substitute canceled: document changed"
+        assert text_at(s, second) == "foo foo"
+        assert text_at(s, origin.id) == "foo foo"
+        assert s.buffers.close(origin.id, false) == .Closed
+        let reopened = s.buffers.open(first)?
+        assert reopened != origin.id
+        s.select(reopened)
+        s.apply_substitute(origin, batch, 2)
+        assert s.notice == "Substitute canceled: document changed"
+        assert text_at(s, reopened) == "foo foo"
+        assert !s.buffers.jump_to(origin.id, 4)
+    }
+}
+
+test "frontend substitute origin cannot jump or edit in a different pane of the same buffer" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        s.document_input(.Text("i"), 1)
+        s.document_input(.Text("foo foo"), 2)
+        s.document_input(.Escape, 3)
+        let .Some(origin) = s.search_origin() else { assert false; return }
+        let batch = plan(s, origin)?
+        s.window_command(.Split(.Columns), den.layout.Area { width: 80, height: 24 }, 4)
+        let .Some(current) = s.search_origin() else { assert false; return }
+        assert current.id == origin.id && current.revision == origin.revision && current.pane != origin.pane
+        assert s.buffers.jump_to(current.id, 0)
+        s.restore_origin(origin)
+        assert s.document_cursor() == 0
+        s.apply_substitute(origin, batch, 5)
+        assert s.notice == "Substitute canceled: document changed"
+        assert text_at(s, origin.id) == "foo foo"
+    }
+}
+
+test "frontend review refuses after reload or edit plus undo at the same path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-search-review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("text.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("foo foo"))?
+        let s = fixture(path)?
+        let .Some(origin) = s.search_origin() else { assert false; return }
+        let batch = plan(s, origin)?
+        assert s.submit_substitute("%s/foo/bar/gc", 1)
+        s.review_key('y', 0, 2)
+        assert s.substitute_hit() == .Some(den.search.Span { start: 4, end: 7 })
+        s.buffers.reload(origin.id, false)?  // same bytes, but a new generation
+        assert s.substitute_hit().is_none()
+        s.review_key('a', 0, 3)
+        assert s.review.is_none()
+        assert s.notice == "Substitute canceled: document changed"
+        assert text_at(s, origin.id) == "foo foo"
+        assert !s.buffers.replace_range(origin.id, origin.revision, 0, 3, "bar", 0)
+
+        let .Some(next) = s.search_origin() else { assert false; return }
+        s.apply_substitute(origin, batch, 4)
+        assert s.notice == "Substitute canceled: document changed"
+        assert s.buffers.handle(origin.id, .Text("x"))
+        assert s.buffers.handle(origin.id, .Text("u"))
+        assert !s.buffers.replace_range(origin.id, next.revision, 0, 3, "bar", 0)
+        assert text_at(s, origin.id) == "foo foo"
+    }
+}
+
+test "range substitute preserves a parked caret between independently replaced matches" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.replace_range(id, 0, 0, 0, "foo keep foo tail", 5)
+        let parked = s.active.pane
+        s.window_command(.Split(.Columns), NAV_TEST_BODY, 1)
+        assert s.active.pane != parked
+        let .Some(origin) = s.search_origin() else { assert false; return }
+        assert s.submit_substitute("%s/foo/extended/g", 2)
+        assert text_at(s, id) == "extended keep extended tail"
+        assert_parked(s, parked, 10, 0)
+        s.document_input(.Text("u"), 3)
+        assert text_at(s, id) == "foo keep foo tail"
+        assert_parked(s, parked, 5, 0)
+        s.document_input(.Redo, 4)
+        assert text_at(s, id) == "extended keep extended tail"
+        assert_parked(s, parked, 10, 0)
+    }
+}
+
+test "pending modal search can cancel without publishing a stale scan" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.replace_range(id, 0, 0, 0, "first cat and cat", 0)
+        s.begin_search(.Forward, 1)
+        s.search_paste(std.bytes.of_str("cat"), 1)
+        let .Some(work) = move s.take_search_work(2) else { assert false; return }
+        s.search.busy = true
+        s.submit_search(3)
+        assert s.search.prompt is .Some(p) && p.submitting
+        s.search_key('x', 0, NAV_TEST_BODY, 4)
+        assert s.search.prompt is .Some(p) && p.draft.input.text() == "cat"
+        s.search_key(terminal.KEY_ESCAPE, 0, NAV_TEST_BODY, 5)
+        assert s.search.prompt.is_none() && s.navigation.fence
+        s.begin_search(.Forward, 1)
+        s.search.busy = false
+        s.install_search(SearchWork.run(move work), 7)
+        assert s.search_highlights().is_empty()
+        assert s.search.prompt is .Some(p) && p.draft.input.text().is_empty()
+        assert s.search.repeat_state.query().is_none()
+        s.search_paste(std.bytes.of_str("first"), 8)
+        s.preview_search(8)
+        assert s.search_highlights().len() == 1 && s.search_highlights()[0].start == 0
+        s.search_paste(std.bytes.of_str("!"), 9)
+        let .Some(obsolete) = move s.take_search_work(10) else { assert false; return }
+        let .Some(buffer) = s.buffers.get(id) else { assert false; return }
+        assert s.buffers.replace_range(id, buffer.revision(), 0, 1, "F", 0)
+        s.install_search(SearchWork.run(move obsolete), 11)
+        assert s.search.prompt.is_none() && s.search_highlights().is_empty()
+        assert s.notice == "Search canceled: document changed"
+    }
+}
+
+test "search modes park whole modal drafts including undo and intentional empty text" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        s.begin_search(.Backward, 2)
+        s.search_paste(std.bytes.of_str("one two"), 1)
+        s.search_key(terminal.KEY_ESCAPE, 0, NAV_TEST_BODY, 2)
+        for c in "0dw".chars() { s.search_key(c, 0, NAV_TEST_BODY, 3) }
+        s.search_key('t', terminal.MOD_CTRL, NAV_TEST_BODY, 4)
+        assert s.search.prompt is .Some(p) && p.mode == .Fuzzy && p.draft.input.text() == "two"
+        s.search_key('u', terminal.MOD_CTRL, NAV_TEST_BODY, 5)
+        s.search_key('t', terminal.MOD_CTRL, NAV_TEST_BODY, 6)
+        assert s.search.prompt is .Some(p) && p.mode == .Regex && p.draft.input.text() == ""
+        s.search_key('t', terminal.MOD_CTRL, NAV_TEST_BODY, 7)
+        s.search_key('u', 0, NAV_TEST_BODY, 8)
+        assert s.search.prompt is .Some(p) && p.mode == .Exact && p.draft.input.text() == "one two"
+        s.search_key('t', terminal.MOD_CTRL, NAV_TEST_BODY, 9)
+        assert s.search.prompt is .Some(p) && p.mode == .Fuzzy && p.draft.input.text() == ""
+    }
+}
+
+test "frontend search decorations hide stale ranges and cancel restores prior accepted hits" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.handle(id, .Text("i"))
+        assert s.buffers.handle(id, .Text("fo fo far"))
+        assert s.buffers.handle(id, .Escape)
+        assert s.buffers.jump_to(id, 0)
+        s.begin_search(.Forward, 1)
+        s.search_paste(std.bytes.of_str("fo"), 1)
+        s.preview_search(1)
+        assert s.search_highlights().len() == 2
+        s.accept_search(2)
+        assert s.search_position() is .Some(pos) && pos.current == .Some(2u64)
+        s.begin_search(.Forward, 1)
+        s.search_paste(std.bytes.of_str("far"), 3)
+        s.preview_search(3)
+        assert s.search_highlights().len() == 1
+        s.cancel_search()
+        assert s.search_highlights().len() == 2
+        assert s.search_position() is .Some(pos) && pos.current == .Some(2u64)
+        s.document_input(.Text("x"), 4)
+        assert s.search_highlights().is_empty()
+        s.refresh_search(4 + SEARCH_REFRESH_NS)
+        assert s.search_highlights().len() == 1
+        s.search.view_state.hide()
+        assert s.search_highlights().is_empty()
+    }
+}

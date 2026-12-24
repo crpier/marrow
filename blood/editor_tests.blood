@@ -1,0 +1,240 @@
+namespace den.editing
+
+fn type_text(mut editor: Editor, text: str) needs { std.test.Asserts } {
+    assert editor.handle(.Text(text.clone()))
+}
+
+test "Normal stays on text and Insert can reach the line end" {
+    let e = Editor.new("ab\ncd")
+    type_text(mut e, "$")
+    type_text(mut e, "l")
+    assert e.cursor() == 1
+    type_text(mut e, "A")
+    assert e.mode() == .Insert
+    assert e.cursor() == 2
+    type_text(mut e, "!")
+    assert e.handle(.Escape)
+    assert e.text() == "ab!\ncd"
+    assert e.cursor() == 2
+    type_text(mut e, "0")
+    type_text(mut e, "h")
+    assert e.cursor() == 0
+}
+
+test "undo and redo restore recorded carets despite intervening motions" {
+    let e = Editor.new("hello")
+    type_text(mut e, "i")
+    type_text(mut e, "Rust")
+    type_text(mut e, " ")
+    assert e.handle(.Escape)
+    assert e.cursor() == 4
+    type_text(mut e, "$")
+    type_text(mut e, "u")
+    assert e.text() == "hello"
+    assert e.cursor() == 0
+    type_text(mut e, "$")
+    assert e.handle(.Redo)
+    assert e.text() == "Rust hello"
+    assert e.cursor() == 4
+    type_text(mut e, "u")
+    assert e.cursor() == 0
+}
+
+test "net-zero Insert preserves redo and a new edit becomes the preferred branch" {
+    let e = Editor.new("ab")
+    type_text(mut e, "x")
+    type_text(mut e, "u")
+    type_text(mut e, "i")
+    type_text(mut e, "!")
+    assert e.handle(.Backspace)
+    assert e.handle(.Escape)
+    assert e.handle(.Redo)
+    assert e.text() == "b"
+    type_text(mut e, "u")
+    type_text(mut e, "$")
+    type_text(mut e, "x")
+    assert e.handle(.Redo)
+    assert e.text() == "a"
+}
+
+test "only a successful Insert motion breaks its undo group" {
+    let e = Editor.new("x")
+    type_text(mut e, "i")
+    type_text(mut e, "A")
+    assert e.handle(.Home)
+    assert e.handle(.Left)
+    type_text(mut e, "B")
+    assert e.handle(.Escape)
+    assert e.text() == "BAx"
+    type_text(mut e, "u")
+    assert e.text() == "Ax"
+    assert e.cursor() == 0
+    type_text(mut e, "u")
+    assert e.text() == "x"
+    assert e.handle(.Redo)
+    assert e.text() == "Ax"
+    assert e.cursor() == 1
+
+    type_text(mut e, "A")
+    type_text(mut e, "1")
+    assert e.handle(.Right)
+    type_text(mut e, "2")
+    assert e.handle(.Escape)
+    type_text(mut e, "u")
+    assert e.text() == "Ax"
+}
+
+test "motion and deletion do not split decomposed accents or joined emoji" {
+    let e = Editor.new("á👩‍💻界z")
+    type_text(mut e, "l")
+    assert e.cursor() == "á".len()
+    type_text(mut e, "x")
+    assert e.text() == "á界z"
+    type_text(mut e, "u")
+    type_text(mut e, "i")
+    assert e.handle(.Backspace)
+    assert e.handle(.Escape)
+    assert e.text() == "👩‍💻界z"
+    assert e.cursor() == 0
+}
+
+test "grapheme deletion handles flags and non-Latin conjuncts" {
+    let e = Editor.new("p🇫🇷🇵🇱क्षz")
+    type_text(mut e, "l")
+    type_text(mut e, "l")
+    assert e.cursor() == "p🇫🇷".len()
+    type_text(mut e, "X")
+    assert e.text() == "p🇵🇱क्षz"
+    type_text(mut e, "l")
+    type_text(mut e, "x")
+    assert e.text() == "p🇵🇱z"
+}
+
+test "Insert follows merged graphemes and Normal deletion stays on a merge" {
+    let e = Editor.new("👩💻!")
+    type_text(mut e, "a")
+    type_text(mut e, "‍")
+    assert e.cursor() == "👩‍💻".len()
+    type_text(mut e, "?")
+    assert e.handle(.Escape)
+    assert e.text() == "👩‍💻?!"
+    assert e.cursor() == "👩‍💻".len()
+
+    let other = Editor.new("🇫x🇷")
+    type_text(mut other, "l")
+    type_text(mut other, "x")
+    assert other.text() == "🇫🇷"
+    assert other.cursor() == 0
+    type_text(mut other, "x")
+    assert other.text() == ""
+}
+
+test "CRLF Enter and Backspace are atomic and undo preserves final newline" {
+    let e = Editor.new("one\r\ntwo\r\n")
+    type_text(mut e, "A")
+    assert e.handle(.Enter)
+    type_text(mut e, "new")
+    assert e.handle(.Escape)
+    assert e.text() == "one\r\nnew\r\ntwo\r\n"
+    type_text(mut e, "u")
+    assert e.text() == "one\r\ntwo\r\n"
+    type_text(mut e, "j")
+    type_text(mut e, "i")
+    assert e.handle(.Backspace)
+    assert e.handle(.Escape)
+    assert e.text() == "onetwo\r\n"
+}
+
+test "newlines include editable trailing empty lines and preserve mixed endings" {
+    let e = Editor.new("a\nb\r\n")
+    type_text(mut e, "j")
+    type_text(mut e, "j")
+    type_text(mut e, "x")
+    assert e.text() == "a\nb\r\n"
+    assert e.cursor() == e.text().len()
+    type_text(mut e, "A")
+    type_text(mut e, "c\r\nd\re")
+    assert e.handle(.Escape)
+    assert e.text() == "a\nb\r\nc\nd\ne"
+    type_text(mut e, "u")
+    assert e.text() == "a\nb\r\n"
+}
+
+test "Normal deletes cannot cross a line break but Insert Delete can" {
+    let e = Editor.new("a\r\n\r\nb")
+    type_text(mut e, "x")
+    type_text(mut e, "x")
+    type_text(mut e, "j")
+    type_text(mut e, "X")
+    assert e.text() == "\r\n\r\nb"
+    type_text(mut e, "i")
+    assert e.handle(.Delete)
+    assert e.handle(.Escape)
+    assert e.text() == "\r\nb"
+}
+
+test "deleting between a lone CR and LF repairs the caret without dropping bytes" {
+    let e = Editor.new("a\rx\nb")
+    type_text(mut e, "$")
+    type_text(mut e, "x")
+    assert e.text() == "a\r\nb"
+    assert e.cursor() == 0
+    type_text(mut e, "u")
+    assert e.text() == "a\rx\nb"
+    assert e.cursor() == 2
+
+    type_text(mut e, "i")
+    assert e.handle(.Delete)
+    assert e.cursor() == 3
+    assert e.text() == "a\r\nb"
+}
+
+test "vertical motion retains display column through short lines and tabs" {
+    let e = Editor.new("ab界cd\nx\n\t界cd")
+    type_text(mut e, "$")
+    assert e.cursor() == 6
+    type_text(mut e, "j")
+    assert e.cursor() == 8
+    type_text(mut e, "j")
+    assert e.cursor() == 15
+    type_text(mut e, "k")
+    type_text(mut e, "k")
+    assert e.cursor() == 6
+}
+
+test "history retains more than 64 edit transactions" {
+    let e = Editor.new("")
+    for _ in 0..80 {
+        type_text(mut e, "a")
+        type_text(mut e, "x")
+        assert e.handle(.Escape)
+    }
+    for _ in 0..80 { type_text(mut e, "u") }
+    assert e.text() == ""
+    for _ in 0..80 { assert e.handle(.Redo) }
+    assert e.text().len() == 80
+}
+
+test "mixed edits always leave the caret on a grapheme boundary" {
+    let keys: Vec<Key> = [
+        .Text("i"), .Text("a"), .Text("x"), .Text("u"), .Text("X"),
+        .Text("界"), .Text("́"), .Text("👩"), .Text("‍"), .Text("💻"),
+        .Text("🇵"), .Text("🇱"), .Text("क्ष"), .Enter, .Escape,
+        .Backspace, .Delete, .Left, .Right, .Up, .Down, .Home, .End, .Redo
+    ]
+    let e = Editor.new("á\r\n👩‍💻\n🇫🇷🇵🇱\r\n")
+    let state: u64 = 73
+    for _ in 0..1200 {
+        state = (state * 48271) % 2147483647
+        let _ = e.handle(keys[state % keys.len()])
+        let caret = e.cursor()
+        let at: u64 = 0
+        assert e.text().is_char_boundary(caret)
+        while at < caret { at = e.text().next_grapheme(at) }
+        assert at == caret
+        if e.mode() == .Normal {
+            let start = line_start(e.text(), caret)
+            assert caret == start || caret < line_end(e.text(), caret)
+        }
+    }
+}

@@ -1,0 +1,46 @@
+namespace den.syntax;
+
+// Run with `blood bench -k syntax_refresh`. Prepare the snapshots outside the measured
+// loop: this measures highlighting on each key, not the editor's text-splice cost.
+priv fn bench_fixture(language: Language, size: u64) -> str {
+    let unit = match language {
+        .Rust => "/// The current delivery state. The channel must be open before dispatch.\nfn dispatch(order: Order) -> bool {\n    let status = send(order); // TODO handle a closed channel\n    status.is_ok()\n}\n\n",
+        .Markdown => "## Delivery status\n\nThe current *delivery state* depends on the [channel](./channel.md).\nSee `send(order)` for the **retry policy**.\n\n```lua\nlocal status = send(order)\n```\n\n",
+        _ => "-- The current delivery state. The channel must be open before dispatch.\nlocal function dispatch(order)\n    local status = send(order) -- TODO handle a closed channel\n    return status ~= nil\nend\n\n",
+    }
+    std.text.repeat(unit, size / unit.len())
+}
+
+priv fn bench_refresh(mut b: std.perf.Bencher, language: Language, size: u64, editing: bool) -> u64 {
+    let text = bench_fixture(language, size)
+    let middle = std.bytes.find(text, text.len() / 2, text.len(), "status") + 2
+    let changed = "${text[..middle]}x${text[middle..]}"
+    let cache = Syntax.new()
+    let _ = cache.refresh(0, language, text, true)
+    let revision: u64 = 0
+    let checksum: u64 = 0
+    let at = middle - 512
+    while b.step() {
+        if editing { revision += 1 }
+        if revision % 2 == 0 {
+            let _ = cache.refresh(revision, language, text, true)
+        } else {
+            let _ = cache.refresh(revision, language, changed, true)
+        }
+        // Borrow about one screen of spans, moving the viewport when scrolling.
+        checksum = (checksum + cache.intersecting(at, at + 1280).len + 1).black_box()
+        if !editing {
+            at += 512
+            if at + 1280 >= text.len() { at = 0 }
+        }
+    }
+    checksum
+}
+
+pub fn bench_syntax_refresh_rust_48k(mut b: std.perf.Bencher) -> u64 { bench_refresh(mut b, .Rust, 48 * 1024, true) }
+pub fn bench_syntax_refresh_markdown_48k(mut b: std.perf.Bencher) -> u64 { bench_refresh(mut b, .Markdown, 48 * 1024, true) }
+pub fn bench_syntax_refresh_lua_48k(mut b: std.perf.Bencher) -> u64 { bench_refresh(mut b, .Lua, 48 * 1024, true) }
+pub fn bench_syntax_refresh_rust_400k(mut b: std.perf.Bencher) -> u64 { bench_refresh(mut b, .Rust, 400 * 1024, true) }
+pub fn bench_syntax_refresh_markdown_400k(mut b: std.perf.Bencher) -> u64 { bench_refresh(mut b, .Markdown, 400 * 1024, true) }
+pub fn bench_syntax_refresh_lua_400k(mut b: std.perf.Bencher) -> u64 { bench_refresh(mut b, .Lua, 400 * 1024, true) }
+pub fn bench_syntax_refresh_scroll(mut b: std.perf.Bencher) -> u64 { bench_refresh(mut b, .Rust, 400 * 1024, false) }

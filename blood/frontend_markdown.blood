@@ -1,0 +1,275 @@
+namespace den.frontend
+
+const MARKDOWN_SETTLE_NS: u64 = 120_000_000
+const MARKDOWN_POLL_NS: u64 = 8_000_000
+
+struct MarkdownReader {
+    reader: den.buffers.Id,
+    source: den.buffers.Id,
+    path: str,
+    revision: u64,
+    seen: u64,
+    refresh_at: u64 = 0,
+    metadata: den.markdown.ReaderMetadata,
+}
+
+@derive(Copy)
+struct HeadingMotion { direction: den.markdown.Direction, level: Option<u8>, count: u64 }
+
+@derive(Copy)
+enum MarkdownAction { Render, Heading(HeadingMotion) }
+
+@derive(Copy)
+struct MarkdownIntent {
+    ticket: u64, pane: den.layout.PaneId, source: den.buffers.Id, revision: u64, cursor: u64, action: MarkdownAction,
+}
+
+fn MarkdownIntent.matches(intent: MarkdownIntent, origin: den.picker_ui.Origin) -> bool {
+    origin.item == .Some(intent.source) && intent.pane == origin.pane &&
+        intent.revision == origin.revision && intent.cursor == origin.cursor
+}
+
+@derive(Copy, Eq)
+struct MarkdownSource { id: den.buffers.Id, revision: u64 }
+
+struct MarkdownOutline { source: MarkdownSource, result: Result<Vec<den.markdown.Heading>, den.markdown.TooLarge> }
+@derive(Copy)
+struct MarkdownWatch { source: MarkdownSource, at: u64 }
+@derive(Copy)
+struct MarkdownPick { origin: den.picker_ui.Origin, ticket: den.picker.Ticket }
+
+struct MarkdownUi {
+    readers: Vec<MarkdownReader> = [],
+    pending: Option<MarkdownIntent> = .None,
+    outline: Option<MarkdownOutline> = .None,
+    watch: Option<MarkdownWatch> = .None,
+    pick: Option<MarkdownPick> = .None,
+    ticket: u64 = 0,
+    busy: bool = false,
+    due: u64 = 0,
+}
+
+fn MarkdownUi.by_reader(ui: MarkdownUi, id: den.buffers.Id) -> Option<u64> {
+    for i in 0..ui.readers.len() { if ui.readers[i].reader == id { return .Some(i) } }
+    .None
+}
+
+fn MarkdownUi.by_source(ui: MarkdownUi, id: den.buffers.Id) -> Option<u64> {
+    for i in 0..ui.readers.len() { if ui.readers[i].source == id { return .Some(i) } }
+    .None
+}
+
+fn MarkdownUi.forget(mut ui: MarkdownUi, id: den.buffers.Id) {
+    if ui.by_reader(id) is .Some(i) { let _ = ui.readers.try_remove(i) }
+    if ui.outline is .Some(cache) && cache.source.id == id { ui.outline = .None }
+    if ui.watch is .Some(watch) && watch.source.id == id { ui.watch = .None }
+}
+
+fn Session.read_only(s: Session) -> bool {
+    s.buffers.get(s.active.id) is .Some(buffer) && buffer.read_only()
+}
+
+fn Session.markdown_active(s: Session) -> bool { s.markdown.by_reader(s.active.id).is_some() }
+
+fn Session.reader_status(s: Session, id: den.buffers.Id) -> str {
+    let .Some(i) = s.markdown.by_reader(id) else { return "" }
+    let reader = s.markdown.readers[i]
+    let .Some(source) = s.buffers.get(reader.source) else { return " [snapshot]" }
+    if source.revision() == reader.revision { "" } else { " [out of date]" }
+}
+
+fn Session.cancel_markdown(mut s: Session, now: u64) {
+    if s.markdown.pending.is_some() {
+        s.markdown.pending = .None
+        s.notify("Markdown operation canceled", now)
+    }
+}
+
+fn Session.request_markdown(mut s: Session, action: MarkdownAction, now: u64) {
+    let origin = s.picker_origin()
+    let .Some(source) = origin.item else { return }
+    s.markdown.ticket += 1
+    s.markdown.pending = .Some(MarkdownIntent { ticket: s.markdown.ticket, pane: origin.pane,
+        source, revision: origin.revision, cursor: origin.cursor, action })
+}
+
+fn Session.bind_markdown_source(mut s: Session, id: den.buffers.Id) {
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    if buffer.path().is_empty() { return }
+    for i in 0..s.markdown.readers.len() {
+        let reader = s.markdown.readers[i]
+        if reader.source != id && reader.path == buffer.path() && s.buffers.get(reader.source).is_none() {
+            s.markdown.readers[i].source = id
+            // Buffer IDs are never reused; newly opened revision zero is not
+            // any old revision zero, even if the rendered text is identical.
+            s.markdown.readers[i].revision = std.u64.MAX
+            s.markdown.readers[i].seen = std.u64.MAX
+            return
+        }
+    }
+}
+
+fn Session.toggle_markdown(mut s: Session, now: u64) needs { std.sys.Fs } {
+    if s.markdown.by_reader(s.active.id) is .Some(i) {
+        let reader = s.markdown.readers[i].reader
+        let source = s.markdown.readers[i].source
+        if s.buffers.get(source).is_none() {
+            if s.buffers.get(reader) is .Some(buffer) && buffer.web_info() is .Some(meta) {
+                let url = meta.url.clone()
+                s.restore_web_source(url, reader, now)
+                return
+            }
+            let path = s.markdown.readers[i].path.clone()
+            let .Some(reopened) = open_saved(mut s.buffers, s.navigation, path) else {
+                s.notify("Markdown source is no longer available as a regular file", now)
+                return
+            }
+            source = reopened
+            s.bind_navigation(source)
+        }
+        let position = s.workspace.parked_markdown(source) ?? s.reader_to_source(i, source)
+        s.switch_markdown(source, reader, den.windows.Visit { item: source, position })
+        return
+    }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if !buffer.markdown_source() || s.active_diff().is_some() {
+        s.notify("Render requires a Markdown source", now)
+        return
+    }
+    if s.markdown.by_source(s.active.id) is .Some(i) && s.markdown.readers[i].revision == buffer.revision() {
+        s.visit_reader(i)
+    } else { s.request_markdown(.Render, now) }
+}
+
+fn Session.reader_to_source(s: Session, index: u64, source: den.buffers.Id) -> den.windows.Position {
+    let .Some(buffer) = s.buffers.get(source) else { return den.windows.Position {} }
+    let .Some(reader) = s.buffers.get(s.active.id) else { return den.windows.Position {} }
+    let snap = s.markdown.readers[index].metadata
+    let line = reader.editor().source().line_of(s.document_cursor())
+    let row = snap.source_passage(line)
+    let top = snap.source_passage(s.active.viewport.top_line())
+    let text = buffer.editor().source()
+    let viewport = den.view.Viewport.new()
+    viewport.set_top_line(top)
+    den.windows.Position { cursor: text.line_start(std.num.min(row, text.line_count() - 1)) ?? 0, viewport }
+}
+
+fn Session.switch_markdown(mut s: Session, source: den.buffers.Id, reader: den.buffers.Id, visit: den.windows.Visit) {
+    s.prepare_workspace()
+    s.workspace.switch_markdown(source, reader, visit)
+    s.activate_document()
+    s.navigation.fence = true
+}
+
+fn Session.visit_reader(mut s: Session, i: u64) {
+    let entry = s.markdown.readers[i]
+    let .Some(buffer) = s.buffers.get(entry.source) else { return }
+    let .Some(reader) = s.buffers.get(entry.reader) else { return }
+    let text = buffer.editor().source()
+    let metadata = entry.metadata
+    let at = metadata.aligned_row(text.line_of(buffer.editor().cursor()))
+    let top = metadata.aligned_row(s.active.viewport.top_line())
+    let viewport = den.view.Viewport.new()
+    viewport.set_top_line(top)
+    let visit = den.windows.Visit { item: entry.reader, position: den.windows.Position {
+        cursor: reader.editor().source().line_start(at) ?? 0, viewport } }
+    let source = entry.source
+    s.switch_markdown(source, visit.item, visit)
+}
+
+fn Session.heading_key(mut s: Session, prefix: u8, code: u32, count: u64, now: u64) -> bool {
+    if !(prefix is '[' | ']') || !(code == prefix.to_u32() || (code >= '1' && code <= '6')) { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    if !buffer.markdown_reader() && (!buffer.markdown_source() || s.active_diff().is_some()) { return false }
+    let motion = HeadingMotion { direction: if prefix == '[' { .Backward } else { .Forward }, count,
+        level: if code == prefix.to_u32() { .None } else { .Some((code - '0').to_u8()) } }
+    if count > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now); return true }
+    let space: den.markdown.Space = if buffer.markdown_reader() { .Rendered } else { .Source }
+    if s.current_headings(space) is .Some(headings) {
+        let at = buffer.editor().cursor()
+        let target = den.markdown.jump_heading(headings, space, at, motion.direction, count, motion.level)
+        s.land_heading(target, now)
+    } else if s.markdown_source_error() is .Some(err) { s.notify(markdown_limit(err), now) }
+    else { s.request_markdown(.Heading(motion), now) }
+    true
+}
+
+fn Session.service_heading_motion(mut s: Session, display: MarkdownDisplay, now: u64) -> bool {
+    let .Some(intent) = s.markdown.pending else { return false }
+    if !display.document_focused || !intent.matches(s.picker_origin()) {
+        s.markdown.pending = .None
+        return true
+    }
+    let .Heading(motion) = intent.action else { return false }
+    if s.current_headings(.Source) is .Some(headings) {
+        let target = den.markdown.jump_heading(headings, .Source, intent.cursor, motion.direction, motion.count, motion.level)
+        s.markdown.pending = .None
+        s.land_heading(target, now)
+    } else if s.markdown_source_error() is .Some(err) {
+        s.markdown.pending = .None
+        s.notify(markdown_limit(err), now)
+    } else { return false }
+    true
+}
+
+fn Session.land_heading(mut s: Session, target: Option<u64>, now: u64) {
+    if target is .Some(at) {
+        let origin = s.here()
+        s.land_navigation(den.windows.Visit { item: s.active.id, position: den.windows.Position { cursor: at } })
+        s.record_jump(origin)
+    } else { s.notify("No further Markdown heading", now) }
+}
+
+fn Session.markdown_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, now: u64) -> bool
+    needs { std.sys.Fs }
+{
+    if !no_modifier(mods) { return false }
+    let toggle = code == 'm' && pending == "g"
+    let inspect = code == 'K' && pending.is_empty()
+    if !toggle && (!inspect || !s.markdown_active()) { return false }
+    if kind == terminal.KEY_PRESS {
+        s.buffers.cancel_pending(s.active.id)
+        if toggle { s.toggle_markdown(now) }
+        else { s.inspect_markdown_link(now) }
+    }
+    true
+}
+
+fn reader_recall(draft: str) -> bool {
+    let name = draft.trim_view()
+    name is "render" | "buffers" | "copy" | "noh" | "nohlsearch" | "close" | "only" | "bn" | "bp"
+}
+
+fn Session.reader_command(mut s: Session, mut t: TerminalUi, draft: str, name: str, arg: str,
+    body: den.layout.Area, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    if arg.is_empty() {
+        if name == "render" { s.toggle_markdown(now); return }
+        if name == "buffers" { s.launch_picker(.Buffers, t.launch_dir, now); return }
+        if name == "copy" { s.clipboard_command(draft, now); return }
+        if name == "noh" || name == "nohlsearch" { s.search.view_state.hide(); return }
+        if name.is_empty() { return }
+        if line_address(name) is .Some(line) { s.address_jump(line); return }
+    }
+    if move den.windows.parse_command(draft) is .Some(command) && command is .Close | .CloseTab | .CloseItem(_) |
+        .Quit { .. } | .Only | .Split(_) | .CycleItem { .. } {
+        s.window_command(command, body, now)
+    } else { s.notify("Rendered Markdown is read-only · gm returns to source", now) }
+}
+
+fn Session.close_reader(mut s: Session, now: u64) -> bool needs { std.sys.Fs } {
+    let id = s.active.id
+    let .Some(i) = s.markdown.by_reader(id) else { return false }
+    if s.buffers.get(s.markdown.readers[i].source).is_none() { return false }
+    s.toggle_markdown(now)
+    if s.workspace.close_item(id, .None) is .Ok(true) { s.release_buffer(id, false) }
+    true
+}
+
+fn Session.inspect_markdown_link(mut s: Session, now: u64) {
+    let .Some(i) = s.markdown.by_reader(s.active.id) else { return }
+    let snap = s.markdown.readers[i].metadata
+    let .Some(destination) = snap.link_at(s.document_cursor()) else { s.notify("No link under the caret", now); return }
+    let target = safe_inspection_text(destination, false)
+    s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Link(move target) })
+}

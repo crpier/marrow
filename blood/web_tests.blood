@@ -1,0 +1,98 @@
+namespace den.web
+
+test "web canonical request keeps the query but redacts query and fragment from its label" {
+    let target = parse("HTTPS://Example.invalid:443/src/a.ts?secret=token#L4-L8")?
+    assert target.url.text == "https://example.invalid/src/a.ts?secret=token"
+    assert target.url.path == "/src/a.ts"
+    assert target.fragment == .Some("L4-L8")
+    assert label(target.url, std.time.Timestamp { ns: 0 }) == "https://example.invalid/src/a.ts · 1970-01-01 00:00:00 UTC"
+}
+
+test "web rejects malformed schemes, credentials, controls and ambiguous authority syntax" {
+    for input in ["https:example.invalid", "https:///example.invalid", "https://",
+        "https://@example.invalid/", "https://user:pass@example.invalid", "file:///decoy.txt",
+        "https://[bad]/", "https://example.invalid:65536", "https://example.invalid:0",
+        "https://example.invalid:/", "https://example.invalid\\decoy", "https://example.invalid/a%5cb",
+        "https://example.invalid/a%ZZ", "https://example.invalid/a%00", "https://example.invalid/a%C2%9B",
+        "https://example.invalid/a\nb", "https://example.invalid/a b"] {
+        assert (try parse(input)).is_err()
+    }
+}
+
+test "web resolves relative paths inside the web origin and maps GitHub refs without discovery" {
+    let target = parse("https://example.invalid/doc/source.md?secret=no")?
+    let child = resolve(target.url, "../code/a.ts#L42")?
+    assert child.url.text == "https://example.invalid/code/a.ts" && child.fragment == .Some("L42")
+    let here = resolve(target.url, "#head")?
+    assert here.url.text == target.url.text && here.fragment == .Some("head")
+    for ref in ["//another.invalid/page", "file:///etc/decoy", "javascript:alert()", "\\decoy"] {
+        assert (try resolve(target.url, ref)).is_err()
+    }
+    let github = github_raw(parse("https://github.com/acme/demo/blob/cafe7/src/test%20file.rs?raw=1#L5")?)?
+    assert github.url.text == "https://raw.githubusercontent.com/acme/demo/cafe7/src/test%20file.rs"
+    assert github.fragment == .Some("L5")
+}
+
+test "web status trailers and decoded text are validated separately" {
+    let body = std.bytes.Bytes.new()
+    body.push_str("a\r\n\t世界200")
+    assert take_text(move body)? == "a\r\n\t世界"
+    for invalid in ["", "oops2xx", "Hello404", "\u{0}200", "\u{9b}200"] {
+        let output = std.bytes.Bytes.new()
+        output.push_str(invalid)
+        assert (try take_text(move output)).is_err()
+    }
+}
+
+namespace den.follow
+
+test "follow HTTP tokens respect wrappers, query syntax, GitHub URLs and line anchors" {
+    let ref = source_reference("<https://github.com/o/r/blob/7e1/a.rs?raw=1#L2-L4>\t", 10, true)?
+    assert ref.landing is .Position(pos) && pos.line == 2 && pos.column == 1
+    assert ref.web is .Some(url) && url.text == "https://raw.githubusercontent.com/o/r/7e1/a.rs"
+    let ref = source_reference("(https://example.invalid/a_(b).txt?x=[a]#L2).", 6, false)?
+    assert ref.landing is .Remembered
+    assert ref.web is .Some(url) && url.text == "https://example.invalid/a_(b).txt?x=[a]"
+}
+
+namespace den.frontend
+
+priv fn web_test_reply(serial: u64, text: str) -> WebReply {
+    let editor = den.editing.Editor.web_snapshot(text.clone())
+    let snapshot = WebPrepared { editor: move editor, fetched: std.time.Timestamp { ns: 0 }, shift: .None }
+    WebReply { serial, result: .Ok(WebPayload { snapshot: .Some(move snapshot) }) }
+}
+
+test "web publishes only the current request to the unchanged origin" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
+        let buffers = den.buffers.Store.new()
+        let id = buffers.open("")?
+        let _ = buffers.handle(id, .Text("i"))
+        let _ = buffers.handle(id, .Text("origin text"))
+        let _ = buffers.handle(id, .Escape)
+        let s = Session.new(move buffers, id)
+        let t = TerminalUi { config: den.config.Config.load()?, launch_dir: "/" }
+        defer den.terminals.Terminals.shutdown(move t.jobs)
+        let work = std.sync.Channel.new<WebWork>(1)
+        let replies = std.sync.Channel.new<WebReply>(1)
+        defer work.release()
+        defer replies.release()
+        let generation = std.sync.Atomic.new(0u64)
+        let first = den.web.parse("https://example.invalid/first")?
+        let next = den.web.parse("https://example.invalid/next")?
+        assert !s.open_web(first.url, false, .Remembered, .None, 1)?
+        assert !s.pump_web(mut t, work, replies, generation, true, 2)
+        let .Ok(old) = move work.try_recv() else { assert false; return }
+        s.cancel_web(3)
+        assert !s.open_web(next.url, false, .Remembered, .None, 4)?
+        assert replies.try_send(web_test_reply(old.serial, "stale text")).is_ok()
+        assert !s.pump_web(mut t, work, replies, generation, true, 5)
+        assert s.active.id == id && s.buffers.open_ids().len() == 1
+        let .Ok(new) = move work.try_recv() else { assert false; return }
+        assert replies.try_send(web_test_reply(new.serial, "new text")).is_ok()
+        let _ = s.buffers.jump_to(id, 0)
+        assert s.pump_web(mut t, work, replies, generation, true, 6)
+        assert s.notice.contains("focus changed") && s.active.id == id && s.buffers.open_ids().len() == 1
+        assert s.buffers.get(id) is .Some(b) && b.editor().text() == "origin text" && b.dirty()
+    }
+}

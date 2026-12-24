@@ -1,0 +1,144 @@
+namespace den.project;
+
+const COMMAND_NS: u64 = 5 * 1000 * 1000 * 1000;
+const MAX_COMMAND_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PROJECT_ROWS: u64 = 250000;
+
+fn command(program: str, dir: str, move args: Vec<str>) -> std.sys.Command from {} {
+    let cmd = std.sys.command(program)
+    cmd.cwd = dir.clone()
+    cmd.args = move args
+    cmd.timeout_ns = COMMAND_NS
+    move cmd
+}
+
+fn git_command(dir: str, tail: [str]) -> std.sys.Command from {} needs { std.sys.Env } {
+    // Do not let an inherited GIT_DIR, pathspec mode, index or config injection
+    // replace the captured scope. Normal home/system configuration still applies.
+    let env: Vec<str> = ["LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"]
+    let vars = std.sys.Env.vars()
+    for (name, value) in vars {
+        if !name.starts_with("GIT_") && name != "LC_ALL" { env.push("$name=$value") }
+    }
+    let args: Vec<str> = ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+    for arg in tail { args.push(arg.clone()) }
+    let cmd = command("git", dir, move args)
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+fn capture(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
+    let result = try { std.sys.run_bytes(cmd, limit)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "${cmd.program}: ${kind.message()}" },
+    }
+    if result.timed_out { fail Error { message: "${cmd.program} timed out" } }
+    if result.truncated { fail Error { message: "${cmd.program} exceeded its output limit" } }
+    move result
+}
+
+fn exit_code(out: std.sys.BytesOutput, want: u8) -> bool {
+    out.status is .Code { code } && code == want
+}
+
+fn command_error(label: str, out: std.sys.BytesOutput) -> Error {
+    let detail = std.text.from_utf8_lossy(out.stderr).trim()
+    if detail.is_empty() { return Error { message: "$label failed" } }
+    let short = detail[0..detail.floor_char_boundary(std.num.min(240u64, detail.len()))]
+    let safe = path_label(std.path.OsPath.from_str(short))
+    Error { message: "$label failed: $safe" }
+}
+
+pub struct Entry {
+    pub path: std.path.OsPath,
+    pub relative: std.path.OsPath,
+    /// Empty for ordinary file lists; Git porcelain XY for changed files.
+    pub status: str = "",
+}
+
+fn require_checkout(scope: Scope) -> view std.path.OsPath fails { Error } {
+    let .Some(root) = scope.checkout() else { fail Error { message: "No Git worktree for this scope" } }
+    root
+}
+
+/// Git's cached paths plus non-ignored untracked paths, sorted by raw pathname.
+pub fn files(scope: Scope) -> Vec<Entry> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let _ = require_checkout(scope)?
+    let cmd = git_command(scope.directory.clone(), ["ls-files", "-z", "--cached", "--others",
+        "--exclude-standard", "--deduplicate", "--", "."])
+    let result = capture(cmd, MAX_COMMAND_BYTES)?
+    if !exit_code(result, 0) { fail command_error("Git file listing", result) }
+    parse_paths(std.path.OsPath.from_str(scope.directory.clone()), result.stdout)?
+}
+
+/// Explicit fallback, never an automatic broader scan after a failed Git query.
+pub fn filesystem(scope: Scope) -> Vec<Entry> needs { std.sys.Process } fails { Error } {
+    let cmd = command("rg", scope.directory.clone(), ["--files", "--null", "--hidden", "--no-require-git",
+        "--no-config", "--sort=path", "--glob=!.git", "--", "."])
+    let result = capture(cmd, MAX_COMMAND_BYTES)?
+    if !exit_code(result, 0) && !exit_code(result, 1) { fail command_error("Filesystem listing", result) }
+    parse_paths(std.path.OsPath.from_str(scope.directory.clone()), result.stdout)?
+}
+
+fn parse_paths(dir: std.path.OsPath, bytes: [u8]) -> Vec<Entry> fails { Error } {
+    let rows: Vec<Entry> = []
+    let seen = Set.new<std.path.OsPath>()
+    let at = 0u64
+    while at < bytes.len {
+        let .Some(end) = delimiter(bytes, at, 0) else { fail malformed("file list") }
+        let relative = relative_path(bytes[at..end])?
+        let path = dir.join_path(relative)
+        if seen.insert(relative.clone()) {
+            check_row_count(rows.len())?
+            rows.push(Entry { path: move path, relative: move relative })
+        }
+        at = end + 1
+    }
+    rows.sort_by(|a, b| a.relative.cmp(b.relative))
+    move rows
+}
+
+/// Local staged, unstaged, and untracked paths. Deleted rows retain their path
+/// and status; opening does not imply recreating them.
+pub fn changed(scope: Scope) -> Vec<Entry> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let root = require_checkout(scope)?
+    let cmd = git_command(scope.directory.clone(), ["status", "--porcelain=v1", "-z", "--untracked-files=all",
+        "--ignore-submodules=dirty", "--find-renames", "--", "."])
+    let result = capture(cmd, MAX_COMMAND_BYTES)?
+    if !exit_code(result, 0) { fail command_error("Git status", result) }
+    parse_status(root, std.path.OsPath.from_str(scope.directory.clone()), result.stdout)?
+}
+
+fn parse_status(root: std.path.OsPath, dir: std.path.OsPath, bytes: [u8]) -> Vec<Entry> fails { Error } {
+    let rows: Vec<Entry> = []
+    let at = 0u64
+    while at < bytes.len {
+        let .Some(end) = delimiter(bytes, at, 0) else { fail malformed("Git status") }
+        if end - at < 4 || bytes[at + 2] != 32 || !valid_status(bytes[at]) || !valid_status(bytes[at + 1]) {
+            fail malformed("Git status")
+        }
+        let xy = std.text.from_utf8_lossy(bytes[at..at + 2])
+        let relative = relative_path(bytes[at + 3..end])?
+        let path = root.join_path(relative)
+        at = end + 1
+        if xy.contains("R") || xy.contains("C") {
+            // In -z format the destination comes first; the extra record is the old path.
+            let .Some(old_end) = delimiter(bytes, at, 0) else { fail malformed("Git rename") }
+            let _ = relative_path(bytes[at..old_end])?
+            at = old_end + 1
+        }
+        if under(dir, path) is .Some(label) {
+            check_row_count(rows.len())?
+            rows.push(Entry { path: move path, relative: move label, status: move xy })
+        }
+    }
+    rows.sort_by(|a, b| a.relative.cmp(b.relative))
+    move rows
+}
+
+fn valid_status(byte: u8) -> bool {
+    byte == 32 || byte == 63 || byte == 33 || (byte >= 65 && byte <= 90)
+}
+
+fn check_row_count(count: u64) fails { Error } {
+    if count >= MAX_PROJECT_ROWS { fail Error { message: "Project results exceed 250,000 rows" } }
+}

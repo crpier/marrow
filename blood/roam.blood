@@ -1,0 +1,643 @@
+/// One selected Roam conversation; frontend code drives a bounded poll and owns focus.
+namespace den.roam
+
+@derive(Copy, Eq)
+pub enum Phase { Detached, Connecting, Switching, AwaitingSnapshot, Idle, Running }
+
+@derive(Copy)
+pub struct Loss {
+    pub uncertain_send: Option<u64>,
+    pub uncertain_stop: bool,
+    pub uncertain_review: bool,
+}
+
+/// Snapshot, roster, settings, and receipt events point at the matching state
+/// on Client when poll returns. Handle them before processing the next poll.
+pub enum Update {
+    Waiting,
+    Attached { epoch: u64 },
+    Snapshot { epoch: u64 },
+    Agents { epoch: u64 },
+    Settings { epoch: u64 },
+    Delivered { id: u64 },
+    StopReceipt { id: u64, error: Option<str> },
+    SwitchRefused { reason: str },
+    Disconnected { reason: str, loss: Loss },
+    Reviews(ReviewSnapshot),
+    ReviewUnavailable,
+    ReviewReceipt { action: ReviewAction, accepted: bool },
+    Ignored,
+}
+
+@derive(Copy)
+priv struct StopRequest { id: u64, deadline: u64 }
+
+priv enum Handoff {
+    Open { session: Option<str>, directory: Option<str> },
+    Select { key: str },
+    New,
+}
+
+/// Poll on the owning frontend/worker, passing 0 for a nonblocking iteration.
+/// Do not abandon this linear handle; use detach to keep local drafts, or close.
+pub struct Client {
+    priv transport: Option<Transport> = .None,
+    priv candidate: Option<Transport> = .None,
+    priv candidate_attachment: Option<Attachment> = .None,
+    priv candidate_agents: Vec<Agent> = [],
+    priv candidate_snapshot: Option<Snapshot> = .None,
+    priv sessions: Option<SessionList> = .None,
+    priv handoff: Option<Handoff> = .None,
+    priv attach_deadline: Option<u64> = .None,
+    priv stop: Option<StopRequest> = .None,
+    priv attached: Option<Attachment> = .None,
+    priv snapshot: Option<Snapshot> = .None,
+    priv queue_version: u64 = 0,
+    priv agents: Vec<Agent> = [],
+    priv settings: Option<Settings> = .None,
+    priv epoch: u64 = 0,
+    priv drafts: Drafts = Drafts {},
+    priv pending: Option<Submission> = .None,
+    priv last_delivery: Option<Receipt> = .None,
+    priv sequence: u64 = 0,
+    priv review: ReviewWatch = ReviewWatch {},
+}
+
+pub fn Client.new() -> Client { Client {} }
+
+pub fn Client.close(move c: Client) needs { std.sys.Process } {
+    let Client { transport, candidate, sessions, .. } = move c
+    if move transport is .Some(t) { close_transport(move t) }
+    if move candidate is .Some(t) { close_transport(move t) }
+    if move sessions is .Some(list) { SessionList.close(move list) }
+}
+
+pub fn Client.phase(c: Client) -> Phase {
+    if c.transport.is_none() { return .Detached }
+    if c.handoff is .Some(request) {
+        return if request is .Open { .. } { .Connecting } else { .Switching }
+    }
+    if c.snapshot is .Some(snapshot) { return if snapshot.busy { .Running } else { .Idle } }
+    .AwaitingSnapshot
+}
+
+pub fn Client.attachment(c: Client) -> Option<view Attachment> {
+    match c.attached { .Some(a) => .Some(a), .None => .None }
+}
+pub fn Client.snapshot(c: Client) -> Option<view Snapshot> {
+    match c.snapshot { .Some(s) => .Some(s), .None => .None }
+}
+/// Changes on a new owner or different pending excerpts, not a transcript-only view.
+pub fn Client.queue_version(c: Client) -> u64 { c.queue_version }
+
+pub fn Client.agents(c: Client) -> [Agent] { c.agents.view_of() }
+pub fn Client.settings(c: Client) -> Option<view Settings> {
+    match c.settings { .Some(s) => .Some(s), .None => .None }
+}
+pub fn Client.draft(c: Client) -> view Draft { c.drafts.current }
+pub fn Client.inactive_drafts(c: Client) -> [Draft] { c.drafts.inactive.view_of() }
+pub fn Client.recoveries(c: Client) -> [Recovery] { c.drafts.recovery.view_of() }
+pub fn Client.last_delivery(c: Client) -> Option<view Receipt> {
+    match c.last_delivery { .Some(r) => .Some(r), .None => .None }
+}
+pub fn Client.delivery_pending(c: Client) -> bool { c.pending.is_some() }
+pub fn Client.stop_pending(c: Client) -> bool { c.stop.is_some() }
+
+pub fn Client.has_unsent(c: Client) -> bool {
+    !c.drafts.current.text.is_empty() || !c.drafts.inactive.is_empty() || !c.drafts.recovery.is_empty()
+}
+
+/// Replace an observed draft revision, even during a handoff or a pending send.
+/// Refuse editor updates based on an attachment or acknowledgement now retired.
+pub fn Client.edit_draft(mut c: Client, revision: u64, move text: str) -> u64 fails { Error } {
+    c.edit_annotated_draft(revision, move text, [])?
+}
+
+fn Client.edit_annotated_draft(mut c: Client, revision: u64, move text: str, move notes: Vec<den.annotation.Note>) -> u64 fails { Error } {
+    c.check_revision(revision)?
+    if text.len() > MAX_DRAFT_BYTES { fail Error { message: "Roam draft exceeds 64 KiB" } }
+    replace_draft_text(mut c.drafts, move text, move notes)
+    c.drafts.current.revision
+}
+
+priv fn Client.check_recovery_target(c: Client, epoch: u64, identity: Identity, revision: u64) fails { Error } {
+    c.check_switch(epoch)?
+    c.check_revision(revision)?
+    if !(c.attached is .Some(a) && a.identity == identity && c.drafts.current.home is .Some(home) && home == identity) {
+        fail Error { message: "Reattach the original Pi recipient before recovering" }
+    }
+    if !c.drafts.current.text.is_empty() { fail Error { message: "Recover into an empty Pi prompt" } }
+}
+
+/// Start a same-session return to an exact inactive draft's owner. Only the
+/// verified attachment restores it. Cross-session returns use the pickers.
+pub fn Client.resume_inactive(mut c: Client, epoch: u64, identity: Identity, revision: u64, item: u64)
+    needs { std.sys.Clock } fails { Error }
+{
+    c.check_recovery_target(epoch, identity, revision)?
+    let key = for draft in c.drafts.inactive {
+        if draft.revision == item && draft.home is .Some(home) && home.person == identity.person {
+            if home.session != identity.session {
+                fail Error { message: "Return to the draft's original session via :pisessions, then choose its agent" }
+            }
+            break home.conversation.clone()
+        }
+    } else { fail Error { message: "Inactive Pi draft changed; select it again" } }
+    c.select_agent(epoch, key)?
+}
+
+/// Atomically put an exact submitted revision back into its original empty
+/// prompt. Failure leaves both the prompt and the recovery list untouched.
+/// This does not issue a bridge request or set up a retry.
+pub fn Client.recover(mut c: Client, epoch: u64, identity: Identity, revision: u64, id: u64, submitted: u64)
+    -> Attempt fails { Error }
+{
+    c.check_recovery_target(epoch, identity, revision)?
+    if !c.agents.is_empty() && !c.agent_is_local(identity.conversation) {
+        fail Error { message: "Original Pi recipient is unavailable" }
+    }
+    let found: Option<u64> = for i in 0..c.drafts.recovery.len() {
+        let entry = c.drafts.recovery[i]
+        if entry.attempt.id == id && entry.attempt.revision == submitted &&
+            entry.draft.home is .Some(home) && home == identity { break .Some(i) }
+    } else { .None }
+    let .Some(at) = found else { fail Error { message: "No matching Pi recovery for this recipient" } }
+    let item = try { c.drafts.recovery.remove(at)? } catch { _ => fail invalid("recovery item") }
+    replace_draft_text(mut c.drafts, move item.draft.text, move item.draft.notes)
+    item.attempt
+}
+
+priv fn same_excerpts(left: [str], right: [str]) -> bool {
+    if left.len != right.len { return false }
+    for i in 0..left.len { if left[i] != right[i] { return false } }
+    true
+}
+
+priv fn Client.install_snapshot(mut c: Client, move next: Snapshot) {
+    if !(c.snapshot is .Some(previous) && previous.epoch == next.epoch &&
+        same_excerpts(previous.steering.view_of(), next.steering.view_of()) &&
+        same_excerpts(previous.follow_up.view_of(), next.follow_up.view_of())) {
+        c.queue_version += 1
+    }
+    c.snapshot = .Some(move next)
+}
+
+priv fn Client.check_revision(c: Client, revision: u64) fails { Error } {
+    if revision != c.drafts.current.revision { fail Error { message: "Roam draft changed; refresh it first" } }
+}
+
+priv fn Client.check_target(c: Client, epoch: u64) fails { Error } {
+    let phase = c.phase()
+    if !(phase is .Idle || phase is .Running) || epoch != c.epoch {
+        fail Error { message: "Roam conversation changed or is not ready" }
+    }
+}
+
+fn Client.check_switch(c: Client, epoch: u64) fails { Error } {
+    c.check_target(epoch)?
+    if c.pending.is_some() || c.stop.is_some() || c.review.action.is_some() {
+        fail Error { message: "Wait for the pending Roam request before switching" }
+    }
+}
+
+/// Start a fresh session with .None, or attach by Roam session ID. No prompt is sent.
+pub fn Client.open(mut c: Client, config: BridgeConfig, directory: str, session: Option<str>,
+    expected_directory: Option<str> = .None)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if c.transport.is_some() { fail Error { message: "A Roam conversation is already open" } }
+    begin_open(mut c, config, directory, session, expected_directory)?
+}
+
+/// Attach another session by ID via a new local bridge, leaving remote work running.
+/// The outgoing draft remains editable until an attachment response commits the change.
+pub fn Client.switch_session(mut c: Client, epoch: u64, config: BridgeConfig, directory: str, session: str,
+    expected_directory: Option<str> = .None)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    c.check_switch(epoch)?
+    begin_open(mut c, config, directory, .Some(session.clone()), expected_directory)?
+}
+
+priv fn begin_open(mut c: Client, config: BridgeConfig, directory: str, session: Option<str>, expected: Option<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if directory.len() > MAX_PATH || !absolute_path(directory) { fail invalid("working directory") }
+    if session is .Some(id) && !token_ok(id) { fail invalid("session ID") }
+    let request = open_line(directory, session)
+    let t = start_transport(config, "attach")?
+    errdefer close_transport(move t)
+    let now = std.sys.Clock.now()
+    enqueue_line(mut t, move request, now)?
+    let old = if c.transport.is_some() { std.mem.replace(mut c.candidate, .Some(move t)) }
+        else { std.mem.replace(mut c.transport, .Some(move t)) }
+    if move old is .Some(child) { close_transport(move child) }
+    c.handoff = .Some(Handoff.Open { session: session.clone(), directory: expected.clone() })
+    c.attach_deadline = .Some(now.saturating_add(ATTACH_NS))
+}
+
+/// Change recipient within a session. A running turn does not prevent this.
+/// Roster rows are addressed by key, never by display name or row number.
+pub fn Client.select_agent(mut c: Client, epoch: u64, key: str) needs { std.sys.Clock } fails { Error } {
+    c.check_switch(epoch)?
+    if !c.agent_is_local(key) { fail Error { message: "Roam conversation is unavailable on this device" } }
+    if c.attached is .Some(a) {
+        if a.identity.conversation == key { return }
+        let target = Identity { person: a.identity.person.clone(), session: a.identity.session.clone(), conversation: key.clone() }
+        check_draft_handoff(c.drafts, .Some(target))?
+    }
+    c.begin_handoff(Handoff.Select { key: key.clone() }, select_line(key))?
+}
+
+/// Return to the roster's current main agent without guessing by display name.
+pub fn Client.select_main(mut c: Client, epoch: u64) needs { std.sys.Clock } fails { Error } {
+    let key = for row in c.agents {
+        if row.main { break row.key.clone() }
+    } else { fail Error { message: "Waiting for the Roam main conversation" } }
+    c.select_agent(epoch, key)?
+}
+
+fn Client.agent_is_local(c: Client, key: str) -> bool {
+    for row in c.agents { if row.key == key { return row.local } }
+    false
+}
+
+pub fn Client.new_session(mut c: Client, epoch: u64) needs { std.sys.Clock } fails { Error } {
+    c.check_switch(epoch)?
+    if c.phase() != .Idle { fail Error { message: "Wait for the Roam turn to settle before starting a fresh session" } }
+    if c.snapshot is .Some(s) && (!s.steering.is_empty() || !s.follow_up.is_empty()) {
+        fail Error { message: "Wait for queued Roam work before starting a fresh session" }
+    }
+    check_draft_handoff(c.drafts, .None)?
+    c.begin_handoff(Handoff.New, action_line("new"))?
+}
+
+priv fn Client.begin_handoff(mut c: Client, move target: Handoff, move line: std.bytes.Bytes) needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    c.enqueue(move line, now)?
+    c.handoff = .Some(move target)
+    c.attach_deadline = .Some(now.saturating_add(ATTACH_NS))
+}
+
+/// Enqueue exactly one explicit send of the observed plain-text revision.
+/// This does not mark the draft accepted; only a matching receipt can do that.
+pub fn Client.send(mut c: Client, epoch: u64, revision: u64, intent: Intent) -> u64 needs { std.sys.Clock } fails { Error } {
+    c.check_target(epoch)?
+    c.check_revision(revision)?
+    if c.pending.is_some() || c.review.action.is_some() { fail Error { message: "Wait for the previous Roam request receipt" } }
+    if c.stop.is_some() { fail Error { message: "Wait for the Roam Stop receipt" } }
+    if uncertain_count(c.drafts) >= MAX_RECOVERY { fail Error { message: "Recover earlier Roam submissions first" } }
+    if c.drafts.current.text.trim().is_empty() { fail Error { message: "Roam draft is empty" } }
+    if c.drafts.current.text.len() > MAX_SEND_BYTES { fail Error { message: "Roam message exceeds 8 KiB; draft kept" } }
+    if c.attached is .Some(a) && !c.agents.is_empty() && !c.agent_is_local(a.identity.conversation) {
+        fail Error { message: "Agent archived or moved; choose a different Roam conversation" }
+    }
+    let id = c.next_id()?
+    let now = std.sys.Clock.now()
+    c.enqueue(send_line(id, c.drafts.current.text, intent), now)?
+    c.sequence = id
+    let sent = Draft { revision, text: c.drafts.current.text.clone(), home: c.drafts.current.home.clone(),
+        notes: c.drafts.current.notes.clone() }
+    c.pending = .Some(Submission { id, intent, draft: move sent, deadline: now.saturating_add(RECEIPT_NS) })
+    id
+}
+
+/// Send only Roam Stop, without clearing queues, detaching or changing the draft.
+/// If a write is currently queued, callers can retry Stop after it is drained.
+pub fn Client.abort(mut c: Client, epoch: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    c.check_target(epoch)?
+    if c.stop.is_some() || c.review.action.is_some() { fail Error { message: "Wait for the pending Roam request receipt" } }
+    if c.attached is .Some(a) && !c.agents.is_empty() && !c.agent_is_local(a.identity.conversation) {
+        fail Error { message: "Agent archived or moved; choose a different Roam conversation" }
+    }
+    let id = c.next_id()?
+    let now = std.sys.Clock.now()
+    c.enqueue(abort_line(id), now)?
+    c.sequence = id
+    c.stop = .Some(StopRequest { id, deadline: now.saturating_add(RECEIPT_NS) })
+    id
+}
+
+fn Client.next_id(c: Client) -> u64 fails { Error } {
+    if c.sequence == MAX_JS_ID { fail Error { message: "Roam request IDs exhausted" } }
+    c.sequence + 1
+}
+
+fn Client.enqueue(mut c: Client, move line: std.bytes.Bytes, now: u64) fails { Error } {
+    let slot = move c.transport
+    let result: Result<(), Error> = match move slot {
+        .Some(t) => {
+            let queued = try enqueue_line(mut t, move line, now)
+            c.transport = .Some(move t)
+            move queued
+        },
+        .None => {
+            c.transport = .None
+            .Err(Error { message: "Pi Roam is detached" })
+        },
+    }
+    result?
+}
+
+priv fn Client.clear_attachment(mut c: Client) {
+    c.attached = .None
+    c.snapshot = .None
+    c.queue_version += 1
+    c.agents.clear()
+    c.settings = .None
+}
+
+/// No Stop command is written. Keep all drafts and report uncertainty about any
+/// unacknowledged request. Reopening never schedules another send.
+pub fn Client.detach(mut c: Client) -> Loss needs { std.sys.Process } {
+    let slot = std.mem.replace(mut c.transport, .None)
+    if move slot is .Some(t) { close_transport(move t) }
+    c.retire_candidate()
+    c.clear_attachment()
+    c.handoff = .None
+    c.attach_deadline = .None
+    let uncertain_review = c.review.action.is_some()
+    c.review = ReviewWatch {}
+    let stop = c.stop.is_some()
+    c.stop = .None
+    let send: Option<u64> = if std.mem.replace(mut c.pending, .None) is .Some(sent) {
+        let id = sent.id
+        c.last_delivery = .Some(finish_submission(mut c.drafts, move sent, .Unknown))
+        .Some(id)
+    } else { .None }
+    Loss { uncertain_send: move send, uncertain_stop: stop, uncertain_review }
+}
+
+/// Deadlines use a live monotonic clock. Frontends normally poll without
+/// waiting; worker drivers may wait up to 50 ms. Lend `draft` only if a newer
+/// local edit has not reached `edit_draft`. It must fit MAX_DRAFT_BYTES.
+/// The client reads it only before rotating the recipient, settling a matching
+/// send, or recording a disconnected send. Ordinary polls do not copy it.
+pub fn Client.poll(mut c: Client, wait_ns: u64, draft: Option<den.annotation.DraftView> = .None)
+    -> Update needs { std.sys.Process, std.sys.Clock }
+{
+    if move c.candidate_snapshot.take() is .Some(view) {
+        c.install_snapshot(move view)
+        c.attach_deadline = .None
+        return .Snapshot { epoch: c.epoch }
+    }
+    if c.candidate.is_some() {
+        let reply = try { c.poll_candidate(draft)? } catch {
+            Error { message } => {
+                c.retire_candidate()
+                c.handoff = .None
+                c.attach_deadline = .None
+                Update.SwitchRefused { reason: move message }
+            },
+        }
+        if !(reply is .Waiting) { return move reply }
+    }
+    try { poll_client(mut c, wait_ns, draft)? } catch {
+        Error { message } => {
+            if c.delivery_pending() { c.sync_live_draft(draft) }
+            Update.Disconnected { reason: move message, loss: c.detach() }
+        },
+    }
+}
+
+// A frontend can lend its newer bounded text without flattening it on each
+// keystroke or poll. Only a recipient transition or send receipt needs it.
+priv fn Client.sync_live_draft(mut c: Client, draft: Option<den.annotation.DraftView>) {
+    if draft is .Some(live) {
+        let text = live.text
+        assert text.len() <= MAX_DRAFT_BYTES
+        let notes: Vec<den.annotation.Note> = if live.notes is .Some(q) { q.to_vec() } else { [] }
+        replace_draft_text(mut c.drafts, text.slice(0, text.len()), move notes)
+    }
+}
+
+priv fn poll_client(mut c: Client, wait_ns: u64, draft: Option<den.annotation.DraftView>) -> Update needs { std.sys.Clock } fails { Error } {
+    if c.transport.is_none() { return .Waiting }
+    let now = std.sys.Clock.now()
+    let wait = std.num.min(wait_ns, MAX_POLL_NS)
+    if c.attach_deadline is .Some(deadline) {
+        if now >= deadline && c.candidate.is_none() { fail Error { message: "Roam attachment timed out" } }
+        wait = std.num.min(wait, deadline.saturating_sub(now))
+    }
+    if c.pending is .Some(sent) {
+        if now >= sent.deadline { fail Error { message: "Roam send receipt timed out; check the conversation before resending" } }
+        wait = std.num.min(wait, sent.deadline - now)
+    }
+    if c.stop is .Some(stop) {
+        if now >= stop.deadline { fail Error { message: "Roam Stop receipt timed out" } }
+        wait = std.num.min(wait, stop.deadline - now)
+    }
+    if c.review.action is .Some(action) {
+        if now >= action.deadline { fail invalid("review receipt timeout") }
+        wait = std.num.min(wait, action.deadline - now)
+    }
+    let slot = move c.transport
+    let result: Result<Option<std.bytes.Bytes>, Error> = match move slot {
+        .Some(t) => {
+            let read = try {
+                flush_input(mut t, now)?
+                // Retry blocked stdin on the next poll; never wait on a full write.
+                read_record(mut t, if t.output.is_some() { 0u64 } else { wait })?
+            }
+            c.transport = .Some(move t)
+            move read
+        },
+        .None => { c.transport = .None; .Ok(.None) },
+    }
+    if result? is .Some(record) { return c.receive(record, draft)? }
+    .Waiting
+}
+
+priv fn Client.receive(mut c: Client, record: std.bytes.Bytes, draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+    let doc = parse_record(record)?
+    let root = doc.root()
+    let kind = token(root, "type")?
+    if kind == "error" { fail bridge_error(root) }
+    if kind == "attached" { return c.commit_attachment(root, draft)? }
+    if c.attached.is_none() { fail invalid("response before attachment") }
+    if kind == "view" {
+        c.install_snapshot(decode_snapshot(root, c.epoch)?)
+        if c.handoff.is_none() { c.attach_deadline = .None }
+        return .Snapshot { epoch: c.epoch }
+    }
+    if kind == "agents" {
+        c.agents = decode_agents(root)?
+        return .Agents { epoch: c.epoch }
+    }
+    if kind == "state" {
+        c.settings = .Some(decode_settings(root)?)
+        return .Settings { epoch: c.epoch }
+    }
+    if kind == "reviews" { return c.receive_reviews(root) }
+    if kind == "result" { return c.receive_result(root, draft)? }
+    fail invalid("bridge response")
+}
+
+priv fn Client.commit_attachment(mut c: Client, root: std.json.DocNode, draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+    let .Some(target) = c.handoff else { fail invalid("unsolicited attachment") }
+    let a = c.verify_open_record(root, target)?
+    let fresh = boolean(root, "fresh")?
+    let same_session = false
+    if !(target is .Open { .. }) {
+        let .Some(previous) = c.attached else { fail invalid("handoff without prior attachment") }
+        same_session = previous.identity.session == a.identity.session
+        if !fresh || previous.identity.person != a.identity.person { fail invalid("handoff identity") }
+        if target is .Select { key } && (!same_session || key != a.identity.conversation) { fail invalid("selected conversation") }
+        if target is .New && (same_session || previous.directory != a.directory || a.agent_name.is_some()) {
+            fail invalid("new session acknowledgement")
+        }
+    }
+    c.install_attachment(move a, same_session, draft)?
+}
+
+priv fn Client.verify_open_record(c: Client, root: std.json.DocNode, target: Handoff) -> Attachment fails { Error } {
+    let a = decode_attachment(root, c.epoch + 1)?
+    if target is .Open { session, directory } {
+        if boolean(root, "fresh")? || (session is .Some(id) && id != a.identity.session) || a.agent_name.is_some() {
+            fail invalid("open acknowledgement")
+        }
+        if c.attached is .Some(previous) && previous.identity.person != a.identity.person { fail invalid("handoff identity") }
+        if directory is .Some(expected) && expected != a.directory {
+            fail Error { message: "Roam session moved; reopen :pisessions" }
+        }
+    }
+    move a
+}
+
+priv fn Client.install_attachment(mut c: Client, move a: Attachment, same_session: bool,
+    draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+    c.sync_live_draft(draft)
+    move_draft_home(mut c.drafts, a.identity)?
+    c.handoff = .None
+    c.epoch = a.epoch
+    c.attached = .Some(move a)
+    c.snapshot = .None
+    c.queue_version += 1
+    c.settings = .None
+    if !same_session { c.agents.clear(); c.review = ReviewWatch {} }
+    else { c.review.ready = false; c.review.unavailable = false }
+    .Attached { epoch: c.epoch }
+}
+
+priv fn Client.receive_result(mut c: Client, root: std.json.DocNode, draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+    let action = token(root, "action")?
+    if action is "review" | "reviewReply" | "reviewResolve" { return c.receive_review_result(root, action)? }
+    let reason: Option<str> = if root.get("error") is .Some(_) { .Some(brief(string(root, "error", MAX_RECORD)?)) } else { .None }
+    if action == "send" {
+        let id = receipt_id(root)?
+        if !(c.pending is .Some(sent) && sent.id == id) { return .Ignored }
+        c.sync_live_draft(draft)
+        let .Some(sent) = std.mem.replace(mut c.pending, .None) else { fail invalid("send receipt state") }
+        let outcome = if move reason is .Some(text) { DeliveryOutcome.Unconfirmed { reason: move text } } else { DeliveryOutcome.Accepted }
+        c.last_delivery = .Some(finish_submission(mut c.drafts, move sent, move outcome))
+        return .Delivered { id }
+    }
+    if action == "abort" {
+        let id = receipt_id(root)?
+        if !(c.stop is .Some(stop) && stop.id == id) { return .Ignored }
+        c.stop = .None
+        return .StopReceipt { id, error: move reason }
+    }
+    if c.handoff is .Some(target) && ((action == "new" && target is .New) || (action == "select" && target is .Select { .. })) {
+        let .Some(error) = reason else { fail invalid("handoff acknowledgement") }
+        c.handoff = .None
+        c.attach_deadline = .None
+        return .SwitchRefused { reason: move error }
+    }
+    .Ignored
+}
+
+/// A new bridge is provisional until it identifies the intended local
+/// conversation and supplies a valid first view. Until then poll the old
+/// attachment as usual (but refuse outbound actions). Killing the provisional
+/// local bridge cannot stop or alter the old conversation.
+priv fn Client.poll_candidate(mut c: Client, draft: Option<den.annotation.DraftView>) -> Update
+    needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let now = std.sys.Clock.now()
+    if c.attach_deadline is .Some(deadline) && now >= deadline {
+        fail Error { message: "Roam session switch timed out" }
+    }
+    let slot = move c.candidate
+    let result: Result<Option<std.bytes.Bytes>, Error> = match move slot {
+        .Some(child) => {
+            let frame = try { flush_input(mut child, now)?; read_record(mut child, 0)? }
+            c.candidate = .Some(move child)
+            move frame
+        },
+        .None => { c.candidate = .None; .Ok(.None) },
+    }
+    let .Some(record) = result? else { return .Waiting }
+    let doc = parse_record(record)?
+    let root = doc.root()
+    let kind = token(root, "type")?
+    if kind == "error" { fail bridge_error(root) }
+    if kind == "attached" {
+        let .Some(target) = c.handoff else { fail invalid("unsolicited attachment") }
+        if c.candidate_attachment.is_some() { fail invalid("duplicate attachment") }
+        c.candidate_attachment = .Some(c.verify_open_record(root, target)?)
+    } else if c.candidate_attachment.is_none() {
+        fail invalid("response before attachment")
+    } else if kind == "view" {
+        let .Some(a) = move c.candidate_attachment.take() else { fail invalid("missing attachment") }
+        let view = decode_snapshot(root, a.epoch)?
+        let update = c.install_attachment(move a, false, draft)?
+        c.candidate_snapshot = .Some(move view)
+        c.agents = std.mem.replace(mut c.candidate_agents, [])
+        let next = std.mem.replace(mut c.candidate, .None)
+        let old = std.mem.replace(mut c.transport, move next)
+        if move old is .Some(t) { close_transport(move t) }
+        return move update
+    } else if kind == "agents" { c.candidate_agents = decode_agents(root)? }
+    else if kind != "state" { fail invalid("candidate bridge response") }
+    .Waiting
+}
+
+priv fn Client.retire_candidate(mut c: Client) needs { std.sys.Process } {
+    if move std.mem.replace(mut c.candidate, .None) is .Some(t) { close_transport(move t) }
+    c.candidate_attachment = .None
+    c.candidate_agents.clear()
+    c.candidate_snapshot = .None
+}
+
+/// Cancel an attach that has not changed the active bridge. In-place controls
+/// have no cancellation protocol; keep blocking sends until their result.
+pub fn Client.cancel_open(mut c: Client) -> bool needs { std.sys.Process } {
+    if c.candidate.is_some() {
+        c.retire_candidate()
+        c.handoff = .None
+        c.attach_deadline = .None
+        return true
+    }
+    if c.handoff is .Some(.Open { .. }) {
+        let _ = c.detach()
+        return true
+    }
+    false
+}
+
+pub fn Client.list_sessions(mut c: Client, cfg: BridgeConfig)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let list = SessionList.start(cfg)?
+    let old = std.mem.replace(mut c.sessions, .Some(move list))
+    if move old is .Some(previous) { SessionList.close(move previous) }
+}
+
+pub fn Client.cancel_sessions(mut c: Client) needs { std.sys.Process } {
+    if move std.mem.replace(mut c.sessions, .None) is .Some(list) { SessionList.close(move list) }
+}
+
+pub fn Client.poll_sessions(mut c: Client) -> ListUpdate needs { std.sys.Process, std.sys.Clock } {
+    let slot = move c.sessions
+    match move slot {
+        .Some(list) => {
+            let update = list.poll(0)
+            if update is .Waiting { c.sessions = .Some(move list) }
+            else { c.sessions = .None; SessionList.close(move list) }
+            move update
+        },
+        .None => { c.sessions = .None; .Finished },
+    }
+}
+
+priv fn receipt_id(root: std.json.DocNode) -> u64 fails { Error } {
+    let .Some(id) = field(root, "id")?.as_u64() else { fail invalid("receipt ID") }
+    if id == 0 || id > MAX_JS_ID { fail invalid("receipt ID") }
+    id
+}

@@ -1,0 +1,122 @@
+namespace den.frontend
+
+struct PickerPreview {
+    target: den.picker.Target,
+    height: u64,
+    quickfix_live: Option<FollowBuffer> = .None,
+    quickfix_path: str = "",
+}
+
+struct QuickfixPreviewWork { serial: u64, location: den.picker.Location, height: u64 }
+struct QuickfixPreviewReply { serial: u64, path: str = "", preview: Option<den.picker.Preview> = .None }
+
+fn QuickfixPreviewWork.run(move work: QuickfixPreviewWork) -> QuickfixPreviewReply needs { std.sys.Fs, std.os.Libc } {
+    let resolved: Option<den.files.FollowTarget> = try { den.files.local_target(work.location.path.to_str()?)? }
+    let .Some(target) = move resolved else { return QuickfixPreviewReply { serial: work.serial } }
+    // Failed or superseded previews fall back to the captured excerpt. They
+    // never grant permission to visit a path or supply line evidence.
+    let preview: Option<den.picker.Preview> = try {
+        let text = target.read(den.picker.MAX_PREVIEW_BYTES)?
+        let source = den.text_store.Text.new(move text)
+        work.location.preview_source(source, work.height, false)?
+    }
+    QuickfixPreviewReply { serial: work.serial, path: target.canonical.clone(), preview: move preview }
+}
+
+fn Session.install_quickfix_preview(mut s: Session, move reply: QuickfixPreviewReply) -> bool {
+    if reply.serial != s.picker.preview_serial { return false }
+    let .Some(selected) = s.picker.control.picker().selected() else { return false }
+    if !(s.picker.preview is .Some(preview) && preview.target == selected.target) { return false }
+    let .Pinned(hit) = selected.target else { return false }
+    if hit.review { return false }
+    let live = s.follow_loaded(reply.path)
+    let height = if s.picker.preview is .Some(entry) { entry.height } else { return false }
+    let canonical = reply.path.clone()
+    let preview = if live is .Some(stamp) && s.buffers.get(stamp.id) is .Some(buffer) {
+        (try hit.location.preview_source(buffer.editor().source(), height, buffer.dirty())).ok()
+    } else { move reply.preview }
+    let target = selected.target.clone()
+    s.picker.preview = .Some(PickerPreview { target: move target, height, quickfix_live: live, quickfix_path: move canonical })
+    s.lsp.preview = move preview
+    true
+}
+
+fn Session.quickfix_preview_current(s: Session, rows: u64, target: den.picker.Target) -> bool {
+    let .Some(entry) = s.picker.preview else { return false }
+    entry.height == rows && entry.target == target && entry.quickfix_live == s.follow_loaded(entry.quickfix_path)
+}
+
+fn Session.refresh_quickfix_preview(mut s: Session, rows: u64, target: den.picker.Target) {
+    let .Pinned(hit) = target else { return }
+    let path = try { hit.location.path.to_str()? } catch { std.Malformed { .. } => return }
+    let cached = s.picker.preview
+    let canonical = if cached is .Some(old) && old.target == target && !old.quickfix_path.is_empty() {
+        old.quickfix_path.clone()
+    } else { path.clone() }
+    let live = s.follow_loaded(canonical)
+    s.clear_picker_preview()
+    s.picker.preview = .Some(PickerPreview { target: target.clone(), height: rows, quickfix_live: live, quickfix_path: move canonical })
+    if live is .Some(stamp) && s.buffers.get(stamp.id) is .Some(buffer) {
+        s.lsp.preview = (try hit.location.preview_source(buffer.editor().source(), rows, buffer.dirty())).ok()
+    } else {
+        s.picker.quickfix_preview = .Some(QuickfixPreviewWork { serial: s.picker.preview_serial,
+            location: hit.location.clone(), height: rows })
+    }
+}
+
+fn Session.clear_picker_preview(mut s: Session) {
+    s.picker.preview = .None
+    s.picker.preview_reply = .None
+    s.picker.preview_serial += 1
+    s.picker.quickfix_preview = .None
+    s.lsp.preview = .None
+}
+
+fn Session.refresh_picker_preview(mut s: Session, layout: den.picker_view.Geometry) needs { std.sys.Fs } {
+    let rows = layout.preview.height
+    if rows == 0 || s.picker.control.picker().source() is .Some(.Registers) { return }
+    if !s.picker.control.has_visible_selection(layout.list.height) { s.clear_picker_preview(); return }
+    let .Some(row) = s.picker.control.picker().selected() else { return }
+    if row.target is .Pinned(hit) {
+        if hit.review {
+            if s.picker.preview.is_some() { s.clear_picker_preview() }
+            return
+        }
+        if s.quickfix_preview_current(rows, row.target) { return }
+        let target = row.target.clone()
+        s.refresh_quickfix_preview(rows, target)
+        return
+    }
+    if row.target is .Diagnostic(hit) && !s.diagnostic_picker_current(hit) { s.clear_picker_preview(); return }
+    let .Some(request) = s.picker.control.preview_request(layout.list.height) else { return }
+    let ids = s.picker.ids.view_of()
+    if s.picker.preview is .Some(entry) && entry.height == rows && entry.target == row.target
+        && (s.picker.preview_reply.is_none()
+            || (s.picker.preview_reply is .Some(reply) && reply.backing_is_current(s.buffers, ids))) {
+        return
+    }
+    let target = row.target.clone()
+    s.lsp.preview = .None
+    if target is .Location(loc) && s.lsp.disk_index(loc.path) is .Some(i) && s.lsp.files[i] is .Some(file) {
+        s.lsp.preview = (try loc.preview_source(file.editor.source(), rows, false)).ok()
+        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
+        s.picker.preview_reply = .None
+        return
+    }
+    let reply: Option<den.picker.PreviewReply> = try {
+        let read = request.read(s.buffers, ids, rows)?
+        if s.picker.control.preview_is_current(read, s.buffers, ids) { .Some(move read) } else { .None }
+    } catch { den.picker.Error { .. } => .None }
+    s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
+    s.picker.preview_reply = move reply
+}
+
+namespace den.picker
+
+/// Rendering can keep a previously verified preview across filter changes
+/// that leave its selected target identical. The caller verifies identity;
+/// keep the normal generation check for accepting new replies.
+pub fn PreviewReply.backing_is_current(reply: PreviewReply, store: den.buffers.Store,
+    ids: [den.buffers.Id]) -> bool needs { std.sys.Fs } {
+    reply.stamp.is_current(store, ids)
+}

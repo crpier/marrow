@@ -1,0 +1,55 @@
+namespace den.view
+
+// Run with `blood bench -k view_redraw`. Text, grid and lexing are prepared
+// outside the timed loop; each pass repaints the whole 120×40 frame. The caret
+// moves over the same visible rows and the search preview never changes text.
+fn bench_redraw(mut b: std.perf.Bencher, bytes: u64, unicode: bool) -> u64 {
+    let row = if unicode {
+        "    let point = (123, 456); // nord dépôt e\u{301}té 界 🙂 ready for routing\r\n"
+    } else { "    let point = (123, 456); // north loading bay ready for routing\r\n" }
+    let count = bytes / row.len() + 1
+    let data = std.bytes.Bytes.with_capacity(count * row.len())
+    for _ in 0..count { data.push_str(row) }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 120, 40)
+    let viewport = Viewport.new()
+    let editor = den.editing.Editor.new(move text)
+    editor.jump_to(count / 2 * row.len())
+    let spans = den.syntax.highlight(.Rust, editor.text())
+    let index = DocumentIndex {}
+    index.refresh(0, editor.text())
+    let source = SourcePaint { spans: spans.view_of(), language: .Rust, guides: .Focused,
+        lines: .Some(index.lines()), guide_unit: .Some(indent_unit(editor.text(), .Rust)) }
+    let theme = den.theme.Theme.macchiato()
+    let first = editor.cursor()
+    let matches: [den.search.Span; 1] = [den.search.Span { start: first + 8, end: first + 13 }]
+    let step = 0u64
+    while b.step() {
+        let search = SearchPaint { spans: matches[..], preview_cursor: .Some(first + step % 8) }
+        let _ = draw_themed_with_syntax(mut screen, mut viewport, editor, "record.rs", false, .None, "", theme, .Some(search), source)
+        step += 1
+    }
+    // Canonicalize the final frame independently of the harness's iteration count.
+    let search = SearchPaint { spans: matches[..], preview_cursor: .Some(first + 3) }
+    let _ = draw_themed_with_syntax(mut screen, mut viewport, editor, "record.rs", false, .None, "", theme, .Some(search), source)
+    frame_checksum(screen.grid)
+}
+
+@overflow(wrap)
+fn frame_checksum(g: terminal.Grid) -> u64 {
+    let sum = g.cursor_col + 131 * g.cursor_row
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            let cell = terminal.cell(g, x, y)
+            let text = terminal.cell_text(g, x, y)
+            sum = sum * 131 + cell.b + 3 * terminal.unpack_attr(cell.a).bits.to_u64() + terminal.unpack_width(cell.a).to_u64()
+            for i in 0..text.len() { sum = sum * 131 + text.byte(i).to_u64() }
+        }
+    }
+    sum
+}
+
+pub fn bench_view_redraw_ascii_32k(mut b: std.perf.Bencher) -> u64 { bench_redraw(mut b, 32 * 1024, false) }
+pub fn bench_view_redraw_ascii_1m(mut b: std.perf.Bencher) -> u64 { bench_redraw(mut b, 1024 * 1024, false) }
+pub fn bench_view_redraw_unicode_32k(mut b: std.perf.Bencher) -> u64 { bench_redraw(mut b, 32 * 1024, true) }
+pub fn bench_view_redraw_unicode_1m(mut b: std.perf.Bencher) -> u64 { bench_redraw(mut b, 1024 * 1024, true) }

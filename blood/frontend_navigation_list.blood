@@ -1,0 +1,128 @@
+namespace den.frontend
+
+struct JumpList {
+    rows: Vec<str>,
+    center: u64,
+    first: u64,
+}
+
+// Snapshot at most 100 origins and one return point when the user asks.
+// Normal inputs and rendering don't walk or format the trail.
+fn Session.show_jumps(mut s: Session, height: u64) {
+    let origin = s.here()
+    let older = s.jump_rows(.Back, origin)
+    let newer = s.jump_rows(.Forward, origin)
+    let rows: Vec<str> = []
+    let n = older.len()
+    for i in 0..n { rows.push(older[n - i - 1].clone()) }
+    let here = s.jump_label(origin)
+    rows.push("> $here")
+    for row in move newer { rows.push(move row) }
+    let first = n - std.num.min(n, height / 2)
+    s.navigation.list = .Some(JumpList { rows: move rows, center: n, first })
+}
+
+fn Session.jump_rows(s: Session, direction: den.navigation.Direction,
+    origin: den.navigation.Location) -> Vec<str>
+{
+    let rows: Vec<str> = []
+    let prior: Option<den.navigation.Location> = .None
+    // Repeated count targets saturate at the first/last item. Adjacent
+    // deliberate origins are coalesced by Jumps; the temporary tip may equal
+    // a saved location, in which case there is no distinct row to display.
+    for count in 1..102 {
+        let .Some(travel) = s.navigation.jumps.plan(s.active.pane, .Some(origin.clone()), direction, count, 0) else { break }
+        if prior is .Some(target) && travel.target == target { break }
+        let label = s.jump_label(travel.target)
+        let sign = if direction is .Back { "-" } else { "+" }
+        rows.push("$sign$count $label")
+        prior = .Some(travel.target.clone())
+    }
+    move rows
+}
+
+fn Session.jump_label(s: Session, location: den.navigation.Location) -> str {
+    match location {
+        .Loaded { buffer, offset } => {
+            let .Some(entry) = s.buffers.get(buffer) else { return "[Closed]" }
+            loaded_jump_label(entry, offset)
+        },
+        .Saved { path, line, column } => jump_coordinates(path, line, column),
+    }
+}
+
+fn loaded_jump_label(entry: den.buffers.Buffer, offset: u64) -> str {
+    let path = entry.path().to_owned()
+    let saved = den.navigation.SavedPosition.from_storage(path, entry.editor().source(), offset, 0)
+    jump_coordinates(saved.path, saved.line, saved.column)
+}
+
+fn jump_coordinates(path: str, line: u64, col: u64) -> str {
+    let row = line + std.num.min(1, std.u64.MAX - line)
+    let byte = col + std.num.min(1, std.u64.MAX - col)
+    let name = if path.is_empty() { "[No Name]" } else { terminal.sanitize_visible(path) }
+    "$row:$byte $name"
+}
+
+fn Session.jump_list_key(mut s: Session, code: u32, mods: u8, height: u64) {
+    if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
+        s.navigation.list = .None
+        return
+    }
+    if !no_modifier(mods) { return }
+    let .Some(list) = s.navigation.list.take() else { return }
+    let page = std.num.max(1, height - std.num.min(1, height))
+    if (code == 'j' || code == terminal.KEY_DOWN)
+        && list.first + page < list.rows.len() { list.first += 1 }
+    if (code == 'k' || code == terminal.KEY_UP) && list.first > 0 { list.first -= 1 }
+    s.navigation.list = .Some(move list)
+}
+
+fn Session.paint_jumps(s: Session, mut grid: terminal.Grid, body: den.layout.Area) {
+    let .Some(list) = s.navigation.list else { return }
+    if body.width == 0 || body.height == 0 { return }
+    let width = std.num.min(96, body.width)
+    let height = 1 + std.num.min(list.rows.len(), body.height - 1)
+    let left = body.x + (body.width - width) / 2
+    let top = body.y + (body.height - height) / 2
+    let area = terminal.rect(left, top, width, height)
+    let normal = terminal.style_fg_bg(row_color(s.theme.overlay_foreground), row_color(s.theme.overlay_background))
+    let heading = terminal.style_fg_bg(row_color(s.theme.picker_title), row_color(s.theme.overlay_background))
+    let selected = terminal.style_fg_bg(row_color(s.theme.overlay_foreground), row_color(s.theme.picker_selection))
+    terminal.push_clip(mut grid, area)
+    defer { terminal.pop_clip(mut grid) }
+    terminal.clear_rect(mut grid, area, normal)
+    let _ = terminal.put_str_fit(mut grid, left, top, width, "Jumplist  (j/k scroll, q close)", heading, .Right)
+    let start = std.num.min(list.first, list.rows.len() - (height - 1))
+    for i in 0..(height - 1) {
+        let at = start + i
+        let y = top + i + 1
+        let ink = if at == list.center { selected } else { normal }
+        if at == list.center { terminal.clear_rect(mut grid, terminal.rect(left, y, width, 1), ink) }
+        let _ = terminal.put_str_fit(mut grid, left, y, width, list.rows[at], ink, .Right)
+    }
+    terminal.set_cursor(mut grid, 0, 0, false)
+}
+
+fn line_address(input: str) -> Option<u64> {
+    if input.is_empty() { return .None }
+    let value = 0u64
+    for ch in input.chars() {
+        if ch < '0' || ch > '9' { return .None }
+        let digit = (ch - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { value = std.u64.MAX }
+        else { value = value * 10 + digit }
+    }
+    if value == 0 { .None } else { .Some(value - 1) }
+}
+
+fn Session.address_jump(mut s: Session, line: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let text = buffer.editor().source()
+    let .Some(row) = text.line(std.num.min(line, text.line_count() - 1)) else { return }
+    let target = text.nonblank(row.start, row.end)
+    let origin = s.here()
+    let _ = s.buffers.jump_to(s.active.id, target)
+    s.search.view_state.forget_landing()
+    s.record_jump(origin)
+}

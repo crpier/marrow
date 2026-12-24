@@ -1,0 +1,237 @@
+namespace den.editing
+
+// tests/registers.rs: an explicit cut sends once; dot repeats only the edit.
+test "explicit clipboard delete copies once and never touches local registers" {
+    let e = Editor.new("one two three")
+    e.visual_keys("yiw\"+dw")
+    assert_clipboard_wire(mut e, "\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;b25lIA==\x1b\\\x1b]5522;type=wdata\x1b\\")
+    assert e.text() == "two three"
+    e.visual_keys(".")
+    assert e.text() == "three"
+    assert e.take_clipboard_request().is_none()
+    assert_register(e, "\"", "one", .Characterwise)
+    assert_register(e, "0", "one", .Characterwise)
+    assert e.register("+").is_none()
+    assert e.register("-").is_none()
+    e.visual_keys("\"+p")
+    assert e.text() == "three"
+    assert e.take_clipboard_message() == .Some("Terminal clipboard reads are unavailable; use :paste")
+    assert e.take_clipboard_request().is_none()
+}
+
+// scripts/smoke-pty.py: ordinary yank, Space yf waits, and the explicit
+// command paths produce the same write framing without relying on a host.
+test "leader yanks compose with find motions objects counts and Visual selections" {
+    let e = Editor.new("café x\r\nnext\r\n")
+    e.visual_keys("yiw")
+    assert e.take_clipboard_request().is_none()
+    e.visual_keys(" yf")
+    assert e.take_clipboard_request().is_none()
+    assert e.pending() == " yf"
+    e.visual_keys("é")
+    assert_clipboard_payload(mut e, "Y2Fmw6k=")
+    e.visual_keys(" yiw")
+    assert_clipboard_payload(mut e, "Y2Fmw6k=")
+    e.visual_keys(" y$")
+    assert_clipboard_payload(mut e, "Y2Fmw6kgeA==")
+    e.visual_keys("2 yy")
+    assert_clipboard_payload(mut e, "Y2Fmw6kgeApuZXh0Cg==")
+    e.visual_keys("v3l y")
+    assert_clipboard_payload(mut e, "Y2Fmw6k=")
+    assert_register(e, "\"", "café", .Characterwise)
+    assert_register(e, "0", "café", .Characterwise)
+    assert e.mode() == .Normal
+    assert e.text() == "café x\r\nnext\r\n"
+    // Non-editor Space chords never turn into an unprefixed delete here.
+    assert e.handle(.Text(" "))
+    assert !e.handle(.Text("d"))
+    assert e.pending().is_empty()
+    assert e.text() == "café x\r\nnext\r\n"
+}
+
+test "clipboard Change and dot keep their undo grouping but only the explicit cut sends" {
+    let e = Editor.new("one two three")
+    e.visual_keys("yiw\"+ciwNEW\x1b")
+    assert_clipboard_payload(mut e, "b25l")
+    assert e.text() == "NEW two three" && e.current_revision() == 1
+    e.visual_keys("w.")
+    assert e.text() == "NEW NEW three" && e.current_revision() == 2
+    assert e.take_clipboard_request().is_none()
+    e.visual_keys("uu")
+    assert e.text() == "one two three"
+    assert_register(e, "\"", "one", .Characterwise)
+    assert e.register("-").is_none()
+    assert e.clipboard_command("retrycut")
+    assert_clipboard_payload(mut e, "b25l")
+}
+
+// tests/registers.rs: an unsupported action discards the new recording, not
+// just its transition out of Visual, and keeps any previous slot intact.
+test "a Visual clipboard yank cannot leave a partial recorded macro" {
+    let e = Editor.new("alpha")
+    e.visual_keys("qai#\x1bqu0qavl\"+y")
+    assert_clipboard_payload(mut e, "YWw=")
+    assert e.recording_macro().is_none() && e.macro_error() == .Some(.Unsupported)
+    e.visual_keys("xu0@a")
+    assert e.text() == "#alpha"
+    assert e.take_clipboard_request().is_none()
+}
+
+test "failed linewise cut can be retried or put locally without changing unnamed register" {
+    let e = Editor.new("first\r\nsecond\r\n")
+    e.visual_keys("yiw\"+dd")
+    let .Some(cut) = e.take_clipboard_request() else { assert false; return }
+    let .WriteOsc5522(wire) = cut.action else { assert false; return }
+    assert_wire_bytes(wire, clipboard_packet("Zmlyc3QK"))
+    assert !e.finish_clipboard(cut.id + 1, .Done)
+    assert e.finish_clipboard(cut.id, .Failed("write failed"))
+    assert !e.finish_clipboard(cut.id, .Done)
+    assert e.take_clipboard_message() == .Some("Cut retained; :putcut or :retrycut — write failed")
+    e.visual_keys("yiw")
+    assert e.clipboard_command("retrycut")
+    assert_clipboard_payload(mut e, "Zmlyc3QK")
+    assert e.text() == "second\r\n"
+    assert e.clipboard_command("putcut")
+    assert e.text() == "second\r\nfirst\r\n"
+    assert_register(e, "\"", "second", .Characterwise)
+    assert e.register("1").is_none()
+    e.visual_keys("u")
+    assert e.text() == "second\r\n"
+    assert e.take_clipboard_request().is_none()
+}
+
+test "Visual block clipboard cut keeps its blockwise put shape and undo" {
+    let e = Editor.new("abc\r\ndef\r\n")
+    e.visual_keys("yiwl\x16j\"+d")
+    assert_clipboard_payload(mut e, "Ygpl")
+    assert e.text() == "ac\r\ndf\r\n"
+    e.visual_keys("0")
+    assert e.clipboard_command("putcut")
+    assert e.text() == "abc\r\ndef\r\n"
+    assert_register(e, "\"", "abc", .Characterwise)
+    assert e.register("1").is_none()
+    e.visual_keys("uu")
+    assert e.text() == "abc\r\ndef\r\n"
+    assert e.take_clipboard_request().is_none()
+}
+
+test "oversized clipboard cuts preserve text undo and selection and swallow the rejected Change body" {
+    let original = std.text.repeat("x", 65536)
+    original.push("\nlast")
+    for (keys, mode) in [("\"+dd", Mode.Normal), ("\"+cc", .Normal), ("V\"+d", .Visual(.Linewise)), ("V\"+c", .Visual(.Linewise))] {
+        let e = Editor.new(original.clone())
+        e.visual_keys(keys)
+        assert e.text() == original && e.current_revision() == 0
+        assert e.mode() == mode
+        assert e.take_clipboard_request().is_none()
+        assert e.take_clipboard_message() == .Some("Clipboard copy exceeds 64 KiB; export with :copyfile PATH")
+        if keys.ends_with("c") {
+            assert e.discarding_clipboard_change()
+            e.visual_keys("xi:q\n\x1b")
+            assert !e.discarding_clipboard_change()
+            assert e.mode() == mode && e.text() == original && e.current_revision() == 0
+        }
+    }
+    let row = std.text.repeat("x", 4096)
+    row.push("\n")
+    let block = Editor.new(std.text.repeat(row, 17))
+    let original_block = block.text()
+    block.visual_keys("\x1616j$\"+c")
+    assert block.mode() == .Visual(.Blockwise) && block.discarding_clipboard_change()
+    assert block.text() == original_block && block.current_revision() == 0
+    assert block.take_clipboard_request().is_none()
+}
+
+test "oversized snapshot exports the captured bytes and is retained only until success or next copy" {
+    let original = std.text.repeat("x", 65536)
+    original.push("\n")
+    let e = Editor.new(original.clone())
+    e.visual_keys(" yyx")
+    assert e.take_clipboard_request().is_none()
+    assert e.clipboard_command(" copyfile   new file.txt  ")
+    let .Some(first) = e.take_clipboard_request() else { assert false; return }
+    let .Export { path, text } = first.action else { assert false; return }
+    assert path == "new file.txt" && text == original
+    assert e.finish_clipboard(first.id, .Failed("exists"))
+    assert e.clipboard_command("copyfile retry")
+    let .Some(second) = e.take_clipboard_request() else { assert false; return }
+    let .Export { text: retry, .. } = second.action else { assert false; return }
+    assert retry == original
+    assert e.finish_clipboard(second.id, .Done)
+    assert e.clipboard_command("copyfile no longer available")
+    assert e.take_clipboard_request().is_none()
+    assert e.take_clipboard_message() == .Some("No oversized copy to export")
+    e.visual_keys("u yyxyl")
+    assert e.clipboard_command("copy")
+    assert_clipboard_payload(mut e, "eA==")
+    assert e.clipboard_command("copyfile a")
+    assert e.take_clipboard_request().is_none()
+}
+
+test "pending paste is literal undoable and rejects terminal reads or busy cuts" {
+    let e = Editor.new("abc\r\ndef\r\n")
+    e.visual_keys("yiw")
+    assert e.clipboard_command("paste")
+    let .Some(read) = e.take_clipboard_request() else { assert false; return }
+    assert read.action is .ReadText
+    assert e.finish_clipboard(read.id, .Text("x:\rdd\r\n☃\n"))
+    assert e.text() == "ax:\r\ndd\r\n☃\r\nbc\r\ndef\r\n"
+    assert_register(e, "\"", "abc", .Characterwise)
+    e.visual_keys(".u")
+    assert e.text() == "abc\r\ndef\r\n"
+    assert e.clipboard_command("paste")
+    let .Some(late) = e.take_clipboard_request() else { assert false; return }
+    e.visual_keys("\"+ccxi\x03")
+    assert e.text() == "abc\r\ndef\r\n" && e.mode() == .Normal
+    assert e.take_clipboard_message() == .Some("Clipboard request already in progress")
+    assert e.finish_clipboard(late.id, .Text("LATE"))
+    assert e.text() == "abc\r\ndef\r\n"
+    assert e.take_clipboard_message() == .Some("Clipboard paste canceled (editing context changed)")
+}
+
+test "new input and a moved workspace bank invalidate paste without consuming the newer operator" {
+    for newer in ["\x1b", "\x03", "lh", "i\x1b", "d"] {
+        let e = Editor.new("abc def")
+        assert e.clipboard_command("paste")
+        let .Some(late) = e.take_clipboard_request() else { assert false; return }
+        e.visual_keys(newer)
+        assert e.finish_clipboard(late.id, .Text("LATE"))
+        assert e.text() == "abc def"
+        if newer == "d" {
+            e.visual_keys("w")
+            assert e.text() == "def"
+        }
+    }
+    let a = Editor.new("abc")
+    a.visual_keys("\"+yl")
+    let .Some(write) = a.take_clipboard_request() else { assert false; return }
+    let b = Editor.new("xyz")
+    let _ = b.swap_bank(a.swap_bank(Bank.new()))
+    assert b.finish_clipboard(write.id, .Done)
+    assert b.clipboard_command("paste")
+    let .Some(read) = b.take_clipboard_request() else { assert false; return }
+    let _ = a.swap_bank(b.swap_bank(Bank.new()))
+    assert a.finish_clipboard(read.id, .Text("STALE"))
+    assert a.text() == "abc" && b.text() == "xyz"
+    assert a.take_clipboard_message() == .Some("Clipboard paste canceled (editing context changed)")
+}
+
+priv fn clipboard_packet(payload: str) -> str {
+    "\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;$payload\x1b\\\x1b]5522;type=wdata\x1b\\"
+}
+
+priv fn assert_clipboard_payload(mut e: Editor, payload: str) needs { std.test.Asserts } {
+    assert_clipboard_wire(mut e, clipboard_packet(payload))
+}
+
+priv fn assert_clipboard_wire(mut e: Editor, expected: str) needs { std.test.Asserts } {
+    let request = e.take_clipboard_request()
+    let .Some(r) = request else { assert false; return }
+    let .WriteOsc5522(wire) = r.action else { assert false; return }
+    assert_wire_bytes(wire, expected)
+    assert e.finish_clipboard(r.id, .Done)
+}
+
+priv fn assert_wire_bytes(actual: [u8], expected: [u8]) needs { std.test.Asserts } {
+    assert actual == expected
+}

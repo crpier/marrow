@@ -1,0 +1,176 @@
+namespace den.prompt
+
+@derive(Copy, Eq)
+pub enum Source { History, BuiltIn, Path }
+
+pub struct Suggestion { text: str, source: Source }
+
+pub fn Prompt.suggestions(p: Prompt) -> [Suggestion] from { p } { p.rows.view_of() }
+pub fn Prompt.selected(p: Prompt) -> Option<u64> { p.selected }
+
+/// The renderer can hint at the only eligible Tab completion without making
+/// it an explicit selection. Enter always uses the visible draft.
+pub fn Prompt.tab_hint(p: Prompt) -> Option<u64> {
+    if p.visible && p.automatic && p.selected.is_none() { .Some(0) } else { .None }
+}
+
+/// Focused Session supplies its actual command registry (aliases included)
+/// and the history for this search mode or command context. While browsing,
+/// preserve row identities and filter against the underlying draft.
+pub fn Prompt.refresh_suggestions(mut p: Prompt, history: [str], builtins: [str]) {
+    if !(p.mode() is .Insert) || !p.ready() || p.kind is .Picker || p.selected.is_some() { return }
+    let rows: Vec<Suggestion> = []
+    let draft = p.editor.text()
+    let filter = if p.kind is .Command { draft.trim_start() } else { draft }
+    for entry in history {
+        if rows.len() == HISTORY_LIMIT { break }
+        if entry.is_empty() || entry.len() > limit(p.kind) || !single_line(entry) || !entry.contains(filter) { continue }
+        if p.kind is .Command && entry == filter { continue }
+        add_row(mut rows, entry, .History)
+    }
+    let complete = false
+    if p.kind is .Command && !filter.is_empty() && token_end(filter) == filter.len() {
+        let names: Vec<str> = []
+        for name in builtins {
+            if name == filter { complete = true }
+            else if name.starts_with(filter) && name.len() <= COMMAND_BYTES && single_line(name) {
+                names.push(name.clone())
+            }
+        }
+        names.sort_by(|a, b| std.text.cmp(a, b))
+        for name in names { add_row(mut rows, name, .BuiltIn) }
+    }
+    p.rows = move rows
+    p.append_paths()
+    p.automatic = !complete && p.rows.len() == 1 && p.rows[0].source != .History
+}
+
+pub fn Prompt.set_suggestions_visible(mut p: Prompt, visible: bool) {
+    p.visible = visible
+    if !visible && p.preview.is_none() { p.selected = .None }
+}
+
+fn Prompt.clear_suggestions(mut p: Prompt) {
+    p.rows.clear()
+    p.paths.clear()
+    p.selected = .None
+    p.automatic = false
+    p.path_ticket = .None
+}
+
+fn Prompt.browse(mut p: Prompt, forward: bool) -> Action {
+    let count = p.rows.len()
+    if count == 0 || !p.visible { return .None }
+    let index = if p.selected is .Some(i) {
+        if forward { (i + 1) % count } else { (i + count - 1) % count }
+    } else if forward { 0 } else { count - 1 }
+    p.selected = .Some(index)
+    if p.kind is .Command {
+        p.preview = .Some(p.rows[index].text.clone())
+        .Changed
+    } else { .None }
+}
+
+fn Prompt.complete(mut p: Prompt) -> Action {
+    if !p.visible { return .None }
+    let selection = if p.selected.is_some() { p.selected } else { p.tab_hint() }
+    let .Some(index) = selection else { return .None }
+    let suggestion = p.rows[index].text.clone()
+    p.preview = .None
+    p.editor.prompt_recall(suggestion)
+    p.clear_suggestions()
+    .Changed
+}
+
+fn add_row(mut rows: Vec<Suggestion>, text: str, source: Source) {
+    for row in rows { if row.text == text { return } }
+    rows.push(Suggestion { text: text.clone(), source })
+}
+
+pub fn command_name_end(text: str) -> u64 { token_end(text) }
+
+fn token_end(text: str) -> u64 {
+    let at = 0u64
+    while at < text.len() {
+        let scalar = std.text.decode_char(text, at)
+        if std.text.is_whitespace(scalar.c) { break }
+        at += scalar.len
+    }
+    at
+}
+
+pub struct PathRequest { priv ticket: u64, priv directory: str, priv prefix: str, priv query: str, priv directories: bool }
+pub struct PathReply { priv ticket: u64, priv paths: Vec<str> }
+
+pub fn PathRequest.directory(req: PathRequest) -> view str { req.directory }
+
+/// Relative file arguments use the launch directory. The caller supplies a
+/// session-unique ticket; run on a worker if directory I/O can block the UI.
+pub fn Prompt.request_paths(mut p: Prompt, launch: str, ticket: u64) -> Option<PathRequest> {
+    if !(p.kind is .Command) || !(p.mode() is .Insert) || !p.ready() || p.path_ticket.is_some() { return .None }
+    let draft = p.editor.text()
+    let input = draft.trim_start()
+    let end = token_end(input)
+    if end == input.len() || p.caret() != draft.len() { return .None }
+    let name: view str = input[0..end]
+    let directories = name == "project"
+    if !directories && !(name is "e" | "edit" | "w" | "write" | "sp" | "split" | "vs" | "vsplit"
+        | "new" | "vnew" | "tabnew" | "tabedit" | "copyfile") { return .None }
+    let arg = std.text.trim_start(input[end..input.len()])
+    if arg.starts_with("//") || arg.contains("://") { return .None }
+    let parent_end = last_path_separator(arg)
+    let parent: view str = arg[0..parent_end]
+    let directory = parent.to_owned()
+    if !directory.starts_with("/") {
+        if !path_absolute(launch) { return .None }
+        directory = std.path.join(launch, directory)
+    }
+    let query: view str = arg[parent_end..arg.len()]
+    if !PathSpelling.Command(directories).accepts(query) || directory.contains("\0") { return .None }
+    let prefix: view str = draft[0..draft.len() - query.len()]
+    let request = PathRequest { ticket, directory: move directory, prefix: prefix.to_owned(), query: query.to_owned(), directories }
+    p.path_ticket = .Some(ticket)
+    .Some(move request)
+}
+
+/// Missing/unreadable paths are ordinary completion misses, not failed Ex
+/// submissions. Only safe UTF-8 filenames can fit in a one-line draft.
+pub fn PathRequest.run(req: PathRequest) -> PathReply needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let paths: Vec<str> = []
+    let matches = scan_paths(req.directory, req.query, .Command(req.directories))
+    for match_path in matches {
+        if req.prefix.len() + match_path.name.len() <= COMMAND_BYTES {
+            paths.push("${req.prefix}${match_path.name}")
+        }
+    }
+    PathReply { ticket: req.ticket, paths: move paths }
+}
+
+pub fn Prompt.install_paths(mut p: Prompt, move reply: PathReply) -> bool {
+    if !(p.path_ticket is .Some(ticket) && ticket == reply.ticket) || !(p.mode() is .Insert) || !p.ready() { return false }
+    p.paths = move reply.paths
+    p.append_paths()
+    p.automatic = p.rows.len() == 1 && p.rows[0].source == .Path
+    true
+}
+
+/// Losing focus or moving the caret retires both path rows and their ticket.
+pub fn Prompt.invalidate_paths(mut p: Prompt) {
+    if p.path_ticket.is_none() { return }
+    if p.selected is .Some(i) && p.rows[i].source is .Path {
+        p.preview = .None
+        p.selected = .None
+    }
+    while !p.rows.is_empty() && p.rows[p.rows.len() - 1].source is .Path { let _ = p.rows.try_pop() }
+    p.paths.clear()
+    p.path_ticket = .None
+    p.automatic = false
+}
+
+fn Prompt.append_paths(mut p: Prompt) {
+    for path in p.paths { add_row(mut p.rows, path, .Path) }
+}
+
+fn absolute(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path) && !std.path.OsPath.from_str(path).has_nul()
+}

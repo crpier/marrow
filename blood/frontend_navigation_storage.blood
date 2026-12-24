@@ -1,0 +1,51 @@
+namespace den.navigation
+
+pub fn offset_in(text: den.text_store.Text, row: u64, column: u64) -> u64 {
+    let .Some(line) = text.line(std.num.min(row, text.line_count() - 1)) else { return 0 }
+    let at = line.start + std.num.min(column, line.end - line.start)
+    if at == line.end && line.start < line.end { text.prev(at) } else { text.caret(at, false) }
+}
+
+priv fn capture_in(path: str, text: den.text_store.Text, caret: u64, time: u64) -> SavedPosition {
+    let row = text.line_of(caret)
+    let start = text.line_start(row) ?? 0
+    SavedPosition { path: path.clone(), line: row, column: caret - start, timestamp: time }
+}
+
+fn SavedPosition.from_storage(path: str, text: den.text_store.Text, at: u64, time: u64) -> SavedPosition {
+    let caret = text.caret(at, false)
+    let normal = if text.at_line_end(caret) && !text.at_line_start(caret) { text.prev(caret) } else { caret }
+    capture_in(path, text, normal, time)
+}
+
+fn Positions.resume_in(p: Positions, path: str, text: den.text_store.Text) -> u64 {
+    let .Some(visit) = p.restored.get_view_str(path) else { return 0 }
+    offset_in(text, visit.line, visit.column)
+}
+
+fn Positions.remember_in(mut p: Positions, path: str, text: den.text_store.Text, cursor: u64, time: u64) {
+    if !valid_path(path) { return }
+    let at = std.num.min(cursor, text.len())
+    let caret = text.caret(std.num.min(at, text.row_end(at)), false)
+    p.visited.insert(path.clone(), capture_in(path, text, caret, time))
+}
+
+fn Marks.gutter_in(m: Marks, buffer: den.buffers.Id, project: str, text: den.text_store.Text) -> Vec<GutterMark> {
+    let rows: Map<u64, GutterMark> = Map.new()
+    let index: Option<u64> = for i in 0..m.live.len() {
+        if m.live[i].buffer == buffer { break Option<u64>.Some(i) }
+    } else { .None }
+    let .Some(i) = index else { return [] }
+    for anchor in m.live[i].anchors {
+        if anchor.key.project != project { continue }
+        let .Some(mark) = m.named.get_view(anchor.key) else { continue }
+        let row = text.line_of(anchor.offset)
+        let time = mark.position.timestamp
+        if rows.get_view(row) is .Some(previous) && (time < previous.timestamp
+            || (time == previous.timestamp && anchor.key.name >= previous.name)) { continue }
+        rows.insert(row, GutterMark { line: row, name: anchor.key.name, timestamp: time })
+    }
+    let out = rows.values()
+    out.sort_by_key(|row| row.line)
+    out
+}

@@ -1,0 +1,264 @@
+namespace den.markdown;
+
+// Ported from Rust's projection_removes_markup_and_retains_overlapping_styles.
+test "markdown projection keeps nested marks and selectable CRLF prose" {
+    let source = "# **A _heading_**\r\n\r\nA [link](https://example.invalid)\r\nwrapped `code`.\r\n\r\n9. One\r\n10. Two\r\n"
+    let r = render(source)?
+    assert r.source == source
+    assert r.text == "A heading\n\nA link wrapped code.\n\n9. One\n10. Two"
+    let marked = r.marks_at(2)
+    assert marked.heading && marked.strong && marked.emphasis
+    assert r.marks_at(13).link
+    assert r.link_at(13) == .Some("https://example.invalid")
+    assert r.link_at(17).is_none()
+    assert r.marks_at(26).code
+    assert r.headings[0].title == "A heading"
+    assert r.headings[0].anchor == "a-heading"
+}
+
+// Escapes, decoded character references and inline HTML must not introduce terminal controls.
+test "markdown literal block HTML and decoded escapes are not terminal markup" {
+    let source = "# Start\r\n\r\n<div>BLOCKVANISH</div>\r\n\r\nBefore <span>INLINEKEEP</span> after.\r\n"
+    let r = render(source)?
+    assert r.text == "Start\n\n<div>BLOCKVANISH</div>\n\nBefore INLINEKEEP after."
+    assert r.verbatim.len() == 1
+    assert r.marks_at(7).code
+    let escaped = render("\\*not italic\\* &amp; `*lit*`\n\n茶e\u{301}👩‍💻 &#27; &#x9b;\x7f")?
+    assert escaped.text == "*not italic* & *lit*\n\n茶e\u{301}👩‍💻 � ��"
+    assert escaped.marks_at(0) == Marks {}
+    assert escaped.marks_at(15).code
+    assert escaped.marks_at(20) == Marks {}
+}
+
+test "markdown pipe tables measure display cells and retain inline destination ranges" {
+    let source = "Before\n\n| Name | Qty | Note |\n| :--- | ---: | :---: |\n| 茶 | `1200` | [ref](other.md) |\n| Pear | 2 | a\\|bcd |\n\nAfter"
+    let r = render(source)?
+    assert r.text == "Before\n\nName │  Qty │ Note\n─────┼──────┼──────\n茶   │ 1200 │  ref\nPear │    2 │ a|bcd\n\nAfter"
+    assert r.links.len() == 1
+    let link = r.links[0]
+    assert r.text[link.range.start..link.range.end] == "ref"
+    assert r.link_at(link.range.start) == .Some("other.md")
+    assert r.spans[0].marks.strong
+    assert r.text[r.spans[0].range.start..r.spans[0].range.end] == "Name"
+    let table = r.tables[0]
+    assert table.columns[0] == TableColumn { width: 4, alignment: .Left }
+    assert table.columns[1] == TableColumn { width: 4, alignment: .Right }
+    assert table.columns[2] == TableColumn { width: 5, alignment: .Center }
+    assert table.lines.len() == 4
+    assert table.lines[1].cells.is_none()
+    let .Some(cells) = table.lines[2].cells else { assert false; return }
+    let cell = cells[0]
+    assert r.text[cell.text.start..cell.text.end] == "茶"
+    assert table.range.end <= r.text.len()
+}
+
+test "markdown source row origins skip hidden delimiters through collapsed prose and labels" {
+    let source = "Title\r\n=====\r\n\r\nFirst\r\nsecond\r\n\r\n![Photo](missing.png)\r\n\r\n| Key | Value |\r\n| --- | ----- |\r\n| Tag | Code  |\r\n\r\n```text\r\nline one\r\n\r\nline three\r\n```\r\n"
+    let r = render(source)?
+    assert r.source == source
+    assert r.text == "Title\n\nFirst second\n[Photo]\nKey │ Value\n────┼──────\nTag │ Code\n\nline one\n\nline three"
+    let expected: Vec<RowOrigin> = [
+        RowOrigin { source: 0, rendered: 0 }, RowOrigin { source: 3, rendered: 2 },
+        RowOrigin { source: 4, rendered: 2 }, RowOrigin { source: 6, rendered: 3 },
+        RowOrigin { source: 8, rendered: 4 }, RowOrigin { source: 10, rendered: 6 },
+        RowOrigin { source: 13, rendered: 8 }, RowOrigin { source: 14, rendered: 9 },
+        RowOrigin { source: 15, rendered: 10 },
+    ]
+    assert r.origins.len() == expected.len()
+    for i in 0..expected.len() { assert r.origins[i] == expected[i] }
+    assert r.source_row(5).is_none()
+    assert r.rendered_row(1).is_none()
+    assert r.aligned_row(12) == 6
+    assert r.aligned_row(4) == 2
+    assert r.row_at(.Source, (r.row_start(.Source, 14) ?? 0)) == 14
+    assert r.row_start(.Rendered, 11).is_none()
+}
+
+test "markdown counted heading walks share source and reader outline semantics" {
+    let source = "# Title\n\n![Photo](missing.png)\n\nFirst **H2**\n----------\n\n### Alpha\n\n```md\n## Not a heading\n```\n\n## Second H2\n\n### Beta\n\n###### Deep\n"
+    let r = render(source)?
+    assert r.headings.len() == 6
+    assert r.headings[1].title == "First H2" && r.headings[1].level == 2
+    assert r.headings[1].parent == .Some(0)
+    assert r.headings[2].parent == .Some(1)
+    assert r.headings[5].parent == .Some(4)
+    assert r.heading_jump(.Rendered, 0, .Forward, 1, .None) == .Some(r.headings[1].rendered.start)
+    assert r.heading_jump(.Rendered, r.headings[1].rendered.start, .Forward, 2, .Some(3)) == .Some(r.headings[4].rendered.start)
+    assert r.heading_jump(.Rendered, r.headings[4].rendered.start + 1, .Backward, 2, .None) == .Some(r.headings[2].rendered.start)
+    assert r.heading_jump(.Rendered, r.headings[4].rendered.end, .Backward, 1, .Some(3)) == .Some(r.headings[4].rendered.start)
+    assert r.heading_jump(.Rendered, r.headings[5].rendered.start, .Forward, 1, .Some(6)).is_none()
+    assert r.heading_jump(.Rendered, r.headings[5].rendered.start, .Backward, 4, .Some(2)).is_none()
+    assert r.heading_jump(.Source, r.headings[2].source.start, .Backward, 1, .Some(2)) == .Some(r.headings[1].source.start)
+    assert r.row_at(.Source, r.headings[1].source.start) == 4
+    let trail = r.heading_trail(.Rendered, r.headings[5].rendered.start)
+    assert trail.len() == 4 && trail[0] == 0 && trail[1] == 3 && trail[2] == 4 && trail[3] == 5
+}
+
+test "markdown source-only outline recognises quoted and Setext headings without parsing fences as headings" {
+    let source = "Intro\r\n\r\n# Outer\r\n\r\n> ## An **inner** [link](https://example.invalid)\r\n\r\n```md\r\n### Not a heading\r\n```\r\n\r\nSibling &amp; `code`\r\n---------------\r\n"
+    let h = source_headings(source)?
+    assert h.len() == 3
+    assert h[0].title == "Outer" && h[0].source.start == 9
+    assert h[1].title == "An inner link" && h[1].level == 2 && h[1].parent == .Some(0)
+    assert h[2].title == "Sibling & code" && h[2].level == 2 && h[2].parent == .Some(0)
+    assert source[h[2].source.start..].starts_with("Sibling &amp;")
+    assert heading_path(h.view_of(), .Source, 0).is_empty()
+    assert heading_path(h.view_of(), .Source, h[2].source.start) == [0u64, 2]
+    let r = render(source)?
+    assert r.headings.len() == 3
+    for i in 0..3 {
+        assert h[i].source == r.headings[i].source
+        assert h[i].title == r.headings[i].title
+    }
+}
+
+test "markdown Unicode heading anchors are stable and cannot collide" {
+    let r = render("# 1. **Été 茶**\n\n## Été 茶-1\n\n## Été 茶\n\n[Jump](#été-茶-2)")?
+    assert r.headings.len() == 3
+    assert r.headings[0].anchor == "été-茶"
+    assert r.headings[1].anchor == "été-茶-1"
+    assert r.headings[2].anchor == "été-茶-2"
+    assert r.anchor("été-茶-2") == .Some(r.headings[2].rendered.start)
+    assert r.anchor("missing").is_none()
+}
+
+test "markdown labels keep their rows and media motions have separate targets" {
+    let r = render("[Watch](clip.mp4)\n\n<video src=\"./clip.mp4\"></video>\n\nText <video src=\"./inline.mp4\"></video>\n\n```html\n<video src=\"./literal.mp4\"></video>\n```")?
+    assert r.text == "Watch\n[Video]\nText \n\n<video src=\"./literal.mp4\"></video>"
+    assert r.media.len() == 1 && r.media[0].kind is .Video
+    assert r.media[0].destination == .Some("./clip.mp4")
+    assert r.links.len() == 1 && r.links[0].destination == "clip.mp4"
+    let quoted = render("> Above\n> ![Test](p.png)\n> Below ![inline](p.png) tail")?
+    assert quoted.text == "Above\n[Test]\nBelow [inline] tail"
+    assert quoted.media[0].range == Range { start: 6, end: 12 }
+    assert quoted.media[0].standalone && !quoted.media[1].standalone
+    assert quoted.marks_at(6).link && quoted.marks_at(6).quote
+    let fenced = render("```\nbefore\n\n```\n\n![Test](p.png)\n\n```\n\nafter\n```")?
+    assert fenced.text == "before\n\n[Test]\n\nafter"
+    let mixed = render("Start\n\n![Photo](missing.png)\n\n<video src=\"missing.mp4\"></video>\n\n[Link only](missing.mp4)\n\n<video src=\"https://example.invalid/never.mov\"></video>")?
+    assert mixed.media.len() == 3
+    assert mixed.media_jump(0, .Forward, 2, .Video) == .Some(mixed.media[2].range.start)
+    assert mixed.media_jump(mixed.media[2].range.start, .Backward, 1, .Video) == .Some(mixed.media[1].range.start)
+    assert mixed.media_jump(mixed.media[1].range.start, .Backward, 1, .Image) == .Some(mixed.media[0].range.start)
+    assert mixed.media_jump(mixed.media[0].range.start, .Forward, 1, .Image).is_none()
+    assert mixed.media[2].destination.is_none()
+}
+
+test "markdown renders tight list prose before nested blocks" {
+    let r = render("- Intro\n  > quote\n- Two\n  ```\n  code\n  ```\n- Three\n  # Heading\n- # Starts with heading\n")?
+    assert r.text == "• Intro\nquote\n\n• Two\ncode\n\n• Three\nHeading\n\n• Starts with heading"
+}
+
+test "markdown link destinations reject executable and ambiguous schemes" {
+    let r = render("[Guide][ref] [Local](./chapter.md#start) [Anchor](#start) [Web](HTTPS://example.invalid/a)\n\n[Script](jav&#x61;script:evil) [Data](data:text/html,hi) [File](file:///etc/hosts) [Lead](//example.invalid) [Encoded](javascript%3aevil) [Escape](a%1bb) [Mail](mailto:user@example.invalid)\n\n![Remote](https://example.invalid/a.png)\n\n[ref]: ../reference.md")?
+    assert r.text.starts_with("Guide Local Anchor Web\n\nScript Data File Lead Encoded Escape Mail\n[Remote]")
+    assert r.links.len() == 4
+    assert r.links[0].destination == "../reference.md"
+    assert r.links[1].destination == "./chapter.md#start"
+    assert r.links[2].destination == "#start"
+    assert r.links[3].destination == "HTTPS://example.invalid/a"
+    assert r.media[0].destination.is_none()
+}
+
+test "markdown tagged fences delegate syntax to Den and retain code fallback" {
+    let r = render("# Snippet\r\n\r\n```Rust options\r\nfn main() {\r\n    let name = \"茶\"; // TODO\r\n}\r\n```\r\n\r\n~~~no-such-language\r\nlet plain = true\r\n~~~\r\n\r\n```\r\n    literal\r\n```")?
+    assert r.text == "Snippet\n\nfn main() {\n    let name = \"茶\"; // TODO\n}\n\nlet plain = true\n\n    literal"
+    assert r.fences.len() == 1 && r.fences[0].language is .Rust
+    assert r.verbatim.len() == 3
+    let fence = r.fences[0].range
+    assert r.marks_at(fence.start).code
+    assert r.marks_at(r.verbatim[1].start).code
+    assert r.marks_at(r.verbatim[2].start).code
+    let expected = den.syntax.highlight(.Rust, r.text[fence.start..fence.end])
+    assert expected.len() > 0 && expected.len() == r.syntax.len()
+    for i in 0..expected.len() {
+        let local = expected[i]
+        let projected = r.syntax[i]
+        assert projected.start == local.start + fence.start
+        assert projected.end == local.end + fence.start
+        assert projected.role == local.role
+    }
+}
+
+test "markdown message snapshots do not share an unfinished fence or references" {
+    let first = render("```python\nprint('hello')")?
+    let next = render("## **Next**\n\n[missing]")?
+    assert first.text == "print('hello')"
+    assert first.fences[0].range.end == first.text.len()
+    assert next.text == "Next\n\n[missing]"
+    assert next.headings.len() == 1 && next.verbatim.len() == 0
+    assert next.links.len() == 0
+}
+
+// Structural subset of the Rust pandoc_sample_structures_survive_the_projection fixture.
+test "markdown Pandoc fixed tables and continued rows keep display width and origins" {
+    let source = r#"size  material   color
+----  ---------  -----------
+9     leather    brown
+10    茶         natural
+
+Table: Shoes
+
+--------  -----------------------
+keyword   text
+--------  -----------------------
+red       Sunsets, apples, and
+          other red things.
+
+green     Leaves, grass, frogs.
+--------  -----------------------
+
+apples
+  : Good for making applesauce.
+oranges
+  : Citrus!
+
+| Line one
+|   Line two
+| Line three
+
+A rule follows.
+
+---
+
+And ordinary prose survives."#
+    let r = render(source)?
+    assert r.tables.len() == 2
+    let title = r.tables[0].range
+    assert r.text[title.start..title.end].starts_with("size │ material │ color\n")
+    let line = r.rendered_row(10)
+    assert line.is_some() && line == r.rendered_row(11)
+    assert r.rendered_row(9).is_none() && r.rendered_row(14).is_none()
+    let start = r.row_start(.Rendered, line ?? 0) ?? 0
+    assert r.text[start..].starts_with("red     │ Sunsets, apples, and other red things.\n")
+    assert r.text[end_of_table(r)..].starts_with("\napples\n  Good for making applesauce.\noranges\n  Citrus!\n\nLine one\n  Line two\nLine three\n")
+    assert r.text.ends_with("───\n\nAnd ordinary prose survives.")
+    assert r.verbatim.len() == 1
+    let lines = r.verbatim[0]
+    assert r.text[lines.start..lines.end] == "Line one\n  Line two\nLine three\n"
+}
+
+priv fn end_of_table(r: Snapshot) -> u64 { r.tables[1].range.end }
+
+test "markdown flush trims only trailing linefeeds and clamps final ranges" {
+    let last = render("# [last&#10;](./target.md)")?
+    assert last.text == "last"
+    assert last.headings[0].rendered.end == 4 && last.links[0].range.end == 4
+    assert last.spans[0].range.end == 4
+    assert last.link_at(3) == .Some("./target.md") && last.link_at(4).is_none()
+    let raw = render("```\n  \n\n```")?
+    assert raw.text == "  " && raw.verbatim[0].end == 2
+    let empty = render("#\n\n[foo]: /hidden\n\n````\n````\n")?
+    assert empty.text.len() == 0 && empty.spans.len() == 0 && empty.origins.len() == 0
+}
+
+test "markdown bounds source size and table padding expansion" {
+    let big = std.text.repeat("a", MAX_SOURCE_BYTES + 1)
+    let source_limit = try { let _ = render(big)?; 0u64 } catch { TooLarge { limit } => limit }
+    assert source_limit == MAX_SOURCE_BYTES
+    let wide = std.text.repeat("a", 16_384)
+    let rows = std.text.repeat("| b | y |\n", 150)
+    let source = "| first | next |\n| --- | --- |\n| $wide | x |\n$rows"
+    let render_limit = try { let _ = render(source)?; 0u64 } catch { TooLarge { limit } => limit }
+    assert render_limit == MAX_RENDERED_BYTES
+}

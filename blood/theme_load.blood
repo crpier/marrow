@@ -1,0 +1,101 @@
+namespace den.theme;
+
+priv const MAX_BYTES: u64 = 16 * 1024
+priv const COLOR_FORMAT: str = "#RRGGBB or \"terminal\""
+
+impl std.Json for ThemeColor {
+    fn to_json(color: ThemeColor, mut out: [u8], mut at: u64) {
+        let text = match color {
+            .Terminal => "terminal",
+            .Rgb { r, g, b } => {
+                let rgb = (r.to_u64() << 16) | (g.to_u64() << 8) | b.to_u64()
+                "#${std.text.fmt_hex_u64(rgb, 6)}"
+            },
+        }
+        std.json.put_str(mut out, mut at, text)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ThemeColor fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let text = std.json.get_str(bytes, mut at)?
+        let .Some(color) = parse_color(text) else {
+            fail std.json.Bad { at: start, expected: COLOR_FORMAT, found: .Str }
+        }
+        color
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ThemeColor fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> ThemeColor fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: COLOR_FORMAT, found: .Missing }
+    }
+}
+
+priv fn parse_color(text: str) -> Option<ThemeColor> {
+    if text == "terminal" { return .Some(.Terminal) }
+    let bytes: [u8] = text
+    if bytes.len != 7 || bytes[0] != '#' { return .None }
+    let rgb: u32 = 0
+    for i in 1..7 {
+        let .Some(nibble) = std.enc.hex_nibble(bytes[i]) else { return .None }
+        rgb = (rgb << 4) | nibble.to_u32()
+    }
+    .Some(ThemeColor.rgb(rgb))
+}
+
+pub struct Error {
+    priv description: str,
+}
+
+pub fn Error.message(e: Error) -> str { e.description.clone() }
+
+priv fn problem(description: str) -> Error { Error { description: description.clone() } }
+
+/// Parse a complete theme.json document. Omitted roles inherit Macchiato, including within groups.
+pub fn Theme.parse(bytes: [u8]) -> Theme fails { Error } {
+    if bytes.len > MAX_BYTES { fail problem("theme exceeds 16 KiB") }
+    let start = std.json.skip_ws(bytes, 0)
+    if start == bytes.len || bytes[start] != '{' { fail problem("expected a JSON object") }
+    try {
+        std.json.decode_bytes<Theme>(bytes)?
+    } catch {
+        e => {
+            if e.expected == "a known field" && e.field is .Some(field) {
+                fail problem("unknown field `$field`")
+            }
+            fail problem(e.format_in(bytes))
+        },
+    }
+}
+
+/// Load a required theme file; errors include the path.
+pub fn Theme.load(path: str) -> Theme needs { std.sys.Fs } fails { Error } {
+    load_file(path, true)?
+}
+
+/// Load an explicit --theme path, otherwise the optional theme.json in Den's config directory.
+/// Call before entering terminal mode. Only a missing optional file is ignored.
+pub fn Theme.load_startup(explicit: Option<str>) -> Theme needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if explicit is .Some(path) { return Theme.load(path)? }
+    let .Some(dir) = den.config.config_dir() else { return Theme.macchiato() }
+    load_file(std.path.join_in(std.path.host_flavor(), dir, "theme.json"), false)?
+}
+
+priv fn load_file(path: str, required: bool) -> Theme needs { std.sys.Fs } fails { Error } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !required && kind is .NotFound { return Theme.macchiato() }
+            let reason = if kind is .Invalid { "expected a regular file no larger than 16 KiB" } else { kind.message() }
+            fail problem("theme $path: $reason")
+        },
+    }
+    try {
+        Theme.parse(bytes.view_of())?
+    } catch {
+        e => fail problem("theme $path: ${e.message()}"),
+    }
+}

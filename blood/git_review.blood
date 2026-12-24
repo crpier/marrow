@@ -1,0 +1,125 @@
+namespace den.git
+
+// Sparse display map: one block per hunk, not one cell/row per file line.
+// This is renderer data. No projected row can be inserted into the editor.
+struct ReviewPatch {
+    old: Text,
+    blocks: Vec<ReviewBlock>,
+}
+
+@derive(Copy)
+struct ReviewBlock { hunk: Hunk, unified: u64, split: u64 }
+
+@derive(Copy)
+struct ReviewRow {
+    index: Option<u64> = .None,
+    work: Option<u64> = .None,
+    changed: bool = false,
+    anchor: u64 = 0,
+}
+
+fn Comparison.review_patch(diff: Comparison) -> ReviewPatch {
+    let blocks: Vec<ReviewBlock> = []
+    let unified = 0u64
+    let split = 0u64
+    for hunk in diff.changes {
+        blocks.push(ReviewBlock { hunk, unified: hunk.new_rows.start + unified, split: hunk.new_rows.start + split })
+        let removed = span_len(hunk.old_rows)
+        unified += removed
+        split += removed.saturating_sub(span_len(hunk.new_rows))
+    }
+    ReviewPatch { old: diff.old.clone(), blocks }
+}
+
+fn ReviewBlock.start(b: ReviewBlock, split: bool) -> u64 { if split { b.split } else { b.unified } }
+
+enum ReviewAnchor { Working, Hunk }
+
+fn ReviewPatch.working_row(p: ReviewPatch, row: u64, split: bool, anchor: ReviewAnchor = .Working) -> u64 {
+    let lo = 0u64
+    let hi = p.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.blocks[mid].hunk.new_rows.start <= row { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return row }
+    let b = p.blocks[lo - 1]
+    let start = b.start(split)
+    let added = span_len(b.hunk.new_rows)
+    let removed = span_len(b.hunk.old_rows)
+    let relative = row - b.hunk.new_rows.start
+    if anchor is .Hunk && relative == 0 { return start }
+    if !split { return start + removed + relative }
+    if relative < added { start + relative } else { start + std.num.max(added, removed) + relative - added }
+}
+
+fn ReviewPatch.display_row(p: ReviewPatch, row: u64, split: bool, count: u64) -> ReviewRow {
+    let lo = 0u64
+    let hi = p.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.blocks[mid].start(split) <= row { lo = mid + 1 } else { hi = mid }
+    }
+    let index = row
+    let work = row
+    if lo != 0 {
+        let b = p.blocks[lo - 1]
+        let relative = row - b.start(split)
+        let removed = span_len(b.hunk.old_rows)
+        let added = span_len(b.hunk.new_rows)
+        let length = if split { std.num.max(removed, added) } else { removed + added }
+        if relative < length {
+            let new_at = if split { relative } else { relative.saturating_sub(removed) }
+            return ReviewRow {
+                index: if relative < removed { .Some(b.hunk.old_rows.start + relative) } else { .None },
+                work: if new_at < added && (split || relative >= removed) { .Some(b.hunk.new_rows.start + new_at) } else { .None },
+                changed: true,
+                anchor: std.num.min(b.hunk.new_rows.start + new_at, b.hunk.new_rows.end),
+            }
+        }
+        index = b.hunk.old_rows.end + relative - length
+        work = b.hunk.new_rows.end + relative - length
+    }
+    ReviewRow { index: if index < rows(p.old) { .Some(index) } else { .None },
+        work: if work < count { .Some(work) } else { .None }, anchor: work }
+}
+
+fn ReviewPatch.index_row(p: ReviewPatch, row: u64) -> view str {
+    display_line(p.old.source[p.old.offsets[row]..p.old.offsets[row + 1]])
+}
+
+fn ReviewPatch.index_end(p: ReviewPatch, row: u64) -> bool {
+    p.old.source.byte(p.old.offsets[row + 1] - 1) != 10
+}
+
+fn ReviewPatch.index_count(p: ReviewPatch) -> u64 { rows(p.old) }
+
+struct ReviewFile {
+    root: str,
+    patch: ReviewPatch,
+    index: std.path.OsPath,
+    stamp: LiveStamp,
+}
+
+// Both open paths (existing buffer and as-yet-unopened file) use the same
+// canonical checkout, regular-file, bounded snapshot and stage-0 checks as signs.
+fn review_file(path: str, root: str, live: Option<str>) -> ReviewFile
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let .Some(file) = LiveFile.open(path)? else { fail Error { message: "No safe Git worktree file" } }
+    if !root.is_empty() && file.file.repo.directory != root { fail Error { message: "Git worktree changed" } }
+    let stamp = file.observe()?
+    let source = if live is .Some(text) { text } else { saved_text(read_disk(file.file)?)? }
+    let .Some(diff) = file.compare(source, .None)? else { fail Error { message: "Git diff requires a tracked text file" } }
+    if file.observe()? != stamp { fail Error { message: "Git target changed during open" } }
+    ReviewFile { root: file.file.repo.directory.clone(), patch: diff.review_patch(), index: file.index.clone(), stamp }
+}
+
+fn ReviewFile.validate(r: ReviewFile, path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.sys.Fs.resolve(path)? != path || std.sys.Fs.stat(path)? != r.stamp.disk ||
+            stat_optional(r.index)? != .Some(r.stamp.index) || checkout_marker(r.root)? != r.stamp.marker {
+            fail Error { message: "Git diff target changed during open" }
+        }
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Git diff target changed during open", kind), _ => ? }
+}

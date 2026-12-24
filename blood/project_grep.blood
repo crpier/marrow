@@ -1,0 +1,202 @@
+namespace den.project;
+
+@derive(Copy, Eq)
+pub enum GrepPattern { Literal, Word, Regex, RegexWord }
+
+@derive(Copy, Eq)
+pub enum GrepCase { Sensitive, Insensitive, Smart }
+
+pub struct Grep {
+    pub scope: Scope,
+    pub query: str,
+    pub pattern: GrepPattern = .Literal,
+    pub casing: GrepCase = .Sensitive,
+    pub disk_only: bool = false,
+}
+
+/// The caller supplies immutable snapshots of dirty named buffers; capture the
+/// canonical absolute path used by the buffer store, not its display label.
+pub struct Overlay { pub path: std.path.OsPath, pub text: str }
+
+pub struct Hit {
+    pub path: std.path.OsPath,
+    pub relative: std.path.OsPath,
+    pub line: u64,
+    pub column: u64,
+    pub text: str,
+    pub modified: bool,
+}
+
+const MAX_OVERLAYS: u64 = 64;
+const MAX_OVERLAY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// One row per matching line, at its first matching UTF-8 byte column (both
+/// coordinates zero based). Eligible dirty snapshots replace disk hits rather
+/// than appending to them. Empty query does not start a child.
+pub fn Grep.run(req: Grep, overlays: [Overlay]) -> Vec<Hit> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if req.query.is_empty() { return [] }
+    if req.query.len() > 4096 || req.query.contains("\0") || req.query.contains("\n") {
+        fail Error { message: "Project grep expects a single-line non-NUL pattern up to 4 KiB" }
+    }
+    if req.scope.checkout.is_none() && !req.scope.explicit { fail Error { message: "No Git worktree for project grep" } }
+    let started = std.sys.Clock.now()
+    let dir = std.path.OsPath.from_str(req.scope.directory)
+    let eligible = if !req.disk_only && overlays.len != 0 { eligible_paths(req.scope, overlays, started)? }
+        else { Map.new<std.path.OsPath, u64>() }
+    let cmd = grep_command(req, ".", started)?
+    let disk = capture(cmd, MAX_COMMAND_BYTES)?
+    let hits: Vec<Hit> = []
+    check_grep(disk)?
+    parse_hits(dir, disk.stdout, .None, eligible, mut hits)?
+    let remaining = MAX_COMMAND_BYTES - disk.stdout.len()
+    let paths = eligible.keys_view()
+    for i in 0..paths.len {
+        let .Some(index) = eligible.lookup(paths[i]) else { continue }
+        let overlay = overlays[index]
+        if overlay.text.is_empty() || overlay.text.contains("\0") { continue }
+        let .Some(relative) = under(dir, overlay.path) else { continue }
+        let cmd = grep_command(req, "-", started)?
+        let bytes = capture_snapshot(cmd, overlay.text, remaining)?
+        remaining -= bytes.len()
+        parse_hits(dir, bytes, .Some(move relative), eligible, mut hits)?
+    }
+    let _ = time_remaining(started)?
+    if eligible.len() != 0 {
+        hits.sort_by(|a, b| if a.path == b.path { a.line.cmp(b.line) } else { a.path.cmp(b.path) })
+    }
+    move hits
+}
+
+fn time_remaining(started: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let elapsed = std.sys.Clock.now().saturating_sub(started)
+    if elapsed >= COMMAND_NS { fail Error { message: "Project grep timed out" } }
+    COMMAND_NS - elapsed
+}
+
+fn eligible_paths(scope: Scope, overlays: [Overlay], started: u64) -> Map<std.path.OsPath, u64>
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let dirty = Map.new<std.path.OsPath, u64>()
+    let dir = std.path.OsPath.from_str(scope.directory)
+    for i in 0..overlays.len {
+        if under(dir, overlays[i].path).is_some() { dirty.insert(overlays[i].path.clone(), i) }
+    }
+    let found = Map.new<std.path.OsPath, u64>()
+    if dirty.len() == 0 { return move found }
+    // Same ignore rules as the search, notably excluding missing and ignored files.
+    let cmd = command("rg", scope.directory, ["--no-config", "--files", "--null", "--", "."])
+    cmd.timeout_ns = time_remaining(started)?
+    let result = capture(cmd, MAX_COMMAND_BYTES)?
+    check_grep(result)?
+    let bytes = result.stdout.view_of()
+    let at = 0u64
+    let size = 0u64
+    while at < bytes.len && found.len() < dirty.len() {
+        let .Some(end) = delimiter(bytes, at, 0) else { fail malformed("ripgrep file list") }
+        let relative = relative_path(bytes[at..end])?
+        let path = dir.join_path(relative)
+        if dirty.lookup(path) is .Some(i) && !found.contains(path) {
+            size += overlays[i].text.len()
+            if found.len() >= MAX_OVERLAYS || size > MAX_OVERLAY_BYTES {
+                fail Error { message: "Over 64 modified files or 32 MiB; use disk-only grep" }
+            }
+            found.insert(move path, i)
+        }
+        at = end + 1
+    }
+    move found
+}
+
+fn grep_command(req: Grep, operand: str, started: u64) -> std.sys.Command needs { std.sys.Clock } fails { Error } {
+    let args: Vec<str> = ["--no-config", "--color=never", "--no-heading", "--with-filename", "--null",
+        "--line-number", "--column", "--sort=path", "--encoding=none", "--crlf"]
+    if req.pattern is .Literal || req.pattern is .Word { args.push("--fixed-strings") }
+    if req.pattern is .Word || req.pattern is .RegexWord { args.push("--word-regexp") }
+    args.push(match req.casing { .Sensitive => "--case-sensitive", .Insensitive => "--ignore-case", .Smart => "--smart-case" })
+    args.push("-e")
+    args.push(req.query.clone())
+    args.push("--")
+    args.push(operand.clone())
+    let cmd = command("rg", req.scope.directory, move args)
+    cmd.timeout_ns = time_remaining(started)?
+    move cmd
+}
+
+fn check_grep(out: std.sys.BytesOutput) fails { Error } {
+    if !exit_code(out, 0) && !exit_code(out, 1) { fail command_error("Project grep", out) }
+}
+
+fn capture_snapshot(cmd: std.sys.Command, input: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        let output = std.bytes.Bytes.new()
+        try { feed_snapshot(mut child, input, limit, mut output)? } catch {
+            e => { child.abort(); fail move e },
+        }
+        let status = child.wait()?
+        if !(status is .Code { code } && code <= 1) {
+            fail Error { message: "Ripgrep could not search a modified buffer" }
+        }
+        std.bytes.Bytes.into_vec(move output)
+    } catch { std.sys.IoError { kind, .. } => fail Error { message: "Modified-buffer grep: ${kind.message()}" }, _ => ? }
+}
+
+fn feed_snapshot(mut child: std.sys.IoChild, input: str, limit: u64, mut output: std.bytes.Bytes)
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let bytes: [u8] = input
+    let at = 0u64
+    while at < bytes.len {
+        let end = std.num.min(bytes.len, at + 8192)
+        // write_all pumps stdout while writing. Drain between chunks so
+        // its internal buffer cannot accumulate the entire child output.
+        child.write_all(bytes[at..end])?
+        at = end
+        loop {
+            let n = try { child.read_stdout_within(mut output, 0)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 0u64, _ => ?,
+            }
+            if output.len() > limit { fail grep_limit() }
+            if n == 0 { break }
+        }
+    }
+    child.close_stdin()
+    while child.read_stdout_some(mut output)? != 0 { if output.len() > limit { fail grep_limit() } }
+}
+
+fn grep_limit() -> Error { Error { message: "Project grep exceeded its combined output limit" } }
+
+fn parse_hits(dir: std.path.OsPath, bytes: [u8], override_path: Option<std.path.OsPath>,
+    excluded: Map<std.path.OsPath, u64>, mut hits: Vec<Hit>) fails { Error } {
+    let at = 0u64
+    while at < bytes.len {
+        let .Some(path_end) = delimiter(bytes, at, 0) else { fail malformed("ripgrep path") }
+        let relative = if override_path is .Some(path) { path.clone() } else { relative_path(bytes[at..path_end])? }
+        let .Some(end) = delimiter(bytes, path_end + 1, 10) else { fail malformed("ripgrep line") }
+        at = end + 1
+        let path = dir.join_path(relative)
+        if override_path.is_none() && excluded.contains(path) { continue }
+        let record = bytes[path_end + 1..end]
+        let .Some(row_end) = delimiter(record, 0, 58) else { fail malformed("ripgrep line number") }
+        let .Some(col_end) = delimiter(record, row_end + 1, 58) else { fail malformed("ripgrep column") }
+        let line = positive(record[0..row_end])? - 1
+        let column = positive(record[row_end + 1..col_end])? - 1
+        let text_end = if record.len > col_end + 1 && record[record.len - 1] == 13 { record.len - 1 } else { record.len }
+        let text = try { std.text.from_utf8_slice(record[col_end + 1..text_end])? } catch {
+            // Den cannot land on a non-text line; do not make a lossy match selectable.
+            std.Malformed { .. } => continue,
+        }
+        if column > text.len() || !text.is_char_boundary(column) { continue }
+        check_row_count(hits.len())?
+        hits.push(Hit { path: move path, relative: move relative, line, column, text: move text, modified: override_path.is_some() })
+    }
+}
+
+fn positive(bytes: [u8]) -> u64 fails { Error } {
+    if bytes.len == 0 || bytes.len > 20 { fail malformed("ripgrep coordinate") }
+    let value = try { std.num.parse_u64(std.text.from_utf8_slice(bytes)?)? } catch {
+        _ => fail malformed("ripgrep coordinate"),
+    }
+    if value == 0 { fail malformed("ripgrep coordinate") }
+    value
+}

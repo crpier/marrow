@@ -1,0 +1,221 @@
+namespace den.frontend
+
+const FINDING_DOCUMENTS: u64 = 24
+const ANCHOR_CHECKPOINTS: u64 = 64
+
+struct Finding {
+    span: den.lsp.ByteSpan,
+    level: den.view.DiagnosticLevel,
+    source: str,
+    message: str,
+}
+
+struct AnchorCheckpoint { node: u64, offsets: Vec<u64> }
+
+struct DocumentFindings {
+    source: LspRevision,
+    publication: u64 = 0,
+    entries: Vec<Finding>,
+    errors: Vec<den.search.Span>,
+    lines: Vec<den.view.DiagnosticLine>,
+    staged: bool,
+    live: u64,
+    node: u64,
+    checkpoints: Vec<AnchorCheckpoint> = [],
+}
+
+fn LspUi.findings(ui: LspUi, id: den.buffers.Id) -> Option<u64> {
+    for i in 0..ui.diagnostics.len() { if ui.diagnostics[i].source.id == id { return .Some(i) } }
+    .None
+}
+
+fn LspUi.clear_findings(mut ui: LspUi, id: den.buffers.Id) -> bool {
+    let .Some(i) = ui.findings(id) else { return false }
+    let _ = ui.diagnostics.try_remove(i)
+    true
+}
+
+fn Session.install_diagnostics(mut s: Session, source: LspRevision, move items: Vec<den.lsp.Diagnostic>) -> bool {
+    let .Some(buffer) = s.buffers.get(source.id) else { return false }
+    if buffer.revision() != source.revision { return false }
+    let inspecting = s.lsp.inspection is .Some(preview) && preview.origin.item == .Some(source.id)
+        && preview.content is .Diagnostics(_)
+    let cleared = s.lsp.clear_findings(source.id)
+    if items.is_empty() {
+        if inspecting { s.lsp.inspection = .None }
+        return cleared
+    }
+    let entries = [Finding { span: item.span, level: den.view.DiagnosticLevel.from_lsp(item.severity ?? 1),
+        source: safe_inspection_text(item.source ?? "", false),
+        message: safe_inspection_text(item.message, true) } for item in items]
+    entries.sort_by(|a, b| {
+        if a.span.start == b.span.start { a.level.rank().cmp(b.level.rank()) }
+        else { a.span.start.cmp(b.span.start) }
+    })
+    let text = buffer.editor().source()
+    s.lsp.finding_serial += 1
+    let batch = DocumentFindings { source, publication: s.lsp.finding_serial, errors: finding_errors(entries.view_of()),
+        lines: finding_lines(entries.view_of(), text), entries: move entries, staged: buffer.editor().mode() == .Insert,
+        live: buffer.editor().text_revision(), node: buffer.editor().current_revision() }
+    if !batch.staged { batch.checkpoint() }
+    if inspecting && move s.lsp.inspection.take() is .Some(preview) {
+        if !batch.staged && preview.origin == s.picker_origin() {
+            let details = diagnostic_details(buffer.editor(), batch.entries.view_of())
+            if !details.is_empty() {
+                preview.content = .Diagnostics(move details)
+                preview.width = 0  // reflow new text without stealing preview focus
+                s.lsp.inspection = .Some(move preview)
+            }
+        }
+    }
+    if s.lsp.diagnostics.len() >= FINDING_DOCUMENTS { let _ = s.lsp.diagnostics.try_remove(0) }
+    s.lsp.diagnostics.push(move batch)
+    true
+}
+
+fn finding_errors(entries: [Finding]) -> Vec<den.search.Span> {
+    let spans: Vec<den.search.Span> = []
+    for entry in entries {
+        if entry.level != .Error || entry.span.start == entry.span.end { continue }
+        let last = spans.len()
+        if last != 0 && entry.span.start <= spans[last - 1].end {
+            spans[last - 1].end = std.num.max(spans[last - 1].end, entry.span.end)
+        } else { spans.push(den.search.Span { start: entry.span.start, end: entry.span.end }) }
+    }
+    spans
+}
+
+fn finding_lines(entries: [Finding], text: den.text_store.Text) -> Vec<den.view.DiagnosticLine> {
+    let rows: Vec<den.view.DiagnosticLine> = []
+    let first_source: view str = for entry in entries {
+        if !entry.source.is_empty() { break entry.source }
+    } else { "" }
+    let many_sources = entries.any(|entry| !entry.source.is_empty() && entry.source != first_source)
+    let i = 0u64
+    while i < entries.len {
+        let .Some(row) = text.line(text.line_of(entries[i].span.start)) else { break }
+        let anchor = row.start
+        let limit = if row.next == text.len() && row.end == row.next { row.next + 1 } else { row.next }
+        let marks: Vec<den.view.DiagnosticLevel> = []
+        let featured = i
+        for j in i..entries.len {
+            if entries[j].span.start >= limit { break }
+            let level = entries[j].level
+            if level.rank() < entries[featured].level.rank() { featured = j }
+            marks.push(level)
+            i += 1
+        }
+        marks.sort_by(|a, b| b.rank().cmp(a.rank()))
+        let entry = entries[featured]
+        let message = entry.message.replace("\n", "  ")
+        let label = if many_sources && !entry.source.is_empty() { "${entry.source}: $message" } else { move message }
+        rows.push(den.view.DiagnosticLine { anchor, marks: move marks, label })
+    }
+    rows
+}
+
+fn DocumentFindings.checkpoint(mut batch: DocumentFindings) {
+    if batch.checkpoints.any(|saved| saved.node == batch.node) { return }
+    if batch.checkpoints.len() == ANCHOR_CHECKPOINTS { let _ = batch.checkpoints.try_remove(0) }
+    batch.checkpoints.push(AnchorCheckpoint { node: batch.node, offsets: [row.anchor for row in batch.lines] })
+}
+
+fn DocumentFindings.track(mut batch: DocumentFindings, editor: den.editing.Editor, generation: u64) {
+    let live = editor.text_revision()
+    let node = editor.current_revision()
+    if live != batch.live {
+        let saved: Option<u64> = if node != batch.node {
+            for i in 0..batch.checkpoints.len() {
+                if batch.checkpoints[i].node == node { break .Some(i) }
+            } else { .None }
+        } else { .None }
+        if saved is .Some(cp) {
+            for i in 0..batch.lines.len() { batch.lines[i].anchor = batch.checkpoints[cp].offsets[i] }
+        } else if batch.live == generation && editor.key_splices(generation) is .Some(edits) {
+            for patch in edits {
+                // Right gravity preserves the original row on O or a split at
+                // column zero. A consumed anchor coalesces at the replacement.
+                let from = den.view.diagnostic_floor(batch.lines.view_of(), patch.start)
+                let end = patch.start + patch.removed
+                for i in from..batch.lines.len() {
+                    let at = batch.lines[i].anchor
+                    batch.lines[i].anchor = if at < end { patch.start + patch.inserted }
+                        else { at - patch.removed + patch.inserted }
+                }
+            }
+        }
+    }
+    batch.live = live
+    batch.node = node
+    if editor.mode() != .Insert {
+        batch.staged = false
+        batch.checkpoint()
+    }
+}
+
+fn Session.track_diagnostics(mut s: Session, generation: u64) {
+    s.track_buffer_diagnostics(s.active.id, generation)
+}
+
+fn Session.track_buffer_diagnostics(mut s: Session, id: den.buffers.Id, generation: u64) {
+    let .Some(i) = s.lsp.findings(id) else { return }
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    s.lsp.diagnostics[i].track(buffer.editor(), generation)
+}
+
+fn Session.open_diagnostics(mut s: Session, now: u64) {
+    s.navigation.jumps.end_run(s.active.pane)
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let .Some(i) = s.lsp.findings(s.active.id) else { s.notify("No diagnostics on this line", now); return }
+    let batch = s.lsp.diagnostics[i]
+    if batch.staged || batch.source.revision != buffer.revision() { s.notify("No diagnostics on this line", now); return }
+    let details = diagnostic_details(buffer.editor(), batch.entries.view_of())
+    if details.is_empty() { s.notify("No diagnostics on this line", now); return }
+    s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Diagnostics(move details) })
+}
+
+fn diagnostic_details(editor: den.editing.Editor, entries: [Finding]) -> Vec<den.view.InspectionText> {
+    let text = editor.source()
+    let .Some(row) = text.line(text.line_of(editor.cursor())) else { return [] }
+    let details: Vec<den.view.InspectionText> = []
+    let budget = 8192u64
+    for entry in entries {
+        if entry.span.start > row.end { break }
+        if entry.span.start < row.start && entry.span.end <= row.start { continue }
+        let label = entry.level.label()
+        let source = if entry.source.is_empty() { "" } else { " (${entry.source})" }
+        let message = "$label$source: ${entry.message}"
+        let stop = message.floor_char_boundary(std.num.min(message.len(), budget))
+        details.push(den.view.InspectionText { text: message[0..stop].clone(), level: .Some(entry.level) })
+        budget -= stop
+        if budget < 4 { break }
+        budget -= 1
+    }
+    move details
+}
+
+fn Session.jump_diagnostic(mut s: Session, backward: bool, count: u64, now: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let .Some(i) = s.lsp.findings(s.active.id) else { s.notify("No diagnostics in this document", now); return }
+    let batch = s.lsp.diagnostics[i]
+    if batch.staged || batch.source.revision != buffer.revision() { s.notify("No diagnostics in this document", now); return }
+    let text = buffer.editor().source()
+    let positions: Vec<u64> = []
+    for finding in batch.entries {
+        let at = text.caret(finding.span.start, false)
+        let .Some(row) = text.line(text.line_of(at)) else { continue }
+        let normal = if row.start < row.end && at == row.end { text.prev(at) } else { at }
+        if positions.is_empty() || positions[positions.len() - 1] != normal { positions.push(normal) }
+    }
+    let len = positions.len()
+    if len == 0 { return }
+    let at = buffer.editor().cursor()
+    let first = 0u64
+    while first < len && (positions[first] < at || (!backward && positions[first] == at)) { first += 1 }
+    let index = if backward { (first + len - count % len) % len } else { (first + (count - 1) % len) % len }
+    let origin = s.here()
+    let _ = s.buffers.jump_to(s.active.id, positions[index])
+    s.record_jump(origin)
+    s.park_document()
+    s.open_diagnostics(now)
+}

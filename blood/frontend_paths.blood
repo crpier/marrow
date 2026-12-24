@@ -1,0 +1,162 @@
+namespace den.frontend
+
+@derive(Eq)
+struct PathOrigin {
+    caret: den.picker_ui.Origin,
+    tab: den.windows.TabId,
+    base: str,
+    epoch: Option<u64>,
+}
+
+struct InsertPaths {
+    ticket: u64,
+    destination: PathOrigin,
+    directory: str,
+    spelling: den.prompt.PathSpelling,
+    rows: Vec<den.prompt.PathMatch> = [],
+}
+
+struct InsertPathWork { ticket: u64, directory: str, query: str, spelling: den.prompt.PathSpelling }
+struct PathUi {
+    ticket: u64 = 0,
+    busy: bool = false,
+    queued: Option<InsertPathWork> = .None,
+    due: u64 = 0,
+}
+
+fn Session.path_origin(s: Session, launch: str) -> Option<PathOrigin> {
+    let buffer = s.buffers.get(s.active.id)?
+    if buffer.read_only() || !s.completion.focused { return .None }
+    let epoch: Option<u64> = .None
+    let base = if buffer.pi_prompt {
+        let .Some(pi) = s.pi.tab else { return .None }
+        if pi.prompt != s.active.id || pi.prompt_pane != .Some(s.active.pane) || !s.pi_tab() || s.pi.draining ||
+            s.pi.pending || !(s.pi.phase is .Idle | .Running) || s.pi.identity.is_none() { return .None }
+        epoch = .Some(s.pi.epoch?)
+        s.pi.directory.clone()
+    } else if buffer.path().is_empty() { launch.clone() } else { (std.path.parent(buffer.path()) ?? "") }
+    if !den.prompt.path_absolute(base) { return .None }
+    .Some(PathOrigin { caret: s.picker_origin(), tab: s.workspace.active_tab(), base: move base, epoch })
+}
+
+fn PathOrigin.attached(origin: PathOrigin, roam: den.roam.Client) -> bool {
+    if origin.epoch is .Some(epoch) {
+        (roam.phase() is .Idle | .Running) && !roam.delivery_pending() && !roam.stop_pending() &&
+            roam.attachment() is .Some(a) && a.epoch == epoch && a.directory == origin.base
+    } else { true }
+}
+
+fn Session.path_menu_current(s: Session, menu: InsertMenu, paths: InsertPaths) -> bool {
+    menu.origin == s.picker_origin() && paths.destination.tab == s.workspace.active_tab() &&
+        (paths.destination.epoch.is_none() || paths.destination.epoch == s.pi.epoch &&
+            !s.pi.draining && !s.pi.pending && (s.pi.phase is .Idle | .Running) && paths.destination.base == s.pi.directory)
+}
+
+fn Session.cancel_path_queue(mut s: Session) {
+    s.paths.queued = .None
+    s.paths.due = 0
+}
+
+fn path_prefix(source: den.text_store.Text, at: u64) -> Option<den.prompt.PathPrefix> {
+    let row = source.line(source.line_of(at))?
+    if at < row.start || at - row.start > den.prompt.PATH_CONTEXT_BYTES { return .None }
+    let after: Option<std.text.Char> = if at < row.end { .Some(source.decode(at).c) } else { .None }
+    let span = den.text_store.Span { start: row.start, end: at }
+    let result = if source.view_range(span) is .Some(line) {
+        den.prompt.editor_path_prefix(line, after, row.start)
+    } else {
+        den.prompt.editor_path_prefix(source.slice(row.start, at), after, row.start)
+    }
+    move result
+}
+
+fn Session.open_path_menu(mut s: Session, move destination: PathOrigin, move prefix: den.prompt.PathPrefix,
+    previous: Option<InsertMenu>, explicit: bool, now: u64) {
+    let directory = if den.prompt.path_absolute(prefix.directory) { prefix.directory.clone() }
+        else { std.path.join(destination.base, prefix.directory) }
+    let origin = destination.caret
+    let dismissed = !explicit && previous is .Some(old) && old.dismissed && old.paths is .Some(paths) &&
+        old.prefix.start == prefix.start && old.origin.item == origin.item && old.origin.pane == origin.pane &&
+        paths.destination.tab == destination.tab && paths.destination.epoch == destination.epoch &&
+        paths.directory == directory && paths.spelling == prefix.spelling
+    s.paths.ticket += 1
+    let ticket = s.paths.ticket
+    if !dismissed {
+        s.paths.queued = .Some(InsertPathWork { ticket, directory: directory.clone(),
+            query: prefix.query.clone(), spelling: prefix.spelling })
+        s.paths.due = if explicit { now } else { now + COMPLETION_DEBOUNCE_NS }
+    }
+    s.completion.menu = .Some(InsertMenu { origin,
+        prefix: WordPrefix { start: prefix.start, text: move prefix.query },
+        paths: .Some(InsertPaths { ticket, destination: move destination, directory: move directory,
+            spelling: prefix.spelling }), waiting: !dismissed, dismissed })
+}
+
+fn Session.install_insert_paths(mut s: Session, ticket: u64, move rows: Vec<den.prompt.PathMatch>,
+    t: TerminalUi, roam: den.roam.Client) -> bool {
+    if !s.completion_owner(t.jobs.focused().is_some()) || !(s.completion.menu is .Some(menu) &&
+        !menu.dismissed && menu.paths is .Some(paths) && paths.ticket == ticket &&
+        s.path_menu_current(menu, paths) && paths.destination.attached(roam)) { return false }
+    let .Some(menu) = move s.completion.menu.take() else { return false }
+    if move menu.paths.take() is .Some(paths) {
+        for i in 0..rows.len() { menu.ranked.push(.Path(i)) }
+        paths.rows = move rows
+        menu.paths = .Some(move paths)
+    }
+    menu.waiting = false
+    s.completion.menu = .Some(move menu)
+    true
+}
+
+fn Session.dispatch_path_work(mut s: Session, requests: std.sync.Channel<InputWork>, t: TerminalUi,
+    roam: den.roam.Client, now: u64) {
+    if s.paths.due != 0 && now >= s.paths.due {
+        s.paths.due = 0
+        if move s.paths.queued.take() is .Some(job) && s.completion_owner(t.jobs.focused().is_some()) &&
+            s.completion.menu is .Some(menu) && menu.waiting && menu.paths is .Some(paths) && paths.ticket == job.ticket &&
+            s.path_menu_current(menu, paths) && paths.destination.attached(roam) {
+            assert requests.try_send(.InsertPath(move job)).is_ok()
+            s.paths.busy = true
+            return
+        }
+    }
+    if !s.completion.focused || s.picker.active() || s.pi_tab() || s.workspace.quickfix().focused || t.jobs.focused().is_some() { return }
+    if move s.command.take() is .Some(prompt) {
+        if move prompt.request_paths(t.launch_dir, s.paths.ticket + 1) is .Some(job) {
+            s.paths.ticket += 1
+            assert requests.try_send(.CommandPath(move job)).is_ok()
+            s.paths.busy = true
+        }
+        s.command = .Some(move prompt)
+    }
+}
+
+fn PickerUi.path_only(p: PickerUi) -> bool {
+    p.path_from is .Some(origin) && origin.epoch.is_some()
+}
+
+fn Session.picker_path_origin(s: Session, launch: str) -> Option<PathOrigin> {
+    let buffer = s.buffers.get(s.active.id)?
+    if buffer.editor().mode() != .Normal || !buffer.editor().pending().is_empty() { return .None }
+    s.path_origin(launch)
+}
+
+fn Session.pi_file_picker(mut s: Session, action: PickerScopeAction, launch: str, roam: den.roam.Client, now: u64) {
+    if !(s.picker_path_origin(launch) is .Some(origin) && origin.epoch.is_some() && origin.attached(roam)) {
+        s.notify("File paths need a verified Pi checkout and no pending receipt", now)
+        return
+    }
+    // Search Den's normal project scope. It need not be the attachment's
+    // checkout; path insertion is always spelled against the attachment.
+    s.resolve_picker(action, launch, now)
+}
+
+fn Session.pi_recent_paths(mut s: Session, launch: str, roam: den.roam.Client, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    if !(s.picker_path_origin(launch) is .Some(origin) && origin.epoch.is_some() && origin.attached(roam)) {
+        s.notify("File paths need a verified Pi checkout and no pending receipt", now)
+        return
+    }
+    s.launch_picker(.Recent, launch, now)
+}

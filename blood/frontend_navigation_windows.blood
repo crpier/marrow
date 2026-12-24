@@ -1,0 +1,50 @@
+namespace den.windows
+
+/// Translate parked window and alternate positions through a key's real
+/// splices. Repair grapheme boundaries once, against the final generation.
+fn Workspace.remap_live(mut w: Workspace, id: den.buffers.Id, text: den.text_store.Text,
+    edits: [den.history.LiveSplice], source: den.layout.PaneId)
+{
+    for t in mut w.tabs {
+        for entry in mut t.items {
+            if entry.item == id { entry.position = live_position(entry.position, text, edits) }
+        }
+        for entry in mut t.markdown_memory {
+            if entry.visit.item == id && entry.pane != source { entry.visit.position = live_position(entry.visit.position, text, edits) }
+        }
+        for window in mut t.windows {
+            if window.current.item == id && window.id != source {
+                window.current.position = live_position(window.current.position, text, edits)
+            }
+            if window.alternate is .Some(visit) && visit.item == id {
+                window.alternate = .Some(Visit { position: live_position(visit.position, text, edits), ..visit })
+            }
+            if window.before_review is .Some(visit) && visit.item == id {
+                window.before_review = .Some(Visit { position: live_position(visit.position, text, edits), ..visit })
+            }
+        }
+    }
+}
+
+priv fn live_position(position: Position, text: den.text_store.Text, edits: [den.history.LiveSplice]) -> Position {
+    let caret = position.cursor
+    let viewport = position.viewport
+    let top = viewport.top_line()
+    for edit in edits {
+        viewport.wrap_splice(edit.start)
+        if caret >= edit.start {
+            caret = if caret - edit.start < edit.removed { edit.start } else { caret - edit.removed + edit.inserted }
+        }
+        if edit.first_row is .Some(row) && top >= row {
+            let distance = top - row
+            if distance > edit.removed_lines { top = top - edit.removed_lines + edit.inserted_lines }
+            else if (distance == 0 && edit.at_line_start) || (distance == edit.removed_lines && edit.removes_line_end) {
+                top = row + edit.inserted_lines
+            } else { top = row }
+        }
+    }
+    if viewport.top_line() != top { viewport.set_top_line(top) }
+    caret = text.caret(caret, false)
+    if text.at_line_end(caret) && !text.at_line_start(caret) { caret = text.prev(caret) }
+    Position { cursor: caret, viewport }
+}

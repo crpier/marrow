@@ -1,0 +1,24 @@
+namespace den.git
+
+test "staged projection keeps removed and added rows selectable in patch order" {
+    let repo = Repository { directory: "/review" }
+    let file = repo.file(std.path.OsPath.from_str("note.txt"))?
+    let old = text("context\r\n\tremoved\r\nlast old", true)?
+    let new = text("context\r\nnew without LF", true)?
+    let changes: Vec<Hunk> = [Hunk { old_rows: Span { start: 1, end: 3 }, new_rows: Span { start: 1, end: 2 }, landing: 1 }]
+    let diff = Comparison { file: move file, side: .Staged, old: move old, new: move new, changes,
+        index: .None, base: .None, commit: .None, index_path: std.path.OsPath.from_str("/review/.git/index") }
+    let patch = diff.staged_text()
+    assert patch.text == "context\r\n\tremoved\r\nlast old\nnew without LF"
+    assert patch.kinds == [' ', '-', '-', '+'] && patch.hunks == [1u64]
+    assert patch.replacement
+}
+
+test "staged batch object header accepts only the requested blob and a bounded size field" {
+    let oid = "0123456789abcdef0123456789abcdef01234567"
+    assert staged_size("$oid blob 1048576", oid)? == 1048576
+    assert (try staged_size("$oid blob 18446744073709551616", oid)).is_err()
+    assert (try staged_size("$oid blob 1 extra", oid)).is_err()
+    assert (try staged_size("$oid tree 12", oid)).is_err()
+    assert (try staged_size("$oid missing", oid)).is_err()
+}

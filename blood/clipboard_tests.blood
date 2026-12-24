@@ -1,0 +1,39 @@
+namespace den.clipboard
+
+// scripts/smoke-pty.py: OSC 5522 uses ST (not BEL), padded standard Base64,
+// and byte chunks that may split a UTF-8 scalar.
+test "OSC 5522 text packets exactly match the Rust wire format" {
+    assert_wire_bytes(osc5522_text("café\n\x1b\\")?,
+        "\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;Y2Fmw6kKG1w=\x1b\\\x1b]5522;type=wdata\x1b\\")
+    assert_wire_bytes(osc5522_text("")?, "\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata\x1b\\")
+    let input = std.text.repeat("a", 3071)
+    input.push("é")
+    let expected = "\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;"
+    expected.push(std.text.repeat("YWFh", 1023))
+    expected.push("YWHD\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;qQ==\x1b\\\x1b]5522;type=wdata\x1b\\")
+    assert_wire_bytes(osc5522_text(input)?, expected)
+    assert osc5522_text(std.text.repeat("é", 32768))?.len() > 65536
+    let too_large: Result<str, EncodeError> = try osc5522_text(std.text.repeat("é", 32769))
+    assert too_large is .Err(.TooLarge)
+}
+
+priv fn assert_wire_bytes(actual: [u8], expected: [u8]) needs { std.test.Asserts } {
+    assert actual == expected
+}
+
+// src/clipboard.rs: publish a private complete file, without replacing an
+// existing destination. No terminal or OS clipboard is involved.
+test "clipboard export writes a private new file and never clobbers it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-clipboard-")?
+        defer dir.close()?
+        let path = dir.join("export.txt")?
+        let original = std.text.repeat("é", 65536)
+        export_text(path, original)?
+        assert (std.sys.Fs.stat(path)?.mode & 0o077u16) == 0
+        let overwritten: Result<(), std.sys.IoError> = try export_text(path, "other")
+        assert overwritten is .Err(_)
+        assert std.sys.Fs.read_text(path)? == original
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}

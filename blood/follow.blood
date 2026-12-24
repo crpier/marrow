@@ -1,0 +1,272 @@
+/// Reference syntax, independent of buffers, the filesystem and input ownership.
+namespace den.follow
+
+const MAX_REFERENCE_BYTES: u64 = 16 * 1024
+const MAX_PATH_BYTES: u64 = 4096
+
+@derive(Copy, Eq)
+struct Cells { line: u64, column: u64 = 1 }
+
+enum Landing { Remembered, Position(Cells), Anchor(str) }
+struct Reference { path: str, landing: Landing, web: Option<std.url.Url> = .None }
+struct Error { message: str }
+
+fn invalid() -> Error { Error { message: "Invalid local file reference" } }
+fn coordinate_error(part: str) -> Error { Error { message: "Invalid file reference $part" } }
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn unsafe_char(c: u32) -> bool { terminal.is_term_hazard(c) }
+
+fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES || path.starts_with("//") || path.ends_with("/") { return false }
+    let at = 0u64
+    while at < path.len() {
+        let c = std.text.decode_char(path, at)
+        if unsafe_char(c.c) || c.c == '\\' || c.c == ':' { return false }
+        at += c.len
+    }
+    true
+}
+
+priv fn path_char(c: u32) -> bool {
+    if c < 128 {
+        return alpha(c.to_u8()) || digit(c.to_u8()) ||
+            c is '/' | '.' | '-' | '_' | '+' | ',' | '#' | '$' | '%' | '~' | '=' | ':' | '!' | ';' | '\\'
+    }
+    !std.text.is_whitespace(std.text.Char(c))
+}
+
+priv fn number(value: str, part: str) -> u64 fails { Error } {
+    if value.is_empty() { fail coordinate_error(part) }
+    for i in 0..value.len() { if !digit(value.byte(i)) { fail coordinate_error(part) } }
+    let n = try { std.num.parse_u64(value)? } catch { _ => fail coordinate_error(part) }
+    if n == 0 { fail coordinate_error(part) }
+    n
+}
+
+priv fn cells(suffix: str) -> Cells fails { Error } {
+    let split = std.bytes.find_byte(suffix, 0, suffix.len(), ':')
+    let line = number(suffix[0..split], "line number")?
+    if split == suffix.len() || split + 1 == suffix.len() { return Cells { line } }
+    let rest = suffix[split + 1..]
+    let end = std.bytes.find_byte(rest, 0, rest.len(), ':')
+    if end < rest.len() && end + 1 != rest.len() { fail coordinate_error("column") }
+    Cells { line, column: number(rest[0..end], "column")? }
+}
+
+priv fn line_anchor(anchor: str) -> Cells fails { Error } {
+    let split = std.bytes.find_byte(anchor, 1, anchor.len(), '-')
+    let line = number(anchor[1..split], "line anchor")?
+    if split < anchor.len() {
+        let rest = anchor[split + 1..]
+        if !rest.starts_with("L") || number(rest[1..], "line anchor")? < line {
+            fail coordinate_error("line anchor")
+        }
+    }
+    Cells { line }
+}
+
+priv fn trim_token(token: str) -> view str {
+    let end = token.len()
+    while end > 0 && token.byte(end - 1) is ',' | ';' | '!' | '.' { end -= 1 }
+    token[0..end]
+}
+
+priv fn unescape_path(name: str) -> str fails { Error } {
+    let path: str = ""
+    let at = 0u64
+    let copied = 0u64
+    while at < name.len() {
+        if name.byte(at) == '\\' {
+            if at + 1 >= name.len() || name.byte(at + 1) != ' ' { fail invalid() }
+            path.push(name[copied..at])
+            path.push(" ")
+            at += 2
+            copied = at
+        } else { at += 1 }
+    }
+    path.push(name[copied..])
+    if !safe_path(path) || (path.starts_with("~") && !path.starts_with("~/")) { fail invalid() }
+    move path
+}
+
+priv fn trailing_position(tail: str) -> Option<Cells> fails { Error } {
+    let raw = tail.trim_view()
+    if raw.is_empty() || !(raw.byte(0) is '@' | ':' || raw.starts_with("line ")) { return .None }
+    let value = (if raw.starts_with("line ") { raw[5..] } else { raw[1..] }).trim_view()
+    .Some(cells(first_word(value))?)
+}
+
+priv fn first_word(text: str) -> view str {
+    let end = 0u64
+    while end < text.len() {
+        let c = std.text.decode_char(text, end)
+        if std.text.is_whitespace(c.c) { break }
+        end += c.len
+    }
+    trim_token(text[0..end])
+}
+
+priv fn url_scheme(prefix: str) -> bool {
+    // A numeric suffix is normally a local line reference. A bare known
+    // scheme still is not a filename (`https:443`, `tel:555`, etc.). `./`
+    // explicitly disambiguates a local file whose name matches a scheme.
+    std.text.ascii_lower_str(prefix) is "http" | "https" | "file" | "ftp" | "ftps" | "sftp" |
+        "ssh" | "scp" | "git" | "smb" | "mailto" | "data" | "javascript" | "ws" | "wss" |
+        "tel" | "urn" | "magnet" | "blob" | "about"
+}
+
+priv fn parse_source(token: str, tail: str, with_line: bool) -> Reference fails { Error } {
+    let name = trim_token(token)
+    let colon = std.bytes.find_byte(name, 0, name.len(), ':')
+    let hash = std.bytes.find_byte(name, 0, name.len(), '#')
+    let location: Option<Cells> = .None
+    let end = name.len()
+    if colon < name.len() {
+        if url_scheme(name[0..colon]) { fail Error { message: "Only local file references are supported" } }
+        end = colon
+        let suffix = name[colon + 1..]
+        if suffix.is_empty() {
+            // A trailing colon can introduce human-readable diagnostics.
+            let rest = tail.trim_view()
+            if !rest.is_empty() && digit(rest.byte(0)) {
+                location = .Some(cells(first_word(rest))?)
+            }
+        } else { location = .Some(cells(suffix)?) }
+    } else if hash + 1 < name.len() && name.byte(hash + 1) == 'L' {
+        end = hash
+        location = .Some(line_anchor(name[hash + 1..])?)
+    } else { location = trailing_position(tail)? }
+    let path = unescape_path(name[0..end])?
+    let landing: Landing = if with_line && location is .Some(pos) { Landing.Position(pos) } else { .Remembered }
+    Reference { path: move path, landing }
+}
+
+fn source_reference(row: str, caret: u64, with_line: bool, base: Option<view std.url.Url> = .None) -> Reference fails { Error } {
+    if row.len() > MAX_REFERENCE_BYTES { fail Error { message: "Line is too long to follow a file reference" } }
+    let cursor = 0u64
+    while cursor < row.len() {
+        let c = std.text.decode_char(row, cursor)
+        if c.c != '\t' && unsafe_char(c.c) { fail invalid() }
+        cursor += c.len
+    }
+    cursor = 0
+    while cursor < row.len() {
+        let start = cursor
+        let c = std.text.decode_char(row, cursor)
+        cursor += c.len
+        if !path_char(c.c) { continue }
+        let escaped = c.c == '\\'
+        let uri = row[start..].starts_with("//")
+        let colon = false
+        let parens = 0u64
+        let brackets = 0u64
+        while cursor < row.len() {
+            let next = std.text.decode_char(row, cursor)
+            if next.c == ':' && !colon {
+                colon = true
+                if cursor + 1 < row.len() && !digit(row.byte(cursor + 1)) &&
+                    !std.text.is_whitespace(std.text.decode_char(row, cursor + 1).c) {
+                    // Consume an unsupported scheme as one token even when
+                    // the caret is in its authority, query or fragment.
+                    uri = true
+                }
+            }
+            if uri || base.is_some() {
+                if std.text.is_whitespace(next.c) || next.c is '"' | '\'' | '`' | '<' | '>' { break }
+                if next.c == ')' && parens == 0 || next.c == ']' && brackets == 0 { break }
+                if next.c == '(' { parens += 1 }
+                if next.c == ')' { parens -= 1 }
+                if next.c == '[' { brackets += 1 }
+                if next.c == ']' { brackets -= 1 }
+            } else if !(path_char(next.c) || (escaped && next.c == ' ')) { break }
+            escaped = next.c == '\\'
+            cursor += next.len
+        }
+        if caret < cursor {
+            let token = trim_token(row[start..cursor])
+            // Preserve the local numeric-suffix form for local filenames.
+            if den.web.http_candidate(token) || base.is_some() { return web_reference(token, with_line, false, base)? }
+            return parse_source(token, row[cursor..], with_line)?
+        }
+    }
+    fail Error { message: "No file reference on this line" }
+}
+
+priv fn hex(b: u8) -> u8 {
+    if digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 16 }
+}
+
+priv fn decode(raw: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at = 0u64
+    while at < raw.len() {
+        let b = raw.byte(at)
+        at += 1
+        if b != '%' { out.push_byte(b); continue }
+        if at + 1 >= raw.len() { fail invalid() }
+        let hi = hex(raw.byte(at))
+        let lo = hex(raw.byte(at + 1))
+        if hi >= 16 || lo >= 16 { fail invalid() }
+        let decoded = hi * 16 + lo
+        if decoded is '/' | '\\' | ':' { fail invalid() }
+        out.push_byte(decoded)
+        at += 2
+    }
+    let text = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail invalid() }
+    at = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if unsafe_char(c.c) || c.c == '\\' { fail invalid() }
+        at += c.len
+    }
+    move text
+}
+
+/// The empty path denotes a fragment on the current reader, not scratch.
+fn link_reference(target: str, with_line: bool, base: Option<view std.url.Url> = .None) -> Reference fails { Error } {
+    if den.web.http_candidate(target) || base.is_some() { return web_reference(target, with_line, true, base)? }
+    if target.is_empty() || target.len() > MAX_PATH_BYTES { fail invalid() }
+    let hash = std.bytes.find_byte(target, 0, target.len(), '#')
+    let raw = target[0..hash]
+    if raw.contains(":") || raw.contains("?") || raw.starts_with("//") {
+        fail Error { message: "Only local file links are supported" }
+    }
+    let path = decode(raw)?
+    if !path.is_empty() && !safe_path(path) { fail invalid() }
+    let landing = if hash == target.len() { Landing.Remembered } else {
+        let fragment = decode(target[hash + 1..])?
+        if fragment.is_empty() { fail invalid() }
+        if with_line && fragment.len() > 1 && fragment.byte(0) == 'L' &&
+            (digit(fragment.byte(1)) || fragment.byte(1) == '-') {
+            Landing.Position(line_anchor(fragment)?)
+        } else if !with_line && !path.is_empty() && fragment.len() > 1 && fragment.byte(0) == 'L' && digit(fragment.byte(1)) {
+            let _ = line_anchor(fragment)?
+            Landing.Remembered
+        } else { Landing.Anchor(move fragment) }
+    }
+    Reference { path: move path, landing }
+}
+
+priv fn web_reference(target: str, with_line: bool, rendered: bool,
+    base: Option<view std.url.Url>) -> Reference fails { Error }
+{
+    let den.web.Target { url, fragment } = try {
+        let resolved = if base is .Some(origin) { den.web.resolve(origin, target)? } else { den.web.parse(target)? }
+        den.web.github_raw(move resolved)?
+    } catch { e => fail Error { message: e.message.clone() } }
+    let landing: Landing = .Remembered
+    if fragment is .Some(encoded) && !encoded.is_empty() {
+        let anchor: str = ""
+        try { std.url.decode_segment(encoded, mut anchor)? } catch { std.Malformed { .. } => fail invalid() }
+        if anchor.len() > 1 && anchor.byte(0) == 'L' && (digit(anchor.byte(1)) || anchor.byte(1) == '-') {
+            if with_line { landing = .Position(line_anchor(anchor)?) }
+        } else if rendered && (den.buffers.markdown_path(url.path) || target.starts_with("#")) {
+            landing = .Anchor(move anchor)
+        }
+    }
+    Reference { path: "", web: .Some(move url), landing: move landing }
+}

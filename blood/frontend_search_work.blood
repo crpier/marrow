@@ -1,0 +1,134 @@
+namespace den.frontend
+
+const SEARCH_DEBOUNCE_NS: u64 = 20_000_000
+const INLINE_EXACT_BYTES: u64 = 64 * 1024
+
+struct SearchWork {
+    serial: u64,
+    origin: SearchOrigin,
+    direction: den.search.Direction,
+    count: u64,
+    snapshot: str,
+    query: den.search.Query,
+}
+
+struct SearchReply {
+    serial: u64,
+    origin: SearchOrigin,
+    snapshot: str,
+    preview: den.search.SearchView,
+    result: Result<Option<den.search.Target>, den.search.SearchError>,
+}
+
+fn SearchWork.run(move job: SearchWork) -> SearchReply {
+    let SearchWork { serial, origin, direction, count, snapshot, query } = move job
+    let preview = den.search.SearchView.new()
+    preview.begin(origin.cursor, direction, count)
+    let result = try preview.preview(snapshot, origin.revision, move query)
+    SearchReply { serial, origin, snapshot: move snapshot, preview: move preview, result: move result }
+}
+
+fn Session.queue_search_preview(mut s: Session, now: u64) {
+    let .Some(prompt) = move s.search.prompt.take() else { return }
+    let origin = prompt.origin
+    let empty = prompt.query().text().is_empty()
+    let delay = if prompt.mode == .Exact && s.buffers.get(origin.id) is .Some(buffer) &&
+        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !s.search.busy { 0u64 } else { SEARCH_DEBOUNCE_NS }
+    s.refresh_search_history(mut prompt)
+    s.search.serial += 1
+    s.search.center = false
+    s.search.view_state.begin(origin.cursor, prompt.direction, prompt.count)
+    prompt.feedback = ""
+    prompt.failed = false
+    prompt.due = if empty { 0 } else { std.num.max(1, now + delay) }
+    s.search.prompt = .Some(move prompt)
+    // Keep the preceding provisional viewport while new work is in flight,
+    // but no longer paint its hits. Clear goes back to the origin at once.
+    if empty { s.restore_origin(origin) }
+}
+
+fn Session.take_search_work(mut s: Session, now: u64) -> Option<SearchWork> {
+    let .Some(prompt) = move s.search.prompt.take() else { return .None }
+    let origin = prompt.origin
+    if !s.is_current(origin) {
+        s.search.prompt = .Some(move prompt)
+        s.cancel_search()
+        s.notify("Search canceled: document changed", now)
+        return .None
+    }
+    prompt.due = 0
+    let .Some(buffer) = s.buffers.get(origin.id) else {
+        s.search.prompt = .Some(move prompt)
+        return .None
+    }
+    let query = prompt.query()
+    let snapshot = try {
+        den.search.enforce_limits(buffer.editor().source().len(), query.text())?
+        if move prompt.snapshot.take() is .Some(saved) { move saved } else { buffer.editor().text() }
+    } catch { den.search.SearchError { message } => {
+        prompt.failed = true
+        prompt.submitting = false
+        prompt.feedback = move message
+        s.search.prompt = .Some(move prompt)
+        return .None
+    } }
+    let work = SearchWork { serial: s.search.serial, origin, direction: prompt.direction,
+        count: prompt.count, snapshot: move snapshot, query: move query }
+    s.search.prompt = .Some(move prompt)
+    .Some(move work)
+}
+
+fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
+    let .Some(p) = move s.search.prompt.take() else { return }
+    let origin = p.origin
+    if !s.is_current(origin) {
+        s.search.prompt = .Some(move p)
+        s.cancel_search()
+        s.notify("Search canceled: document changed", now)
+        return
+    }
+    let SearchReply { serial, origin: scanned, snapshot, preview, result } = move reply
+    // Reuse the owned flattening on this revision even if only the pattern
+    // changed while scanning. No hit, error, or submit intent travels with it.
+    if scanned.id == origin.id && scanned.revision == origin.revision { p.snapshot = .Some(move snapshot) }
+    if serial != s.search.serial || scanned.pane != origin.pane || scanned.id != origin.id ||
+        scanned.revision != origin.revision {
+        s.search.prompt = .Some(move p)
+        return
+    }
+    s.search.view_state.install_preview(move preview)
+    s.restore_origin(origin)
+    match move result {
+        .Ok(.Some(hit)) => {
+            let _ = s.buffers.jump_to(origin.id, hit.cursor)
+            s.search.center = true
+        },
+        .Ok(.None) => p.feedback = "No matches",
+        .Err(error) => { p.failed = true; p.feedback = error.message.clone() },
+    }
+    let submit = p.submitting && !p.failed
+    p.submitting = false
+    s.search.prompt = .Some(move p)
+    if submit { s.accept_search(now) }
+}
+
+fn Session.inline_search(s: Session) -> bool {
+    s.search.prompt is .Some(p) && p.mode == .Exact && s.buffers.get(p.origin.id) is .Some(buffer) &&
+        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !s.search.busy
+}
+
+fn Session.submit_search(mut s: Session, now: u64) {
+    let .Some(p) = move s.search.prompt.take() else { return }
+    let empty = p.query().text().is_empty()
+    let settled = p.due == 0 && !s.search.busy
+    if p.failed { s.search.prompt = .Some(move p); return }
+    if empty || settled {
+        s.search.prompt = .Some(move p)
+        s.accept_search(now)
+        return
+    }
+    p.submitting = true
+    if p.due != 0 { p.due = now }
+    s.search.prompt = .Some(move p)
+    if s.inline_search() { s.preview_search(now) }
+}

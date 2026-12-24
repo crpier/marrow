@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
+# ///
+"""Run: uv run --no-project blood/history-pty.py blood/.blood/den
+
+Uses a real POSIX PTY and a disposable XDG state root. Pyte checks rendered text.
+"""
+
+import argparse
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+
+
+spec = importlib.util.spec_from_file_location("den_pty", Path(__file__).with_name("interactive-pty.py"))
+pty = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pty)
+
+
+CTRL_S = b"\x13"
+REDO = b"\x12"
+ESC = b"\x1b"
+
+
+def persistent_history(binary, root):
+    note = root / "history.txt"
+    note.write_bytes(b"base\r\n")
+    with pty.Pty(binary, root, note.name, columns=100) as den:
+        den.status("NORMAL", dirty=False, buffer=note.name)
+        den.send(b"rXurYiZ")  # Abandon Xase, then save an unfinished Insert on Yase.
+        den.status("INSERT", dirty=True)
+        den.see("ZYase")
+        den.send(CTRL_S)
+        den.status("INSERT", dirty=False)
+        assert note.read_bytes() == b"ZYase\r\n"
+        den.send(b"!" + ESC)
+        den.status("NORMAL", dirty=True)
+        den.see("Z!Yase")
+        den.send(b"u")
+        den.status("NORMAL", dirty=False)
+        den.see("ZYase")
+        den.send(b":qa\r")
+        den.finish()
+
+    with pty.Pty(binary, root, note.name, columns=100) as den:
+        den.status("NORMAL", dirty=False, buffer=note.name)
+        den.send(b"u")
+        den.status("NORMAL", dirty=True)
+        den.see("1 Yase")
+        den.send(b"u")
+        den.see("1 base")
+        den.send(REDO * 2)
+        den.status("NORMAL", dirty=False)
+        den.see("ZYase")
+        den.send(b":e\ru:qa\r")  # Explicit reload must reset undo even at identical bytes.
+        den.finish()
+
+    note.write_bytes(b"outside\r\n")
+    with pty.Pty(binary, root, note.name, columns=100) as den:
+        den.status("NORMAL", dirty=False, buffer=note.name)
+        den.send(b"u:qa\r")  # A mismatched sidecar is a miss, not an undo source.
+        den.finish()
+    assert note.read_bytes() == b"outside\r\n"
+
+
+def multichunk_save_conflict(binary, root):
+    note = root / "multichunk.txt"
+    # Span more than two comparison windows with an unterminated final line.
+    original = b"base\r\n" + b"0123456789abcdef\r\n" * 32_000 + b"tail"
+    saved = b"X" + original
+    outside = saved + b" external append"
+    note.write_bytes(original)
+    state = Path(os.environ["XDG_STATE_HOME"]) / "den" / "undo-blood-v1"
+    columns = max(120, len(str(note)) + 40)
+    with pty.Pty(binary, root, note.name, columns=columns) as den:
+        den.status("NORMAL", dirty=False, buffer=note.name)
+        den.send(b"iX" + ESC)
+        den.status("NORMAL", dirty=True)
+        den.send(b":w\r")
+        den.status("NORMAL", dirty=False)
+        assert note.read_bytes() == saved
+        (sidecar,) = state.iterdir()
+        history = sidecar.read_bytes()
+
+        den.send(b"A+")
+        den.status("INSERT", dirty=True)
+        den.see("Xbase+")
+        note.write_bytes(outside)
+        den.send(CTRL_S)
+        den.see("Disk changed; save refused")
+        den.status("INSERT", dirty=True)
+        assert note.read_bytes() == outside
+        assert list(state.iterdir()) == [sidecar] and sidecar.read_bytes() == history
+        assert list(root.glob(".*.blood-tmp-*")) == []
+
+        den.send(b"!" + ESC)
+        den.status("NORMAL", dirty=True)
+        den.see("Xbase+!")
+        den.send(b"u")
+        den.status("NORMAL", dirty=False)
+        den.see("1 Xbase")
+        note.write_bytes(saved)
+        den.send(b":qa\r")
+        den.finish()
+
+    with pty.Pty(binary, root, note.name, columns=columns) as den:
+        den.status("NORMAL", dirty=False, buffer=note.name)
+        den.send(b"u")
+        den.status("NORMAL", dirty=True)
+        den.see("1 base")
+        assert note.read_bytes() == saved
+        den.send(REDO)
+        den.status("NORMAL", dirty=False)
+        den.see("1 Xbase")
+        den.send(b":qa\r")
+        den.finish()
+
+    # Keep the saved digest intact but corrupt the root revision's parent.
+    sidecar.write_bytes(history[:48] + b"\x01" + history[49:])
+    with pty.Pty(binary, root, note.name, columns=columns) as den:
+        den.status("NORMAL", dirty=False, buffer=note.name)
+        den.see(f"Undo history ignored for {note}")
+        den.send(b"u:qa\r")
+        den.finish()
+    assert note.read_bytes() == saved
+
+
+def warning_after_save(binary, root):
+    note = root / "warning.txt"
+    note.write_text("base")
+    other = root / "other.txt"
+    other.write_text("other")
+    state = Path(os.environ["XDG_STATE_HOME"])
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "den").symlink_to(root, target_is_directory=True)
+    # The isolation directories can lengthen the absolute path in the toast.
+    columns = max(150, len(str(note)) + 40)
+    with pty.Pty(binary, root, note.name, columns=columns) as den:
+        den.status("NORMAL", dirty=False, buffer=note.name)
+        den.see(f"Undo history ignored for {note}")
+        den.send(b":e other.txt\r")
+        den.status("NORMAL", dirty=False, buffer=other.name)
+        den.see(f"Undo history ignored for {other}")
+
+        den.send(b"i+")
+        den.status("INSERT", dirty=True)
+        den.send(CTRL_S)
+        den.status("INSERT", dirty=False)
+        den.see(f"Undo history not written for {other}")
+        assert other.read_text() == "+other"
+        den.send(b"!" + ESC)
+        den.status("NORMAL", dirty=True)
+        den.send(b"u")
+        den.status("NORMAL", dirty=False)
+        den.see("1 +other")
+
+        # A save and a substitute review can arrive in one input turn.
+        den.send(b"0x:w\r:%s/other/new/gc\r")
+        den.see("1/1 y/n/a, q cancel")
+        assert other.read_text() == "other"
+        den.send(b"q")
+        den.status("NORMAL", dirty=False, buffer=other.name)
+        den.see(f"Undo history not written for {other}")
+        den.see("1 other")
+        assert other.read_text() == "other"
+
+        den.send(b"i+" + ESC)
+        den.status("NORMAL", dirty=True)
+        den.send(b":w\r")
+        den.status("NORMAL", dirty=False)
+        den.see(f"Undo history not written for {other}")
+        assert other.read_text() == "+other"
+
+        den.send(b"A!" + ESC)
+        den.status("NORMAL", dirty=True, buffer=other.name)
+        den.send(b":e warning.txt\ri?" + ESC)
+        den.status("NORMAL", dirty=True, buffer=note.name)
+        den.send(b":wa\r")
+        den.status("NORMAL", dirty=False)
+        den.see("Undo history not written")
+        assert note.read_text() == "?base"
+        assert other.read_text() == "+other!"
+        den.send(b":qa\r")
+        den.finish()
+    assert not (root / "undo-blood-v1").exists()
+
+
+def shared_bank(binary, root):
+    first = root / "a.txt"
+    first.write_text("red")
+    second = root / "b.txt"
+    second.write_text("ZZ")
+    with pty.Pty(binary, root, first.name, columns=100) as den:
+        den.status("NORMAL", dirty=False, buffer=first.name)
+        den.send(b'"ayiwqaxq0@a')
+        den.status("NORMAL", dirty=True)
+        den.see("1 d")
+        den.send(b":e b.txt\r")
+        den.status("NORMAL", dirty=False, buffer=second.name)
+        den.send(b'."aP0@@')  # Dot is local; yank and last-played macro cross buffers.
+        den.status("NORMAL", dirty=True, buffer=second.name)
+        den.see("1 edZZ")
+        den.send(b":e!\r")
+        den.status("NORMAL", dirty=False, buffer=second.name)
+        den.send(b'u."aP0@a')  # Forced reload resets dot/undo, not the bank.
+        den.status("NORMAL", dirty=True, buffer=second.name)
+        den.see("1 edZZ")
+        den.send(b":qa!\r")
+        den.finish()
+    assert first.read_text() == "red" and second.read_text() == "ZZ"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="den-blood-history-pty-") as temp:
+        for case in (persistent_history, multichunk_save_conflict, shared_bank, warning_after_save):
+            with pty.isolated_case(Path(temp), case.__name__) as root:
+                case(binary, root)
+    print("Blood history PTY: passed")
+
+
+if __name__ == "__main__":
+    main()

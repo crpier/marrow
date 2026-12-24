@@ -1,0 +1,304 @@
+namespace den.frontend
+
+const GIT_POLL_NS: u64 = 20_000_000
+const GIT_IDLE_NS: u64 = 180_000_000
+const GIT_INDEX_NS: u64 = 900_000_000
+
+struct GitMap {
+    revision: u64,
+    version: u64,
+    hunks: Vec<den.git.Hunk>,
+    stops: Vec<u64>,
+}
+
+struct GitUi {
+    id: Option<den.buffers.Id> = .None,
+    path: str = "",
+    discovering: bool = false,
+    discovery_for: Option<den.buffers.Id> = .None,
+    discovery_at: u64 = 0,
+    found: bool = false,
+    busy: bool = false,
+    writing: bool = false,
+    reading: bool = false,
+    probe: bool = false,
+    serial: u64 = 0,
+    seen: Option<u64> = .None,
+    sent: Option<u64> = .None,
+    live_at: u64 = 0,
+    probe_at: u64 = 0,
+    due: u64 = 0,
+    map: Option<GitMap> = .None,
+    intent: Option<GitRequest> = .None,
+    epoch: u64 = 0,
+    preview: Option<GitPreview> = .None,
+}
+
+fn Session.git_candidate(s: Session, t: TerminalUi) -> bool {
+    t.jobs.focused().is_none() && s.completion.focused &&
+        s.buffers.get(s.active.id) is .Some(buffer) && !buffer.path().is_empty() &&
+        buffer.editor().source().len() <= den.git.LIVE_LIMIT
+}
+
+fn Session.git_owner(s: Session, t: TerminalUi) -> bool {
+    s.git_candidate(t) && s.command.is_none() && s.search.prompt.is_none() && !s.picker.active() &&
+        s.review.is_none() && s.refactor.phase.is_none() && s.navigation.list.is_none() && s.lsp.inspection.is_none()
+}
+
+fn GitUi.hunks(git: GitUi, id: den.buffers.Id, revision: u64) -> Option<[den.git.Hunk]> from { git } {
+    if git.id == .Some(id) && git.map is .Some(map) && map.revision == revision {
+        return .Some(map.hunks.view_of())
+    }
+    .None
+}
+
+fn Session.cancel_git_read(mut s: Session) {
+    s.git.epoch += 1
+    s.git.intent = .None
+}
+
+fn Session.git_reply(mut s: Session, mut t: TerminalUi, move reply: GitReply, now: u64) -> bool needs { std.sys.Fs } {
+    s.git.busy = false
+    match move reply {
+        .Discovered(found) => { s.git.found = found; s.git.discovering = false; false },
+        .Unchanged => false,
+        .DiffOpened(request, result) => { s.finish_diff_open(move request, move result, now); true },
+        .DiffScanned(request, result) => { s.finish_diff_scan(request, move result, now); true },
+        .StagedScanned(request, result) => { s.finish_staged_scan(request, move result, now); true },
+        .StagedOpened(request, path, stamp, result) => { s.finish_staged_open(request, move path, stamp, move result, now); true },
+        .StagedWorkingOpened(target, result) => { s.finish_staged_working(target, move result, now); true },
+        .Compared { version, revision, tracked, hunks, review, patch } => {
+            if review && s.git.id is .Some(id) {
+                let path = s.git.path.clone()
+                s.update_diff_patch(id, path, revision, move patch)
+            }
+            if move s.git.preview.take() is .Some(box) && box.focused {
+                box.stale = true
+                s.git.preview = .Some(move box)
+            }
+            if !tracked { s.git.map = .None; return true }
+            let stops: Vec<u64> = []
+            for h in hunks {
+                if stops.is_empty() || stops[stops.len() - 1] != h.landing { stops.push(h.landing) }
+            }
+            s.git.map = .Some(GitMap { revision, version, hunks: move hunks, stops: move stops })
+            true
+        },
+        .Acted(request, result) => {
+            s.git.reading = false
+            if request.action is .Stage(_) {
+                s.git.writing = false
+                s.git.map = .None
+                s.git.probe = true
+                s.git.preview = .None
+            } else if request.epoch != s.git.epoch || request.origin != s.picker_origin() || !s.git_owner(t) {
+                return false
+            }
+            match move result {
+                .Err(err) => {
+                    let message = safe_inspection_text(err.message, false)
+                    s.notify("Git: $message", now)
+                },
+                .Ok(.Preview(patch)) => s.git.preview = .Some(GitPreview.hunk(request.origin, move patch)),
+                .Ok(.Blame(row)) => s.git.preview = .Some(GitPreview.blame(request.origin, move row)),
+                .Ok(.Staged) => s.notify(if request.action == .Stage(.All) { "Staged all saved hunks" } else { "Staged Git hunk" }, now),
+                .Ok(.Reset(edits)) => s.apply_git_reset(request, move edits, now),
+            }
+            true
+        },
+    }
+}
+
+fn Session.pump_git(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<GitJob>,
+    replies: std.sync.Channel<GitReply>, now: u64) -> bool needs { std.sys.Fs }
+{
+    let changed = false
+    if move replies.try_recv() is .Ok(reply) { changed = s.git_reply(mut t, move reply, now) }
+    s.git.due = if s.git.busy { now + GIT_POLL_NS } else { 0 }
+    if s.diff.pending {
+        if !s.git.busy && move s.diff.queued.take() is .Some(job) {
+            assert work.try_send(move job).is_ok()
+            s.git.busy = true
+            s.git.due = now + GIT_POLL_NS
+        }
+        return changed
+    }
+    if !s.git_candidate(t) || s.picker.active() {
+        s.git.discovery_for = .None
+        return changed
+    }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return changed }
+    let revision = buffer.revision()
+    let new_path = s.git.id != .Some(s.active.id) || s.git.path != buffer.path()
+    if new_path && !s.git.busy {
+        // Explicit picker/project work gets the terminal's first input turn.
+        // Avoid discovering every file passed through during a focus burst.
+        if s.git.discovery_for != .Some(s.active.id) {
+            s.git.discovery_for = .Some(s.active.id)
+            s.git.discovery_at = now + GIT_IDLE_NS
+        }
+        if now < s.git.discovery_at { s.git.due = s.git.discovery_at; return changed }
+        let path = buffer.path().to_owned()
+        let repaint = s.git.map.is_some()
+        assert work.try_send(.Discover(path.clone())).is_ok()
+        s.git = GitUi { id: .Some(s.active.id), path: move path, busy: true, discovering: true,
+            due: now + GIT_POLL_NS, serial: s.git.serial, epoch: s.git.epoch }
+        return changed || repaint
+    }
+    if new_path || s.git.discovering || !s.git.found { return changed }
+    if s.git.seen != .Some(revision) {
+        s.git.live_at = if s.git.sent.is_none() { now } else { now + GIT_IDLE_NS }
+        s.git.seen = .Some(revision)
+    }
+    if s.git.busy { return changed }
+    if s.git.intent.take() is .Some(request) {
+        let current = s.git.map is .Some(map) && map.version == request.version && request.origin == s.picker_origin()
+        let normal = buffer.editor().mode() == .Normal && buffer.editor().pending().is_empty()
+        let write = request.action is .Stage(_)
+        if !current || !normal || !s.git_owner(t) || (write && buffer.dirty()) {
+            s.notify("Git target changed; try again", now)
+            return true
+        }
+        assert work.try_send(.Act(request)).is_ok()
+        s.git.writing = write
+        s.git.reading = !write
+        s.git.busy = true
+        s.git.due = now + GIT_POLL_NS
+        return changed
+    }
+    let dirty = s.git.sent != .Some(revision)
+    if (dirty && now >= s.git.live_at) || (!dirty && (s.git.probe || now >= s.git.probe_at)) {
+        // Take at most one bounded snapshot per settled revision, never per
+        // keystroke or periodic index probe. Unrelated paths never get here.
+        let update: Option<GitUpdate> = if dirty { .Some(GitUpdate { revision, text: buffer.editor().text() }) } else { .None }
+        s.git.serial += 1
+        assert work.try_send(.Compare { version: s.git.serial, update: move update, review: s.diff.follows(s.active.id) }).is_ok()
+        s.git.sent = .Some(revision)
+        s.git.busy = true
+        s.git.probe = false
+        s.git.probe_at = now + GIT_INDEX_NS
+        s.git.due = now + GIT_POLL_NS
+    } else { s.git.due = if dirty { s.git.live_at } else { s.git.probe_at } }
+    changed
+}
+
+fn Session.git_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, now: u64) -> bool {
+    if !no_modifier(mods) || pending != "g" || !(code == '/' || code == ',' || code == '<' ||
+        code == '.' || code == '>' || code == 'l') { return false }
+    if kind != terminal.KEY_PRESS { return true }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return true }
+    if buffer.editor().discarding_clipboard_change() { return false }
+    let recording = buffer.editor().recording_macro().is_some()
+    let dirty = buffer.dirty()
+    let revision = buffer.revision()
+    let row = buffer.editor().source().line_of(buffer.editor().cursor())
+    if recording {
+        let cursor = s.document_cursor()
+        let _ = s.buffers.jump_to(s.active.id, cursor)
+        s.notify("Macro recording stopped: Git commands cannot be replayed", now)
+        return true
+    }
+    let _ = s.buffers.handle(s.active.id, .Escape)
+    s.navigation.jumps.end_run(s.active.pane)
+    let stage = code == '.' || code == '>'
+    if stage && dirty { s.notify("Save before staging Git hunks", now); return true }
+    let .Some(map) = s.git.map else { s.notify("No current tracked Git text comparison", now); return true }
+    if s.git.id != .Some(s.active.id) || map.revision != revision {
+        s.notify("Git hunks are updating; try again", now)
+        return true
+    }
+    let action: GitAction = if code == 'l' { .Blame(row) } else if code == '>' || code == '<' {
+        if map.hunks.is_empty() { s.notify("No Git hunks in this buffer", now); return true }
+        if stage { .Stage(.All) } else { .Reset(.All) }
+    } else {
+        let .Some(index) = den.git.hunk_at(map.hunks, row) else { s.notify("No Git hunk on this line", now); return true }
+        if code == '/' { .Preview(index) }
+        else if stage { .Stage(.Hunk { index }) }
+        else { .Reset(.Hunk { index }) }
+    }
+    s.git.intent = .Some(GitRequest { origin: s.picker_origin(), version: map.version, epoch: s.git.epoch, action })
+    s.notify(if stage { "Checking saved Git hunk…" } else if action is .Reset(_) { "Checking Git index…" } else { "" }, now)
+    true
+}
+
+fn Session.jump_git(mut s: Session, backward: bool, count: u64, now: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let .Some(map) = s.git.map else { s.notify("No current Git hunks", now); return }
+    if s.git.id != .Some(s.active.id) || map.revision != buffer.revision() || map.stops.is_empty() {
+        s.notify("No current Git hunks", now)
+        return
+    }
+    let text = buffer.editor().source()
+    let row = text.line_of(buffer.editor().cursor())
+    let len = map.stops.len()
+    let lo = 0u64
+    let hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if map.stops[mid] < row || (!backward && map.stops[mid] == row) { lo = mid + 1 } else { hi = mid }
+    }
+    let steps = std.num.max(1, count)
+    let wrap = s.active_diff().is_none()
+    if !wrap && (if backward { lo == 0 } else { lo == len }) { return }
+    let at = if backward {
+        if wrap { (lo + len - steps % len) % len } else { lo.saturating_sub(steps) }
+    } else if wrap { (lo + (steps - 1) % len) % len }
+    else { std.num.min(lo.saturating_add(steps - 1), len - 1) }
+    let .Some(line) = text.line(map.stops[at]) else { return }
+    let position = text.nonblank(line.start, line.end)
+    let _ = s.buffers.jump_to(s.active.id, position)
+    s.navigation.jumps.end_run(s.active.pane)
+    s.search.view_state.forget_landing()
+    s.park_document()
+}
+
+fn Session.git_object_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u64) -> bool {
+    if code != 'h' || !no_modifier(mods) { return false }
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return false }
+    let editor = buffer.editor()
+    if !editor.awaiting_line_object() { return false }
+    if kind != terminal.KEY_PRESS { return true }
+    let revision = buffer.revision()
+    let generation = editor.text_revision()
+    let recording = editor.recording_macro().is_some()
+    let text = editor.source()
+    let span: Option<den.editing.SelectedSpan> = .None
+    if s.git.hunks(id, revision) is .Some(hunks) && den.git.hunk_at(hunks, text.line_of(editor.cursor())) is .Some(i) {
+        let rows = hunks[i].new_rows
+        if rows.start < rows.end && text.line_start(rows.start) is .Some(start) {
+            span = .Some(den.editing.SelectedSpan { start, end: text.line_start(rows.end) ?? text.len() })
+        }
+    }
+    if !s.buffers.resolve_line_object(id, revision, span) {
+        s.notify(if recording { "Macro recording stopped: Git hunk selection cannot be replayed" }
+            else if span.is_none() { "No added or modified Git hunk lines here" } else { "Select one Git hunk at a time" }, now)
+    }
+    let changed = s.remap_buffer_edit(id, generation, false)
+    if changed && s.buffers.get(id) is .Some(after) && after.editor().mode() == .Insert {
+        s.navigation.insert_changed = true
+    }
+    s.navigation.jumps.end_run(s.active.pane)
+    s.search.view_state.forget_landing()
+    s.queue_search_refresh(now)
+    s.park_document()
+    true
+}
+
+fn Session.apply_git_reset(mut s: Session, request: GitRequest, move edits: Vec<den.editing.RangeEdit>, now: u64) {
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    if edits.is_empty() { s.notify("No Git hunks to restore", now); return }
+    let generation = buffer.editor().text_revision()
+    let caret = if request.action == .Reset(.All) { refactor_caret(buffer.editor(), edits.view_of()) } else { edits[0].span.start }
+    if !s.buffers.replace_ranges(id, request.origin.revision, move edits, caret) {
+        s.notify("Git reset refused: buffer changed or edit is not safe", now)
+        return
+    }
+    let _ = s.remap_buffer_edit(id, generation, false)
+    s.search.view_state.forget_landing()
+    s.queue_search_refresh(now)
+    s.park_document()
+    s.notify(if request.action == .Reset(.All) { "Restored all Git hunks in buffer (not saved)" }
+        else { "Restored Git hunk in buffer (not saved)" }, now)
+}

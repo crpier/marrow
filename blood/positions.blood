@@ -1,0 +1,204 @@
+namespace den.navigation
+
+/// Durable location in a resolved UTF-8 path. Line and byte column are zero based.
+@derive(Eq)
+pub struct SavedPosition {
+    path: str,
+    line: u64,
+    column: u64,
+    timestamp: u64,
+}
+
+/// Unix nanoseconds for cross-process merging. For movement bursts use the
+/// monotonic `std.sys.Clock.now()` instead. Accept explicit times in the core.
+pub fn timestamp() -> u64 needs { std.sys.Clock } {
+    std.num.max(0i64, std.time.wall_ns()).to_u64()
+}
+
+priv const MAX_PATH_BYTES: u64 = 4096
+priv const MAX_SAVED: u64 = 10000
+
+priv fn absolute_path(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path) && !std.path.OsPath.from_str(path).has_nul()
+}
+
+priv fn valid_path(path: str) -> bool { path.len() <= MAX_PATH_BYTES && absolute_path(path) }
+
+// A line ends before LF or CRLF; CR alone is text. Include the empty line
+// following a final newline, just as the editor does.
+priv fn line_end(text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() && text.byte(end) != 10 { end += 1 }
+    if end < text.len() && end > start && text.byte(end - 1) == 13 { return end - 1 }
+    end
+}
+
+priv fn grapheme_floor(text: str, at: u64) -> u64 {
+    let caret = text.floor_char_boundary(std.num.min(at, text.len()))
+    if caret == 0 { return 0 }
+    let previous = text.prev_grapheme(caret)
+    if text.next_grapheme(previous) > caret { previous } else { caret }
+}
+
+priv fn line_start_at(text: str, at: u64) -> u64 {
+    let start = at
+    while start != 0 && text.byte(start - 1) != 10 { start -= 1 }
+    start
+}
+
+priv fn normal_on_line(text: str, start: u64, end: u64, at: u64) -> u64 {
+    if at >= end {
+        return if end > start { text.prev_grapheme(end) } else { start }
+    }
+    grapheme_floor(text, at)
+}
+
+/// Clamp a live offset to a Normal-mode landing, including after a splice.
+pub fn normal_offset(text: str, at: u64) -> u64 {
+    let caret = grapheme_floor(text, at)
+    let start = line_start_at(text, caret)
+    normal_on_line(text, start, line_end(text, start), caret)
+}
+
+/// Clamp a durable line/byte column against current text, never landing inside
+/// a grapheme, CRLF, or after the last grapheme of a nonempty line.
+pub fn offset_at(text: str, line: u64, column: u64) -> u64 {
+    let start = 0u64
+    let found = 0u64
+    let at = 0u64
+    while found < line && at < text.len() {
+        if text.byte(at) == 10 { start = at + 1; found += 1 }
+        at += 1
+    }
+    let end = line_end(text, start)
+    normal_on_line(text, start, end, start + std.num.min(column, end - start))
+}
+
+priv fn line_number(text: str, at: u64) -> u64 {
+    let line = 0u64
+    for i in 0..at { if text.byte(i) == 10 { line += 1 } }
+    line
+}
+
+priv fn capture(path: str, text: str, at: u64, time: u64) -> SavedPosition {
+    let start = line_start_at(text, at)
+    SavedPosition { path: path.clone(), line: line_number(text, start), column: at - start, timestamp: time }
+}
+
+/// Capture a Normal-mode location, for jump persistence and numbered marks.
+pub fn SavedPosition.at(path: str, text: str, at: u64, time: u64) -> SavedPosition {
+    capture(path, text, normal_offset(text, at), time)
+}
+
+pub fn SavedPosition.offset(p: SavedPosition, text: str) -> u64 { offset_at(text, p.line, p.column) }
+
+priv fn translated(at: u64, start: u64, removed: u64, inserted: u64) -> u64 {
+    if at < start { return at }
+    if at - start < removed { return start }
+    let base = at - removed
+    base + std.num.min(std.u64.MAX - base, inserted)
+}
+
+priv fn newest(a: SavedPosition, b: SavedPosition) -> std.Ordering {
+    if a.timestamp > b.timestamp { return .Less }
+    if a.timestamp < b.timestamp { return .Greater }
+    std.text.cmp(a.path, b.path)
+}
+
+priv fn keep_newest(mut entries: Map<str, SavedPosition>, move visit: SavedPosition) {
+    if entries.get_view_str(visit.path) is .Some(known) && known.timestamp > visit.timestamp { return }
+    let path = visit.path.clone()
+    entries.insert(move path, move visit)
+}
+
+/// The startup snapshot is separate from this session's departures. Live
+/// windows/alternates keep their own positions; never replace those with `resume`.
+pub struct Positions {
+    priv restored: Map<str, SavedPosition>,
+    priv visited: Map<str, SavedPosition>,
+}
+
+pub fn Positions.new(move saved: Vec<SavedPosition>) -> Positions {
+    let p = Positions { restored: Map.new(), visited: Map.new() }
+    for visit in move saved {
+        if valid_path(visit.path) { keep_newest(mut p.restored, move visit) }
+    }
+    p
+}
+
+/// Record the departing (or exiting) focused view of a named buffer that has
+/// held saved content. The UI supplies eligibility; unsaved edits may affect
+/// these coordinates. Do not call for a never-saved name or a scratch buffer.
+pub fn Positions.remember(mut p: Positions, path: str, text: str, cursor: u64, time: u64) {
+    if !valid_path(path) { return }
+    let at = std.num.min(cursor, text.len())
+    let start = line_start_at(text, at)
+    let visit = capture(path, text, grapheme_floor(text, std.num.min(at, line_end(text, start))), time)
+    // As in the Rust workspace, the latest departure in this session wins
+    // in memory, even if the wall clock moved backwards.
+    p.visited.insert(path.clone(), move visit)
+}
+
+/// Caret for an ordinary open of saved content, not an explicit destination.
+pub fn Positions.resume(p: Positions, path: str, text: str) -> u64 {
+    let .Some(visit) = p.restored.get_view_str(path) else { return 0 }
+    visit.offset(text)
+}
+
+/// The double-quote mark uses the latest departure, or the startup snapshot.
+pub fn Positions.last_departure(p: Positions, path: str) -> Option<SavedPosition> {
+    if p.visited.get_view_str(path) is .Some(visit) { return .Some(visit.to_owned()) }
+    p.restored.lookup_str(path)
+}
+
+/// Newest visits first, with current-session observations taking priority for
+/// the same path. Record the focused view before calling for a recent picker.
+pub fn Positions.recent_paths(p: Positions) -> Vec<str> {
+    let visits = p.visited.values()
+    for old in p.restored.values_view() {
+        if !p.visited.contains_str(old.path) { visits.push(old.clone()) }
+    }
+    visits.sort_unstable_by(|a, b| newest(a, b))
+    let paths: Vec<str> = []
+    for i in 0..std.num.min(1000u64, visits.len()) { paths.push(visits[i].path.clone()) }
+    paths
+}
+
+/// Exit delta only. Never merge the restored snapshot back over another writer.
+pub fn Positions.changes(p: Positions) -> Vec<SavedPosition> { p.visited.values() }
+
+pub struct LastFile { file: den.files.File, caret: u64 }
+
+/// Ordinary `files.open` accepts unused names for new buffers. This read-only
+/// variant verifies an existing regular file, for last-file and saved jumps.
+/// Missing, invalid UTF-8, unreadable and concurrently changed targets are misses.
+pub fn open_existing(path: str) -> Option<den.files.File> needs { std.sys.Fs } {
+    if !valid_path(path) { return .None }
+    let raw = std.path.OsPath.from_str(path)
+    let before = try std.sys.Fs.stat_follow_os(raw)
+    let .Ok(initial) = before else { return .None }
+    if initial.kind != .File { return .None }
+    let opened = try den.files.open(path)
+    let .Ok(file) = opened else { return .None }
+    let after = try std.sys.Fs.stat_follow_os(raw)
+    let .Ok(final) = after else { return .None }
+    let target = try std.sys.Fs.stat(file.path())
+    let .Ok(resolved) = target else { return .None }
+    if initial != final || initial != resolved { return .None }
+    .Some(move file)
+}
+
+/// Startup `--last-file`: examine only restored visits, across projects, in
+/// timestamp order. No cwd changes, writes, or creation of missing files.
+/// A miss leaves scratch creation up to the caller.
+pub fn Positions.last_file(p: Positions) -> Option<LastFile> needs { std.sys.Fs } {
+    let visits = p.restored.values()
+    visits.sort_unstable_by(|a, b| newest(a, b))
+    for visit in visits {
+        if open_existing(visit.path) is .Some(file) {
+            let caret = p.resume(file.path(), file.text())
+            return .Some(LastFile { file: move file, caret })
+        }
+    }
+    .None
+}

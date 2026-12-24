@@ -1,0 +1,69 @@
+namespace den.frontend
+
+fn Session.diagnostic_picker_rows(s: Session) -> Vec<den.picker.Candidate> {
+    let rows: Vec<den.picker.Candidate> = []
+    // The diagnostic cache includes hidden buffers and retains bounded batches.
+    // Do not schedule discovery, sync hidden documents, or scan their text here.
+    for batch in s.lsp.diagnostics {
+        let .Some(buffer) = s.buffers.get(batch.source.id) else { continue }
+        if batch.staged || buffer.revision() != batch.source.revision || buffer.read_only() || buffer.pi_private()
+            || !den.files.safe_local_path(buffer.path()) || !s.workspace.reusable(batch.source.id) { continue }
+        let path = std.path.OsPath.from_str(buffer.path())
+        let label = den.project.path_label(path)
+        let text = buffer.editor().source()
+        for i in 0..batch.entries.len() {
+            let item = batch.entries[i]
+            let at = item.span.start
+            if at > text.len() || !text.is_boundary(at) { continue }
+            let line = text.line_of(at)
+            let .Some(row) = text.line(line) else { continue }
+            if at > row.end { continue }
+            let message = item.message.replace("\n", "  ")
+            let severity = item.level.label()
+            let source = if item.source.is_empty() { "" } else { " (${item.source})" }
+            let detail = "$severity$source: $message"
+            let end = detail.floor_char_boundary(std.num.min(detail.len(), den.quickfix.MAX_LINE_BYTES))
+            let location = den.picker.Location { path: path.clone(), line, column: at - row.start, expected: "", complete: false }
+            rows.push(den.picker.Candidate { target: .Diagnostic(den.picker.DiagnosticTarget {
+                item: batch.source.id, publication: batch.publication, index: i, location: move location }),
+                label: label.clone(), detail: detail[..end].clone(), status: severity });
+        }
+    }
+    move rows
+}
+
+fn Session.diagnostic_picker_current(s: Session, hit: den.picker.DiagnosticTarget) -> bool {
+    let .Some(i) = s.lsp.findings(hit.item) else { return false }
+    let .Some(buffer) = s.buffers.get(hit.item) else { return false }
+    let batch = s.lsp.diagnostics[i]
+    !batch.staged && batch.publication == hit.publication && hit.index < batch.entries.len() &&
+        buffer.revision() == batch.source.revision && !buffer.read_only() && !buffer.pi_private() &&
+        hit.location.path.eq_bytes(buffer.path()) && s.workspace.reusable(hit.item)
+}
+
+fn Session.diagnostic_picker_line(s: Session, hit: den.picker.DiagnosticTarget) -> Option<str> {
+    let buffer = s.buffers.get(hit.item)?
+    let text = buffer.editor().source()
+    let line = text.line(hit.location.line)?
+    if line.end - line.start > den.quickfix.MAX_LINE_BYTES { return .None }
+    .Some(text.slice(line.start, line.end))
+}
+
+fn Session.open_diagnostic_pick(mut s: Session, plan: den.picker.OpenPlan, body: den.layout.Area)
+    needs { std.sys.Fs } fails { den.picker.Error } {
+    let ids: Vec<den.buffers.Id> = []
+    let first: Option<u64> = .None
+    for target in plan.targets() {
+        let .Diagnostic(hit) = target else { fail picker_open_error("Not a diagnostic") }
+        if !s.diagnostic_picker_current(hit) { fail picker_open_error("Diagnostics changed; reopen the picker") }
+        let .Some(buffer) = s.buffers.get(hit.item) else { fail picker_open_error("Diagnostic buffer closed") }
+        let at = hit.location.offset_in(buffer.editor().source()) ?? fail picker_open_error("Diagnostic location changed")
+        if first.is_none() { first = .Some(at) }
+        if !ids.contains(hit.item) { ids.push(hit.item) }
+    }
+    let at = first ?? fail picker_open_error("No diagnostics selected")
+    let axis = picker_open_axis(plan.mode)
+    let adds = ids.any(|id| !s.workspace.has_item(id))
+    if !s.workspace.fits_picker_batch(axis, adds, body) { fail picker_open_error("Not enough room for the pane layout") }
+    s.publish_picker_batch(ids.view_of(), .Some(at), axis, adds, body)?
+}

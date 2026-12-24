@@ -1,0 +1,121 @@
+namespace den.editing
+
+@derive(Copy)
+enum RowChange { Shift(bool), Comment }
+
+fn Editor.run_row_selection(mut e: Editor, change: RowChange) -> bool {
+    if e.read_only { return false }
+    let .Some(s) = e.selection() else { return false }
+    let first = e.storage.row_start(std.num.min(s.anchor, s.head))
+    let last = e.storage.row_start(std.num.max(s.anchor, s.head))
+    e.run_edit(.Rows(change), (e.storage.line_of(last) - e.storage.line_of(first) + 1))
+}
+
+fn Editor.change_rows(mut e: Editor, change: RowChange, count: u64) -> bool {
+    let text = e.storage
+    let s = e.selection()
+    let start = text.row_start(if s is .Some(active) { std.num.min(active.anchor, active.head) } else { e.cursor() })
+    let last = text.step_lines(start, true, count - 1)
+    let caret = start
+    let edits = match change {
+        .Shift(right) => shift_rows(text, start, last, right, e.indent_unit()),
+        .Comment => {
+            let marker = e.file_kind.comment_marker()
+            if marker.is_empty() { e.fail_macro(.Refused); return false }
+            let .Some(plan) = toggle_comments(text, start, last, marker, e.file_kind is .Rust) else {
+                e.fail_macro(.Refused)
+                return false
+            }
+            caret = plan.caret
+            move plan.edits
+        },
+    }
+    if s.is_some() { e.end_visual() }
+    e.rewrite_rows(edits, caret)
+}
+
+priv fn shift_rows(text: den.text_store.Text, first: u64, last: u64, right: bool, unit: str) -> Vec<Rewrite> {
+    let row = first
+    let edits: Vec<Rewrite> = []
+    loop {
+        let end = text.row_end(row)
+        if right {
+            if !blank_row(text, row, end) {
+                edits.push(Rewrite { span: SelectedSpan { start: row, end: row }, text: unit.clone() })
+            }
+        } else if row < end {
+            let out = row
+            if text.byte(row) == '\t' { out += 1 }
+            else {
+                let size = if unit == "\t" { 2u64 } else { unit.len() }
+                while out < end && out - row < size && text.byte(out) == ' ' { out += 1 }
+            }
+            if out > row && text.grapheme_boundary(out) {
+                edits.push(Rewrite { span: SelectedSpan { start: row, end: out }, text: "" })
+            }
+        }
+        if row == last { break }
+        row = text.row_after(row)
+    }
+    edits
+}
+
+priv fn blank_row(text: den.text_store.Text, start: u64, end: u64) -> bool {
+    let at = start
+    while at < end {
+        let c = text.decode(at)
+        if !std.text.is_whitespace(c.c) { return false }
+        at += c.len
+    }
+    true
+}
+
+@derive(Copy)
+priv struct CommentRow { body: u64, leader: u64 }
+priv struct CommentPlan { edits: Vec<Rewrite>, caret: u64 }
+
+priv fn toggle_comments(text: den.text_store.Text, first: u64, last: u64, marker: str, rust: bool) -> Option<CommentPlan> {
+    let row = first
+    let rows: Vec<CommentRow> = []
+    let all = true
+    loop {
+        let end = text.row_end(row)
+        let body = text.nonblank(row, end)
+        if body < end && !protected_comment(text, row, end, body, rust) {
+            let leader: u64 = 0
+            if text.starts_at(body, end, marker) {
+                leader = marker.len()
+                if body + leader < end && text.byte(body + leader) == ' ' { leader += 1 }
+            } else { all = false }
+            rows.push(CommentRow { body, leader })
+        }
+        if row == last { break }
+        row = text.row_after(row)
+    }
+    let caret = if rows.is_empty() { first } else { rows[0].body }
+    let edits: Vec<Rewrite> = []
+    for r in rows {
+        if all {
+            let end = r.body + r.leader
+            if !text.grapheme_boundary(end) { return .None }
+            edits.push(Rewrite { span: SelectedSpan { start: r.body, end }, text: "" })
+        } else if r.leader == 0 {
+            edits.push(Rewrite { span: SelectedSpan { start: r.body, end: r.body }, text: "$marker " })
+        }
+    }
+    .Some(CommentPlan { edits: move edits, caret })
+}
+
+priv fn protected_comment(text: den.text_store.Text, row: u64, end: u64, body: u64, rust: bool) -> bool {
+    if rust && (text.starts_at(body, end, "//!") ||
+        (text.starts_at(body, end, "///") && !text.starts_at(body, end, "////"))) { return true }
+    if row != 0 || !text.starts_at(row, end, "#!") { return false }
+    if !rust { return true }
+    let at = 2u64
+    while at < end {
+        let c = text.decode(at)
+        if !std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    !text.starts_at(at, end, "[")
+}

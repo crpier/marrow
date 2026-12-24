@@ -1,0 +1,313 @@
+namespace den.navigation
+
+// One atomic Blood-only snapshot, with independent 16 MiB budgets for file
+// visits, jumps, and marks. V1 uses little-endian lengths/coordinates; paths
+// are exact UTF-8 bytes, not escaped labels. Header: magic, then each section's
+// u32 record count followed by its records. Named marks precede numbered exits.
+priv const MAGIC: str = "DENNAV01"
+priv const SECTION_LIMIT: u64 = 16 * 1024 * 1024
+priv const BYTE_LIMIT: u64 = 3 * SECTION_LIMIT + 8
+priv const POSITION_FIELDS: u64 = 28 // path length (u32), then three u64 fields
+priv const EXIT_RESERVE: u64 = 4 + MAX_EXITS * (MAX_PATH_BYTES + POSITION_FIELDS)
+
+@derive(Copy)
+pub enum StoreError { InvalidRoot, InvalidState, Limit, UnsafeStorage }
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .InvalidRoot => "Navigation needs an absolute state root",
+        .InvalidState => "Invalid or unsupported navigation state",
+        .Limit => "Navigation state exceeds its size limit",
+        .UnsafeStorage => "Navigation storage must be private and must not be a symlink",
+    }
+}
+
+/// Loaded startup snapshot or outgoing delta. For loading, jumps are oldest
+/// first; positions, named marks and numbered exits are newest first. For an
+/// exit delta, supply only new visits/jumps, changed marks and at most one exit.
+pub struct State {
+    positions: Vec<SavedPosition> = [],
+    jumps: Vec<SavedPosition> = [],
+    named: Vec<SavedMark> = [],
+    exits: Vec<SavedPosition> = [],
+}
+
+priv fn state_dirs(root: str) -> (str, str) fails { StoreError } {
+    if !absolute_path(root) { fail StoreError.InvalidRoot }
+    let parent = std.path.join(root, "den")
+    let dir = std.path.join(parent, "navigation-blood-v1")
+    (move parent, move dir)
+}
+
+priv fn stat_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+priv fn private_mode(st: std.sys.Stat) -> bool { (st.mode & 0o077u16) == 0 }
+
+priv fn require_dir(path: str, private_dir: bool) -> bool needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let .Some(st) = stat_entry(path)? else { return false }
+    if st.kind != .Dir || (private_dir && !private_mode(st)) { fail StoreError.UnsafeStorage }
+    true
+}
+
+priv fn prepare_dir(path: str, private_dir: bool) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    if require_dir(path, private_dir)? { return }
+    try { std.sys.Fs.create_dir_mode(path, 0o700u32)? } catch {
+        e => if e.kind != .Exists || !require_dir(path, private_dir)? { fail e },
+    }
+}
+
+priv fn require_file(st: std.sys.Stat) fails { StoreError } {
+    if st.kind != .File || !private_mode(st) { fail StoreError.UnsafeStorage }
+}
+
+priv fn read_state(path: str) -> State needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let .Some(entry) = stat_entry(path)? else { return State {} }
+    require_file(entry)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let live = std.sys.Fs.stat_fd(fd)?
+    require_file(live)?
+    if live.len > BYTE_LIMIT { fail StoreError.Limit }
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut bytes, BYTE_LIMIT + 1 - bytes.len())? > 0 {
+        if bytes.len() > BYTE_LIMIT { fail StoreError.Limit }
+    }
+    decode(bytes.view_of())?
+}
+
+/// Use the absolute base from `den.history.state_root()` (not `root/den`).
+/// This does not create files or directories, and never opens Rust state.
+pub fn load(root: str) -> State needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let (parent, dir) = state_dirs(root)?
+    if !require_dir(parent, false)? || !require_dir(dir, true)? { return State {} }
+    read_state(std.path.join(dir, "state.bin"))?
+}
+
+/// Under one advisory lock, reread the current snapshot, merge only this
+/// session's delta, and durably replace the file. On an unsupported/malformed
+/// snapshot, fail without replacing it. This never updates open sessions.
+pub fn merge(root: str, move delta: State) needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let (parent, dir) = state_dirs(root)?
+    delta.positions.retain(|entry| valid_path(entry.path))
+    delta.jumps.retain(|entry| valid_path(entry.path))
+    delta.named.retain(|mark| valid_mark(mark))
+    delta.exits.retain(|entry| valid_path(entry.path))
+    if delta.positions.is_empty() && delta.jumps.is_empty() && delta.named.is_empty() && delta.exits.is_empty() { return }
+    std.sys.Fs.make_dir_all(root)?
+    prepare_dir(parent, false)?
+    prepare_dir(dir, true)?
+    let lock = std.path.join(dir, "state.lock")
+    if stat_entry(lock)? is .Some(entry) { require_file(entry)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .ReadWriteCreateNoFollow, 0o600u32)?
+    defer std.sys.close_quiet(move fd)
+    let locked_file = std.sys.Fs.stat_fd(fd)?
+    require_file(locked_file)?
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let .Some(still) = stat_entry(lock)? else { fail StoreError.UnsafeStorage }
+    require_file(still)?
+    if locked_file.file_id() != still.file_id() { fail StoreError.UnsafeStorage }
+    let path = std.path.join(dir, "state.bin")
+    let old = read_state(path)?
+    let combined = combine(move old, move delta)
+    let bytes = encode(combined)
+    let file = std.sys.AtomicFile.create(path, 0o600u32)?
+    try { file.write_all(bytes.view_of())? } catch {
+        e => { std.sys.AtomicFile.abort(move file); fail e },
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+priv fn by_time_desc(a: u64, b: u64) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn jump_order(a: SavedPosition, b: SavedPosition) -> std.Ordering {
+    if a.timestamp != b.timestamp { return by_time_desc(b.timestamp, a.timestamp) }
+    let path = std.text.cmp(a.path, b.path)
+    if path != .Equal { return path }
+    if a.line != b.line { return by_time_desc(b.line, a.line) }
+    by_time_desc(b.column, a.column)
+}
+
+priv fn SavedPosition.wire_size(p: SavedPosition) -> u64 { POSITION_FIELDS + p.path.len() }
+priv fn SavedMark.wire_size(m: SavedMark) -> u64 { 5 + m.project.len() + m.position.wire_size() }
+
+priv fn limit_visits(mut entries: Vec<SavedPosition>, max: u64, budget: u64) {
+    let remaining = budget
+    let n = 0u64
+    for entry in entries {
+        if n == max || entry.wire_size() > remaining { break }
+        remaining -= entry.wire_size()
+        n += 1
+    }
+    entries.truncate(n)
+}
+
+priv fn merge_positions(move old: Vec<SavedPosition>, move incoming: Vec<SavedPosition>) -> Vec<SavedPosition> {
+    let by_path: Map<str, SavedPosition> = Map.new()
+    for seen in move old { keep_newest(mut by_path, move seen) }
+    for seen in move incoming { keep_newest(mut by_path, move seen) }
+    let all = by_path.values()
+    all.sort_unstable_by(|a, b| newest(a, b))
+    limit_visits(mut all, MAX_SAVED, SECTION_LIMIT - 4)
+    all
+}
+
+priv fn merge_jumps(move old: Vec<SavedPosition>, move incoming: Vec<SavedPosition>) -> Vec<SavedPosition> {
+    for entry in move incoming { old.push(move entry) }
+    old.sort_unstable_by(|a, b| jump_order(b, a))
+    let out: Vec<SavedPosition> = []
+    let remaining = SECTION_LIMIT - 4
+    for entry in move old {
+        let n = out.len()
+        if n != 0 && out[n - 1] == entry { continue }
+        if n == MAX_SAVED || entry.wire_size() > remaining { break }
+        remaining -= entry.wire_size()
+        out.push(move entry)
+    }
+    out.reverse()
+    out
+}
+
+priv fn merge_marks(move old: Vec<SavedMark>, move incoming: Vec<SavedMark>) -> Vec<SavedMark> {
+    // Stable sort gives this writer priority on ties, preserving original set
+    // times when a live mark merely followed an edit.
+    for mark in move old { incoming.push(move mark) }
+    incoming.sort_by(|a, b| by_time_desc(a.position.timestamp, b.position.timestamp))
+    let keys: Map<MarkKey, bool> = Map.new()
+    let out: Vec<SavedMark> = []
+    let remaining = SECTION_LIMIT - EXIT_RESERVE - 4
+    for mark in move incoming {
+        let key = mark_key(mark)
+        if keys.contains(key) { continue }
+        if out.len() == MAX_SAVED || mark.wire_size() > remaining { break }
+        remaining -= mark.wire_size()
+        keys.insert(move key, true)
+        out.push(move mark)
+    }
+    out
+}
+
+priv fn combine(move old: State, move incoming: State) -> State {
+    let State { positions, jumps, named, exits } = move old
+    let State { positions: visits, jumps: new_jumps, named: changes, exits: new_exits } = move incoming
+    for exit in move exits { new_exits.push(move exit) }
+    new_exits.sort_by(|a, b| by_time_desc(a.timestamp, b.timestamp))
+    new_exits.truncate(MAX_EXITS)
+    State { positions: merge_positions(move positions, move visits), jumps: merge_jumps(move jumps, move new_jumps),
+        named: merge_marks(move named, move changes), exits: move new_exits }
+}
+
+priv fn encode_path(mut bytes: std.bytes.Bytes, path: str) {
+    bytes.push_u32_le(path.len().to_u32())
+    bytes.push_str(path)
+}
+
+priv fn encode_pos(mut bytes: std.bytes.Bytes, p: SavedPosition) {
+    encode_path(mut bytes, p.path)
+    bytes.push_u64_le(p.line)
+    bytes.push_u64_le(p.column)
+    bytes.push_u64_le(p.timestamp)
+}
+
+priv fn encode_positions(mut bytes: std.bytes.Bytes, entries: [SavedPosition]) {
+    bytes.push_u32_le(entries.len.to_u32())
+    for entry in entries { encode_pos(mut bytes, entry) }
+}
+
+priv fn encode(state: State) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(MAGIC)
+    encode_positions(mut bytes, state.positions.view_of())
+    encode_positions(mut bytes, state.jumps.view_of())
+    bytes.push_u32_le(state.named.len().to_u32())
+    for mark in state.named {
+        encode_path(mut bytes, mark.project)
+        bytes.push_byte(mark.name)
+        encode_pos(mut bytes, mark.position)
+    }
+    encode_positions(mut bytes, state.exits.view_of())
+    bytes
+}
+
+priv fn decode_path(mut reader: std.bytes.Reader) -> str fails { StoreError } {
+    let .Some(n) = reader.u32_le() else { fail StoreError.InvalidState }
+    if n.to_u64() > MAX_PATH_BYTES { fail StoreError.Limit }
+    let .Some(raw) = reader.take(n.to_u64()) else { fail StoreError.InvalidState }
+    let path = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail StoreError.InvalidState }
+    if !absolute_path(path) { fail StoreError.InvalidState }
+    path
+}
+
+priv fn decode_pos(mut reader: std.bytes.Reader) -> SavedPosition fails { StoreError } {
+    let path = decode_path(mut reader)?
+    let .Some(line) = reader.u64_le() else { fail StoreError.InvalidState }
+    let .Some(column) = reader.u64_le() else { fail StoreError.InvalidState }
+    let .Some(timestamp) = reader.u64_le() else { fail StoreError.InvalidState }
+    SavedPosition { path: move path, line, column, timestamp }
+}
+
+priv fn count(mut reader: std.bytes.Reader, max: u64, minimum: u64) -> u64 fails { StoreError } {
+    let .Some(n) = reader.u32_le() else { fail StoreError.InvalidState }
+    if n.to_u64() > max { fail StoreError.Limit }
+    if n.to_u64() > reader.remaining() / minimum { fail StoreError.InvalidState }
+    n.to_u64()
+}
+
+priv fn decode_positions(mut reader: std.bytes.Reader, max: u64) -> Vec<SavedPosition> fails { StoreError } {
+    let begin = reader.pos()
+    let n = count(mut reader, max, POSITION_FIELDS)?
+    let out = Vec.with_capacity<SavedPosition>(n)
+    for _ in 0..n { out.push(decode_pos(mut reader)?) }
+    if reader.pos() - begin > SECTION_LIMIT { fail StoreError.Limit }
+    out
+}
+
+priv fn decode_marks(mut reader: std.bytes.Reader) -> Vec<SavedMark> fails { StoreError } {
+    let n = count(mut reader, MAX_SAVED, POSITION_FIELDS + 5)?
+    let keys: Map<MarkKey, bool> = Map.new()
+    let out = Vec.with_capacity<SavedMark>(n)
+    for i in 0..n {
+        let project = decode_path(mut reader)?
+        let .Some(name) = reader.u8() else { fail StoreError.InvalidState }
+        let position = decode_pos(mut reader)?
+        let mark = SavedMark { project: move project, name, position: move position }
+        let key = mark_key(mark)
+        if !valid_mark(mark) || keys.contains(key) { fail StoreError.InvalidState }
+        if i > 0 && out[i - 1].position.timestamp < mark.position.timestamp { fail StoreError.InvalidState }
+        keys.insert(move key, true)
+        out.push(move mark)
+    }
+    out
+}
+
+priv fn decode(data: [u8]) -> State fails { StoreError } {
+    let reader = std.bytes.Reader.new(data)
+    let .Some(magic) = reader.take(MAGIC.len()) else { fail StoreError.InvalidState }
+    if !std.bytes.eq(magic, MAGIC) { fail StoreError.InvalidState }
+    let positions = decode_positions(mut reader, MAX_SAVED)?
+    let paths: Map<str, bool> = Map.new()
+    for i in 0..positions.len() {
+        let p = positions[i]
+        if paths.contains_str(p.path) || (i > 0 && newest(positions[i - 1], p) != .Less) { fail StoreError.InvalidState }
+        paths.insert(p.path.clone(), true)
+    }
+    let jumps = decode_positions(mut reader, MAX_SAVED)?
+    for i in 1..jumps.len() {
+        if jump_order(jumps[i - 1], jumps[i]) != .Less { fail StoreError.InvalidState }
+    }
+    let marks_begin = reader.pos()
+    let named = decode_marks(mut reader)?
+    let exits = decode_positions(mut reader, MAX_EXITS)?
+    if reader.pos() - marks_begin > SECTION_LIMIT { fail StoreError.Limit }
+    if !reader.is_empty() { fail StoreError.InvalidState }
+    for i in 1..exits.len() {
+        if exits[i - 1].timestamp < exits[i].timestamp { fail StoreError.InvalidState }
+    }
+    State { positions: move positions, jumps: move jumps, named: move named, exits: move exits }
+}

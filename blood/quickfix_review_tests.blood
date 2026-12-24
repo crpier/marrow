@@ -1,0 +1,25 @@
+namespace den.quickfix
+
+priv fn review_pin(quote: str, first: u64, last: u64, side: den.roam.ReviewSide = .New) -> ReviewPin {
+    let checkout = den.files.ReviewCheckout { device: 1, directory: 2, git_device: 1, git: 3 }
+    let scope = ReviewScope { lifetime: 1, person: "test", session: "session", root: "/private/work", checkout }
+    ReviewPin { scope: move scope, anchor: den.roam.ReviewAnchor { id: "pin", path: "test.txt", side,
+        first, last, quote: quote.clone() } }
+}
+
+test "review visits require one exact original CRLF or LF span with no overlapping duplicate" {
+    let pin = review_pin("  first\nlast", 2, 3)
+    let source = den.text_store.Text.new("intro\r\n  first\r\nlast\r\n")
+    assert pin.offset(source)? == 7
+    let entry = Entry { path: "/private/work/test.txt", label: "test.txt", line: 1, review: .Some(pin.clone()) }
+    assert entry.resolve(source) == .Stale
+    for text in ["intro\nshift\n  first\nlast", "intro\n  first\nlast!", "intro\n  first\nlast\n  first\nlast"] {
+        assert (try pin.offset(den.text_store.Text.new(text.clone()))).is_err()
+    }
+    let repeated = review_pin("same\nsame", 2, 3)
+    assert (try repeated.offset(den.text_store.Text.new("intro\nsame\nsame\nsame"))).is_err()
+    let blank = review_pin(" ", 1, 1)
+    assert (try blank.offset(den.text_store.Text.new(" "))).is_err()
+    let old = review_pin("old", 1, 1, .Old)
+    assert (try old.offset(den.text_store.Text.new("old"))).is_err()
+}

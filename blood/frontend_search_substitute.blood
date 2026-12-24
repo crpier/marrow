@@ -1,0 +1,124 @@
+namespace den.frontend
+
+struct Review {
+    origin: SearchOrigin,
+    choices: den.search.SubstituteReview,
+}
+
+fn Session.submit_substitute(mut s: Session, draft: str, now: u64) -> bool {
+    let .Some(origin) = s.search_origin() else { return false }
+    let .Some(buffer) = s.buffers.get(origin.id) else { return false }
+    let planned = try {
+        den.search.enforce_limits(buffer.editor().source().len(), "")?
+        let plan = den.search.preview_substitute(buffer.editor().text(), origin.revision, draft,
+            origin.cursor, .None, s.search.repeat_state)?
+        if plan.matched() == 0 { s.notify("No matches", now); return true }
+        den.search.SubstitutePlan.accept(move plan, origin.revision)?
+    } catch { den.search.SearchError { message } => {
+        s.notify(move message, now)
+        return false
+    } }
+    match move planned {
+        .Apply(batch) => s.apply_substitute(origin, batch, now),
+        .Review(choices) => {
+            s.review = .Some(Review { origin, choices: move choices })
+            s.reveal_substitute_hit()
+        },
+    }
+    true
+}
+
+fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: den.search.SubstituteBatch, now: u64) {
+    if !s.is_current(origin) || batch.revision != origin.revision {
+        s.notify("Substitute canceled: document changed", now)
+        return
+    }
+    s.restore_origin(origin)
+    let count = batch.edits.len()
+    if count == 0 { s.notify("No changes", now); return }
+    let .Some(buffer) = s.buffers.get(origin.id) else { return }
+    let generation = buffer.editor().text_revision()
+    let start = batch.edits[0].span.start
+    let edits: Vec<den.editing.RangeEdit> = Vec.with_capacity(count)
+    for edit in batch.edits {
+        let span = den.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }
+        edits.push(den.editing.RangeEdit { span, text: edit.text.clone() })
+    }
+    if !s.buffers.replace_ranges(origin.id, origin.revision, move edits, start) {
+        s.notify("Substitute made no changes", now)
+        return
+    }
+    let _ = s.remap_navigation_edit(generation, false)
+    s.queue_search_refresh(now)
+    s.notify("Replaced $count", now)
+}
+
+fn Session.substitute_hit(s: Session) -> Option<den.search.Span> {
+    let .Some(review) = s.review else { return .None }
+    if !s.is_current(review.origin) { return .None }
+    let edit = review.choices.current(review.origin.revision)?
+    .Some(edit.span)
+}
+
+fn Session.reveal_substitute_hit(mut s: Session) {
+    if s.substitute_hit() is .Some(span) {
+        let _ = s.buffers.jump_to(s.active.id, span.start)
+    }
+}
+
+fn excerpt(text: str) -> str {
+    let clipped: view str = text[0..text.floor_char_boundary(std.num.min(16, text.len()))]
+    let label = clipped.to_owned()
+    if clipped.len() < text.len() { label.push("…") }
+    move label
+}
+
+fn source_excerpt(text: den.text_store.Text, start: u64, end: u64) -> str {
+    let stop = std.num.min(start + 16, end)
+    while !text.is_boundary(stop) { stop -= 1 }
+    let label = text.slice(start, stop)
+    if stop < end { label.push("…") }
+    move label
+}
+
+fn Session.review_feedback(s: Session) -> str {
+    let .Some(review) = s.review else { return "" }
+    let revision = review.origin.revision
+    if !s.is_current(review.origin) { return "Document changed; Esc cancels review" }
+    let .Some(edit) = review.choices.current(revision) else { return "" }
+    let .Some(buffer) = s.buffers.get(review.origin.id) else { return "" }
+    let position = position_text(review.choices.position(revision))
+    let old = source_excerpt(buffer.editor().source(), edit.span.start, edit.span.end)
+    let new = excerpt(edit.text)
+    "$position y/n/a, q cancel: \"$old\" → \"$new\""
+}
+
+fn Session.review_key(mut s: Session, code: u32, mods: u8, now: u64) {
+    let taken = s.review.take()
+    let .Some(review) = move taken else { return }
+    let origin = review.origin
+    if !s.is_current(origin) {
+        s.notify("Substitute canceled: document changed", now)
+        return
+    }
+    if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
+        let _ = den.search.SubstituteReview.cancel(move review.choices)
+        s.restore_origin(origin)
+        s.notify("Substitute canceled", now)
+        return
+    }
+    let choice: Option<den.search.SubstituteChoice> = if no_modifier(mods) {
+        match code { 'y' => .Some(.Yes), 'n' => .Some(.No), 'a' => .Some(.All), _ => .None }
+    } else { .None }
+    if choice is .Some(answer) {
+        let accepted = try { review.choices.choose(origin.revision, answer)? } catch {
+            den.search.SearchError { message } => { s.restore_origin(origin); s.notify(move message, now); return },
+        }
+        if move accepted is .Some(batch) {
+            s.apply_substitute(origin, batch, now)
+            return
+        }
+    }
+    s.review = .Some(move review)
+    s.reveal_substitute_hit()
+}

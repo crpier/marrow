@@ -1,0 +1,51 @@
+namespace den.roam
+
+priv fn review_fixture() -> Attachment {
+    Attachment { epoch: 17, identity: Identity { person: "person", session: "session", conversation: "main" },
+        name: "synthetic", directory: "/checkout/sub", agent_name: .None }
+}
+
+priv fn review_record(threads: str, root: str = "\"/checkout\"") -> str {
+    "{\"type\":\"reviews\",\"session\":\"session\",\"repository\":$root,\"threads\":$threads}"
+}
+
+priv fn fixture_thread(id: str, file: str, draft: bool = false, local: bool = true) -> str {
+    "{\"id\":\"$id\",\"root\":\"/checkout\",\"path\":\"$file\",\"side\":\"new\",\"line\":1,\"endLine\":2,\"quote\":\"first\\nsecond\",\"body\":\"private synthetic text\",\"draft\":$draft,\"local\":$local,\"resolved\":false}"
+}
+
+test "review protocol retains eligible order and counts published local open threads only" {
+    let one = fixture_thread("one", "path with spaces.txt", true)
+    let two = fixture_thread("two", "src/main.txt")
+    let foreign = fixture_thread("hidden", "secret.txt", true, false)
+    let unsafe = fixture_thread("unsafe", "src/../file.txt")
+    let raw = review_record("[$one,$foreign,$unsafe,$two]")
+    let doc = std.json.Doc.parse(raw)?
+    let result = decode_reviews(doc.root(), review_fixture())?
+    assert result.root == "/checkout"
+    assert result.epoch == 17
+    assert result.open_count == 1
+    assert result.threads.len() == 2
+    assert result.threads[0].anchor.id == "one"
+    assert result.threads[1].anchor.quote == "first\nsecond"
+}
+
+test "review protocol rejects duplicate ids, wrong checkout, malformed and oversized snapshots" {
+    let one = fixture_thread("one", "source.txt")
+    let raw = review_record("[$one,$one]")
+    let doc = std.json.Doc.parse(raw)?
+    assert (try decode_reviews(doc.root(), review_fixture())).is_err()
+    let wrong = review_record("[]", "\"/check\"")
+    let doc = std.json.Doc.parse(wrong)?
+    assert (try decode_reviews(doc.root(), review_fixture())).is_err()
+    let no_root = review_record("[]", "null")
+    let doc = std.json.Doc.parse(no_root)?
+    assert (try decode_reviews(doc.root(), review_fixture())).is_err()
+    let bad = review_record("[$one]".replace("\"endLine\":2", "\"endLine\":0"))
+    let doc = std.json.Doc.parse(bad)?
+    assert (try decode_reviews(doc.root(), review_fixture())).is_err()
+    let long = "x".repeat(REVIEW_BYTES)
+    let row = one.replace("private synthetic text", long)
+    let big = review_record("[$row]")
+    let doc = std.json.Doc.parse(big)?
+    assert (try decode_reviews(doc.root(), review_fixture())).is_err()
+}

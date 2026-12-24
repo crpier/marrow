@@ -1,0 +1,49 @@
+namespace den.prompt
+
+test "editor paths need an explicit token and are bounded by the caret and its quotes" {
+    let .Some(plain) = editor_path_prefix("go (../src/café", .Some(std.text.Char(')')), 20) else { assert false; return }
+    assert plain.start == 31 && plain.directory == "../src/" && plain.query == "café" && plain.spelling == .Bare
+    let .Some(quoted) = editor_path_prefix("don't use './dir one/ru", .Some(std.text.Char('\'')), 0) else { assert false; return }
+    assert quoted.start == 21 && quoted.directory == "./dir one/" && quoted.query == "ru" && quoted.spelling == .Quoted(39)
+    assert editor_path_prefix("name='./dir one/ru", .Some(std.text.Char(39)), 0) is .Some(prefix) && prefix.spelling == .Quoted(39)
+    let .Some(root) = editor_path_prefix("\"/", .Some(std.text.Char('"')), 0) else { assert false; return }
+    assert root.start == 2 && root.directory == "/" && root.query == "" && root.spelling == .Quoted(34)
+    for input in ["src/ru", "https://site.test/a", "https://site.test/?p=[/tmp/fi", "https://site.test/#./a",
+        "https://site.test/?p=\"/tmp/fi", "//site.test/a", "./bad\\ut", "path=./name"] {
+        assert editor_path_prefix(input, .None, 0).is_none()
+    }
+    assert editor_path_prefix("./before", .Some(std.text.Char('x')), 0).is_none()
+    assert editor_path_prefix("\"./before", .Some(std.text.Char(' ')), 0).is_none()
+    assert editor_path_prefix("${std.text.repeat("x", PATH_CONTEXT_BYTES)} /", .None, 0).is_none()
+}
+
+test "path insertion uses the exact checkout prefix and keeps existing quotes" {
+    assert inserted_path("/x/checkout/café name", "/x/checkout", "(") == .Some("\"./café name\"")
+    assert inserted_path("/x/checkout/café name", "/x/checkout", "('") == .Some("./café name")
+    assert inserted_path("/x/checkout-extra/same", "/x/checkout", "") == .Some("/x/checkout-extra/same")
+    assert inserted_path("/x/checkout/same", "/x/checkout/", "") == .Some("./same")
+    assert inserted_path("/x", "/", "") == .Some("./x")
+    assert inserted_path("/x/bad\nname", "/x", "").is_none()
+    assert inserted_path("/x/bad\\name", "/x", "").is_none()
+    assert inserted_path("/x/file", "", "").is_none()
+}
+
+test "path directory work returns a capped safe sorted list without opening files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("den-path-unit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.create_dir(dir.join("folder one")?)?
+        std.sys.write_text(dir.join("file one")?, "must not be inserted")?
+        std.sys.write_text(dir.join(".hidden")?, "")?
+        std.sys.write_text(dir.join("bad\nname")?, "")?
+        assert scan_paths(dir.path(), "f", .Bare).is_empty()
+        let quoted = scan_paths(dir.path(), "f", .Quoted(34))
+        assert quoted.len() == 2 && quoted[0].name == "file one" && !quoted[0].folder
+        assert quoted[1].name == "folder one/" && quoted[1].folder
+        let dirs = scan_paths(dir.path(), "", .Command(true))
+        assert dirs.len() == 1 && dirs[0].name == "folder one/"
+        assert scan_paths(dir.path(), ".h", .Bare)[0].name == ".hidden"
+        for i in 0..PATH_LIMIT + 10 { std.sys.write_text(dir.join("entry-$i")?, "")? }
+        assert scan_paths(dir.path(), "entry-", .Bare).len() == PATH_LIMIT
+    }
+}

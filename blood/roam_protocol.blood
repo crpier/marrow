@@ -1,0 +1,268 @@
+namespace den.roam
+
+priv const MAX_LABEL: u64 = 4096
+priv const MAX_PATH: u64 = 4096
+priv const MAX_ROWS: u64 = 4096
+priv const LIST_NS: u64 = 30_000_000_000
+priv const ATTACH_NS: u64 = 45_000_000_000
+priv const RECEIPT_NS: u64 = 45_000_000_000
+
+pub struct SessionRow {
+    pub id: str,
+    pub name: str,
+    pub directory: str,
+}
+
+/// The verified Roam installation/person, session, and conversation. Names are
+/// presentation only and may be reused, including within a single session.
+@derive(Eq)
+pub struct Identity {
+    pub person: str,
+    pub session: str,
+    pub conversation: str,
+}
+
+pub struct Attachment {
+    pub epoch: u64,
+    pub identity: Identity,
+    pub name: str,
+    pub directory: str,
+    pub agent_name: Option<str>,
+}
+
+pub struct Agent {
+    pub key: str,
+    pub name: str,
+    pub status: str,
+    pub main: bool,
+    pub local: bool,
+}
+
+pub struct Model {
+    pub provider: str,
+    pub id: str,
+}
+
+pub struct Settings {
+    pub model: Option<Model>,
+    pub thinking: Option<str>,
+}
+
+/// A read-only view of the current attachment. Messages are the bridge's recent
+/// projection, not a local log. Queue excerpts and stats are separate from it.
+/// Render these fields as untrusted document content, not terminal escapes.
+pub struct Snapshot {
+    pub epoch: u64,
+    pub busy: bool,
+    pub steering: Vec<str>,
+    pub follow_up: Vec<str>,
+    pub messages_json: str,
+    pub stats_json: Option<str>,
+}
+
+priv fn invalid(what: str) -> Error { Error { message: "Invalid Roam $what" } }
+
+priv fn field(root: std.json.DocNode, key: str) -> std.json.DocNode from { root } fails { Error } {
+    let .Some(child) = root.get(key) else { fail invalid(key) }
+    child
+}
+
+priv fn string(root: std.json.DocNode, key: str, limit: u64) -> str fails { Error } {
+    let .Some(value) = field(root, key)?.as_str() else { fail invalid(key) }
+    if value.len() > limit { fail invalid(key) }
+    move value
+}
+
+priv fn optional_string(root: std.json.DocNode, key: str, limit: u64) -> Option<str> fails { Error } {
+    if root.get(key) is .Some(node) && !node.is_null() {
+        return .Some(string(root, key, limit)?)
+    }
+    .None
+}
+
+priv fn token_ok(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_LABEL { return false }
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn token(node: std.json.DocNode, key: str) -> str fails { Error } {
+    let value = string(node, key, MAX_LABEL)?
+    if !token_ok(value) { fail invalid(key) }
+    move value
+}
+
+priv fn boolean(root: std.json.DocNode, key: str) -> bool fails { Error } {
+    let .Some(value) = field(root, key)?.as_bool() else { fail invalid(key) }
+    value
+}
+
+priv fn array(root: std.json.DocNode, key: str) -> std.json.DocNode from { root } fails { Error } {
+    let rows = field(root, key)?
+    if !rows.is_array() { fail invalid(key) }
+    rows
+}
+
+priv fn brief(value: str) -> str {
+    let out = ""
+    let n = 0u64
+    for c in value.chars() {
+        if n == 240 { break }
+        std.text.push_char(mut out, std.text.Char(if c < 32 || (c >= 127 && c <= 159) { 32u32 } else { c }))
+        n += 1
+    }
+    move out
+}
+
+priv fn bridge_error(root: std.json.DocNode) -> Error {
+    let message = if root.get("message") is .Some(node) { node.as_str() ?? "Roam connection failed" } else { "Roam connection failed" }
+    Error { message: brief(message) }
+}
+
+priv fn decode_session(root: std.json.DocNode) -> SessionRow fails { Error } {
+    let id = token(root, "id")?
+    let dir = string(root, "directory", MAX_PATH)?
+    if !absolute_path(dir) { fail invalid("session directory") }
+    SessionRow { id: move id, name: string(root, "name", MAX_LABEL)?, directory: move dir }
+}
+
+priv fn identity_part(root: std.json.DocNode, offset: u64) -> str fails { Error } {
+    let .Some(node) = root.at(offset) else { fail invalid("attachment identity") }
+    let .Some(text) = node.as_str() else { fail invalid("attachment identity") }
+    if !token_ok(text) { fail invalid("attachment identity") }
+    move text
+}
+
+priv fn decode_attachment(root: std.json.DocNode, epoch: u64) -> Attachment fails { Error } {
+    let row = decode_session(root)?
+    let conversation = token(root, "conversation")?
+    let encoded = string(root, "key", 128 * 1024)?
+    let key_doc = try { std.json.Doc.parse(encoded)? } catch { std.json.Bad { .. } => fail invalid("attachment identity") }
+    let key = key_doc.root()
+    if !key.is_array() || key.len() != 3 || identity_part(key, 1)? != row.id || identity_part(key, 2)? != conversation {
+        fail invalid("attachment identity")
+    }
+    Attachment {
+        epoch,
+        identity: Identity { person: identity_part(key, 0)?, session: move row.id, conversation: move conversation },
+        name: move row.name,
+        directory: move row.directory,
+        agent_name: optional_string(root, "agentName", MAX_LABEL)?,
+    }
+}
+
+priv fn decode_agents(root: std.json.DocNode) -> Vec<Agent> fails { Error } {
+    let rows = array(root, "agents")?
+    if rows.len() > MAX_ROWS { fail invalid("agent roster size") }
+    let agents: Vec<Agent> = []
+    let keys = Set.new<str>()
+    let saw_main = false
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let key = token(row, "key")?
+        if !keys.insert(key.clone()) { fail invalid("duplicate agent key") }
+        let main = boolean(row, "main")?
+        if main && saw_main { fail invalid("agent roster main") }
+        saw_main = saw_main || main
+        agents.push(Agent { key: move key, name: string(row, "name", MAX_LABEL)?,
+            status: string(row, "status", MAX_LABEL)?, main, local: boolean(row, "local")? })
+    }
+    if !saw_main { fail invalid("agent roster main") }
+    move agents
+}
+
+priv fn queue_text(rows: std.json.DocNode) -> Vec<str> fails { Error } {
+    let texts: Vec<str> = []
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let .Some(text) = row.as_str() else { fail invalid("queue excerpt") }
+        texts.push(move text)
+    }
+    move texts
+}
+
+priv fn decode_snapshot(root: std.json.DocNode, epoch: u64) -> Snapshot fails { Error } {
+    let busy = boolean(root, "busy")?
+    let messages = array(root, "messages")?
+    let steering = array(root, "steering")?
+    let follow_up = array(root, "followUp")?
+    // JS measures each serialized message/queue item plus a byte; admit the array delimiters.
+    if messages.raw_bytes().len > 400 * 1024 + 2 || steering.raw_bytes().len + follow_up.raw_bytes().len > 64 * 1024 + 4
+        || root.raw_bytes().len > 512 * 1024 {
+        fail invalid("view size")
+    }
+    let steers = queue_text(steering)?
+    let follow = queue_text(follow_up)?
+    let stats: Option<str> = if root.get("stats") is .Some(node) && node.is_object() { .Some(std.text.from_utf8_lossy(node.raw_bytes())) } else { .None }
+    Snapshot { epoch, busy, steering: move steers, follow_up: move follow,
+        messages_json: std.text.from_utf8_lossy(messages.raw_bytes()), stats_json: move stats }
+}
+
+priv fn decode_settings(root: std.json.DocNode) -> Settings fails { Error } {
+    let model: Option<Model> = if root.get("model") is .Some(node) && !node.is_null() {
+        .Some(Model { provider: token(node, "provider")?, id: token(node, "id")? })
+    } else { .None }
+    Settings { model: move model, thinking: optional_string(root, "thinking", MAX_LABEL)? }
+}
+
+/// Independent, cancellable discovery. Does not change the active attachment.
+/// Close the handle even after observing its terminal update.
+pub struct SessionList {
+    priv transport: Option<Transport>,
+    priv deadline: u64,
+}
+
+pub enum ListUpdate { Waiting, Sessions(Vec<SessionRow>), Failed(Error), Finished }
+
+pub fn SessionList.start(config: BridgeConfig) -> SessionList needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    SessionList { transport: .Some(start_transport(config, "list")?), deadline: std.sys.Clock.now().saturating_add(LIST_NS) }
+}
+
+pub fn SessionList.close(move list: SessionList) needs { std.sys.Process } {
+    let SessionList { transport, .. } = move list
+    if move transport is .Some(t) { close_transport(move t) }
+}
+
+pub fn SessionList.poll(mut list: SessionList, wait_ns: u64) -> ListUpdate needs { std.sys.Process, std.sys.Clock } {
+    if list.transport.is_none() { return .Finished }
+    let update = try { poll_list(mut list, wait_ns)? } catch { e => ListUpdate.Failed(move e) }
+    if !(update is .Waiting) {
+        let transport = std.mem.replace(mut list.transport, .None)
+        if move transport is .Some(t) { close_transport(move t) }
+    }
+    move update
+}
+
+priv fn poll_list(mut list: SessionList, wait_ns: u64) -> ListUpdate needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= list.deadline { fail Error { message: "Roam session list timed out" } }
+    let wait = std.num.min(std.num.min(wait_ns, MAX_POLL_NS), list.deadline - now)
+    let slot = move list.transport
+    let result: Result<Option<std.bytes.Bytes>, Error> = match move slot {
+        .Some(t) => {
+            let read = try read_record(mut t, wait)
+            list.transport = .Some(move t)
+            move read
+        },
+        .None => { list.transport = .None; .Ok(.None) },
+    }
+    let .Some(record) = result? else { return .Waiting }
+    let doc = parse_record(record)?
+    let root = doc.root()
+    let kind = token(root, "type")?
+    if kind == "error" { fail bridge_error(root) }
+    if kind != "sessions" { fail invalid("session list response") }
+    let rows = array(root, "sessions")?
+    if rows.len() > MAX_ROWS { fail invalid("session list size") }
+    let sessions: Vec<SessionRow> = []
+    let keys = Set.new<str>()
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        let item = decode_session(row)?
+        if !keys.insert(item.id.clone()) { fail invalid("duplicate session ID") }
+        sessions.push(move item)
+    }
+    .Sessions(move sessions)
+}

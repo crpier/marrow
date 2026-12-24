@@ -1,0 +1,100 @@
+namespace den.frontend
+
+fn Session.explorer_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: u8, pending: str,
+    explorer: bool, now: u64) -> bool
+{
+    if explorer && s.explorer_screen_key(t, code, mods, pending, now) { return true }
+    if !no_modifier(mods) { return false }
+    if pending == " " && (code == 'e' || code == 'E') {
+        if kind != terminal.KEY_PRESS { return true }
+        let body = document_body(t)
+        s.buffers.cancel_pending(s.active.id)
+        if explorer && code == 'e' && s.explorer_to_changes(body) { return true }
+        let alongside = code == 'E' && s.active_diff() is .Some(i) && s.diff.views[i].list.is_some()
+        s.explore(code == 'e' || alongside, t.launch_dir, body, now)
+        return true
+    }
+    if !explorer { return false }
+    if no_modifier(mods) && pending == "d" && code == 'd' {
+        if kind == terminal.KEY_PRESS { s.explorer_trash(now) }
+        return true
+    }
+    if no_modifier(mods) && pending.is_empty() && s.explorer.index(s.active.id) is .Some(i) {
+        if code is 'o' | 'O' {
+            if kind == terminal.KEY_PRESS { s.explorer_create(i, if code == 'o' { .File } else { .Directory }, now) }
+            return true
+        }
+        if code == 'u' && s.explorer_undo_base(i) { return true }
+    }
+    if pending == "g" && code == 'f' {
+        if kind == terminal.KEY_PRESS { s.buffers.cancel_pending(s.active.id); s.explorer_gf(now) }
+        return true
+    }
+    if code == terminal.KEY_ENTER && pending.is_empty() {
+        if kind == terminal.KEY_PRESS { s.explorer_enter(document_body(t), now) }
+        return true
+    }
+    false
+}
+
+fn Session.explorer_screen_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, pending: str, now: u64) -> bool {
+    let screen = no_modifier(mods) && code is 'H' | 'M' | 'L'
+    let pages = mods == terminal.MOD_CTRL && code is 'u' | 'd' | 'b' | 'f'
+    if !screen && !pages { return false }
+    let .Some(count) = modal_count(pending) else { return false }
+    s.buffers.cancel_pending(s.active.id)
+    if count > 10000 { s.notify(den.windows.Error.CountLimit.message(), now); return true }
+    let .Some(area) = pane_area(s.workspace.geometry(document_body(t)), s.active.pane) else { return true }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return true }
+    let text = buffer.editor().source()
+    let last = text.line_count() - 1
+    let row = text.line_of(buffer.editor().cursor())
+    let top = std.num.min(s.active.viewport.top_line(), last)
+    let height = std.num.min(area.height, last - top + 1)
+    if height == 0 { return true }
+    let next = if screen {
+        let inset = std.num.min(count - 1, height - 1)
+        if code == 'H' { top + inset }
+        else if code == 'L' { top + height - 1 - inset }
+        else { top + height / 2 }
+    } else {
+        let stride = if code is 'd' | 'u' { std.num.max(1, area.height / 2) } else { std.num.max(1, area.height.saturating_sub(2)) }
+        let distance = stride * count
+        if code is 'd' | 'f' { std.num.min(last, row + distance) } else { row.saturating_sub(distance) }
+    }
+    let start = text.line_start(next) ?? 0
+    s.land_navigation(den.windows.Visit { item: s.active.id, position: den.windows.Position { cursor: start } })
+    true
+}
+
+fn Session.explorer_to_changes(mut s: Session, body: den.layout.Area) -> bool {
+    let geometry = s.workspace.geometry(body)
+    for p in geometry.panes {
+        let .Some(win) = s.workspace.window(p.id) else { continue }
+        let .Some(i) = s.diff_view(p.id, win.current.item) else { continue }
+        if p.area.width == 0 || p.area.height == 0 || s.diff.views[i].list.is_none() { continue }
+        s.prepare_workspace()
+        let _ = s.workspace.focus(p.id)
+        s.activate_document()
+        let .Some(list) = s.diff.views[i].list.take() else { return false }
+        list.visible = true
+        list.focused = true
+        s.diff.views[i].list = .Some(move list)
+        return true
+    }
+    false
+}
+
+fn Session.explorer_jump(mut s: Session, item: den.buffers.Id) -> bool {
+    if s.explorer.index(item).is_none() || !s.workspace.has_item(item) { return false }
+    for pane in s.workspace.window_ids() {
+        if s.workspace.window(pane) is .Some(win) && win.current.item == item {
+            s.prepare_workspace()
+            let _ = s.workspace.focus(pane)
+            s.activate_document()
+            return true
+        }
+    }
+    s.select_visit(den.windows.Visit { item })
+    true
+}

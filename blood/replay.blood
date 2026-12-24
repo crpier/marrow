@@ -1,0 +1,56 @@
+namespace den.replay
+
+@derive(Copy)
+pub enum Error {
+    InvalidToken { offset: u64 },
+    UnsupportedKey { offset: u64 },
+}
+
+struct Step {
+    key: den.editing.Key,
+    end: u64,
+}
+
+fn step(script: str, at: u64) -> Step fails { Error } {
+    let c = std.text.decode_char(script, at)
+    let end = at + c.len
+    if c.c == 10 { return Step { key: .Enter, end } }
+    if c.c == 13 {
+        let after = if end < script.len() && script.byte(end) == 10 { end + 1 } else { end }
+        return Step { key: .Enter, end: after }
+    }
+    if c.c != 60 { return Step { key: .Text(std.text.from_scalar(c.c)), end } }
+    if end < script.len() && script.byte(end) == 60 {
+        return Step { key: .Text("<"), end: end + 1 }
+    }
+    let close = try { script.find_from(">", end)? } catch {
+        std.NotFound { .. } => fail .InvalidToken { offset: at },
+    }
+    let token: view str = script[end..close]
+    let .Some(key) = den.editing.Key.named(token) else { fail .InvalidToken { offset: at } }
+    Step { key: move key, end: close + 1 }
+}
+
+/// Replay one script from Normal mode. Pending Normal/Visual prefixes have no effect;
+/// an unfinished Insert contributes its text without running its counted tail.
+pub fn apply(move text: str, script: str) -> str fails { Error } {
+    apply_with_path(move text, script, "")?
+}
+
+/// Supply a logical path for file-type editing rules without opening a file.
+pub fn apply_with_path(move text: str, script: str, path: str) -> str fails { Error } {
+    let editor = den.editing.Editor.new(move text)
+    editor.set_file_path(path)
+    let at: u64 = 0
+    while at < script.len() {
+        let input = step(script, at)?
+        if !editor.handle(input.key) { fail .UnsupportedKey { offset: at } }
+        // Headless replay never submits an OSC write. Release the single-flight
+        // slot as an unsent operation so independent explicit cuts still edit.
+        if editor.take_clipboard_request() is .Some(request) {
+            let _ = editor.finish_clipboard(request.id, .Failed("Clipboard unavailable in headless replay"))
+        }
+        at = input.end
+    }
+    editor.text()
+}

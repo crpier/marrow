@@ -1,0 +1,167 @@
+namespace den.editing
+
+const MACRO_STEPS: u64 = 10000
+const MACRO_TEXT: u64 = 4 * 1024 * 1024
+const MACRO_EDITS: u64 = 16 * 1024 * 1024
+const MACRO_STORAGE_WORK: u64 = 128 * 1024 * 1024
+const MACRO_DEPTH: u64 = 26
+
+@derive(Copy, Eq)
+pub enum MacroError { Empty, Recursion, ModeMismatch, Unsupported, Refused, Limit }
+
+enum MacroInput { Modal(Key), Insert(InsertAction) }
+struct MacroStep { mode: Mode, input: MacroInput }
+struct Recording { slot: u8, steps: Vec<MacroStep>, bytes: u64 = 0 }
+
+struct Macros {
+    slots: Map<u8, Recording> = Map.new(),
+    recording: Option<Recording> = .None,
+    last: Option<u8> = .None,
+    stack: Vec<u8> = [],
+    steps: u64 = 0,
+    text: u64 = 0,
+    edits: u64 = 0,
+    storage_work: u64 = 0,
+    error: Option<MacroError> = .None,
+}
+
+/// Lowercase letter of the active recording, if any.
+pub fn Editor.recording_macro(e: Editor) -> Option<str> {
+    if e.macros.recording is .Some(r) { .Some(std.text.from_scalar(r.slot.to_u32())) } else { .None }
+}
+
+/// Most recent macro failure, cleared by a new recording or playback.
+pub fn Editor.macro_error(e: Editor) -> Option<MacroError> { e.macros.error }
+
+/// Call when the frontend intercepts an action that changes editing context
+/// and cannot be replayed by the core. The previous completed slot survives.
+pub fn Editor.invalidate_macro_recording(mut e: Editor) {
+    if e.macros.recording.is_some() {
+        e.macros.recording = .None
+        e.macros.error = .Some(.Unsupported)
+    }
+}
+
+fn Editor.start_recording(mut e: Editor, name: str, count: u64) -> bool {
+    if !e.explorer_rows.is_empty() { return false }
+    if name.len() != 1 || !letter(name.byte(0)) || count != 0 || !e.macros.stack.is_empty() { return false }
+    let c = name.byte(0)
+    let slot = lower_slot(c)
+    let recording = if c != slot { e.macros.slots.lookup(slot) ?? Recording { slot, steps: [] } }
+        else { Recording { slot, steps: [] } }
+    e.macros.error = .None
+    e.macros.recording = .Some(move recording)
+    true
+}
+
+fn Editor.handle_recorded(mut e: Editor, key: Key) -> bool {
+    let mode = e.mode
+    if e.macros.recording.is_none() { return e.handle_key(key) }
+    if mode is .Normal && e.command.echo.is_empty() && key is .Text("q") {
+        let old = std.mem.replace(mut e.macros.recording, .None)
+        if move old is .Some(r) { e.macros.slots.insert(r.slot, move r) }
+        return true
+    }
+    if e.call.is_some() && e.call_key(key) { return true }
+    let accepted = e.handle_key(key)
+    if !accepted { e.invalidate_macro_recording(); return false }
+    e.capture_macro(mode, .Modal(key.clone()), key_bytes(key))
+    true
+}
+
+fn Editor.capture_macro(mut e: Editor, mode: Mode, move input: MacroInput, bytes: u64) {
+    let old = std.mem.replace(mut e.macros.recording, .None)
+    if move old is .Some(r) {
+        if bytes > MACRO_TEXT - r.bytes || r.steps.len() == MACRO_STEPS {
+            e.macros.error = .Some(.Limit)
+        } else {
+            r.bytes += bytes
+            r.steps.push(MacroStep { mode, input: move input })
+            e.macros.recording = .Some(move r)
+        }
+    }
+}
+
+fn MacroInput.bytes(input: MacroInput) -> u64 {
+    match input {
+        .Modal(key) => key_bytes(key),
+        .Insert(.Complete { text, .. }) => text.len(),
+        .Insert(_) => 0,
+    }
+}
+
+fn key_bytes(key: Key) -> u64 { if key is .Text(text) { text.len() } else { 0 } }
+
+fn Editor.play_macro(mut e: Editor, symbol: str, count: u64) -> bool {
+    if !e.explorer_rows.is_empty() { return false }
+    if symbol.len() != 1 || (symbol != "@" && !letter(symbol.byte(0))) { return false }
+    let outer = e.macros.stack.is_empty()
+    if outer { e.macros.error = .None }
+    let name: Option<u8> = if symbol == "@" { e.macros.last } else { .Some(lower_slot(symbol.byte(0))) }
+    let .Some(slot) = name else { e.macros.error = .Some(.Empty); return true }
+    if e.macros.stack.contains(slot) { e.macros.error = .Some(.Recursion); return true }
+    if count > MAX_COUNT || e.macros.stack.len() >= MACRO_DEPTH { e.macros.error = .Some(.Limit); return true }
+    let .Some(recorded) = e.macros.slots.lookup(slot) else { e.macros.error = .Some(.Empty); return true }
+    if recorded.steps.is_empty() { e.macros.error = .Some(.Empty); return true }
+    if outer {
+        e.macros.last = .Some(slot)
+        e.macros.steps = MACRO_STEPS
+        e.macros.text = MACRO_TEXT
+        e.macros.edits = MACRO_EDITS
+        e.macros.storage_work = MACRO_STORAGE_WORK
+    }
+    // Per-frame slot storage_work avoid borrowing the editor across dispatch. The
+    // depth and cumulative budgets apply to the entire nested playback.
+    e.macros.stack.push(slot)
+    for _ in 0..count_or_one(count) {
+        for step in recorded.steps {
+            if e.macros.error.is_some() { break }
+            if e.mode != step.mode { e.macros.error = .Some(.ModeMismatch); break }
+            let bytes = step.input.bytes()
+            if bytes > e.macros.text || !e.charge_macro_steps(1) { e.macros.error = .Some(.Limit); break }
+            e.macros.text -= bytes
+            let accepted = match step.input {
+                .Modal(key) => e.handle_key(key),
+                .Insert(action) if e.completion_eligible() => {
+                    if e.apply_insert_action(action) { e.remember_insert_action(action.clone()); true } else { false }
+                },
+                .Insert(_) => false,
+            }
+            if !accepted { e.macros.error = .Some(.Unsupported); break }
+        }
+        if e.macros.error.is_none() && (!(e.mode is .Normal) || !e.command.echo.is_empty()) {
+            e.macros.error = .Some(.ModeMismatch)
+        }
+        if e.macros.error.is_some() { break }
+    }
+    let _ = e.macros.stack.try_pop()
+    if outer && e.macros.error.is_some() { e.abort_macro_edit() }
+    true
+}
+
+fn Editor.charge_macro_steps(mut e: Editor, cost: u64) -> bool {
+    if e.macros.stack.is_empty() { return true }
+    if e.macros.error.is_some() { return false }
+    if cost > e.macros.steps { e.macros.error = .Some(.Limit); return false }
+    e.macros.steps -= cost
+    true
+}
+
+fn Editor.charge_macro_edit(mut e: Editor, changed: u64, work: u64) -> bool {
+    if e.macros.stack.is_empty() { return true }
+    if e.macros.error.is_some() { return false }
+    if changed > e.macros.edits || work > e.macros.storage_work { e.macros.error = .Some(.Limit); return false }
+    e.macros.edits -= changed
+    e.macros.storage_work -= work
+    true
+}
+
+fn Editor.fail_macro(mut e: Editor, error: MacroError) {
+    if !e.macros.stack.is_empty() && e.macros.error.is_none() { e.macros.error = .Some(error) }
+}
+
+fn Editor.abort_macro_edit(mut e: Editor) {
+    e.command = Pending {}
+    e.end_visual()
+    if e.mode is .Insert { e.finish_insert(false) }
+}

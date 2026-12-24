@@ -1,0 +1,322 @@
+namespace den.editing
+
+const MAX_COUNT: u64 = 10000
+
+@derive(Copy)
+enum Operator { Delete, Change, Yank }
+
+@derive(Copy)
+priv enum Prefix { None, Leader, G, Comment, Shift(bool), Object(bool), Find(FindKind), Replace, Register, Record, Play }
+
+struct Pending {
+    operator: Option<Operator> = .None,
+    prefix: Prefix = .None,
+    surround: Option<SurroundInput> = .None,
+    surround_target: bool = false,
+    outer: u64 = 0,
+    inner: u64 = 0,
+    echo: str = "",
+    register: u8 = UNNAMED,
+}
+
+fn Pending.count(p: Pending) -> u64 {
+    if p.outer == 0 && p.inner == 0 { 0 }
+    else { count_or_one(p.outer) * count_or_one(p.inner) }
+}
+
+priv fn Pending.digit(mut p: Pending, symbol: str) -> bool {
+    if symbol.len() != 1 || symbol.byte(0) < 48 || symbol.byte(0) > 57 { return false }
+    let digit = (symbol.byte(0) - 48).to_u64()
+    let after_operator = p.operator.is_some()
+    let current = if after_operator { p.inner } else { p.outer }
+    if digit == 0 && current == 0 { return false }
+    // Saturate at a rejection sentinel; consume the rest of the same command.
+    if current <= MAX_COUNT {
+        let count = std.num.min(current * 10 + digit, MAX_COUNT + 1)
+        if after_operator { p.inner = count } else { p.outer = count }
+        p.echo.push(symbol)
+    }
+    true
+}
+
+fn Editor.modal_key(mut e: Editor, key: Key) -> bool {
+    let change = e.read_only && e.command.operator is .Some(.Change) && !(key is .Cancel | .Escape)
+    let answer = e.parse_modal(key)
+    if change && e.command.echo.is_empty() && e.mode is .Normal { e.refuse_snapshot_insert() }
+    answer
+}
+
+priv fn Editor.parse_modal(mut e: Editor, key: Key) -> bool {
+    let visual = e.mode is .Visual(_)
+    if key is .Escape | .Cancel {
+        e.command = Pending {}
+        e.end_visual()
+        return true
+    }
+    let symbol = key.symbol()
+    if e.awaiting_surround_delimiter() {
+        let pending = std.mem.replace(mut e.command, Pending {})
+        let delimiter: view str = if key is .Text(_) { symbol } else { "" }
+        return e.finish_surround(move pending, delimiter)
+    }
+    let prefix = e.command.prefix
+    let operator = e.command.operator
+    if key is .Text(_) && !(prefix is .Find(_) | .Replace) && symbol.len() != 1 {
+        e.command = Pending {}
+        return false
+    }
+    if prefix is .Register {
+        if key is .Text(_) {
+            let name: Option<u8> = if symbol == "+" { .Some(CLIPBOARD) } else { register_name(symbol) }
+            if name is .Some(slot) {
+                e.command.prefix = .None
+                e.command.register = slot
+                e.command.echo.push(symbol)
+                return true
+            }
+        }
+        e.command = Pending {}
+        return false
+    }
+    if prefix is .None {
+        if key is .Text(_) && e.command.digit(symbol) { return true }
+        if operator.is_none() && symbol == " " { return e.start_prefix(.Leader, symbol) }
+        if !visual && symbol == "s" && operator is .Some(.Yank) &&
+            !e.command.surround_target && e.command.register != CLIPBOARD {
+            e.command.surround_target = true
+            e.command.echo.push(symbol)
+            return true
+        }
+        if symbol == "g" && key is .Text(_) { return e.start_prefix(.G, symbol) }
+        if operator.is_none() && symbol == "\"" { return e.start_prefix(.Register, symbol) }
+        if !visual && operator.is_none() {
+            if symbol == "q" && e.macros.recording.is_none() { return e.start_prefix(.Record, symbol) }
+            if symbol == "@" { return e.start_prefix(.Play, symbol) }
+            let next: Option<Operator> = match symbol {
+                "d" => .Some(.Delete), "c" => .Some(.Change), "y" => .Some(.Yank), _ => .None,
+            }
+            if next.is_some() {
+                e.command.operator = next
+                e.command.echo.push(symbol)
+                return true
+            }
+            if symbol == "r" { return e.start_prefix(.Replace, symbol) }
+            if symbol == ">" || symbol == "<" { return e.start_prefix(.Shift(symbol == ">"), symbol) }
+        } else if (visual || operator.is_some()) && (symbol == "i" || symbol == "a") {
+            return e.start_prefix(.Object(symbol == "a"), symbol)
+        }
+        let find: Option<FindKind> = match symbol {
+            "f" => .Some(FindKind { backward: false, till: false }),
+            "F" => .Some(FindKind { backward: true, till: false }),
+            "t" => .Some(FindKind { backward: false, till: true }),
+            "T" => .Some(FindKind { backward: true, till: true }),
+            _ => .None,
+        }
+        if find is .Some(kind) { return e.start_prefix(.Find(kind), symbol) }
+    }
+    let pending = std.mem.replace(mut e.command, Pending {})
+    let count = pending.count()
+    let register = pending.register
+    // Only the literal standalone Normal/Visual keys enter the display
+    // projection. Arrows, operators, and other parser prefixes stay logical.
+    if prefix is .None && operator.is_none() && !pending.surround_target && key is .Text("j" | "k") &&
+        e.display_motion is .Some(motion) {
+        let rows = motion.input
+        if motion.generation != e.text_revision { rows.hint = .None }
+        e.step_display(rows, symbol == "j", count)
+        return true
+    }
+    match prefix {
+        .None => if visual { e.finish_visual(symbol, move pending) }
+            else { e.finish_normal(symbol, move pending) },
+        .Register => false, // Consumed above without resetting the count.
+        .Leader => {
+            // Other Space-led chords belong to workspace routing. Do not retry
+            // their suffix as an ordinary edit if the frontend passes it here.
+            if symbol != "y" { return false }
+            if visual { return e.visual_edit(.Operate(.Yank), 0, CLIPBOARD) }
+            pending.prefix = .None
+            pending.operator = .Some(.Yank)
+            pending.register = CLIPBOARD
+            pending.echo.push(symbol)
+            e.command = move pending
+            true
+        },
+        .Record => !e.read_only && key is .Text(_) && e.start_recording(symbol, count),
+        .Play => !e.read_only && key is .Text(_) && e.play_macro(symbol, count),
+        .Shift(right) => {
+            if symbol != (if right { ">" } else { "<" }) { return false }
+            e.run_edit(.Rows(.Shift(right)), count)
+        },
+        .Comment => {
+            let edit: Edit = match symbol {
+                "c" => .Rows(.Comment), "o" | "O" => .OpenComment(symbol == "O"),
+                _ => return false,
+            }
+            e.run_edit(move edit, count)
+        },
+        .G => {
+            if operator.is_none() && key is .CtrlA | .CtrlX {
+                let change = NumberChange { subtract: key is .CtrlX, progressive: visual }
+                return if visual { e.visual_edit(.Number(change), count, register) }
+                    else { e.run_edit(.Number(change), count) }
+            }
+            if !(key is .Text(_)) { return false }
+            if symbol == "c" && operator.is_none() {
+                if visual { return e.run_row_selection(.Comment) }
+                e.command = move pending
+                return e.start_prefix(.Comment, symbol)
+            }
+            if symbol == "v" && operator.is_none() { e.reselect(); return true }
+            if symbol == "J" && operator.is_none() {
+                return if visual { e.visual_edit(.Join(true), count, register) }
+                    else { e.run_edit(.Join(true), count) }
+            }
+            if !visual && operator.is_none() && (symbol == "p" || symbol == "P") {
+                if register == CLIPBOARD { return e.unavailable_clipboard_read() }
+                return e.run_edit(.Put { placement: PutPlacement { before: symbol == "P", leave_after: true }, register }, count)
+            }
+            if !visual && operator.is_none() && symbol == "s" {
+                return e.begin_surround(move pending, .Word, symbol)
+            }
+            let motion: Motion = match symbol {
+                "g" => .FirstLine, "_" => .LastNonblank,
+                "e" | "E" => .Word { step: .PreviousEnd, big: symbol == "E" },
+                _ => return false,
+            }
+            e.dispatch_motion(move pending, move motion, symbol)
+        },
+        .Object(around) => {
+            if !(key is .Text(_)) { return false }
+            let .Some(object) = TextObject.parse(symbol, around) else { return false }
+            e.dispatch_motion(move pending, .Object(object), symbol)
+        },
+        .Find(kind) => {
+            if !(key is .Text(_)) || !single_grapheme(symbol) || symbol.contains("\n") || symbol.contains("\r") {
+                return false
+            }
+            let find = Find { kind, needle: symbol.to_owned() }
+            if count <= MAX_COUNT { e.last_find = .Some(find.clone()) }
+            e.dispatch_motion(move pending, .Find(move find), symbol)
+        },
+        .Replace => {
+            let replacement: view str = if key is .Enter { "\n" } else if key is .Text(_) | .Tab { symbol } else { return false }
+            if !replacement_grapheme(replacement) { return false }
+            e.run_edit(.Replace(replacement.to_owned()), count)
+        },
+    }
+}
+
+priv fn Editor.start_prefix(mut e: Editor, kind: Prefix, symbol: str) -> bool {
+    e.command.prefix = kind
+    e.command.echo.push(symbol)
+    true
+}
+
+fn Editor.motion_for(e: Editor, symbol: str, objects: bool = false) -> Option<Motion> {
+    match symbol {
+        "n" if objects => .Some(.Object(TextObject { kind: .NearEnd, around: false })),
+        "r" if objects => .Some(.Object(TextObject { kind: .RestOfParagraph, around: false })),
+        "h" => .Some(.Left), "l" => .Some(.Right), "j" => .Some(.Down), "k" => .Some(.Up),
+        "0" | "<Home>" => .Some(.Start), "^" => .Some(.FirstNonblank), "$" | "<End>" => .Some(.End),
+        "G" => .Some(.LastLine), "_" => .Some(.Lines), "+" => .Some(.NextNonblank), "-" => .Some(.PreviousNonblank),
+        "w" | "W" => .Some(.Word { step: .Forward, big: symbol == "W" }),
+        "b" | "B" => .Some(.Word { step: .Backward, big: symbol == "B" }),
+        "e" | "E" => .Some(.Word { step: .End, big: symbol == "E" }),
+        "{" | "}" => .Some(.Paragraph { backward: symbol == "{" }),
+        "%" => .Some(.Match),
+        ";" | "," => {
+            let .Some(find) = e.last_find else { return .None }
+            let kind = FindKind { backward: find.kind.backward != (symbol == ","), till: find.kind.till }
+            .Some(.Find(Find { kind, needle: find.needle.clone(), skip_adjacent: kind.till }))
+        },
+        _ => .None,
+    }
+}
+
+priv fn Editor.finish_normal(mut e: Editor, symbol: str, move pending: Pending) -> bool {
+    let operator = pending.operator
+    let count = pending.count()
+    let register = pending.register
+    let motion = e.motion_for(symbol, operator.is_some())
+    if move motion is .Some(resolved) { return e.dispatch_motion(move pending, move resolved, symbol) }
+    if symbol == ";" || symbol == "," { return true }
+    if pending.surround_target {
+        if symbol == "s" { return e.dispatch_motion(move pending, .Lines, symbol) }
+        if symbol == "y" { e.fail_macro(.Refused); return true }
+        return false
+    }
+    if operator is .Some(op) {
+        if symbol == "s" && register != CLIPBOARD {
+            let input: SurroundInput = if op is .Delete { .Delete } else { .Old }
+            return e.begin_surround(move pending, move input, symbol)
+        }
+        if (op is .Delete && symbol == "d") || (op is .Change && symbol == "c") || (op is .Yank && symbol == "y") {
+            return e.dispatch_motion(move pending, .Lines, symbol)
+        }
+        return false
+    }
+    if register == CLIPBOARD && (symbol == "p" || symbol == "P") { return e.unavailable_clipboard_read() }
+    if visual_kind(symbol) is .Some(kind) { e.toggle_visual(kind, count); return true }
+    if e.read_only {
+        if symbol is "s" | "S" | "R" { e.refuse_snapshot_insert(); return false }
+        if symbol is "." | "u" | "<C-r>" { return false }
+    }
+    let edit: Edit = match symbol {
+        "i" => .Insert(.Here), "a" => .Insert(.After), "A" => .Insert(.End),
+        "I" => .Insert(.FirstNonblank), "o" => .Insert(.Below), "O" => .Insert(.Above),
+        "x" | "<Del>" => .Operate { operator: .Delete, motion: .Right, register },
+        "X" => .Operate { operator: .Delete, motion: .Left, register },
+        "D" => .Operate { operator: .Delete, motion: .End, register },
+        "C" => .Operate { operator: .Change, motion: .End, register },
+        "Y" => .Operate { operator: .Yank, motion: .Lines, register },
+        "p" | "P" => .Put { placement: PutPlacement { before: symbol == "P" }, register },
+        "J" => .Join(false),
+        "<C-a>" | "<C-x>" => .Number(NumberChange { subtract: symbol == "<C-x>" }),
+        "." => return e.repeat_edit(count),
+        "u" | "<C-r>" => {
+            if count <= MAX_COUNT && e.charge_macro_steps(count_or_one(count) - 1) {
+                for _ in 0..count_or_one(count) {
+                    let changed = if symbol == "u" { e.undo_change() } else { e.redo_change() }
+                    if !changed { break }
+                }
+            }
+            return true
+        },
+        _ => return false,
+    }
+    e.run_edit(move edit, count)
+}
+
+fn Editor.dispatch_motion(mut e: Editor, move pending: Pending, move motion: Motion, suffix: str) -> bool {
+    if pending.surround_target { return e.preview_surround(move pending, move motion, suffix) }
+    let count = pending.count()
+    let operator = pending.operator
+    let register = pending.register
+    if count > MAX_COUNT { return e.reject_count(operator) }
+    if operator.is_none() && !e.charge_macro_steps(count_or_one(count) - 1) { return true }
+    if operator is .Some(op) { return e.run_edit(.Operate { operator: op, motion: move motion, register }, count) }
+    if e.mode is .Visual(_) { e.visual_motion(motion, count) } else { e.navigate(motion, count) }
+    true
+}
+
+priv fn Editor.reject_count(mut e: Editor, operator: Option<Operator>) -> bool {
+    // A refused Change or Insert must not feed its intended body into Normal.
+    // Insert without an open group ignores input until Escape.
+    e.fail_macro(.Limit)
+    if operator is .Some(.Change) { e.mode = .Insert }
+    true
+}
+
+priv fn single_grapheme(text: str) -> bool {
+    !text.is_empty() && text.len() <= 4096 && text.next_grapheme(0) == text.len()
+}
+
+priv fn replacement_grapheme(text: str) -> bool {
+    if text == "\t" || text == "\r" || text == "\n" || text == "\r\n" { return true }
+    if !single_grapheme(text) { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}

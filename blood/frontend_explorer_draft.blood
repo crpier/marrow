@@ -1,0 +1,211 @@
+namespace den.frontend
+
+fn den.explorer.Listing.name_editor(list: den.explorer.Listing, draft: Map<str, str>) -> den.editing.Editor {
+    let source = std.text.with_capacity(list.rows.len() * 20)
+    let editable = Vec.with_capacity<bool>(list.rows.len())
+    for i in 0..list.rows.len() {
+        let entry = list.rows[i].entry
+        if i != 0 { source.push("\n") }
+        if draft.get_view_str(entry.path) is .Some(name) { source.push(name) }
+        else { source.push(entry.name()) }
+        editable.push(!entry.directory || entry.creation.is_some())
+    }
+    den.editing.Editor.explorer_names(move source, move editable)
+}
+
+fn ExplorerTree.draft(tree: ExplorerTree, text: den.text_store.Text) -> Map<str, str> {
+    let draft = Map.new<str, str>()
+    for i in tree.edited.items_view() {
+        let entry = tree.list.rows[i].entry
+        let .Some(line) = text.line(i) else { continue }
+        draft.insert(entry.path.clone(), text.slice(line.start, line.end))
+    }
+    move draft
+}
+
+fn Session.sync_explorer_draft(mut s: Session, i: u64, generation: u64) {
+    let id = s.explorer.trees[i].item
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    let editor = buffer.editor()
+    if editor.text_revision() == generation { return }
+    let .Some(splices) = editor.key_splices(generation) else { return }
+    let text = editor.source()
+    for patch in splices {
+        let .Some(row) = patch.first_row else { continue }
+        assert patch.removed_lines == 0 && patch.inserted_lines == 0
+        let entry = s.explorer.trees[i].list.rows[row].entry
+        let .Some(line) = text.line(row) else { continue }
+        if entry.creation.is_some() || !text.range_equals(den.text_store.Span { start: line.start, end: line.end }, entry.name()) {
+            let _ = s.explorer.trees[i].edited.insert(row)
+        } else { let _ = s.explorer.trees[i].edited.remove(row) }
+    }
+    s.workspace.map_explorer_positions(id, |p| shift_explorer_position(p, splices, text))
+    s.buffers.mark_explorer_pending(id, !s.explorer.trees[i].edited.is_empty())
+    // Undoing the last draft allows a deferred automatic reveal to retry.
+    if s.explorer.trees[i].edited.is_empty() { s.explorer.last = .None }
+}
+
+// Position-only deltas are in successive byte coordinates; no projected
+// listing or per-window copy is needed to move a parked filename caret.
+fn shift_explorer_position(pos: den.windows.Position, splices: [den.history.LiveSplice],
+    text: den.text_store.Text) -> den.windows.Position
+{
+    let at = pos.cursor
+    for patch in splices {
+        if at < patch.start { continue }
+        let end = patch.start + patch.removed
+        at = if at <= end { patch.start + std.num.min(at - patch.start, patch.inserted) }
+            else { at - patch.removed + patch.inserted }
+    }
+    let cursor = text.caret(at, false)
+    if text.at_line_end(cursor) && !text.at_line_start(cursor) { cursor = text.prev(cursor) }
+    den.windows.Position { cursor, viewport: pos.viewport }
+}
+
+fn Session.edit_explorer(mut s: Session, i: u64, key: den.editing.Key, now: u64,
+    display: Option<den.editing.DisplayInput>)
+{
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    let editor = buffer.editor()
+    let generation = editor.text_revision()
+    let mode = editor.mode()
+    let _ = s.buffers.handle(id, key, display)
+    s.sync_explorer_draft(i, generation)
+    s.search.view_state.forget_landing()
+    s.park_document()
+    if mode == .Insert && (key is .Escape | .Cancel) {
+        if move s.explorer.trees[i].naming.take() is .Some(path) {
+            let .Some(updated) = s.buffers.get(id) else { return }
+            let tree = s.explorer.trees[i]
+            let text = updated.editor().source()
+            if tree.list.row(path) is .Some(row) && text.line(row) is .Some(line) && line.start == line.end {
+                s.remove_explorer_draft(i, row)
+            } else {
+                // The new row and its first name are one undoable plan action.
+                let list = tree.list.clone()
+                let edits = tree.draft(text)
+                s.install_explorer_projection(i, move list, edits)
+            }
+        }
+    }
+    s.queue_search_refresh(now)
+}
+
+fn Session.explorer_trash(mut s: Session, now: u64) {
+    let .Some(i) = s.explorer.index(s.active.id) else { return }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let editor = buffer.editor()
+    let row = editor.source().line_of(editor.cursor())
+    let generation = editor.text_revision()
+    if row >= s.explorer.trees[i].list.rows.len() { return }
+    let entry = s.explorer.trees[i].list.rows[row].entry
+    if entry.creation.is_some() { s.remove_explorer_draft(i, row); return }
+    s.buffers.cancel_pending(s.active.id)
+    if entry.directory { s.notify("Explorer cannot Trash directories", now); return }
+    if s.buffers.explorer_mark_trash(s.active.id, row) {
+        s.sync_explorer_draft(i, generation)
+        s.park_document()
+        s.queue_search_refresh(now)
+    }
+}
+
+fn Session.explorer_undo_base(mut s: Session, i: u64) -> bool {
+    let .Some(b) = s.buffers.get(s.active.id) else { return false }
+    let tree = s.explorer.trees[i]
+    if tree.edited.is_empty() || b.editor().current_revision() != 0 { return false }
+    let row = 0u64
+    for edited in tree.edited.items_view() { row = std.num.max(row, edited) }
+    s.remove_explorer_draft(i, row)
+    true
+}
+
+fn Session.remove_explorer_draft(mut s: Session, i: u64, row: u64) {
+    let tree = s.explorer.trees[i]
+    let .Some(b) = s.buffers.get(tree.item) else { return }
+    let edits = tree.draft(b.editor().source())
+    let entry = tree.list.rows[row].entry
+    let _ = edits.remove(entry.path)
+    let entries: Vec<den.explorer.Entry> = []
+    for r in tree.list.rows { entries.push(r.entry.clone()) }
+    let expanded = tree.expanded.clone()
+    let list = explorer_listing(move entries, mut expanded, "", tree.git)
+    list.carry_draft(tree.list, edits)
+    s.install_explorer_projection(i, move list, edits)
+}
+
+fn Session.explorer_create(mut s: Session, i: u64, kind: den.explorer.Creation, now: u64) {
+    let tree = s.explorer.trees[i]
+    if tree.list.rows.len() >= den.explorer.ROW_LIMIT || tree.edited.len() >= den.explorer.PLAN_LIMIT {
+        s.notify("Explorer plan or listing at its entry limit", now)
+        return
+    }
+    let .Some(buffer) = s.buffers.get(tree.item) else { return }
+    let editor = buffer.editor()
+    let row = editor.source().line_of(editor.cursor())
+    let folder = ""
+    let parent = tree.root.identity
+    let depth = 0u64
+    if row < tree.list.rows.len() {
+        let here = tree.list.rows[row].entry
+        if here.directory && here.creation.is_none() {
+            folder = here.path.clone()
+            parent = here.identity
+            depth = here.depth + 1
+        } else {
+            folder = here.parent_path().to_owned()
+            parent = here.parent
+            depth = here.depth
+        }
+    }
+    if depth > den.explorer.DEPTH_LIMIT { s.notify("Explorer depth limit reached", now); return }
+    s.explorer.serial += 1
+    let suffix = "\0${s.explorer.serial}"
+    let path = if folder.is_empty() { move suffix } else { "$folder/$suffix" }
+    let create = den.explorer.Entry { name_at: if folder.is_empty() { 0 } else { folder.len() + 1 }, path: path.clone(), depth, directory: false,
+        identity: parent, parent, creation: .Some(kind) }
+    let edits = tree.draft(editor.source())
+    edits.insert(path.clone(), "")
+    let list = tree.list.clone()
+    list.rows.push(den.explorer.Row { entry: move create, expanded: false, mark: .Untracked })
+    list.rows.sort_by(|a, b| den.explorer.tree_order(a.entry, b.entry))
+    list.index_paths()
+    let row = list.row(path) ?? 0
+    s.install_explorer_projection(i, move list, edits)
+    s.explorer.trees[i].naming = .Some(move path)
+    s.land_explorer_row(row)
+    s.edit_explorer(i, .Text("i"), now, .None)
+}
+
+fn Session.land_explorer_row(mut s: Session, row: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let at = buffer.editor().source().line_start(row) ?? 0
+    let _ = s.buffers.jump_to(s.active.id, at)
+    s.search.view_state.forget_landing()
+    s.park_document()
+}
+
+fn Session.install_explorer_projection(mut s: Session, i: u64, move list: den.explorer.Listing, edits: Map<str, str>) {
+    let tree = s.explorer.trees[i]
+    let id = tree.item
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    let editor = list.name_editor(edits)
+    let old = buffer.editor().source()
+    let next = editor.source()
+    s.park_document()
+    s.workspace.map_explorer_positions(id, |p| remap_explorer_position(p, tree.list, list, old, next))
+    let changed = Set.new<u64>()
+    for path in edits.keys() {
+        if list.row(path) is .Some(row) { let _ = changed.insert(row) }
+    }
+    s.buffers.replace_snapshot(id, move editor)
+    s.buffers.mark_explorer_pending(id, !changed.is_empty())
+    if s.active.id == id {
+        s.active = active_document(s.workspace.active())
+        let _ = s.buffers.jump_to(id, s.workspace.active().current.position.cursor)
+        s.reset_search_view()
+    }
+    s.explorer.trees[i].list = move list
+    s.explorer.trees[i].edited = move changed
+    s.explorer.last = .None
+}

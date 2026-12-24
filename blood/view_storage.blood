@@ -1,0 +1,155 @@
+namespace den.view
+
+@derive(Copy)
+struct DocumentText { flat: view str = "", storage: view den.text_store.Text, indexed: bool = false }
+
+fn DocumentText.len(doc: DocumentText) -> u64 { if doc.indexed { doc.storage.len() } else { doc.flat.len() } }
+fn DocumentText.byte(doc: DocumentText, at: u64) -> u8 { if doc.indexed { doc.storage.byte(at) } else { doc.flat.byte(at) } }
+
+fn DocumentText.info(doc: DocumentText, caret: u64, lines: Option<LineMap>) -> LineInfo {
+    if doc.indexed { return storage_line_info(doc.storage, caret) }
+    if lines is .Some(map) { map.at(doc.flat, caret) } else { lines_at(doc.flat, caret) }
+}
+
+fn DocumentText.start_of(doc: DocumentText, row: u64, info: LineInfo, lines: Option<LineMap>) -> u64 {
+    if doc.indexed {
+        return doc.storage.line_start(row) ?? doc.storage.len()
+    }
+    if lines is .Some(map) { return map.start_of(doc.flat, row, info) }
+    let at = info.start
+    for _ in row..info.row { at = previous_start(doc.flat, at) }
+    at
+}
+
+fn DocumentText.line(doc: DocumentText, row: u64, start: u64) -> den.text_store.Line {
+    if doc.indexed {
+        let text = doc.storage
+        return text.line(row) ?? den.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
+    }
+    let lf = line_feed(doc.flat, start)
+    den.text_store.Line { start, end: line_content_end(doc.flat, start, lf), next: if lf == doc.flat.len() { lf } else { lf + 1 } }
+}
+
+// A projection fragment ends on a real grapheme boundary. Most fragments
+// borrow bytes directly; if a cluster straddles the cut, the next iteration
+// either borrows a new fragment or assembles just the indivisible cluster.
+fn fragment_end(text: den.text_store.Text, at: u64, chunk_len: u64, end: u64) -> u64 {
+    let cut = at + chunk_len
+    if cut == end { return cut }
+    text.caret(cut, false)
+}
+
+fn storage_metrics(g: terminal.Grid, text: den.text_store.Text, line: den.text_store.Line, caret: u64,
+    mut scratch: str) -> (u64, u64)
+{
+    let at = line.start
+    let col = 0u64
+    while at < line.end {
+        let chunk = text.chunk(at, line.end)
+        let cut = fragment_end(text, at, chunk.len(), line.end)
+        if cut > at {
+            let (column, width) = caret_metrics(g, chunk, 0, cut - at, caret - at, col)
+            if caret < cut { return (column, width) }
+            col = column
+            at = cut
+        } else {
+            let next = text.next_from(at, mut scratch)
+            let ok = text.read_into(den.text_store.Span { start: at, end: next }, mut scratch)
+            assert ok
+            let (column, width) = caret_metrics(g, scratch, 0, scratch.len(), caret - at, col)
+            if caret < next { return (column, width) }
+            col = column
+            at = next
+        }
+    }
+    (col, 1)
+}
+
+fn paint_storage_row(mut g: terminal.Grid, row: Row, text: den.text_store.Text, line: den.text_store.Line,
+    ink: DocumentInk, selection: SelectionPaint, search: Option<SearchPaint>, preview: Option<u64>,
+    source: Option<SourcePaint>, syntax: den.theme.SyntaxTheme, mut scratch: str)
+{
+    paint_storage_fragment(mut g, row, text, line, line.start, line.end, true, false,
+        ink, selection, search, preview, source, syntax, mut scratch)
+}
+
+fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: den.text_store.Text, line: den.text_store.Line,
+    from: u64, to: u64, last: bool, wrapped: bool, ink: DocumentInk, selection: SelectionPaint,
+    search: Option<SearchPaint>, preview: Option<u64>, source: Option<SourcePaint>, syntax: den.theme.SyntaxTheme,
+    mut scratch: str)
+{
+    let clip = terminal.clip_rect(g)
+    let clip_right = clip.x.to_u64() + clip.w.to_u64()
+    if clip_right <= row.x { return }
+    let right = std.num.min(row.left + row.width, row.left + clip_right - row.x)
+    if source is .Some(paint) && paint.quote_editor is .Some(editor) && editor.quote_label(line.start) is .Some(label) {
+        if from == line.start && row.left == 0 {
+            let base = if visual_hit(selection.span, line.start, line.end) { ink.selected } else { ink.plain }
+            let label_ink = syntax_ink(base, .Some(.Comment), syntax, false)
+            let width = right - row.left
+            let _ = terminal.put_str_clipped(mut g, row.x, row.y, width, "▸ ", label_ink)
+            if width > 2 {
+                let cut: ui.tokens.Cut = if label.starts_with("/") { .Left } else { .Right }
+                let fit = ui.tokens.trim_with(label, 0, label.len(), width - 2, cut, g.width_method)
+                let x = row.x + 2
+                if fit.head > 0 {
+                    x = terminal.put_str_range(mut g, x, row.y, width - 2, label, 0, fit.head, label_ink)
+                }
+                if fit.dots {
+                    x = terminal.put_str_clipped(mut g, x, row.y, row.x + width - x, "…", label_ink)
+                    if fit.tail < label.len() {
+                        let _ = terminal.put_str_range(mut g, x, row.y, row.x + width - x, label, fit.tail, label.len(), label_ink)
+                    }
+                }
+            }
+        }
+        return
+    }
+    let at = from
+    let column = if wrapped { row.left } else { 0u64 }
+    loop {
+        let chunk = text.chunk(at, to)
+        let cut = fragment_end(text, at, chunk.len(), to)
+        if cut > at || at == to {
+            let fragment = RowFragment { origin: at, to: cut - at, next: line.next, row_start: line.start,
+                column, last: last && cut == to, wrapped }
+            column = paint_fragment(mut g, row, chunk, fragment, ink, selection, search, preview, source, syntax)
+            at = cut
+        } else {
+            let next = text.next_from(at, mut scratch)
+            let ok = text.read_into(den.text_store.Span { start: at, end: next }, mut scratch)
+            assert ok
+            let fragment = RowFragment { origin: at, to: scratch.len(), next: line.next, row_start: line.start,
+                column, last: last && next == to, wrapped }
+            column = paint_fragment(mut g, row, scratch, fragment, ink, selection, search, preview, source, syntax)
+            at = next
+        }
+        if at >= to || column >= right { break }
+    }
+}
+
+/// Indexed document with the pane's parked caret (no active selection).
+pub fn draw_storage_with_syntax(mut g: terminal.Grid, area: den.layout.Area, mut viewport: Viewport,
+    text: den.text_store.Text, cursor: u64, theme: den.theme.Theme, source: SourcePaint) -> DocumentCaret
+{
+    let doc = DocumentText { flat: "", storage: text, indexed: true }
+    paint_document(mut g, area, mut viewport, doc, cursor,
+        theme, SelectionPaint {}, .None, .Some(source))
+}
+
+/// Layout counterpart for directional focus before another frame is drawn.
+pub fn Viewport.storage_caret(v: Viewport, text: den.text_store.Text, cursor: u64, area: den.layout.Area) -> den.layout.Caret {
+    if area.width == 0 || area.height == 0 { return den.layout.Caret {} }
+    let row = text.line_of(cursor)
+    let lines = text.line_count()
+    let numbers = std.num.min(7, digits(lines))
+    let gutter = if area.width > numbers + 1 { numbers + 1 } else { 0 }
+    let width = area.width - gutter
+    let top = std.num.min(keep_visible(v.top, area.height, row, 1), lines - std.num.min(area.height, lines))
+    let .Some(line) = text.line(row) else { return den.layout.Caret {} }
+    let col = text.column_at(line.start, std.num.min(cursor, line.end))
+    let span = if cursor < line.end { text.cell_width(cursor, text.next(cursor), col) } else { 1u64 }
+    let left = if width > v.width { v.left - std.num.min(v.left, width - v.width) } else { v.left }
+    let first = keep_visible(left, width, col, std.num.min(span, width))
+    den.layout.Caret { column: gutter + col - first, row: row - top }
+}

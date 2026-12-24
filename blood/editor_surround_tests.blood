@@ -1,0 +1,125 @@
+namespace den.editing
+
+test "ys resolves the yank motion without a register write and dot resolves it again" {
+    let original = "élan first\r\nother row\r\nlet x = \"alpha beta\";"
+    let e = Editor.new(original.clone())
+    e.visual_keys("yiwys$")
+    assert e.text() == original
+    assert e.mode() == .Normal
+    assert e.pending() == "ys$"
+    e.visual_keys(")j0.")
+    assert e.text() == "(élan first)\r\n(other row)\r\nlet x = \"alpha beta\";"
+    e.visual_keys("uuG0f\"ysi\"]")
+    assert e.text() == "élan first\r\nother row\r\nlet x = \"[alpha beta]\";"
+    assert e.surround_preview().is_none()
+    assert_register(e, "\"", "élan", .Characterwise)
+}
+
+test "surround previews real linewise bytes, cancels and refuses invalid delimiters" {
+    let original = "  one\r\n  two\r\n  three"
+    let e = Editor.new(original.clone())
+    e.visual_keys("2yss")
+    assert e.awaiting_surround_delimiter()
+    assert e.surround_preview() == .Some(SelectedSpan { start: 2, end: 12 })
+    assert e.cursor() == 0
+    e.visual_keys("]")
+    assert e.text() == "  [one\r\n  two]\r\n  three"
+    e.visual_keys("uysj\x1bjys$$x")
+    assert e.text() == original
+    assert e.pending().is_empty()
+    assert e.surround_preview().is_none()
+    e.visual_keys("Gyss}")
+    assert e.text() == "  one\r\n  two\r\n  {three}"
+}
+
+test "surround refusal clears lookup pending immediately and failed commands preserve dot and redo" {
+    let e = Editor.new("alpha beta")
+    e.visual_keys("ysi]")
+    assert !e.awaiting_surround_delimiter()
+    assert e.pending().is_empty()
+    e.visual_keys("l")
+    assert e.cursor() == 1
+    assert e.text() == "alpha beta"
+    e.visual_keys("gs]u2cs)]2ds)2gs]2d2s)")
+    assert e.text() == "alpha beta"
+    for keys in ["2cs)]", "c2s)]", "2ds)", "2gs]"] {
+        let counted = Editor.new("((x))")
+        counted.visual_keys("2l")
+        counted.visual_keys(keys)
+        assert counted.text() == "((x))"
+        assert counted.cursor() == 2
+        assert counted.pending().is_empty()
+    }
+    e.visual_keys("\x123w2..")
+    assert e.text() == "[alpha] [beta]"
+    let too_many = Editor.new("word")
+    too_many.visual_keys("10001ysiwx")
+    assert too_many.text() == "word"
+    assert too_many.pending().is_empty()
+}
+
+test "change and delete surround stay local, preserve content and redo one transaction" {
+    let original = "(( 界 ))\r\n{\r\n  Ω\r\n}\r\n{next}\r\n"
+    let e = Editor.new(original.clone())
+    e.visual_keys("3lds)")
+    assert e.text() == "( 界 )\r\n{\r\n  Ω\r\n}\r\n{next}\r\n"
+    e.visual_keys("j0cs}]4gg.")
+    assert e.text() == "( 界 )\r\n[\r\n  Ω\r\n]\r\n{next}\r\n"
+    e.visual_keys("5gg.")
+    assert e.text() == "( 界 )\r\n[\r\n  Ω\r\n]\r\n[next]\r\n"
+    e.visual_keys("uuu")
+    assert e.text() == original
+    e.visual_keys("3\x12")
+    assert e.text() == "( 界 )\r\n[\r\n  Ω\r\n]\r\n[next]\r\n"
+    let local = Editor.new("ahead (body) 'quoted'")
+    local.visual_keys("ds)ds'gs<")
+    assert local.text() == "<ahead> (body) 'quoted'"
+    let quote = Editor.new("'a\\'b' \"other\"")
+    quote.visual_keys("cs'`")
+    assert quote.text() == "`a\\'b` \"other\""
+}
+
+test "Visual S wraps characterwise, linewise and rectangular selections and repeats their shape" {
+    let chars = Editor.new("abc wider")
+    chars.visual_keys("vlS)fw.")
+    assert chars.text() == "(ab)c (wi)der"
+    let lines = Editor.new("  a\r\n b\r\nrest")
+    lines.visual_keys("VjS]")
+    assert lines.text() == "[  a\r\n b]\r\nrest"
+    lines.visual_keys("u")
+    assert lines.text() == "  a\r\n b\r\nrest"
+    let block = Editor.new("abc\r\n\r\ndef\r\nghi\r\n\r\njkl")
+    block.visual_keys("l\x16l2jS]3j0l.")
+    assert block.text() == "a[bc]\r\n\r\nd[ef]\r\ng[hi]\r\n\r\nj[kl]"
+    block.visual_keys("u")
+    assert block.text() == "a[bc]\r\n\r\nd[ef]\r\nghi\r\n\r\njkl"
+    block.visual_keys("u")
+    assert block.text() == "abc\r\n\r\ndef\r\nghi\r\n\r\njkl"
+}
+
+test "counted ys recipes resolve the counted target and macro playback uses the same keys" {
+    let count = Editor.new("one two three four\nalpha beta gamma delta")
+    count.visual_keys("2ys2iw)j03.")
+    assert count.text() == "(one two three four)\n(alpha beta gamma) delta"
+    let e = Editor.new("first\nsecond\n")
+    e.visual_keys("qaysiw]j0q")
+    e.visual_keys("@a")
+    assert e.text() == "[first]\n[second]\n"
+    assert e.macro_error().is_none()
+    e.visual_keys("@a")
+    assert e.macro_error() == .Some(.Refused)
+    assert e.pending().is_empty()
+}
+
+test "external caret and text changes clear pending surround previews" {
+    let e = Editor.new("one two")
+    e.visual_keys("ysiw")
+    assert e.surround_preview() == .Some(SelectedSpan { start: 0, end: 3 })
+    e.jump_to(4)
+    assert e.surround_preview().is_none()
+    e.visual_keys("ysiw")
+    assert e.surround_preview() == .Some(SelectedSpan { start: 4, end: 7 })
+    assert e.replace_range(0, 3, "new", 0)
+    assert e.surround_preview().is_none()
+    assert e.pending().is_empty()
+}

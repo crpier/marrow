@@ -1,0 +1,553 @@
+namespace den.buffers;
+
+priv fn buffer(s: Store, id: Id) -> view Buffer fails { Error } {
+    let .Some(opened) = s.get(id) else { fail .Gone }
+    opened
+}
+
+priv fn insert(mut s: Store, id: Id, text: str) needs { std.test.Asserts } {
+    assert s.handle(id, .Text("i"))
+    assert s.handle(id, .Text(text.clone()))
+    assert s.handle(id, .Escape)
+}
+
+priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "buffer text revisions ignore UI keys and reject stale edits across undo and reload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-text-rev")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        write_fixture(path, "foo bar\n")?
+        let s = Store.new()
+        let id = s.open(path)?
+        let start = buffer(s, id)?.revision()
+        for key in [den.editing.Key.Right, .Text("d"), .Escape, .BlockVisual, .Escape, .Text("i"), .Escape] {
+            assert s.handle(id, key)
+            assert buffer(s, id)?.revision() == start
+        }
+        assert s.handle(id, .Text("i"))
+        assert !s.replace_range(id, start, 0, 3, "baz", 0)  // not in Normal
+        assert s.handle(id, .Text("x"))
+        let live = buffer(s, id)?.revision()
+        assert live > start
+        assert s.handle(id, .Escape)
+        assert buffer(s, id)?.revision() == live
+        assert s.handle(id, .Text("u"))
+        let undone = buffer(s, id)?.revision()
+        assert undone > live && buffer(s, id)?.editor().text() == "foo bar\n"
+        assert !s.replace_range(id, start, 0, 3, "baz", 0)
+        assert s.handle(id, .Right)
+        assert s.replace_range(id, undone, 0, 3, "baz", 0)  // fixed range; cursor only moved
+        let edited = buffer(s, id)?.revision()
+        assert edited > undone
+        assert !s.replace_range(id, edited, 0, 3, "baz", 0)
+        assert buffer(s, id)?.revision() == edited
+        s.reload(id, true)?
+        let reloaded = buffer(s, id)?.revision()
+        assert reloaded > edited
+        assert !s.replace_range(id, edited, 0, 3, "qux", 0)
+        assert buffer(s, id)?.editor().text() == "foo bar\n"
+        s.reload(id, false)?
+        assert buffer(s, id)?.revision() > reloaded
+    }
+}
+
+test "backing save persists both undo branches under a new state root" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let alias = dir.join("alias.txt")?
+        let state = dir.join("state/nested")?
+        write_fixture(path, "base\r\n")?
+        std.sys.Fs.symlink("note.txt", alias)?
+
+        let s = Store.new()
+        s.set_state_root(.Some(state.clone()))
+        let id = s.open(alias)?
+        insert(mut s, id, "👩‍💻")
+        let abandoned = buffer(s, id)?.editor().current_revision()
+        assert s.handle(id, .Text("u"))
+        insert(mut s, id, "é")
+        let saved = buffer(s, id)?.editor().current_revision()
+        assert s.save(id, "")? is .Saved(actual) && actual == path
+        assert s.take_history_warning().is_none()
+        let history_dir = std.path.join(state, "den/undo-blood-v1")
+        let history_entries = std.sys.Fs.list(history_dir)?
+        assert history_entries.len() == 1 && history_entries[0].kind == .File
+        let sidecar = std.path.join(history_dir, history_entries[0].name)
+        assert (std.sys.Fs.stat(history_dir)?.mode & 0o077u16) == 0
+        assert (std.sys.Fs.stat(sidecar)?.mode & 0o077u16) == 0
+        assert s.handle(id, .Text("u"))
+        insert(mut s, id, "not saved")
+
+        let plain = Store.new()
+        let plain_id = plain.open(path)?
+        assert plain.handle(plain_id, .Text("u"))
+        assert buffer(plain, plain_id)?.editor().text() == "ébase\r\n"
+
+        let reopened = Store.new()
+        reopened.set_state_root(.Some(state.clone()))
+        let id = reopened.open(path)?
+        assert reopened.take_history_warning().is_none()
+        assert buffer(reopened, id)?.editor().history().len() == 3
+        assert buffer(reopened, id)?.editor().current_revision() == saved
+        assert !buffer(reopened, id)?.dirty()
+        assert reopened.handle(id, .Text("u"))
+        assert buffer(reopened, id)?.editor().text() == "base\r\n"
+        assert buffer(reopened, id)?.editor().history().redo_branches() == [abandoned, saved]
+        assert reopened.handle(id, .Redo)
+        assert buffer(reopened, id)?.editor().text() == "ébase\r\n"
+        assert !buffer(reopened, id)?.dirty()
+    }
+}
+
+test "first write seals live Insert but export does not split it or persist a copy's history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-insert-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("named.txt")?
+        let copy = dir.join("export.txt")?
+        let state = dir.join("state")?
+        let s = Store.new()
+        s.set_state_root(.Some(state.clone()))
+        let id = s.open("")?
+        assert s.handle(id, .Text("3"))
+        assert s.handle(id, .Text("i"))
+        assert s.handle(id, .Text("before"))
+        assert s.save(id, path)? is .Saved(actual) && actual == path
+        assert !buffer(s, id)?.dirty() && buffer(s, id)?.editor().mode() == .Insert
+        let saved = buffer(s, id)?.editor().current_revision()
+        assert saved == 1
+        assert s.handle(id, .Text("-exported"))
+        assert s.save(id, copy)? is .Exported(actual) && actual == copy
+        assert buffer(s, id)?.dirty() && buffer(s, id)?.editor().current_revision() == saved
+        assert s.handle(id, .Text("-later"))
+        assert s.handle(id, .Escape)
+        assert buffer(s, id)?.editor().text() == "before-exported-later"
+        assert s.handle(id, .Text("u"))
+        assert buffer(s, id)?.editor().text() == "before" && !buffer(s, id)?.dirty()
+        assert s.take_history_warning().is_none()
+        assert std.sys.Fs.read_text(path)? == "before"
+        assert std.sys.Fs.read_text(copy)? == "before-exported"
+
+        let reopened = Store.new()
+        reopened.set_state_root(.Some(state.clone()))
+        let named = reopened.open(path)?
+        let exported = reopened.open(copy)?
+        assert reopened.handle(named, .Text("u"))
+        assert buffer(reopened, named)?.editor().text() == ""
+        assert reopened.handle(exported, .Text("u"))
+        assert buffer(reopened, exported)?.editor().text() == "before-exported"
+    }
+}
+
+test "failed backing write leaves the live Insert group and history storage untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-refused-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let state = dir.join("state")?
+        write_fixture(path, "original")?
+        let s = Store.new()
+        s.set_state_root(.Some(state.clone()))
+        let id = s.open(path)?
+        assert s.handle(id, .Text("i"))
+        assert s.handle(id, .Text("first"))
+        write_fixture(path, "external")?
+        let refused = try { let _ = s.save(id, "")?; false } catch {
+            Error.File(e) => e.message().contains("Disk changed"),
+            e => fail move e,
+        }
+        assert refused
+        assert s.take_history_warning().is_none()
+        assert !std.sys.Fs.exists(state)?
+        assert std.sys.Fs.read_text(path)? == "external"
+        assert s.handle(id, .Text("second"))
+        assert s.handle(id, .Escape)
+        assert s.handle(id, .Text("u"))
+        assert buffer(s, id)?.editor().text() == "original"
+    }
+}
+
+test "unsafe state subdirectory warns on restore and write without hiding document success" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-unsafe-state")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let state = dir.join("state")?
+        let outside = dir.join("outside")?
+        let link = std.path.join(state, "den")
+        std.sys.Fs.create_dir(state)?
+        std.sys.Fs.create_dir(outside)?
+        std.sys.Fs.symlink(outside, link)?
+        write_fixture(path, "base")?
+        let s = Store.new()
+        s.set_state_root(.Some(state.clone()))
+        let id = s.open(path)?
+        let .Some(read) = s.take_history_warning() else { assert false; return }
+        assert read.operation is .Restore && read.path == path
+        assert read.issue is .History(den.history.Error.UnsafeStorage)
+        assert read.message().contains("Undo history ignored") && read.message().contains(path)
+        assert s.take_history_warning().is_none()
+        insert(mut s, id, "+")
+        assert s.save(id, "")? is .Saved(actual) && actual == path
+        let .Some(write) = s.take_history_warning() else { assert false; return }
+        assert write.operation is .Persist && write.path == path
+        assert write.issue is .History(den.history.Error.UnsafeStorage)
+        assert write.message().contains("Undo history not written")
+        assert !buffer(s, id)?.dirty() && std.sys.Fs.read_text(path)? == "+base"
+        assert std.sys.Fs.list(outside)?.is_empty()
+        assert s.handle(id, .Text("u"))
+        assert buffer(s, id)?.editor().text() == "base"
+
+        let blocked = dir.join("not-a-directory")?
+        write_fixture(blocked, "file")?
+        s.set_state_root(.Some(blocked.clone()))
+        assert s.save(id, "")? is .Saved(_)
+        let .Some(io) = s.take_history_warning() else { assert false; return }
+        assert io.operation is .Persist && io.issue is .Io(_)
+        assert std.sys.Fs.read_text(path)? == "base"
+    }
+}
+
+test "mismatching or missing backing files and explicit reloads do not resurrect undo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-stale-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let state = dir.join("state")?
+        write_fixture(path, "x")?
+        let s = Store.new()
+        s.set_state_root(.Some(state.clone()))
+        let id = s.open(path)?
+        assert s.handle(id, .Text("x"))
+        assert s.save(id, "")? is .Saved(_)
+        assert s.take_history_warning().is_none()
+        s.reload(id, false)?
+        assert s.handle(id, .Text("u"))
+        assert buffer(s, id)?.editor().history().len() == 1
+        assert buffer(s, id)?.editor().text().is_empty()
+        assert s.close(id, false) == .Closed
+
+        write_fixture(path, "external")?
+        let changed = s.open(path)?
+        assert s.handle(changed, .Text("u"))
+        assert buffer(s, changed)?.editor().text() == "external"
+        assert s.take_history_warning().is_none()
+        assert s.close(changed, false) == .Closed
+        std.sys.Fs.remove(path)?
+        let absent = s.open(path)?
+        assert s.handle(absent, .Text("u"))
+        assert buffer(s, absent)?.editor().text().is_empty()
+        assert buffer(s, absent)?.editor().history().len() == 1
+        assert s.take_history_warning().is_none()
+    }
+}
+
+test "open authenticates same-length disk changes and starts a new root after corrupt history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-open-history-digest")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let state = dir.join("state")?
+        write_fixture(path, "é\r\nold")?
+        let s = Store.new()
+        s.set_state_root(.Some(state.clone()))
+        let id = s.open(path)?
+        insert(mut s, id, "+")
+        assert s.save(id, "")? is .Saved(_)
+        assert s.take_history_warning().is_none()
+        assert s.close(id, false) == .Closed
+
+        // The text touched by the original splice still matches; only the
+        // saved digest should make this a clean miss rather than a restore.
+        write_fixture(path, "+é\r\nOld")?
+        let changed = s.open(path)?
+        assert s.take_history_warning().is_none()
+        assert buffer(s, changed)?.editor().history().len() == 1
+        assert buffer(s, changed)?.editor().text() == "+é\r\nOld"
+        assert s.close(changed, false) == .Closed
+
+        // Restore the exact disk bytes, but damage the first node, leaving
+        // the saved digest intact. A matching digest is not a replay check.
+        let saved = "+é\r\nold"
+        write_fixture(path, saved)?
+        let history_dir = std.path.join(state, "den/undo-blood-v1")
+        let entries = std.sys.Fs.list(history_dir)?
+        assert entries.len() == 1
+        let sidecar = std.path.join(history_dir, entries[0].name)
+        let bytes = std.sys.Fs.read(sidecar)?
+        bytes.set(48, 1u8)? // DENUNDO1 root's parent field, required to be zero.
+        std.sys.Fs.write(sidecar, bytes)?
+
+        let reopened = s.open(path)?
+        let .Some(warning) = s.take_history_warning() else { assert false; return }
+        assert warning.operation is .Restore && warning.issue is .History(den.history.Error.Invalid)
+        assert buffer(s, reopened)?.editor().history().len() == 1
+        assert buffer(s, reopened)?.editor().text() == saved && !buffer(s, reopened)?.dirty()
+        insert(mut s, reopened, "!")
+        assert s.save(reopened, "")? is .Saved(_)
+        assert s.take_history_warning().is_none()
+        assert s.close(reopened, false) == .Closed
+
+        let next = s.open(path)?
+        assert s.take_history_warning().is_none()
+        assert buffer(s, next)?.editor().history().len() == 2
+        assert s.handle(next, .Text("u"))
+        assert buffer(s, next)?.editor().text() == saved && buffer(s, next)?.dirty()
+        assert std.sys.Fs.read_text(path)? == "!+é\r\nold"
+    }
+}
+
+test "large startup opens exact UTF-8 bytes and restores the saved undo tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("den-large-startup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let state = dir.join("state")?
+        let text = std.text.repeat("é abcdefghijkl\r\n", 525_000)
+        text.push("tail without newline")
+        write_fixture(path, text)?
+
+        let s = Store.new()
+        s.set_state_root(.Some(move state))
+        let id = s.open_startup(path)?
+        assert buffer(s, id)?.editor().text() == text && !buffer(s, id)?.dirty()
+        insert(mut s, id, "+")
+        assert s.open_startup(path)? == id && buffer(s, id)?.dirty()
+        assert s.save(id, "")? is .Saved(_)
+        assert s.take_history_warning().is_none()
+        assert s.close(id, false) == .Closed
+
+        let reopened = s.open_startup(path)?
+        assert s.take_history_warning().is_none()
+        assert buffer(s, reopened)?.editor().history().len() == 2 && !buffer(s, reopened)?.dirty()
+        assert s.handle(reopened, .Text("u"))
+        assert buffer(s, reopened)?.editor().text() == text && buffer(s, reopened)?.dirty()
+        assert std.sys.Fs.read_text(path)? == "+$text"
+    }
+}
+
+priv fn keys(mut s: Store, id: Id, ascii: str) needs { std.test.Asserts } {
+    for i in 0..ascii.len() {
+        assert s.handle(id, .Text(std.text.from_scalar(ascii.byte(i).to_u32())))
+    }
+}
+
+test "opening and reloading a Python buffer enables file-type edits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-python")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source.py")?
+        write_fixture(path, "one")?
+        let s = Store.new()
+        let id = s.open(path)?
+        keys(mut s, id, ">>")
+        assert buffer(s, id)?.editor().text() == "    one"
+        write_fixture(path, "two\n\tpass")?
+        s.reload(id, true)?
+        keys(mut s, id, "gcc>>")
+        assert buffer(s, id)?.editor().text() == "\t# two\n\tpass"
+        keys(mut s, id, "uuu")
+        assert buffer(s, id)?.editor().text() == "two\n\tpass"
+        assert !buffer(s, id)?.dirty()
+    }
+}
+
+test "first write sets the comment style without resetting undo; export leaves it unchanged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-file-type")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source.lua")?
+        let copy = dir.join("export.py")?
+        let s = Store.new()
+        let id = s.open("")?
+        insert(mut s, id, "draft")
+        keys(mut s, id, "gcc")
+        assert buffer(s, id)?.editor().text() == "draft"
+        assert s.handle(id, .Escape)
+        assert s.save(id, path)? is .Saved(actual) && actual == path
+        keys(mut s, id, "gcc")
+        assert buffer(s, id)?.editor().text() == "-- draft"
+        assert s.save(id, copy)? is .Exported(actual) && actual == copy
+        keys(mut s, id, "ugcc")
+        assert buffer(s, id)?.editor().text() == "-- draft"
+        assert std.sys.Fs.read_text(copy)? == "-- draft"
+        keys(mut s, id, "u")
+        assert !buffer(s, id)?.dirty()
+        keys(mut s, id, "u")
+        assert buffer(s, id)?.editor().text().is_empty() && buffer(s, id)?.dirty()
+        assert buffer(s, id)?.path() == path
+    }
+}
+
+test "registers and completed macros follow Store input through reload and close" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-bank")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("a.txt")?
+        let second = dir.join("b.txt")?
+        write_fixture(first, "red")?
+        write_fixture(second, "ZZ")?
+        let s = Store.new()
+        let a = s.open(first)?
+        let b = s.open(second)?
+        keys(mut s, a, "\"ayiwqaxq0@aqal")
+        assert buffer(s, a)?.editor().text() == "d"
+        assert buffer(s, a)?.editor().recording_macro() == .Some("a")
+
+        keys(mut s, b, ".")
+        assert buffer(s, b)?.editor().text() == "ZZ"
+        assert buffer(s, a)?.editor().recording_macro().is_none()
+        keys(mut s, b, "\"aP0@@")
+        assert buffer(s, b)?.editor().text() == "edZZ"
+        keys(mut s, b, "u")
+        assert buffer(s, b)?.editor().text() == "redZZ"
+        assert buffer(s, a)?.editor().text() == "d"
+
+        s.reload(b, true)?
+        keys(mut s, b, "u.")
+        assert buffer(s, b)?.editor().text() == "ZZ"
+        keys(mut s, b, "\"aP0@a")
+        assert buffer(s, b)?.editor().text() == "edZZ"
+        assert s.close(b, true) == .Closed
+        keys(mut s, a, ".")
+        assert buffer(s, a)?.editor().text().is_empty()
+        keys(mut s, a, "u\"aP0@@")
+        assert buffer(s, a)?.editor().text() == "edd"
+    }
+}
+
+test "buffers keep independent edits, carets and undo by ID" {
+    provide { std.sys.Host } {
+        let s = Store.new()
+        let a = s.open("")?
+        let b = s.open("")?
+        let c = s.open("")?
+        insert(mut s, a, "left")
+        insert(mut s, c, "right")
+        assert s.handle(c, .Text("0"))
+        assert s.adjacent(a, false) == .Some(c)
+        assert s.adjacent(a, true) == .Some(b)
+        assert s.adjacent(c, true) == .Some(a)
+        assert s.dirty_ids() == [a, c]
+        assert s.close(b, false) == .Closed
+        assert s.close(a, false) == .Dirty
+        assert s.adjacent(a, true) == .Some(c)
+        assert buffer(s, a)?.editor().cursor() == 3
+        assert buffer(s, c)?.editor().cursor() == 0
+        assert s.handle(a, .Text("u"))
+        assert buffer(s, a)?.editor().text() == ""
+        assert buffer(s, c)?.editor().text() == "right"
+        assert s.dirty_ids() == [c]
+        assert s.close(c, true) == .Closed
+        let d = s.open("")?
+        assert d != c && d != b
+        assert s.get(c).is_none()
+        assert !s.handle(c, .Text("i"))
+        assert buffer(s, d)?.editor().text().is_empty()
+    }
+}
+
+test "resolved paths share one file buffer even when backing bytes change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original.txt")?
+        let dot = dir.join("unused")?
+        std.sys.Fs.create_dir(dot)?
+        let alias = dir.join("alias.txt")?
+        std.sys.Fs.symlink("original.txt", alias)?
+        write_fixture(path, "original")?
+        let s = Store.new()
+        let id = s.open(alias)?
+        insert(mut s, id, "+")
+        assert s.open(path)? == id
+        assert s.open("$dot/../original.txt")? == id
+        assert s.adjacent(id, true) == .Some(id)
+        assert s.save(id, alias)? is .Saved(actual) && actual == path
+        assert std.sys.Fs.stat(alias)?.kind == .Symlink
+        assert std.sys.Fs.read_text(path)? == "+original"
+        let invalid: Vec<u8> = [0xffu8]
+        std.sys.Fs.write(path, invalid)?
+        assert s.open(alias)? == id
+        assert buffer(s, id)?.editor().text() == "+original"
+        assert s.dirty_ids().is_empty()
+        assert s.handle(id, .Text("u"))
+        assert s.dirty_ids() == [id]
+    }
+}
+
+test "first write and export refuse even an absent destination already open in Den" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claimed = dir.join("pending.txt")?
+        let named = dir.join("new.txt")?
+        let exported = dir.join("export.txt")?
+        let s = Store.new()
+        let existing = s.open(claimed)?
+        let scratch = s.open("")?
+        insert(mut s, existing, "pending")
+        insert(mut s, scratch, "draft")
+        let refused = try { let _ = s.save(scratch, claimed)?; false } catch {
+            e => e.message().contains("another open buffer"),
+        }
+        assert refused
+        assert !std.sys.Fs.exists(claimed)?
+        assert buffer(s, scratch)?.path().is_empty()
+        assert s.save(scratch, named)? is .Saved(actual) && actual == named
+        assert s.open(named)? == scratch
+        assert s.handle(scratch, .Text("u"))
+        assert buffer(s, scratch)?.dirty()
+        let refused_export = try { let _ = s.save(scratch, claimed)?; false } catch {
+            e => e.message().contains("another open buffer"),
+        }
+        assert refused_export
+        assert s.save(scratch, exported)? is .Exported(actual) && actual == exported
+        assert std.sys.Fs.read_text(exported)? == ""
+        assert std.sys.Fs.read_text(named)? == "draft"
+        assert !std.sys.Fs.exists(claimed)?
+        assert buffer(s, existing)?.editor().text() == "pending"
+        assert buffer(s, scratch)?.path() == named && buffer(s, scratch)?.dirty()
+    }
+}
+
+test "unsaved edits survive failed writes and failed forced reloads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-buffer-reload")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("reload.txt")?
+        write_fixture(path, "old")?
+        let s = Store.new()
+        let id = s.open(path)?
+        insert(mut s, id, "draft ")
+        write_fixture(path, "external")?
+        let refused_write = try { let _ = s.save(id, "")?; false } catch {
+            e => e.message().contains("Disk changed"),
+        }
+        assert refused_write
+        assert std.sys.Fs.read_text(path)? == "external"
+        let refused_reload = try { s.reload(id, false)?; false } catch {
+            Error.Dirty => true,
+            e => fail move e,
+        }
+        assert refused_reload
+        std.sys.Fs.remove(path)?
+        let missing_reload = try { s.reload(id, true)?; "" } catch { e => e.message() }
+        assert !missing_reload.is_empty()
+        assert buffer(s, id)?.editor().text() == "draft old"
+        assert buffer(s, id)?.editor().cursor() == 5
+        assert s.handle(id, .Text("u"))
+        assert buffer(s, id)?.editor().text() == "old" && !buffer(s, id)?.dirty()
+        write_fixture(path, "new")?
+        s.reload(id, false)?
+        assert s.open(path)? == id
+        assert s.handle(id, .Redo)
+        assert buffer(s, id)?.editor().text() == "new" && !buffer(s, id)?.dirty()
+    }
+}

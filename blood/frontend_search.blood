@@ -1,0 +1,310 @@
+namespace den.frontend
+
+const SEARCH_REFRESH_NS: u64 = 120_000_000
+
+/// Revision alone cannot identify a document: another open buffer may have the
+/// same revision, including a closed file that was opened again.
+@derive(Copy)
+struct SearchOrigin {
+    pane: den.layout.PaneId,
+    id: den.buffers.Id,
+    revision: u64,
+    cursor: u64,
+    viewport: den.view.Viewport,
+}
+
+fn Session.search_origin(s: Session) -> Option<SearchOrigin> {
+    let buffer = s.buffers.get(s.active.id)?
+    .Some(SearchOrigin { pane: s.active.pane, id: s.active.id, revision: buffer.revision(),
+        cursor: buffer.editor().cursor(), viewport: s.active.viewport })
+}
+
+fn Session.is_current(s: Session, origin: SearchOrigin) -> bool {
+    s.active.pane == origin.pane && s.active.id == origin.id && s.buffers.get(origin.id) is .Some(buffer)
+        && buffer.revision() == origin.revision
+}
+
+fn Session.restore_origin(mut s: Session, origin: SearchOrigin) {
+    if !s.is_current(origin) { return }
+    let _ = s.buffers.jump_to(origin.id, origin.cursor)
+    s.active.viewport = origin.viewport
+}
+
+struct SearchDraft { input: den.prompt.Prompt, casing: den.search.Case = .Default }
+
+struct SearchPrompt {
+    origin: SearchOrigin,
+    direction: den.search.Direction,
+    count: u64,
+    mode: den.search.Mode = .Exact,
+    draft: SearchDraft,
+    parked: [Option<SearchDraft>; 3] = [.None, .None, .None],
+    snapshot: Option<str> = .None,
+    feedback: str = "",
+    // Zero means no queued preview. An in-flight job carries its own serial.
+    due: u64 = 0,
+    submitting: bool = false,
+    failed: bool = false,
+}
+
+struct FileSearch {
+    view_state: den.search.SearchView = den.search.SearchView.new(),
+    repeat_state: den.search.RepeatSearch = den.search.RepeatSearch.new(),
+    prompt: Option<SearchPrompt> = .None,
+    last_visit: Option<den.buffers.Id> = .None,
+    histories: [den.prompt.History; 3] = [den.prompt.History.new(), den.prompt.History.new(), den.prompt.History.new()],
+    serial: u64 = 0,
+    busy: bool = false,
+    center: bool = false,
+    preview_cell: Option<den.view.ScreenCaret> = .None,
+    refresh_at: u64 = 0,
+    empty: [den.search.Span; 0] = [],
+}
+
+fn mode_index(mode: den.search.Mode) -> u64 {
+    match mode { .Exact => 0, .Fuzzy => 1, .Regex => 2 }
+}
+
+fn mode_label(mode: den.search.Mode) -> str {
+    match mode { .Exact => "Exact", .Fuzzy => "Fuzzy", .Regex => "Regex" }
+}
+
+fn SearchPrompt.query(p: SearchPrompt) -> den.search.Query {
+    den.search.Query.typed(p.mode, p.draft.input.text(), p.draft.casing)
+}
+
+fn SearchPrompt.cycle(mut p: SearchPrompt) {
+    let next = p.mode.next()
+    let previous = mode_index(p.mode)
+    let parked = std.mem.replace(mut p.parked[mode_index(next)], .None)
+    let incoming = if move parked is .Some(saved) { move saved } else {
+        SearchDraft { input: den.prompt.Prompt.new(p.draft.input.kind(), p.draft.input.text()) }
+    }
+    let bank = p.draft.input.swap_bank(den.editing.Bank.new())
+    let _ = incoming.input.swap_bank(move bank)
+    let active = std.mem.replace(mut p.draft, move incoming)
+    p.parked[previous] = .Some(move active)
+    p.mode = next
+}
+
+fn Session.reset_search_view(mut s: Session) {
+    s.cancel_search()
+    s.search.view_state = den.search.SearchView.new()
+    s.search.refresh_at = 0
+    s.review = .None
+}
+
+fn Session.begin_search(mut s: Session, direction: den.search.Direction, count: u64) {
+    s.cancel_search()
+    let .Some(origin) = s.search_origin() else { return }
+    s.search.serial += 1
+    s.navigation.jumps.end_run(origin.pane)
+    s.search.view_state.begin(origin.cursor, direction, count)
+    let kind = if direction == .Forward { den.prompt.Kind.Forward } else { den.prompt.Kind.Backward }
+    let prompt = SearchPrompt { origin, direction, count, draft: SearchDraft { input: den.prompt.Prompt.new(kind, "") } }
+    s.attach_prompt(mut prompt.draft.input)
+    s.refresh_search_history(mut prompt)
+    s.search.prompt = .Some(move prompt)
+}
+
+fn Session.cancel_search(mut s: Session) {
+    let .Some(prompt) = move s.search.prompt.take() else { return }
+    s.detach_prompt(mut prompt.draft.input)
+    let _ = s.search.view_state.cancel()
+    s.search.center = false
+    s.search.preview_cell = .None
+    s.restore_origin(prompt.origin)
+}
+
+fn Session.preview_search(mut s: Session, now: u64) {
+    let .Some(prompt) = s.search.prompt else { return }
+    let origin = prompt.origin
+    if !s.is_current(origin) {
+        s.cancel_search()
+        s.notify("Search canceled: document changed", now)
+        return
+    }
+    let .Some(work) = move s.take_search_work(now) else { return }
+    s.install_search(work.run(), now)
+}
+
+fn Session.accept_search(mut s: Session, now: u64) {
+    let .Some(prompt) = s.search.prompt else { return }
+    let origin = prompt.origin
+    if !s.is_current(origin) {
+        s.cancel_search()
+        s.notify("Search canceled: document changed", now)
+        return
+    }
+    let .Some(buffer) = s.buffers.get(origin.id) else { return }
+    let target = try {
+        if prompt.query().text().is_empty() {
+            s.search.view_state.accept_repeated(buffer.editor().source(), origin.revision, mut s.search.repeat_state)?
+        } else if prompt.snapshot is .Some(snapshot) {
+            s.search.view_state.accept(snapshot, origin.revision, mut s.search.repeat_state)?
+        } else { return } // A nonempty Enter may only commit a checked preview.
+    } catch { den.search.SearchError { message } => { s.notify(move message, now); return } }
+    if move s.search.prompt.take() is .Some(closed) {
+        let text = closed.draft.input.text()
+        s.search.histories[mode_index(closed.mode)].remember(text)
+        s.detach_prompt(mut closed.draft.input)
+    }
+    if target.is_none() { s.restore_origin(origin) }
+    s.land_search(target, origin.cursor, false, now)
+}
+
+fn no_modifier(mods: u8) -> bool {
+    (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+}
+
+fn cancel_key(code: u32, mods: u8) -> bool {
+    (mods == terminal.MOD_CTRL && code == 'c') || (mods == 0 && code == terminal.KEY_ESCAPE)
+}
+
+fn Session.search_key(mut s: Session, code: u32, mods: u8, body: den.layout.Area, now: u64) {
+    let .Some(p) = move s.search.prompt.take() else { return }
+    if p.submitting {
+        s.search.prompt = .Some(move p)
+        if cancel_key(code, mods) {
+            s.cancel_search()
+            s.navigation.fence = true
+        }
+        return
+    }
+    p.draft.input.set_suggestions_visible(den.view.prompt_suggestion_capacity(body, s.search.preview_cell) > 0)
+    let before = p.draft.input.mode()
+    let action: den.prompt.Action = if p.draft.input.ready() && mods == terminal.MOD_CTRL && code == 't' {
+        p.cycle()
+        .Changed
+    } else if p.draft.input.ready() && mods == terminal.MOD_CTRL && code == 'y' {
+        try {
+            p.draft.casing = if p.query().is_case_insensitive()? { .Sensitive } else { .Insensitive }
+            .Changed
+        } catch { den.search.SearchError { message } => .Refused(move message) }
+    } else if move document_key(code, mods, before) is .Some(key) { p.draft.input.handle(key) }
+    else { .None }
+    if before != p.draft.input.mode() { s.refresh_search_history(mut p) }
+    s.search.prompt = .Some(move p)
+    s.search_action(move action, now)
+}
+
+fn Session.search_paste(mut s: Session, bytes: [u8], now: u64) {
+    let .Some(p) = move s.search.prompt.take() else { return }
+    let action = if p.submitting { den.prompt.Action.None } else { p.draft.input.paste(bytes) }
+    s.search.prompt = .Some(move p)
+    s.search_action(move action, now)
+}
+
+fn Session.refresh_search_history(s: Session, mut p: SearchPrompt) {
+    p.draft.input.refresh_suggestions(s.search.histories[mode_index(p.mode)].entries(), [])
+}
+
+fn Session.search_action(mut s: Session, move action: den.prompt.Action, now: u64) {
+    match move action {
+        .Dismiss => s.cancel_search(),
+        .Changed => s.queue_search_preview(now),
+        .Submit(_) => s.submit_search(now),
+        .Refused(message) => s.notify(move message, now),
+        _ => {},
+    }
+}
+
+// Only a bare count may be handed off. Operators, finds, replacement and other
+// pending editor commands must see their next key, even if it is '/' or '?'.
+fn modal_count(pending: str) -> Option<u64> {
+    let n: u64 = 0
+    for c in pending.chars() {
+        if c < '0' || c > '9' { return .None }
+        n = std.num.min(n * 10 + (c - '0').to_u64(), 10_001)
+    }
+    .Some(std.num.max(n, 1))
+}
+
+fn search_count(pending: str) -> Option<u64> {
+    .Some(std.num.min(modal_count(pending)?, 10_000))
+}
+
+fn Session.normal_search_key(mut s: Session, code: u32, count: u64, now: u64) {
+    if code == '/' || code == '?' {
+        s.begin_search(if code == '/' { .Forward } else { .Backward }, count)
+        return
+    }
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    let editor = buffer.editor()
+    let cursor = editor.cursor()
+    s.navigation.jumps.end_run(s.active.pane)
+    let target = try {
+        if code == '*' || code == '#' {
+            den.search.enforce_limits(editor.source().len(), "")?
+            s.search.view_state.word(editor.text(), buffer.revision(), editor.cursor(),
+                if code == '*' { .Forward } else { .Backward }, count, mut s.search.repeat_state)?
+        } else {
+            s.search.view_state.repeat_in(editor.source(), buffer.revision(), editor.cursor(), count,
+                code == 'N', s.search.repeat_state)?
+        }
+    } catch { den.search.SearchError { message } => { s.notify(move message, now); return } }
+    let elsewhere = (code == 'n' || code == 'N') && s.search.last_visit.is_some() && s.search.last_visit != .Some(id)
+    s.land_search(target, cursor, elsewhere, now)
+}
+
+fn Session.land_search(mut s: Session, target: Option<den.search.Target>, origin: u64, elsewhere: bool, now: u64) {
+    s.search.last_visit = .Some(s.active.id)
+    let .Some(hit) = target else { s.search.center = false; s.notify("No matches", now); return }
+    let _ = s.buffers.jump_to(s.active.id, hit.cursor)
+    s.record_jump(.Loaded { buffer: s.active.id, offset: origin })
+    if elsewhere && s.search.repeat_state.query() is .Some(query) {
+        let match_count = position_text(s.search_position())
+        let pattern = query.text()
+        s.notify("$match_count $pattern", now)
+    }
+}
+
+fn Session.queue_search_refresh(mut s: Session, now: u64) {
+    if s.search.last_visit == .Some(s.active.id) { s.search.refresh_at = now + SEARCH_REFRESH_NS }
+}
+
+fn Session.refresh_search(mut s: Session, now: u64) {
+    s.search.refresh_at = 0
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if !s.search.view_state.needs_refresh(buffer.revision()) { return }
+    // An unsuccessful refresh must not paint offsets from the prior revision.
+    let editor = buffer.editor()
+    try {
+        den.search.enforce_limits(editor.source().len(), "")?
+        s.search.view_state.refresh(editor.text(), buffer.revision())?
+    }
+    catch { den.search.SearchError { message } => { s.notify(move message, now) } }
+}
+
+// Renderer seam: only use these byte ranges/positions for this active document
+// and revision. A substitute review supplies its own candidate span instead.
+fn Session.search_highlights(s: Session) -> [den.search.Span] from { s } {
+    if s.review.is_none() && s.buffers.get(s.active.id) is .Some(buffer) {
+        return s.search.view_state.highlights(buffer.revision())
+    }
+    s.search.empty
+}
+
+fn Session.search_position(s: Session) -> Option<den.search.Position> {
+    if s.review.is_some() { return .None }
+    let buffer = s.buffers.get(s.active.id)?
+    s.search.view_state.position(buffer.revision(), buffer.editor().cursor())
+}
+
+fn position_text(position: Option<den.search.Position>) -> str {
+    let .Some(p) = position else { return "" }
+    let total = p.total
+    if p.current is .Some(index) { "$index/$total" } else { "–/$total" }
+}
+
+fn Session.feedback(s: Session) -> str {
+    if !s.notice.is_empty() { return s.notice.clone() }
+    if s.search.prompt is .Some(prompt) {
+        if prompt.submitting { return "Searching… Esc cancels" }
+        if !prompt.feedback.is_empty() { return prompt.feedback.clone() }
+        return ""
+    }
+    if s.command is .Some(prompt) && prompt.preview_text().is_some() { return "Esc restores the draft" }
+    s.review_feedback()
+}

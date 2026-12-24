@@ -1,0 +1,20 @@
+namespace den.history
+
+test "range history: failed preimage after an earlier splice restores bytes, route and edit batch" {
+    let opening = "alpha\nbravo\n"
+    let h = History.new(opening)
+    assert h.record_change(opening, 0, "Xalpha\nbravo\n", 1)?
+    assert h.record_change("Xalpha\nbravo\n", 1, "Xalpha\nYbravo\n", 8)?
+    // The local editor normally owns the exact current text. Feed the live
+    // seam a stale preimage after a valid first reversal to exercise rollback.
+    let text = den.text_store.Text.new("Qalpha\nYbravo\n")
+    let edits: Vec<LiveSplice> = []
+    let refused = try { let _ = h.visit_storage(mut text, 0, mut edits)?; false } catch {
+        Error.StaleText => true,
+        _ => ?,
+    }
+    assert refused && h.current_id() == 2 && edits.is_empty()
+    assert h.entry(0) is .Some(root) && root.preferred_child == .Some(1)
+    assert h.entry(1) is .Some(middle) && middle.preferred_child == .Some(2)
+    assert text.slice(0, text.len()) == "Qalpha\nYbravo\n"
+}

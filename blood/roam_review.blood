@@ -1,0 +1,172 @@
+namespace den.roam
+
+const REVIEW_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq)
+enum ReviewSide { Old, New }
+
+@derive(Eq)
+struct ReviewAnchor {
+    id: str,
+    path: str,
+    side: ReviewSide,
+    first: u64,
+    last: u64,
+    quote: str,
+}
+
+struct ReviewThread { anchor: ReviewAnchor, body: str, resolved: bool, draft: bool }
+fn ReviewThread.open(thread: ReviewThread) -> bool { !thread.resolved && !thread.draft }
+
+struct ReviewSnapshot {
+    epoch: u64,
+    root: str,
+    threads: Vec<ReviewThread>,
+    by_id: Map<str, u64>,
+    open_count: u64,
+}
+
+@derive(Copy, Eq)
+enum ReviewAction { Reply, Resolve, Reopen }
+
+priv fn ReviewAction.wire(action: ReviewAction) -> str {
+    if action is .Reply { "reviewReply" } else { "reviewResolve" }
+}
+
+@derive(Copy)
+priv struct ReviewRequest { id: u64, action: ReviewAction, deadline: u64, version: u64 }
+
+@derive(Copy)
+priv struct ReviewWatch {
+    started: bool = false,
+    ready: bool = false,
+    unavailable: bool = false,
+    version: u64 = 0,
+    action: Option<ReviewRequest> = .None,
+}
+
+fn Client.review_watching(c: Client) -> bool { c.review.started }
+fn Client.review_pending(c: Client) -> bool { c.review.action.is_some() }
+fn Client.review_unavailable(c: Client) -> bool { c.review.unavailable }
+
+fn Client.review_participant(c: Client) -> bool {
+    c.attached is .Some(a) && (c.agents.is_empty() || c.agent_is_local(a.identity.conversation))
+}
+
+fn Client.check_review_recipient(c: Client, epoch: u64) fails { Error } {
+    c.check_switch(epoch)?
+    if !c.review_participant() { fail Error { message: "Pi review recipient is not available on this device" } }
+}
+
+/// The bridge's watch has no request ID. Start it once per attachment lifetime,
+/// then snapshot the latest matching event locally. Never retry a write.
+fn Client.watch_reviews(mut c: Client, epoch: u64) needs { std.sys.Clock } fails { Error } {
+    c.check_review_recipient(epoch)?
+    if c.review.started { fail Error { message: "Review watch unavailable; reattach or wait for an update" } }
+    c.enqueue(action_line("review"), std.sys.Clock.now())?
+    c.review.started = true
+}
+
+fn Client.review_action(mut c: Client, epoch: u64, action: ReviewAction, comment: str, body: str)
+    needs { std.sys.Clock } fails { Error } {
+    c.check_review_recipient(epoch)?
+    if !c.review.ready || !token_ok(comment) { fail invalid("review selection") }
+    if action is .Reply && (body.trim_view().is_empty() || body.len() > MAX_SEND_BYTES || body.contains("\0")) {
+        fail Error { message: "Use a nonempty review reply of at most 8 KiB" }
+    }
+    let id = c.next_id()?
+    let out = command_line(action.wire())
+    out.push_str(",\"id\":")
+    out.push_u64(id)
+    line_field(mut out, "comment", comment)
+    if action is .Reply { line_field(mut out, "body", body) }
+    else { out.push_str(if action is .Resolve { ",\"resolved\":true" } else { ",\"resolved\":false" }) }
+    out.push_str("}\n")
+    let now = std.sys.Clock.now()
+    c.enqueue(move out, now)?
+    c.sequence = id
+    c.review.action = .Some(ReviewRequest { id, action, version: c.review.version, deadline: now.saturating_add(RECEIPT_NS) })
+}
+
+fn Client.receive_review_result(mut c: Client, root: std.json.DocNode, action: str) -> Update fails { Error } {
+    if action == "review" {
+        if !c.review.started { return .Ignored }
+        return c.review_failed()
+    }
+    let .Some(pending) = c.review.action else { return .Ignored }
+    if action != pending.action.wire() || receipt_id(root)? != pending.id { return .Ignored }
+    // Never log a server error here: it can contain a draft operand or path.
+    c.review.action = .None
+    let accepted = root.get("error").is_none()
+    if accepted && pending.action != .Reply && c.review.version == pending.version { c.review.ready = false }
+    .ReviewReceipt { action: pending.action, accepted }
+}
+
+priv fn Client.review_failed(mut c: Client) -> Update {
+    c.review.ready = false
+    c.review.unavailable = true
+    .ReviewUnavailable
+}
+
+fn Client.receive_reviews(mut c: Client, root: std.json.DocNode) -> Update {
+    // During a handoff these are still frames from the old attached watch.
+    // Keep it current in case the handoff is refused, but never act while the
+    // handoff is pending. An attachment commit invalidates the old projection.
+    if !c.review.started || !c.review_participant() { return .Ignored }
+    let .Some(a) = c.attached else { return .Ignored }
+    let session = try { token(root, "session")? } catch {
+        Error { .. } => return c.review_failed(),
+    }
+    if session != a.identity.session { return .Ignored }
+    let snapshot = try { decode_reviews(root, a)? } catch {
+        Error { .. } => return c.review_failed(),
+    }
+    c.review.ready = true
+    c.review.unavailable = false
+    c.review.version += 1
+    .Reviews(move snapshot)
+}
+
+/// Reject ambiguous spelling on either platform, before any filesystem work.
+fn review_relative(path: str) -> bool {
+    if path.len() > MAX_PATH || !token_ok(path) || path.contains("\\") || path.contains(":") { return false }
+    let count = 0u64
+    for part in std.text.split_views(path, "/") {
+        count += 1
+        if count > 128 || part is "" | "." | ".." | ".git" { return false }
+    }
+    count != 0
+}
+
+fn decode_reviews(node: std.json.DocNode, a: Attachment) -> ReviewSnapshot fails { Error } {
+    let rows = array(node, "threads")?
+    if rows.len() > MAX_ROWS || rows.raw_bytes().len > REVIEW_BYTES { fail invalid("review size") }
+    let root = string(node, "repository", MAX_PATH)?
+    if !root.starts_with("/") || !review_relative(root[1..]) ||
+        !(a.directory == root || a.directory.starts_with("$root/")) { fail invalid("review checkout") }
+    let threads: Vec<ReviewThread> = []
+    let by_id = Map.new<str, u64>()
+    let ids = Set.new<str>()
+    let open_count = 0u64
+    let iter = rows.elems()
+    while iter.next(rows) is .Some(row) {
+        let id = token(row, "id")?
+        if !ids.insert(id.clone()) { fail invalid("duplicate review thread") }
+        if !boolean(row, "local")? || string(row, "root", MAX_PATH)? != root { continue }
+        let path = string(row, "path", MAX_PATH)?
+        if !review_relative(path) || root.len() + 1 + path.len() > MAX_PATH { continue }
+        let side: ReviewSide = match string(row, "side", 3)? {
+            "new" => .New, "old" => .Old, _ => fail invalid("review side"),
+        }
+        let first = field(row, "line")?.as_u64() ?? fail invalid("review first line")
+        let last = field(row, "endLine")?.as_u64() ?? fail invalid("review last line")
+        if first == 0 || last < first || last > MAX_JS_ID { fail invalid("review line span") }
+        let quote = string(row, "quote", REVIEW_BYTES)?
+        let thread = ReviewThread { anchor: ReviewAnchor { id, path, side, first, last, quote },
+            body: string(row, "body", REVIEW_BYTES)?, resolved: boolean(row, "resolved")?, draft: boolean(row, "draft")? }
+        if thread.open() { open_count += 1 }
+        by_id.insert(thread.anchor.id.clone(), threads.len())
+        threads.push(move thread)
+    }
+    ReviewSnapshot { epoch: a.epoch, root: move root, threads: move threads, by_id: move by_id, open_count }
+}

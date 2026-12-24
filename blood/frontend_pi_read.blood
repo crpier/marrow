@@ -1,0 +1,359 @@
+namespace den.frontend
+
+const PI_RENDER_BYTES: u64 = 512 * 1024
+const PI_RENDER_SPANS: u64 = 32768
+
+struct PiProjection {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    marks: Vec<den.markdown.StyleSpan> = [],
+    literal: Vec<den.markdown.Range> = [],
+    syntax: Vec<den.syntax.Span> = [],
+}
+
+fn pi_message_text(message: std.json.DocNode, role: str) -> str {
+    if role == "compactionSummary" { return pi_json_text(message, "summary") }
+    let out = std.bytes.Bytes.new()
+    if message.get("content") is .Some(content) {
+        if content.as_str() is .Some(text) { out.push_str(text) }
+        else if content.is_array() {
+            let parts = content.elems()
+            while parts.next(content) is .Some(part) {
+                let kind = pi_json_text(part, "type")
+                let text = if kind == "text" { pi_json_text(part, "text") }
+                    else if kind == "image" { "[Image]" }
+                    else if kind == "toolCall" { "▸ Tool: ${pi_json_text(part, "name")}" }
+                    else { "" }
+                if text.is_empty() { continue }
+                if !out.is_empty() { out.push_byte('\n') }
+                out.push_str(text)
+            }
+        }
+    }
+    let error = pi_json_text(message, "errorMessage")
+    if !error.is_empty() {
+        if !out.is_empty() { out.push_byte('\n') }
+        out.push_str("Error: ")
+        out.push_str(error)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn pi_safe_projection(text: str) -> bool {
+    for c in text.chars() {
+        if c != 10 && c != 9 && terminal.is_term_hazard(c) { return false }
+    }
+    true
+}
+
+fn pi_json_text(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+fn pi_offset(range: den.markdown.Range, by: u64) -> den.markdown.Range {
+    den.markdown.Range { start: range.start + by, end: range.end + by }
+}
+
+fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode) -> bool {
+    let role = pi_json_text(node, "role")
+    let speaker = match role {
+        "user" => "You", "assistant" => "Pi", "toolResult" => "Tool output", "compactionSummary" => "Summary",
+        _ => return true,
+    }
+    let raw = pi_message_text(node, role)
+    let clean = safe_inspection_text(raw, true)
+    let document: Option<den.markdown.Snapshot> = if role == "toolResult" { .None } else { (try den.markdown.render(clean)).ok() }
+    // Entities can decode to controls even when the Markdown input is clean.
+    // In that case keep the safe literal message, not stale style offsets.
+    if document is .Some(md) && !pi_safe_projection(md.text) { document = .None }
+    let text = if document is .Some(md) { md.text } else { clean }
+    if p.out.len() + text.len() + 80 > PI_RENDER_BYTES { return false }
+    if !p.out.is_empty() { p.out.push_str("\n\n") }
+    let start = p.out.len()
+    p.out.push_str("━━ $speaker\n")
+    let body = p.out.len()
+    p.out.push_str(text)
+    if p.marks.len() < PI_RENDER_SPANS {
+        p.marks.push(den.markdown.StyleSpan { range: den.markdown.Range { start, end: body - 1 },
+            marks: den.markdown.Marks { strong: true, heading: role != "user" } })
+    }
+    if p.syntax.len() < PI_RENDER_SPANS {
+        let color: den.syntax.Role = if role == "user" { .Function } else { .Keyword }
+        p.syntax.push(den.syntax.Span { start, end: body - 1, role: color })
+    }
+    if document is .Some(md) {
+        for span in md.spans {
+            if p.marks.len() >= PI_RENDER_SPANS { break }
+            p.marks.push(den.markdown.StyleSpan { range: pi_offset(span.range, body), marks: span.marks })
+        }
+        for range in md.verbatim {
+            if p.literal.len() >= PI_RENDER_SPANS { break }
+            p.literal.push(pi_offset(range, body))
+        }
+        for span in md.syntax {
+            if p.syntax.len() >= PI_RENDER_SPANS { break }
+            p.syntax.push(den.syntax.Span { start: span.start + body, end: span.end + body, ..span })
+        }
+    } else if p.literal.len() < PI_RENDER_SPANS {
+        p.literal.push(den.markdown.Range { start: body, end: p.out.len() })
+    }
+    true
+}
+
+fn project_pi(raw: str) -> PiProjection {
+    let p = PiProjection {}
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return move p }
+    let root = doc.root()
+    let rows = root.elems()
+    while rows.next(root) is .Some(row) {
+        if !p.message(row) { p.out.push_str("\n\n[Transcript display limit]"); break }
+    }
+    move p
+}
+
+fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
+    let .Some(pi) = s.pi.tab else { return }
+    let PiProjection { out, marks, literal, syntax } = move view
+    let text = std.bytes.Bytes.into_str_lossy(move out)
+    let editor = den.editing.Editor.reader(text.clone(), move literal)
+    if s.active.id == pi.reader { s.park_document() }
+    if s.buffers.get(pi.reader) is .Some(old) {
+        let before = old.editor().source()
+        let change = den.markdown.ReaderShift.between(old.editor().text(), text)
+        s.workspace.reposition_snapshot(pi.reader, .Some(change), before, editor.source())
+    }
+    if reset || s.pi.follow_tail {
+        let cursor = if reset { 0 } else { editor.source().len() }
+        let _ = s.workspace.set_position(pi.reader_pane, den.windows.Position { cursor })
+    }
+    s.buffers.replace_pi_reader(pi.reader, move editor, reset)
+    s.pi.marks = move marks
+    s.pi.syntax = move syntax
+    if s.active.id == pi.reader && s.workspace.window(pi.reader_pane) is .Some(w) {
+        let _ = s.buffers.jump_to(pi.reader, w.current.position.cursor)
+        s.active.viewport = w.current.position.viewport
+        s.reset_search_view()
+    }
+}
+
+fn Session.pi_project(mut s: Session, t: TerminalUi, roam: den.roam.Client) -> bool {
+    if !s.pi.refresh || !s.pi_tab() || t.jobs.focused().is_some() { return false }
+    let .Some(tab) = s.pi.tab else { return false }
+    if s.active.id == tab.reader {
+        // Never replace a live selection, a pending motion, or the document
+        // underneath an Ex/search prompt. Only the newest view waits here.
+        if s.command.is_some() || s.search.prompt.is_some() || s.window_keys.pending() || s.item_prefix != 0 || s.pi.chord != .Idle ||
+            (s.buffers.get(tab.reader) is .Some(b) && (b.editor().mode() != .Normal || !b.editor().pending().is_empty())) {
+            return false
+        }
+    }
+    s.pi.refresh = false
+    let .Some(snapshot) = roam.snapshot() else { return false }
+    if s.pi.epoch != .Some(snapshot.epoch) || (s.pi.painted is .Some(last) && last == snapshot.messages_json) { return false }
+    let rendered = project_pi(snapshot.messages_json)
+    s.pi.painted = .Some(snapshot.messages_json.clone())
+    s.pi_transcript(move rendered, false)
+    true
+}
+
+fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) -> bool needs { std.sys.Clock, std.sys.Process, std.os.Libc } {
+    if s.pi.draining { return false }
+    let redraw = false
+    if s.pi.poll_at != 0 && now >= s.pi.poll_at {
+        // Keep per-loop work bounded and let the normal terminal wait sleep
+        // between polls, including while a child is idle or slow to attach.
+        let editing_quote = s.pi.quote is .Some(quote) && quote.editing && quote.editor.text_revision() != 0
+        // The overlay is still private. Lend the current complete wire draft
+        // rather than the uncommitted body, but protect it from a late clear.
+        let event = if s.pi.tab is .Some(pi) && s.buffers.get(pi.prompt) is .Some(b) &&
+            (b.revision() != s.pi.synced || editing_quote) {
+            roam.poll(0, .Some(b.editor().draft_view()))
+        } else { roam.poll(0) }
+        let previous = s.pi.phase
+        s.pi.phase = roam.phase()
+        s.pi.pending = roam.delivery_pending() || roam.stop_pending() || roam.review_pending()
+        s.pi_draft_status(roam)
+        s.pi.poll_at = if s.pi.phase == .Detached { 0 } else { now + PI_POLL_NS }
+        redraw = s.pi_tab() && (previous != s.pi.phase || event is .Attached { .. } | .Delivered { .. } |
+            .StopReceipt { .. } | .Disconnected { .. } | .SwitchRefused { .. } | .Agents { .. })
+        if s.pi.quote is .Some(quote) && !s.quote_live(roam, quote.origin) {
+            s.pi.quote = .None
+            s.pi.quote_fresh = .None
+            s.pi.draining = true
+            s.notify("Pi draft or recipient changed; quote closed", now)
+            redraw = true
+        }
+        match move event {
+            .Attached { epoch } => {
+                s.retire_review(!roam.review_watching())
+                if roam.attachment() is .Some(a) {
+                    let changed = s.pi.identity.is_none() ||
+                        (s.pi.identity is .Some(prior) && prior != a.identity)
+                    let agent = pi_label(a.agent_name ?? "main", 22)
+                    s.pi.recipient = "@$agent"
+                    // A subagent's name can be shared by multiple recipients.
+                    s.pi.target_label = pi_label(if a.agent_name.is_some() { a.identity.conversation } else { a.identity.session }, 48)
+                    s.pi.directory = a.directory.clone()
+                    s.pi.delivery = if roam.draft().attempt is .Some(attempt) { "${pi_attempt(attempt)}; check Roam" } else { "" }
+                    s.pi.steering = 0
+                    s.pi.follow_up = 0
+                    let focus = s.pi.open_from == .Some(s.picker_origin()) && t.jobs.focused().is_none()
+                    s.pi_queue_clear("Pi queue · waiting for the selected conversation")
+                    s.pi.open_from = .None
+                    s.pi.epoch = .Some(epoch)
+                    if changed {
+                        // Retire any unread suffix around the owner change;
+                        // the normal input loop drains it before enabling sends.
+                        s.pi.draining = true
+                        s.pi.chord = .Idle
+                        s.pi.follow_tail = true
+                        if s.pi_tab() {
+                            // A partially typed control for the old recipient
+                            // cannot execute against the incoming conversation.
+                            s.close_command()
+                            s.cancel_search()
+                        }
+                        s.pi.painted = .None
+                        s.pi_transcript(PiProjection {}, true)
+                    }
+                    if changed { s.pi_handoff_draft(roam, a.identity) }
+                    else { s.pi_load_draft(roam.draft(), true) }
+                    if focus {
+                        s.pi_focus(mut t, true, now)
+                        s.navigation.fence = false // This transition was already applied outside dispatch.
+                        s.pi.draining = true
+                        redraw = true
+                    }
+                    s.pi_roster_status(roam)
+                }
+            },
+            .Snapshot { epoch } => if s.pi.epoch == .Some(epoch) && roam.snapshot() is .Some(snapshot) {
+                redraw = redraw || (s.pi_tab() &&
+                    (s.pi.steering != snapshot.steering.len() || s.pi.follow_up != snapshot.follow_up.len()))
+                s.pi.steering = snapshot.steering.len()
+                s.pi.follow_up = snapshot.follow_up.len()
+                s.pi.refresh = true
+            },
+            .Delivered { id } => if roam.last_delivery() is .Some(receipt) && receipt.id == id {
+                if receipt.cleared {
+                    if s.pi.quote.is_some() {
+                        s.pi.quote = .None
+                        s.pi.quote_fresh = .None
+                        s.pi.draining = true
+                    }
+                    s.pi_load_draft(roam.draft(), true)
+                }
+                s.pi.delivery = match receipt.outcome {
+                    .Accepted => if receipt.cleared { "Accepted by Roam" } else { "Accepted; newer draft kept" },
+                    .Unconfirmed { reason } => "Send not confirmed; check Roam: ${pi_label(reason, 100)}",
+                    .Unknown => "Send uncertain; check Roam before resending",
+                }
+                if s.pi_tab() { s.notify(s.pi.delivery.clone(), now) }
+            },
+            .StopReceipt { error, .. } => {
+                s.pi.delivery = if error is .Some(reason) { "Stop not confirmed: ${pi_label(reason, 100)}" }
+                    else { "Stop accepted by Roam" }
+                if s.pi_tab() { s.notify(s.pi.delivery.clone(), now) }
+            },
+            .Agents { epoch } => if s.pi.epoch == .Some(epoch) {
+                s.pi_roster_status(roam)
+                if !roam.review_participant() && s.inbox.live.is_some() {
+                    s.retire_review(false)
+                    redraw = true
+                }
+                redraw = s.pi_install_agents(roam) || redraw
+            },
+            .SwitchRefused { reason } => {
+                s.pi.open_from = .None
+                s.pi.draining = true
+                s.notify("Pi switch refused; draft kept: ${pi_label(reason, 120)}", now)
+                redraw = true
+            },
+            .Reviews(snapshot) => { redraw = s.install_review(roam, move snapshot, now) || redraw },
+            .ReviewUnavailable => {
+                if s.inbox.pin.is_some() { s.notify("Pi review watch unavailable; Quickfix unchanged", now) }
+                s.retire_review(false)
+                redraw = true
+            },
+            .ReviewReceipt { action, accepted } => {
+                let message = if !accepted { "Review action unconfirmed; check Roam before retrying" }
+                    else if action is .Reply { "Review draft saved on Roam; publish in Changes" }
+                    else if action is .Resolve { "Review resolved on Roam" } else { "Review reopened on Roam" }
+                s.notify(move message, now)
+                redraw = true
+            },
+            .Disconnected { reason, loss } => {
+                s.retire_review(true)
+                s.pi.open_from = .None
+                s.pi.epoch = .None
+                s.pi.steering = 0
+                s.pi.follow_up = 0
+                s.pi.refresh = false
+                s.pi_queue_clear("Pi queue · detached; reattach to review drafts and pending work")
+                s.pi.delivery = if loss.uncertain_send.is_some() { "Send uncertain; check Roam before resending" }
+                    else if loss.uncertain_stop { "Stop uncertain; check Roam" }
+                    else if loss.uncertain_review { "Review action uncertain; check Roam before retrying" } else { "Disconnected; draft kept" }
+                if loss.uncertain_review { s.notify(s.pi.delivery.clone(), now); redraw = true }
+                else if s.pi_tab() { s.notify(safe_inspection_text(reason, false), now) }
+            },
+            _ => {},
+        }
+    }
+    // Once a failed attempt would be displaced, preserve its original text.
+    // Ordinary edits and idle polls don't flatten the prompt.
+    if s.pi.retained_attempt {
+        let count = s.pi.recovery
+        let _ = try s.pi_sync(mut roam)
+        redraw = redraw || (s.pi_tab() && count != s.pi.recovery)
+    }
+    let queue = s.pi_queue_project(roam)
+    let layout = s.pi_queue_layout(t)
+    s.pi_project(t, roam) || queue || layout || redraw
+}
+
+fn pi_label(text: str, limit: u64) -> str {
+    let safe = safe_inspection_text(text, false)
+    let end = safe.floor_char_boundary(std.num.min(limit, safe.len()))
+    if end == safe.len() { move safe } else { "${safe[0..end]}…" }
+}
+
+fn Session.pi_status(s: Session, name: str, width: u64) -> str {
+    let phase = match s.pi.phase {
+        .Detached => "detached", .Connecting | .Switching => "connecting", .AwaitingSnapshot => "attaching",
+        .Idle => "idle", .Running => "running",
+    }
+    if s.pi_queue_focused() {
+        let label = if width >= 84 { "Pi queue · read-only · Esc returns · :pirecover on local draft" }
+            else if width >= 42 { "Pi queue · read-only" } else { "Pi queue" }
+        return label.clone()
+    }
+    let size = s.pi_bytes()
+    let remaining = den.roam.MAX_SEND_BYTES.saturating_sub(size)
+    if width < 65 {
+        let compact = if s.pi.pending { " · pending" }
+            else if size > den.roam.MAX_SEND_BYTES { " · >8 KiB" }
+            else if size > 0 { " · $size B" } else { "" }
+        let recipient = if s.pi.recipient.is_empty() { "" } else { " ${s.pi.recipient}" }
+        return if width < 50 && !recipient.is_empty() { "${s.pi.recipient} · $name$compact" }
+            else { "$name · $phase$recipient$compact" }
+    }
+    let draft = if size > den.roam.MAX_SEND_BYTES { "$size B / 65536 B draft (>8192 B send limit)" }
+        else if remaining <= 1024 { "$remaining B to send limit" }
+        else if size > 0 { "$size B draft" }
+        else if s.pi.phase is .Idle | .Running { "Ctrl-y sends" } else { "" }
+    let queue = if s.pi.steering + s.pi.follow_up > 0 { " · ${s.pi.steering} steer / ${s.pi.follow_up} follow-up" } else { "" }
+    let retained = if s.pi.inactive + s.pi.recovery > 0 {
+        " · ${s.pi.inactive} other / ${s.pi.recovery} uncertain draft(s)"
+    } else { "" }
+    let delivery = if s.pi.delivery.is_empty() { "" } else { " · ${s.pi.delivery}" }
+    let limits = if draft.is_empty() { "" } else { " · $draft" }
+    let target = if s.pi.target_label.is_empty() { "" } else { " [${s.pi.target_label}]" }
+    let recipient = if s.pi.recipient.is_empty() { "" } else { " ${s.pi.recipient}$target" }
+    let reviews = if s.inbox.live is .Some(live) { " · ${live.snapshot.open_count} open review(s)" } else { "" }
+    "$name · $phase$recipient$reviews$limits$retained$delivery$queue"
+}
+
+fn PiUi.agent_activity(pi: PiUi) -> str {
+    if pi.subagents == 0 { return "" }
+    if pi.agents_working == 0 { "${pi.subagents} subagent(s)" }
+    else { "${pi.subagents} subagent(s), ${pi.agents_working} working elsewhere" }
+}

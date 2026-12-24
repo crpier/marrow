@@ -1,0 +1,427 @@
+namespace den.editing
+
+@derive(Copy, Eq)
+pub enum Mode { Normal, Insert, Visual(SelectionKind) }
+
+pub fn Mode.name(mode: Mode) -> str {
+    match mode {
+        .Normal => "NORMAL", .Insert => "INSERT",
+        .Visual(.Characterwise) => "VISUAL", .Visual(.Linewise) => "VISUAL LINE",
+        .Visual(.Blockwise) => "VISUAL BLOCK",
+    }
+}
+
+pub enum Key {
+    Text(str), Escape, Enter, Backspace, Delete, Left, Right, Up, Down, Home, End, Redo, BlockVisual, Cancel,
+    CtrlA, CtrlE, CtrlU, CtrlW, CtrlX, Tab,
+}
+
+/// Frontends can map special keys and replay tokens through the same vocabulary.
+pub fn Key.named(name: str) -> Option<Key> {
+    match name {
+        "Esc" => .Some(.Escape), "Enter" => .Some(.Enter), "Tab" => .Some(.Tab),
+        "BS" => .Some(.Backspace), "Del" => .Some(.Delete),
+        "Left" => .Some(.Left), "Right" => .Some(.Right),
+        "Up" => .Some(.Up), "Down" => .Some(.Down),
+        "Home" => .Some(.Home), "End" => .Some(.End),
+        "C-r" => .Some(.Redo), "C-v" => .Some(.BlockVisual), "C-c" => .Some(.Cancel),
+        "C-a" => .Some(.CtrlA), "C-e" => .Some(.CtrlE), "C-u" => .Some(.CtrlU),
+        "C-w" => .Some(.CtrlW), "C-x" => .Some(.CtrlX),
+        _ => .None,
+    }
+}
+
+fn Key.symbol(key: Key) -> view str {
+    match key {
+        .Text(text) => text,
+        .Left => "h", .Right => "l", .Up => "k", .Down => "j",
+        .Home => "<Home>", .End => "<End>",
+        .Enter => "<Enter>", .Delete => "<Del>", .Redo => "<C-r>", .BlockVisual => "<C-v>",
+        .CtrlA => "<C-a>", .CtrlX => "<C-x>", .Tab => "\t",
+        _ => "",
+    }
+}
+
+pub struct Editor {
+    priv storage: den.text_store.Text,
+    priv quote_capable: bool = false,
+    // Zero entries for ordinary buffers, one after the first rich insertion.
+    priv draft: Vec<DraftProjection> = [],
+    priv read_only: bool = false,
+    priv explorer_rows: Vec<ExplorerNames> = [],
+    priv byte_limit: u64 = u64.MAX,
+    priv literal_ranges: Vec<den.markdown.Range> = [],
+    priv cursor: u64 = 0,
+    priv changes: Vec<den.history.LiveSplice> = [],
+    priv change_base: u64 = 0,
+    priv rollback: Option<Vec<InverseSplice>> = .None,
+    priv text_revision: u64 = 0,
+    priv insert_span: Option<EditSpan> = .None,
+    priv import_group: bool = false,
+    priv call: Option<InsertCall> = .None,
+    priv mirror_spans: Vec<Option<EditSpan>> = [],
+    priv newline: str,
+    priv indentation: Indentation,
+    priv file_kind: FileKind = .Plain,
+    priv mode: Mode = .Normal,
+    priv command: Pending = Pending {},
+    priv insert: Option<InsertGroup> = .None,
+    priv last_edit: Option<Recipe> = .None,
+    priv registers: Registers = Registers {},
+    priv clipboard: Clipboard = Clipboard {},
+    priv rejected_clipboard_change: bool = false,
+    priv macros: Macros = Macros {},
+    priv visual: Option<Selection> = .None,
+    priv previous_visual: Option<Selection> = .None,
+    priv changed_visual: Option<ChangedVisual> = .None,
+    priv mirror: Option<Mirror> = .None,
+    priv last_find: Option<Find> = .None,
+    priv history: den.history.History,
+    priv desired_column: Option<u64> = .None,
+    priv display_motion: Option<DisplayMotion> = .None,
+    priv display_goal: Option<DisplayGoal> = .None,
+}
+
+pub fn Editor.new(move text: str) -> Editor {
+    let history = den.history.History.new(text)
+    Editor.from_open_text(move text, move history)
+}
+
+fn Editor.bounded(move text: str, byte_limit: u64) -> Editor {
+    assert text.len() <= byte_limit
+    let editor = Editor.new(move text)
+    editor.byte_limit = byte_limit
+    move editor
+}
+
+fn Editor.snapshot(move text: str) -> Editor {
+    let editor = Editor.new(move text)
+    editor.read_only = true
+    move editor
+}
+
+fn Editor.web_snapshot(move text: str) -> Editor {
+    let editor = Editor.from_open_text(move text, den.history.History.new(""))
+    editor.read_only = true
+    move editor
+}
+
+fn Editor.reader(move text: str, move literal_ranges: Vec<den.markdown.Range>) -> Editor {
+    Editor { storage: den.text_store.Text.new(move text), read_only: true, literal_ranges: move literal_ranges,
+        newline: "\n", indentation: .Default, history: den.history.History.new("") }
+}
+
+fn Editor.verbatim(e: Editor) -> [den.markdown.Range] { e.literal_ranges.view_of() }
+
+// Only for construction with a tree built or restored from these very bytes.
+// Adoption of arbitrary trees into existing editors uses install_history.
+fn Editor.from_open_text(move text: str, move history: den.history.History) -> Editor {
+    let newline = detect_newline(text)
+    let indentation = detect_indentation(text)
+    Editor { storage: den.text_store.Text.new(move text), newline, indentation, history: move history }
+}
+
+// The store builds pieces and history from these exact disk bytes before
+// publishing the editor. Read the original bytes for newline and indent style.
+fn Editor.from_disk_snapshot(text: str, move storage: den.text_store.Text, move history: den.history.History) -> Editor {
+    Editor { storage: move storage, newline: detect_newline(text), indentation: detect_indentation(text),
+        history: move history }
+}
+
+/// Owned export for consumers that explicitly need a contiguous snapshot.
+pub fn Editor.text(e: Editor) -> str { e.storage.slice(0, e.storage.len()) }
+
+/// Live text, including an unfinished Insert. Borrows across neither keys nor edits.
+pub fn Editor.source(e: Editor) -> view den.text_store.Text { e.storage }
+
+/// Ordered deltas of the last mutation dispatch, in successive byte/row coordinates.
+/// None means the requested generation is not the batch's starting generation.
+pub fn Editor.key_splices(e: Editor, generation: u64) -> Option<[den.history.LiveSplice]> {
+    if generation != e.change_base { .None } else { .Some(e.changes.view_of()) }
+}
+
+/// Generation of live text (including unfinished Insert), independent of undo IDs and UI state.
+pub fn Editor.text_revision(e: Editor) -> u64 { e.text_revision }
+pub fn Editor.cursor(e: Editor) -> u64 { e.cursor }
+pub fn Editor.mode(e: Editor) -> Mode { e.mode }
+
+/// Workspace-local text registers, clipboard requests/recovery and completed macros.
+pub struct Bank {
+    priv registers: Registers = Registers {},
+    priv clipboard: Clipboard = Clipboard {},
+    priv slots: Map<u8, Recording> = Map.new(),
+    priv last_played: Option<u8> = .None,
+}
+
+pub fn Bank.new() -> Bank { Bank {} }
+
+/// Exchange completed registers/macros, the @@ target and clipboard state without
+/// copying. Cancel unfinished recordings and pending pastes when leaving a buffer.
+pub fn Editor.swap_bank(mut e: Editor, move bank: Bank) -> Bank {
+    e.invalidate_macro_recording()
+    e.cancel_clipboard_paste()
+    let Bank { registers, slots, last_played, clipboard } = move bank
+    Bank {
+        registers: std.mem.replace(mut e.registers, move registers),
+        clipboard: std.mem.replace(mut e.clipboard, move clipboard),
+        slots: std.mem.replace(mut e.macros.slots, move slots),
+        last_played: std.mem.replace(mut e.macros.last, last_played),
+    }
+}
+
+/// The unfinished Normal or Visual command; empty on completion, cancellation or in Insert.
+pub fn Editor.pending(e: Editor) -> str { e.command.echo.clone() }
+
+/// Returns false for an unsupported key or suffix. An accepted prefix or a recognized
+/// command that cannot act is a no-op (apart from keeping or clearing pending input).
+pub fn Editor.handle(mut e: Editor, key: Key) -> bool {
+    e.display_goal = .None
+    e.dispatch(key)
+}
+
+fn Editor.dispatch(mut e: Editor, key: Key) -> bool {
+    e.cancel_clipboard_paste()
+    e.begin_changes()
+    e.handle_recorded(key)
+}
+
+fn Editor.begin_changes(mut e: Editor) {
+    e.changes.clear()
+    e.change_base = e.text_revision
+}
+
+/// Clear a pending chord without leaving Visual mode. The frontend can use
+/// this when it claims a non-editor Space-led binding.
+pub fn Editor.cancel_pending(mut e: Editor) {
+    e.invalidate_macro_recording()
+    e.cancel_clipboard_paste()
+    e.command = Pending {}
+    e.display_goal = .None
+}
+
+/// Route keys to handle before workspace shortcuts while a refused clipboard
+/// Change is swallowing its attempted Insert body (until Escape or Ctrl-c).
+pub fn Editor.discarding_clipboard_change(e: Editor) -> bool { e.rejected_clipboard_change }
+
+fn Editor.handle_key(mut e: Editor, key: Key) -> bool {
+    if e.rejected_clipboard_change {
+        if key is .Escape | .Cancel { e.rejected_clipboard_change = false }
+        return true
+    }
+    if e.mode is .Insert { e.insert_key(key) }
+    else if e.display_motion.is_some() && e.display_goal.is_some() { e.dispatch_display_key(key) }
+    else { e.modal_key(key) }
+}
+
+/// Reposition to a byte offset, clamped and rounded down to a grapheme.
+/// Clears pending keys; in Insert a successful move closes the open group.
+pub fn Editor.jump_to(mut e: Editor, at: u64) {
+    e.call = .None
+    e.cancel_pending()
+    let boundary = e.storage.caret(at, false)
+    e.move_to(boundary)
+}
+
+/// Apply literal UTF-8 bytes as one undoable Normal edit. The old range must
+/// be ordered and grapheme-aligned; caret is a byte offset in the new text.
+/// Returns false on invalid input or if the bytes would not change.
+pub fn Editor.replace_range(mut e: Editor, start: u64, end: u64, text: str, caret: u64) -> bool {
+    if e.read_only || !(e.mode is .Normal) || start > end || end > e.storage.len() { return false }
+    if !e.storage.grapheme_boundary(start) || !e.storage.grapheme_boundary(end) { return false }
+    if caret > e.storage.len() - (end - start) + text.len() { return false }
+    e.begin_changes()
+    if !e.splice(start, end, text, caret) { return false }
+    e.cancel_pending()
+    true
+}
+
+// A Normal splice commits immediately; an Insert splice belongs to its open transaction.
+fn Editor.splice(mut e: Editor, start: u64, end: u64, inserted: str, caret: u64) -> bool {
+    let range = den.text_store.Span { start, end }
+    if e.storage.len() - (end - start) + inserted.len() > e.byte_limit || e.storage.range_equals(range, inserted) ||
+        !e.explorer_allows(range, inserted) || !e.can_splice_quote_draft(range, inserted, inserted.len()) { return false }
+    if e.quote_capable && (inserted.contains(QUOTE_CELL) || inserted.contains(QUOTE_EDITED_CELL)) { return false }
+    if !e.macros.stack.is_empty() {
+        let work = e.draft_range_len(range) + inserted.len()
+        if !e.charge_macro_edit(work, std.num.min(e.draft_len(), 16 * 1024) + work) { return false }
+    }
+    let before_caret = e.cursor
+    let before = e.track_splice(start, end, inserted.len())
+    e.apply_splice(range, inserted)
+    e.cursor = e.storage.caret(caret, e.mode is .Insert)
+    e.finish_splice(before_caret, move before)
+    true
+}
+
+fn Editor.clamp_normal(mut e: Editor) {
+    let at = e.cursor
+    if e.storage.at_line_end(at) && !e.storage.at_line_start(at) { e.cursor = e.storage.prev(at) }
+}
+
+fn Editor.move_to(mut e: Editor, at: u64) {
+    e.land(at)
+    e.desired_column = .None
+    e.display_goal = .None
+}
+
+fn Editor.land(mut e: Editor, at: u64) {
+    if !(e.mode is .Insert) {
+        e.cursor = e.quote_caret(at)
+        if e.mode is .Normal { e.clamp_normal() }
+    } else if at != e.cursor() && e.insert.is_some() {
+        // An Insert motion never creates a hidden insertion point on a quote.
+        let dst = at
+        if !e.draft.is_empty() {
+            let down = at > e.cursor()
+            while e.quote_slot(e.quote_caret(dst)).is_some() {
+                let next = if down { e.storage.row_after(dst) } else { e.storage.step_lines(dst, false, 1) }
+                if next == dst || (next == e.storage.len() && !e.storage.at_line_start(next)) { return }
+                dst = next
+            }
+        }
+        // A successful Insert motion commits the current transaction and starts another.
+        e.split_insert(dst)
+    }
+}
+
+fn Editor.move_vertical(mut e: Editor, down: bool, count: u64) {
+    let text = e.storage
+    let start = text.row_start(e.cursor)
+    let target = text.step_lines(start, down, count)
+    if target == start { return }
+    let goal = e.desired_column ?? text.column_at(start, e.cursor)
+    let at = text.at_column(target, text.row_end(target), goal)
+    e.land(at)
+    e.desired_column = .Some(goal)
+}
+
+fn cell_width(grapheme: str, column: u64) -> u64 {
+    if grapheme == "\t" { 2 - column % 2 } else { std.num.max(1, std.text.grapheme_width(grapheme)) }
+}
+
+fn column_at(text: str, start: u64, end: u64) -> u64 {
+    let at = start
+    let column: u64 = 0
+    while at < end {
+        let next = text.next_grapheme(at)
+        column += cell_width(text[at..next], column)
+        at = next
+    }
+    column
+}
+
+fn offset_at_column(text: str, start: u64, end: u64, goal: u64) -> u64 {
+    let at = start
+    let column: u64 = 0
+    while at < end {
+        let next = text.next_grapheme(at)
+        column += cell_width(text[at..next], column)
+        if column > goal { break }
+        at = next
+    }
+    at
+}
+
+priv fn repaired_boundary(text: str, floor: u64, at: u64, right: bool) -> u64 {
+    // The grapheme before the splice may merge with the new following text. Its
+    // start remains a boundary: the bytes on both sides of that start are unchanged.
+    // Insert follows a merged grapheme; Normal stays on it.
+    let boundary = floor
+    while boundary < at {
+        let next = text.next_grapheme(boundary)
+        if next > at { return if right { next } else { boundary } }
+        boundary = next
+    }
+    boundary
+}
+
+fn aligned_caret(text: str, at: u64, right: bool) -> u64 {
+    let offset = std.num.min(at, text.len())
+    if offset == 0 || offset == text.len() { return offset }
+    let left = text.byte(offset - 1)
+    let right_byte = text.byte(offset)
+    // Two adjacent ASCII scalars always break except CRLF. Avoid scanning
+    // from column zero when landing deep in an ASCII line.
+    if left < 128 && right_byte < 128 && !(left == 13 && right_byte == 10) { return offset }
+    // Scanning from the preceding line start handles an offset inside CRLF too.
+    repaired_boundary(text, line_start(text, offset), offset, right)
+}
+
+fn floor_boundary(text: str, at: u64) -> u64 { aligned_caret(text, at, false) }
+
+fn grapheme_boundary(text: str, at: u64) -> bool {
+    at <= text.len() && text.is_char_boundary(at) && floor_boundary(text, at) == at
+}
+
+fn detect_newline(text: str) -> str {
+    let lf = next_lf(text, 0)
+    if lf < text.len() && lf > 0 && text.byte(lf - 1) == 13 { "\r\n" } else { "\n" }
+}
+
+fn next_lf(text: str, at: u64) -> u64 {
+    std.text.find_byte_in(text, at, text.len(), 10)
+}
+
+fn at_line_start(text: str, at: u64) -> bool {
+    at == 0 || text.byte(at - 1) == 10
+}
+
+fn at_line_end(text: str, at: u64) -> bool {
+    at == text.len() || text.byte(at) == 10 ||
+        (text.byte(at) == 13 && at + 1 < text.len() && text.byte(at + 1) == 10)
+}
+
+fn line_start(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    if std.bytes.rfind_byte(bytes[0..at], 10) is .Some(lf) { lf + 1 } else { 0 }
+}
+
+fn line_end(text: str, at: u64) -> u64 {
+    let lf = next_lf(text, at)
+    if lf < text.len() && lf > 0 && text.byte(lf - 1) == 13 { lf - 1 } else { lf }
+}
+
+fn line_after(text: str, at: u64) -> u64 {
+    let lf = next_lf(text, at)
+    if lf == text.len() { lf } else { lf + 1 }
+}
+
+// `start` and the result are line starts, including the editable EOF line.
+fn step_lines(text: str, start: u64, down: bool, count: u64) -> u64 {
+    let at = start
+    for _ in 0..count {
+        if down {
+            let lf = next_lf(text, at)
+            if lf == text.len() { break }
+            at = lf + 1
+        } else {
+            if at == 0 { break }
+            at = line_start(text, at - 1)
+        }
+    }
+    at
+}
+
+fn horizontal(text: str, start: u64, right: bool, count: u64) -> u64 {
+    let at = start
+    for _ in 0..count {
+        if right {
+            if at_line_end(text, at) { break }
+            at = text.next_grapheme(at)
+        } else {
+            if at_line_start(text, at) { break }
+            at = text.prev_grapheme(at)
+        }
+    }
+    at
+}
+
+fn first_nonblank(text: str, start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end {
+        let next = text.next_grapheme(at)
+        if next != at + 1 || (text.byte(at) != 32 && text.byte(at) != 9) { break }
+        at = next
+    }
+    at
+}

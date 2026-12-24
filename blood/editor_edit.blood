@@ -1,0 +1,552 @@
+namespace den.editing
+
+@derive(Copy)
+enum Placement { Here, After, End, FirstNonblank, Below, Above }
+
+@derive(Copy)
+struct PutPlacement { before: bool, leave_after: bool = false }
+
+enum Edit {
+    Operate { operator: Operator, motion: Motion, register: u8 = UNNAMED },
+    Insert(Placement), OpenComment(bool), Put { placement: PutPlacement, register: u8 }, Replace(str), Join(bool),
+    Number(NumberChange), Rows(RowChange),
+    Visual { action: VisualAction, shape: SelectionShape, register: u8 },
+    Surround(SurroundEdit),
+}
+
+enum InsertAction {
+    Text(str), Newline, Backspace, DeleteWord, DeleteToStart, Delete,
+    Complete { left: u64, right: u64, text: str, back: u64 = 0 },
+    MoveArgument { count: u64, forward: bool },
+}
+
+struct Recipe {
+    edit: Edit,
+    count: u64 = 0,
+    body: Vec<InsertAction> = [],
+}
+
+struct InsertGroup {
+    before: u64,
+    recipe: Recipe,
+}
+
+const MAX_EXPANSION_BYTES: u64 = 1024 * 1024
+const MAX_PUT_BYTES: u64 = 64 * 1024 * 1024
+
+fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
+    if !e.explorer_rows.is_empty() && (edit is .OpenComment(_) | .Insert(.Above | .Below)) { return true }
+    if e.read_only && !(edit is .Operate { operator: .Yank, .. } | .Visual { action: .Operate(.Yank), .. }) {
+        if edit is .Insert(_) | .OpenComment(_) | .Operate { operator: .Change, .. } |
+            .Visual { action: .Operate(.Change) | .BlockInsert(_), .. } { e.refuse_snapshot_insert() }
+        return false
+    }
+    let external = edit is .Operate { register: CLIPBOARD, .. } |
+        .Visual { action: .Operate(_), register: CLIPBOARD, .. }
+    if external && !e.begin_clipboard_action() { return true }
+    if count > MAX_COUNT {
+        if edit is .Insert(_) | .OpenComment(_) | .Operate { operator: .Change, .. } { e.mode = .Insert }
+        e.fail_macro(.Limit)
+        return true
+    }
+    let steps = count_or_one(count)
+    if steps > 1 && edit is .Surround(.Word(_) | .Change { .. }) { e.fail_macro(.Refused); return true }
+    if !(edit is .Insert(_) | .OpenComment(_)) && !e.charge_macro_steps(steps - 1) { return true }
+    let changed = match edit {
+        .Operate { operator, motion, register } => e.operate(operator, motion, count, register),
+        .Insert(placement) => {
+            e.begin_insert()
+            e.place_insert(placement, "")
+            false
+        },
+        .OpenComment(above) => {
+            let marker = e.file_kind.comment_marker()
+            if marker.is_empty() {
+                // No leader to open: absorb the intended comment body until Escape.
+                e.mode = .Insert
+                e.fail_macro(.Refused)
+            } else {
+                e.begin_insert()
+                e.place_insert(if above { .Above } else { .Below }, "$marker ")
+            }
+            false
+        },
+        .Number(change) => e.adjust_number(change, .None, .None, steps),
+        .Rows(change) => e.change_rows(change, steps),
+        .Put { placement, register } => e.put(placement, steps, register),
+        .Visual { action, shape, register } => e.run_visual(action, shape, register, steps),
+        .Replace(replacement) => e.replace_graphemes(replacement, steps),
+        .Join(literal) => e.join_lines(std.num.max(2, steps), literal),
+        .Surround(surround) => e.run_surround(surround, count),
+    }
+    // A clipboard cut's recipe is local-only; the black hole also preserves
+    // all local registers when dot repeats the edit later.
+    if external {
+        edit = match move edit {
+            .Operate { operator, motion, .. } => .Operate { operator, motion: move motion, register: BLACK_HOLE },
+            .Visual { action, shape, .. } => .Visual { action, shape, register: BLACK_HOLE },
+            other => move other,
+        }
+    }
+    if e.insert is .Some(_) {
+        e.set_insert_recipe(Recipe { edit: move edit, count })
+    } else if changed {
+        e.last_edit = .Some(Recipe { edit: move edit, count })
+    }
+    true
+}
+
+fn Editor.refuse_snapshot_insert(mut e: Editor) {
+    // Groupless Insert is the existing cancellation fence. No text, paste,
+    // workspace chord or command can consume the attempted body.
+    e.end_visual()
+    e.mode = .Insert
+}
+
+fn Editor.repeat_edit(mut e: Editor, count: u64) -> bool {
+    if count > MAX_COUNT { return true }
+    let .Some(last) = e.last_edit else { return true }
+    let saved = last.clone()
+    let Recipe { edit, count: previous_count, body } = move saved
+    let _ = e.run_edit(move edit, if count == 0 { previous_count } else { count })
+    if e.insert is .Some(_) {
+        for action in move body { e.record_insert_action(move action) }
+        e.leave_insert()
+    } else if e.mode is .Insert {
+        // Dot has no queued body to protect if its opening edit was refused.
+        e.mode = .Normal
+    }
+    true
+}
+
+fn Editor.operate(mut e: Editor, operator: Operator, motion: Motion, count: u64, register: u8) -> bool {
+    let .Some(span) = e.operator_target(operator, motion, count) else {
+        if operator is .Change && motion is .Object(TextObject { kind: .Structural(_), .. }) {
+            // Consume an attempted Insert body without moving, editing, or
+            // replacing the last repeat. The existing groupless Insert exits
+            // on Escape/Ctrl-c; repeat restores Normal itself on a refusal.
+            e.mode = .Insert
+        }
+        e.fail_macro(.Refused)
+        return false
+    }
+    if span.start == span.end && !span.linewise && motion is .Object(_) && !(operator is .Change) { return false }
+    e.operate_span(operator, span, register)
+}
+
+fn Editor.operate_span(mut e: Editor, operator: Operator, span: Span, register: u8) -> bool {
+    let text = e.storage
+    let start = span.start
+    let end = span.end
+    if operator is .Change && span.linewise && end > start && text.at_line_start(end) {
+        // Replace the selected lines' contents, retaining the final separator.
+        end = text.row_end(end - 1)
+    }
+    let value = e.capture_span(start, end, if span.linewise { .Linewise } else { .Characterwise })
+    if operator is .Yank {
+        e.store_yank(register, move value)
+        return false
+    }
+    if !(operator is .Change) && span.linewise && start == end && start > 0 {
+        // Delete the editable empty EOF line by removing its preceding separator.
+        start = text.row_end(start - 1)
+    }
+    let wire = if register == CLIPBOARD {
+        let packet = e.prepare_clipboard_cut(operator, value)
+        if packet.is_none() { return false }
+        packet
+    } else { Option<str>.None }
+    if operator is .Change {
+        e.begin_insert()
+        if start == end { e.cursor = start }
+    }
+    let changed = e.splice(start, end, "", start)
+    if changed { e.store_cut(register, move value, move wire) }
+    changed
+}
+
+priv fn Editor.put(mut e: Editor, placement: PutPlacement, count: u64, slot: u8) -> bool {
+    let .Some(register) = e.registers.lookup(lower_slot(slot)) else { e.fail_macro(.Empty); return false }
+    e.put_value(placement, count, register)
+}
+
+fn Editor.put_value(mut e: Editor, placement: PutPlacement, count: u64, register: Register,
+    budget: u64 = MAX_PUT_BYTES) -> bool {
+    if register.kind is .Blockwise {
+        if !register.notes.is_empty() { e.clipboard.notice = .Some("Source annotations cannot be put into a rectangle"); return false }
+        return e.put_block(register, placement, count, budget)
+    }
+    let before = placement.before
+    let linewise = register.kind is .Linewise
+    let text = e.storage
+    let cursor = e.cursor()
+    let row = text.row_start(cursor)
+    let end = text.row_end(cursor)
+    let at = if !linewise { if before { cursor } else { text.horizontal(cursor, true, 1) } }
+        else if before { row } else { text.row_after(cursor) }
+    if !register.notes.is_empty() {
+        return e.put_quotes(at, at, register, count, budget, linewise, placement.leave_after)
+    }
+    let prefix: view str = if linewise && !before && text.len() != 0 && end == text.len() {
+        e.newline
+    } else { "" }
+    if register.text.is_empty() { e.fail_macro(.Empty); return false }
+    let budget = std.num.min(budget, e.byte_limit - e.draft_len())
+    let available = budget.saturating_sub(prefix.len()) / count
+    if register.text.len() > available { e.fail_macro(.Limit); return false }
+    let converted = if e.newline == "\n" { "" } else {
+        if register.text.count("\n") > available - register.text.len() { e.fail_macro(.Limit); return false }
+        register.text.replace("\n", e.newline)
+    }
+    let body: view str = if converted.is_empty() { register.text } else { converted }
+    let inserted = std.text.with_capacity(prefix.len() + body.len() * count)
+    inserted.push(prefix)
+    for _ in 0..count { inserted.push(body) }
+    let caret = if placement.leave_after { inserted.len() }
+        else if linewise { first_nonblank(inserted, prefix.len(), line_end(inserted, prefix.len())) }
+        else if body.contains("\n") { 0 } else { inserted.prev_grapheme(inserted.len()) }
+    if e.quote_slot(at).is_some() && !inserted.ends_with("\n") { inserted.push("\n") }
+    if at > 0 && e.quote_slot(at - 1).is_some() && !inserted.starts_with("\n") {
+        return e.splice(at, at, "\n$inserted", at + caret + 1)
+    }
+    e.splice(at, at, inserted, at + caret)
+}
+
+fn Editor.replace_graphemes(mut e: Editor, replacement: str, count: u64) -> bool {
+    let start = e.cursor()
+    let end = start
+    for _ in 0..count {
+        if e.storage.at_line_end(end) || e.quote_slot(end).is_some() { e.fail_macro(.Refused); return false }
+        end = e.storage.next(end)
+    }
+    if replacement == "\r" || replacement == "\n" || replacement == "\r\n" {
+        let newline = e.newline.clone()
+        return e.splice(start, end, newline, start + newline.len())
+    }
+    if replacement.len() > MAX_EXPANSION_BYTES / count { return false }
+    e.splice(start, end, std.text.repeat(replacement, count), start + replacement.len() * (count - 1))
+}
+
+fn Editor.join_lines(mut e: Editor, count: u64, literal: bool) -> bool {
+    e.join_at(e.cursor(), count, literal)
+}
+
+fn Editor.join_at(mut e: Editor, at: u64, count: u64, literal: bool) -> bool {
+    let text = e.storage
+    let start = text.row_end(at)
+    let row = text.row_after(start)
+    let end = start
+    let joined = ""
+    let needs_space = start > text.row_start(start) && !last_is_space(text, start)
+    for _ in 1..count {
+        // A terminal line break is not another line to join.
+        if row == text.len() { break }
+        end = text.row_end(row)
+        let body = if literal { row } else { text.nonblank(row, end) }
+        if body < end {
+            if !literal && needs_space { joined.push(" ") }
+            joined.push(text.slice(body, end))
+            needs_space = !last_is_space(text, end)
+        }
+        row = text.row_after(end)
+    }
+    if start == end || joined.contains(QUOTE_CELL) || joined.contains(QUOTE_EDITED_CELL) { e.fail_macro(.Refused); return false }
+    e.splice(start, end, joined, start)
+}
+
+fn last_is_space(text: den.text_store.Text, end: u64) -> bool {
+    std.text.is_whitespace(text.decode(text.scalar_before(end)).c)
+}
+
+/// Workspace shortcuts must not run while a refused edit is discarding its body.
+pub fn Editor.discarding_insert_body(e: Editor) -> bool {
+    e.rejected_clipboard_change || (e.mode is .Insert && e.insert.is_none())
+}
+
+fn Editor.insert_key(mut e: Editor, key: Key) -> bool {
+    if e.insert.is_none() {
+        // An opening edit was refused. Do not interpret its intended body as Normal keys.
+        if key is .Escape | .Cancel { e.mode = .Normal }
+        return true
+    }
+    if !e.explorer_rows.is_empty() && (key is .Enter | .Up | .Down | .Tab) { return true }
+    if e.call.is_some() && e.call_key(key) { return true }
+    match key {
+        .Text(text) => e.record_insert_action(.Text(text.clone())),
+        .Tab => e.record_insert_action(.Text(e.indent_unit())),
+        .Enter => e.record_insert_action(.Newline),
+        .Backspace => e.record_insert_action(.Backspace),
+        .CtrlW => e.record_insert_action(.DeleteWord),
+        .CtrlU => e.record_insert_action(.DeleteToStart),
+        .Delete => e.record_insert_action(.Delete),
+        .Escape | .Cancel => e.leave_insert(),
+        .Left => e.move_to(e.storage.horizontal(e.cursor(), false, 1)),
+        .Right => e.move_to(e.storage.horizontal(e.cursor(), true, 1)),
+        .Home | .CtrlA => e.move_to(e.storage.row_start(e.cursor())),
+        .End | .CtrlE => e.move_to(e.storage.row_end(e.cursor())),
+        .Up | .Down => e.move_vertical(key is .Down, 1),
+        .Redo | .BlockVisual | .CtrlX => return false,
+    }
+    true
+}
+
+fn Editor.begin_insert(mut e: Editor) {
+    e.insert = .Some(InsertGroup { before: e.cursor(), recipe: Recipe { edit: .Insert(.Here) } })
+    e.mode = .Insert
+    e.desired_column = .None
+}
+
+fn Editor.set_insert_origin(mut e: Editor, caret: u64) {
+    let group = std.mem.replace(mut e.insert, .None)
+    if move group is .Some(value) {
+        value.before = caret
+        e.insert = .Some(move value)
+    }
+}
+
+fn Editor.set_insert_recipe(mut e: Editor, move recipe: Recipe) {
+    let group = std.mem.replace(mut e.insert, .None)
+    if move group is .Some(value) {
+        value.recipe = move recipe
+        e.insert = .Some(move value)
+    }
+}
+
+fn Editor.place_insert(mut e: Editor, placement: Placement, leader: str) {
+    let text = e.storage
+    let at = e.cursor()
+    if e.quote_slot(at).is_some() {
+        if placement is .Here | .FirstNonblank | .Above { let _ = e.splice(at, at, "\n", at) }
+        else { let _ = e.insert_newline(text.row_end(at), leader) }
+        return
+    }
+    match placement {
+        .Here => (),
+        .After => e.cursor = text.horizontal(at, true, 1),
+        .End => e.cursor = text.row_end(at),
+        .FirstNonblank => e.cursor = text.nonblank(text.row_start(at), text.row_end(at)),
+        .Below => { let _ = e.insert_newline(text.row_end(at), leader) },
+        .Above => {
+            let start = text.row_start(at)
+            let inserted = storage_indent(text, start, text.row_end(at))
+            inserted.push(leader)
+            let caret = start + inserted.len()
+            inserted.push(e.newline)
+            let _ = e.splice(start, start, inserted, caret)
+        },
+    }
+}
+
+fn Editor.insert_newline(mut e: Editor, at: u64, leader: str) -> bool {
+    let text = e.storage
+    let row = text.row_start(at)
+    let indent = storage_indent(text, row, at)
+    let unit = e.indent_unit()
+    let inserted = e.newline.clone()
+    inserted.push(indent)
+    if indent.len() + unit.len() <= MAX_AUTO_INDENT && storage_opens_brace(e.file_kind, text, row, at) {
+        inserted.push(unit)
+    }
+    inserted.push(leader)
+    e.splice(at, at, inserted, at + inserted.len())
+}
+
+// Like a small-word backward motion, bounded by the current Insert row (or
+// the start of each mirrored block payload). The caller handles line joining.
+fn insert_word_start(text: den.text_store.Text, at: u64, floor: u64) -> u64 {
+    let start = at
+    let kind: u8 = 0
+    while start > floor {
+        let prev = text.prev(start)
+        if prev < floor { break }
+        let class = word_class(text, prev, false)
+        if kind != 0 && kind != class { break }
+        kind = class
+        start = prev
+    }
+    start
+}
+
+fn Editor.record_insert_action(mut e: Editor, move action: InsertAction) {
+    if e.mirror.is_some() {
+        if !e.mirror_action(action) { e.fail_macro(.Refused); return }
+    } else { let _ = e.apply_insert_action(action) }
+    e.remember_insert_action(move action)
+}
+
+fn Editor.remember_insert_action(mut e: Editor, move action: InsertAction) {
+    let group = std.mem.replace(mut e.insert, .None)
+    if move group is .Some(value) {
+        // Preserve the accepted keystrokes, even when blocked at this caret.
+        // Separately pasted CR and LF must not merge on repeat.
+        value.recipe.body.push(move action)
+        e.insert = .Some(move value)
+    }
+}
+
+fn Editor.apply_insert_action(mut e: Editor, action: InsertAction) -> bool {
+    let at = e.cursor()
+    match action {
+        .Complete { left, right, text, back } => {
+            let .Some(start) = completion_edge(e.storage, at, left, false) else { return false }
+            let .Some(end) = completion_edge(e.storage, at, right, true) else { return false }
+            if back > text.len() { return false }
+            let caret = start + text.len() - back
+            if !e.splice(start, end, text, caret) { e.cursor = e.storage.caret(caret, true) }
+            true
+        },
+        .MoveArgument { count, forward } => {
+            let .Some(end) = completion_edge(e.storage, at, count, forward) else { return false }
+            e.cursor = end
+            true
+        },
+        .Text(text) => {
+            // Paste is literal, but new line breaks use the buffer's opening style.
+            if text.contains("\n") || text.contains("\r") {
+                let normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", e.newline)
+                e.splice(at, at, normalized, at + normalized.len())
+            } else { e.splice(at, at, text, at + text.len()) }
+        },
+        .Newline => e.insert_newline(at, ""),
+        .Backspace | .DeleteWord | .DeleteToStart => {
+            if at == 0 { return false }
+            let start = if action is .Backspace || (action is .DeleteWord && e.storage.at_line_start(at)) {
+                e.storage.prev(at)
+            } else {
+                let row = e.storage.row_start(at)
+                if action is .DeleteToStart { row } else { insert_word_start(e.storage, at, row) }
+            }
+            e.splice(start, at, "", start)
+        },
+        .Delete => {
+            if at == e.storage.len() { return false }
+            e.splice(at, e.storage.next(at), "", at)
+        },
+    }
+}
+
+fn Editor.split_insert(mut e: Editor, at: u64) {
+    e.call = .None
+    e.finish_visual_insert()
+    let group = std.mem.replace(mut e.insert, .None)
+    if move group is .Some(value) {
+        value.recipe.count = 1
+        e.commit_insert(move value)
+    }
+    e.cursor = at
+    e.begin_insert()
+}
+
+fn Editor.leave_insert(mut e: Editor) { e.finish_insert(true) }
+
+fn Editor.finish_insert(mut e: Editor, expand: bool) {
+    e.call = .None
+    let group = std.mem.replace(mut e.insert, .None)
+    if move group is .Some(value) {
+        if expand { e.expand_insert(value.recipe) } else { value.recipe.count = 0 }
+        e.finish_visual_insert()
+        let at = e.cursor()
+        if !e.storage.at_line_start(at) { e.cursor = e.storage.prev(at) }
+        e.commit_insert(move value)
+    }
+    e.mode = .Normal
+    e.desired_column = .None
+}
+
+fn Editor.commit_insert(mut e: Editor, move group: InsertGroup) {
+    let InsertGroup { before, recipe } = move group
+    let changed = e.record_insert_spans(before)
+    if changed || e.import_group { e.last_edit = .Some(move recipe) }
+    if e.import_group {
+        e.history.finish_live_group(e.cursor())
+        e.import_group = false
+    }
+}
+
+fn Editor.expand_insert(mut e: Editor, recipe: Recipe) {
+    if recipe.count < 2 { return }
+    let open = match recipe.edit {
+        .Insert(placement) => placement is .Below | .Above,
+        .OpenComment(_) => true,
+        _ => return,
+    }
+    let leader = if recipe.edit is .OpenComment(_) {
+        let marker = e.file_kind.comment_marker()
+        if marker.is_empty() { return }
+        "$marker "
+    } else { "" }
+    let repeats = recipe.count - 1
+    let steps = recipe.body.len() + (if open { 1u64 } else { 0u64 })
+    if steps == 0 { return }
+    if steps > MAX_COUNT / repeats { e.fail_macro(.Limit); return }
+    if !e.charge_macro_steps(steps * repeats) { return }
+    // Refuse an oversized literal body before allocating any of the tail.
+    // Indentation depends on the new caret, so also check actual growth as we go.
+    let minimum = if open { e.newline.len() + leader.len() } else { 0u64 }
+    for action in recipe.body {
+        minimum += match action {
+            .Text(text) => normalized_size(text, e.newline.len()),
+            .Newline => e.newline.len(),
+            _ => 0u64,
+        }
+        if minimum > MAX_EXPANSION_BYTES / repeats { e.fail_macro(.Limit); return }
+    }
+    // If the contextual tail grows too large, restore the first iteration.
+    let before = e.cursor
+    let change_base = e.changes.len()
+    let quotes: Vec<QuoteSlot> = if e.draft_state() is .Some(d) { d.slots.clone() } else { [] }
+    e.rollback = .Some([])
+    let span = e.insert_span.clone()
+    let old_visual = e.previous_visual
+    let generation = e.text_revision
+    let budget = MAX_EXPANSION_BYTES
+    for iteration in 0..repeats {
+        if open && !e.bounded_insert(.Newline, leader, mut budget) { break }
+        let complete = true
+        for action in recipe.body {
+            if !e.bounded_insert(action, "", mut budget) { complete = false; break }
+        }
+        if !complete { break }
+        if iteration == repeats - 1 { e.rollback = .None; return }
+    }
+    e.revert_expansion(change_base)
+    if move e.draft.try_pop() is .Some(d) {
+        d.slots = move quotes
+        d.rebuild_wire(e.storage)
+        e.draft.push(move d)
+    }
+    e.cursor = before
+    e.insert_span = move span
+    e.previous_visual = old_visual
+    e.text_revision = generation
+}
+
+priv fn normalized_size(text: str, newline_len: u64) -> u64 {
+    let size = text.len()
+    if !text.contains("\n") && !text.contains("\r") { return size }
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == 13 && at < text.len() && text.byte(at) == 10 {
+            size += newline_len
+            size -= 2
+            at += 1
+        } else if c == 13 || c == 10 { size += newline_len - 1 }
+    }
+    size
+}
+
+priv fn Editor.bounded_insert(mut e: Editor, action: InsertAction, leader: str, mut budget: u64) -> bool {
+    let before = e.storage.len()
+    if leader.is_empty() { let _ = e.apply_insert_action(action) }
+    else { let _ = e.insert_newline(e.cursor(), leader) }
+    if e.macros.error.is_some() && !e.macros.stack.is_empty() { return false }
+    let after = e.storage.len()
+    if after > before {
+        let growth = after - before
+        if growth > budget { return false }
+        budget -= growth
+    }
+    true
+}

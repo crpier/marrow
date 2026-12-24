@@ -1,0 +1,378 @@
+namespace den.frontend
+
+const COMPLETION_DEBOUNCE_NS: u64 = 55_000_000
+// Automatic requests use full-document LSP sync, never per-key exports on
+// large code files. Explicit requests keep the normal workspace byte budget.
+const AUTO_COMPLETION_BYTES: u64 = 512 * 1024
+const MENU_CANDIDATES: u64 = 32
+
+struct CompletionUi {
+    menu: Option<InsertMenu> = .None,
+    signature: str = "",
+    focused: bool = true,
+}
+
+@derive(Copy)
+enum Suggestion { Word(u64), Server(u64), Path(u64) }
+
+struct InsertMenu {
+    origin: den.picker_ui.Origin,
+    prefix: WordPrefix,
+    words: Vec<NearbyWord> = [],
+    sampled: bool = false,
+    server: Option<ServerMenu> = .None,
+    paths: Option<InsertPaths> = .None,
+    ranked: Vec<Suggestion> = [],
+    selected: u64 = 0,
+    navigated: bool = false,
+    drawn: bool = false,
+    waiting: bool = false,
+    dismissed: bool = false,
+    docs: bool = false,
+    docs_top: u64 = 0,
+}
+
+struct ServerMenu {
+    origin: den.picker_ui.Origin,
+    batch: u64,
+    epoch: u64,
+    prefix: str,
+    rows: Vec<ServerSuggestion>,
+    incomplete: bool,
+}
+
+fn Session.completion_owner(s: Session, shell: bool) -> bool {
+    s.completion.focused && !shell && s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() &&
+        !s.picker.active() && !s.picker.draining && s.navigation.list.is_none() && s.lsp.inspection.is_none() &&
+        s.refactor.phase.is_none() && !s.pi.draining && s.pi.quote.is_none() && s.pi.annotation.is_none() &&
+        s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && buffer.editor().completion_eligible()
+}
+
+priv fn completion_space(code: u32, mods: u8) -> bool {
+    (mods == terminal.MOD_CTRL && (code == ' ' || code == 0)) || (code == 0 && no_modifier(mods))
+}
+
+fn Session.keep_completion_request(s: Session, event: terminal.Event) -> bool {
+    // Documentation changes no edit coordinate and never issues a second
+    // resolve. All ordinary input still supersedes any deferred acceptance.
+    s.lsp.query is .Some(query) && query.command is .Choose { .. } &&
+        s.completion.menu is .Some(menu) && menu.drawn && menu.origin == query.origin &&
+        event is .Key { code, mods, kind, .. } &&
+        (completion_space(code, mods) || (menu.docs && mods == terminal.MOD_CTRL && (code == 'u' || code == 'd')) ||
+            (kind == terminal.KEY_REPEAT && code == terminal.KEY_TAB && no_modifier(mods)))
+}
+
+fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u64,
+    launch: str, roam: den.roam.Client) -> bool {
+    let explicit = completion_space(code, mods)
+    let tab = code == terminal.KEY_TAB && no_modifier(mods)
+    let down = (mods == terminal.MOD_CTRL && code == 'n') || (no_modifier(mods) && code == terminal.KEY_DOWN)
+    let up = (mods == terminal.MOD_CTRL && code == 'p') || (no_modifier(mods) && code == terminal.KEY_UP)
+    let .Some(menu) = s.completion.menu.take() else {
+        if explicit && kind == terminal.KEY_PRESS { s.open_completion(.Invoked, true, now, launch) }
+        return explicit
+    }
+    if menu.origin != s.picker_origin() || (menu.paths is .Some(paths) &&
+        (!s.path_menu_current(menu, paths) || !paths.destination.attached(roam))) {
+        if explicit && kind == terminal.KEY_PRESS { s.open_completion(.Invoked, true, now, launch) }
+        return explicit
+    }
+    if explicit {
+        if menu.drawn {
+            if kind == terminal.KEY_PRESS && menu.paths.is_none() { menu.docs = !menu.docs; menu.docs_top = 0 }
+            s.completion.menu = .Some(move menu)
+        } else if kind == terminal.KEY_PRESS {
+            s.completion.menu = .Some(move menu)
+            s.open_completion(.Invoked, true, now, launch)
+        } else { s.completion.menu = .Some(move menu) }
+        return true
+    }
+    if mods == terminal.MOD_CTRL && code == 'e' && !menu.dismissed && (menu.drawn || !menu.ranked.is_empty() || menu.waiting) {
+        menu.waiting = false
+        menu.dismissed = true
+        menu.drawn = false
+        menu.ranked.clear()
+        menu.server = .None
+        if menu.paths.is_some() { s.cancel_path_queue() }
+        s.completion.menu = .Some(move menu)
+        return true
+    }
+    if menu.drawn && (up || down) {
+        let count = menu.ranked.len()
+        menu.selected = (menu.selected + (if down { 1 } else { count - 1 })) % count
+        menu.navigated = true
+        menu.docs_top = 0
+        s.completion.menu = .Some(move menu)
+        return true
+    }
+    if menu.drawn && menu.docs && mods == terminal.MOD_CTRL && (code == 'u' || code == 'd') {
+        menu.docs_top = if code == 'u' { menu.docs_top - std.num.min(3, menu.docs_top) } else { menu.docs_top + 3 }
+        s.completion.menu = .Some(move menu)
+        return true
+    }
+    if menu.drawn && tab {
+        if s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().call_active() && !menu.navigated {
+            return false
+        }
+        if kind == terminal.KEY_PRESS {
+            if menu.paths is .Some(paths) && menu.ranked[menu.selected] is .Path(index) {
+                let item = paths.rows[index]
+                if s.path_origin(launch) is .Some(current) && current == paths.destination &&
+                    s.accept_word(menu, item.name, now) && item.folder {
+                    s.open_completion(.Invoked, false, now, launch, false)
+                }
+                return true
+            }
+            s.accept_suggestion(menu, now)
+            if s.lsp.query is .Some(query) && query.command is .Choose { .. } {
+                menu.waiting = true
+                s.completion.menu = .Some(move menu)
+            }
+        } else { s.completion.menu = .Some(move menu) }
+        return true
+    }
+    s.completion.menu = .Some(move menu)
+    false
+}
+
+fn Session.completion_document_key(mut s: Session, key: den.editing.Key, mode: den.editing.Mode,
+    now: u64, launch: str) {
+    if mode != .Insert || !s.completion.focused { s.document_input(key, now); return }
+    let code = if key is .Text(text) && !text.is_empty() { std.text.decode_char(text, 0).c } else { std.text.Char(0) }
+    let trigger: Option<CompletionReason> = if !word_scalar(code) && code != 0 { s.completion_trigger(code) } else { .None }
+    let typed_word = word_scalar(code) || (code > 127 && s.completion.menu.is_some())
+    let backspace = key is .Backspace
+    if !(key is .Text(_)) && !backspace {
+        s.completion.menu = .None
+        s.cancel_path_queue()
+        s.document_input(key, now)
+        return
+    }
+    let before = s.picker_origin()
+    s.document_input(key, now)
+    let after = s.picker_origin()
+    if before.revision == after.revision || !s.completion_owner(false) {
+        s.completion.menu = .None
+        s.cancel_path_queue()
+        return
+    }
+    // While replacing an argument, a single key may replace several bytes.
+    // Do not carry cache, dismissal or server coordinates over that splice.
+    let width = if key is .Text(text) { text.len() } else { 0u64 }
+    if s.completion.menu is .Some(menu) && (menu.origin != before ||
+        !(if backspace { after.cursor < before.cursor } else { after.cursor == before.cursor + width })) {
+        s.completion.menu = .None
+    }
+    let reason = trigger ?? CompletionReason.Invoked
+    s.open_completion(reason, false, now, launch, typed_word || backspace || trigger.is_some())
+}
+
+fn Session.completion_trigger(s: Session, code: u32) -> Option<CompletionReason> {
+    if !s.lsp.enabled || code <= ' ' { return .None }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return .None }
+    let .Some(language) = den.lsp.Language.for_path(buffer.path()) else { return .None }
+    if buffer.editor().source().len() > AUTO_COMPLETION_BYTES { return .None }
+    if language == .Rust && code == ':' {
+        let at = buffer.editor().cursor()
+        if at == 0 || buffer.editor().source().byte(at - 1) != ':' { return .None }
+    }
+    if s.lsp.workspace is .Some(space) && s.lsp.path == buffer.path() {
+        if !space.completion || !space.triggers.contains(std.text.from_scalar(code)) { return .None }
+    } else if code != '.' && !(language == .Rust && code == ':') { return .None }
+    .Some(.Character(code))
+}
+
+fn Session.open_completion(mut s: Session, reason: CompletionReason, explicit: bool, now: u64,
+    launch: str, fallback: bool = true) {
+    let previous = s.completion.menu.take()
+    s.cancel_path_queue()
+    if !s.completion_owner(false) { return }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let editor = buffer.editor()
+    let source = editor.source()
+    let origin = s.picker_origin()
+    if move path_prefix(source, origin.cursor) is .Some(path) {
+        if source.grapheme_boundary(path.start) && s.path_origin(launch) is .Some(destination) {
+            s.open_path_menu(destination, move path, previous, explicit, now)
+        }
+        return
+    }
+    if !fallback || buffer.pi_private() { return }
+    let .Some(prefix) = completion_prefix(source, origin.cursor) else { return }
+    if prefix.text.is_empty() && !explicit && !(reason is .Character(_)) { return }
+    let same_word = previous is .Some(old) && old.paths.is_none() && old.origin.pane == origin.pane && old.origin.item == origin.item &&
+        old.prefix.start == prefix.start
+    let menu = if same_word {
+        let .Some(old) = move previous else { return }
+        old.origin = origin
+        old.prefix = move prefix
+        if explicit { old.dismissed = false }
+        move old
+    } else {
+        InsertMenu { origin, prefix: move prefix }
+    }
+    menu.waiting = false
+    if !menu.dismissed {
+        // A member-trigger request has no local candidates until a word starts.
+        if !menu.sampled && (explicit || !menu.prefix.text.is_empty()) {
+            menu.words = nearby_words(source, menu.prefix, origin.cursor)
+            menu.sampled = true
+        }
+        menu.rank(s.lsp.epoch)
+        let size = source.len()
+        let can_request = s.lsp.enabled && size <= (if explicit { den.lsp.MAX_SOURCE_BYTES } else { AUTO_COMPLETION_BYTES }) &&
+            den.lsp.Language.for_path(buffer.path()).is_some() &&
+            ((s.lsp.workspace is .Some(space) && s.lsp.path == buffer.path() && space.completion) ||
+                s.lsp.opening || s.lsp.path != buffer.path() || explicit)
+        if can_request {
+            menu.waiting = true
+            let start = menu.prefix.start
+            let how = if reason == .Invoked && !explicit && menu.server is .Some(cache) && cache.incomplete && cache.epoch == s.lsp.epoch {
+                CompletionReason.Incomplete
+            } else { reason }
+            s.queue_completion(.Complete { start, trigger: how }, origin, if explicit { now } else { now + COMPLETION_DEBOUNCE_NS })
+            if explicit && s.lsp.workspace.is_none() && !s.lsp.opening { s.lsp.retry = true }
+        }
+    }
+    s.completion.menu = .Some(move menu)
+}
+
+fn Session.queue_completion(mut s: Session, command: LspCommand, origin: den.picker_ui.Origin, at: u64) {
+    s.lsp.generation += 1
+    s.lsp.query = .Some(LspQuery { command, generation: s.lsp.generation, origin })
+    s.lsp.submitted = false
+    s.lsp.query_at = at
+}
+
+fn InsertMenu.rank(mut menu: InsertMenu, epoch: u64) {
+    menu.drawn = false
+    menu.navigated = false
+    menu.selected = 0
+    menu.docs = false
+    menu.docs_top = 0
+    menu.ranked.clear()
+    let query = menu.prefix.text
+    let fold = std.text.ascii_lower_str(query)
+    if menu.server is .Some(server) && server.epoch == epoch {
+        let exact = server.origin == menu.origin
+        let warm = !exact && query.starts_with(server.prefix)
+        if exact || warm {
+            let ranked: Vec<(u64, u64)> = []
+            for i in 0..server.rows.len() {
+                let item = server.rows[i]
+                if warm && item.refilter.is_none() { continue }
+                if match_prefix(item.filter, query, fold) is .Some(score) { ranked.push((i, score)) }
+            }
+            ranked.sort_by(|a, b| {
+                let score = a.1.cmp(b.1)
+                if score != .Equal { score }
+                else {
+                    let order = std.text.cmp(server.rows[a.0].order, server.rows[b.0].order)
+                    if order == .Equal { a.0.cmp(b.0) } else { order }
+                }
+            })
+            for i in 0..std.num.min(MENU_CANDIDATES, ranked.len()) { menu.ranked.push(.Server(ranked[i].0)) }
+        }
+    }
+    if !menu.ranked.is_empty() { return }
+    for i in 0..menu.words.len() {
+        let word = menu.words[i]
+        if match_prefix(word.label, query, fold) is .Some(score) && score >= 2 { menu.ranked.push(.Word(i)) }
+        if menu.ranked.len() == MENU_CANDIDATES { break }
+    }
+}
+
+fn match_prefix(word: str, prefix: str, fold: str) -> Option<u64> {
+    if word == prefix { return .Some(0) }
+    if word.len() < prefix.len() { return .None }
+    for i in 0..fold.len() { if std.text.ascii_lower(word.byte(i)) != fold.byte(i) { return .None } }
+    if word.len() == prefix.len() { .Some(1) }
+    else if word.starts_with(prefix) { .Some(2) } else { .Some(3) }
+}
+
+fn Session.accept_suggestion(mut s: Session, menu: InsertMenu, now: u64) {
+    match menu.ranked[menu.selected] {
+        .Word(i) => { let _ = s.accept_word(menu, menu.words[i].label, now) },
+        .Path(_) => {},
+        .Server(i) => if menu.server is .Some(server) && server.epoch == s.lsp.epoch {
+            let item = server.rows[i]
+            if server.origin == menu.origin {
+                s.queue_completion(.Choose { batch: server.batch, item: item.item }, menu.origin, now)
+            } else if menu.prefix.text.starts_with(server.prefix) && item.refilter is .Some(word) {
+                let _ = s.accept_word(menu, word, now)
+            }
+        },
+    }
+}
+
+fn Session.accept_word(mut s: Session, menu: InsertMenu, word: str, now: u64) -> bool {
+    let span = den.editing.SelectedSpan { start: menu.prefix.start, end: menu.origin.cursor }
+    s.apply_completion(menu.origin, den.editing.InsertCompletion { primary: den.editing.RangeEdit { span,
+        text: word.clone() }, exit: span.start + word.len() }, "", now)
+}
+
+fn Session.apply_completion(mut s: Session, origin: den.picker_ui.Origin, move edit: den.editing.InsertCompletion,
+    move signature: str, now: u64) -> bool {
+    if origin != s.picker_origin() || !s.completion_owner(false) { return false }
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return false }
+    let revision = buffer.editor().text_revision()
+    if !s.buffers.complete_insert(id, origin.revision, move edit) {
+        s.notify("Completion edit is no longer usable", now)
+        return false
+    }
+    if !signature.is_empty() { s.completion.signature = move signature }
+    if s.remap_navigation_edit(revision, s.navigation.insert_changed) { s.navigation.insert_changed = true }
+    s.navigation.jumps.end_run(s.active.pane)
+    s.search.view_state.forget_landing()
+    s.queue_search_refresh(now)
+    s.park_document()
+    true
+}
+
+fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area,
+    caret: Option<den.view.ScreenCaret>, shell: bool) {
+    let menu = s.completion.menu.take()
+    if !s.completion_owner(shell) { return }
+    let .Some(pane) = pane_area(s.workspace.geometry(body), s.active.pane) else { return }
+    let hint = if s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().call_active() {
+        if buffer.editor().call_tab_exits() { "Tab: exit call" } else { "Tab: next arg" }
+    } else { "" }
+    if hint.is_empty() { s.completion.signature = "" }
+    let .Some(at) = caret else {
+        if move menu is .Some(current) { current.drawn = false; s.completion.menu = .Some(move current) }
+        return
+    }
+    if move menu is .Some(current) && current.origin == s.picker_origin() &&
+        (!(current.paths is .Some(paths)) || s.path_menu_current(current, paths)) {
+        current.drawn = false
+        if !current.ranked.is_empty() {
+            let rows: Vec<den.view.CompletionRow> = []
+            let docs: Option<str> = .None
+            for i in 0..current.ranked.len() {
+                match current.ranked[i] {
+                    .Word(index) => {
+                        rows.push(den.view.CompletionRow { label: current.words[index].label.clone(), kind: "Word" })
+                        if current.docs && current.selected == i { docs = .Some("") }
+                    },
+                    .Path(index) => if current.paths is .Some(paths) {
+                        let item = paths.rows[index]
+                        rows.push(den.view.CompletionRow { label: item.name.clone(), kind: if item.folder { "Folder" } else { "File" } })
+                    },
+                    .Server(index) => if current.server is .Some(server) && server.epoch == s.lsp.epoch {
+                        rows.push(server.rows[index].row.clone())
+                        if current.docs && current.selected == i { docs = .Some(server.rows[index].docs.clone()) }
+                    },
+                }
+            }
+            let tab = if current.waiting && s.lsp.query is .Some(query) && query.command is .Choose { .. } { "Resolving…" }
+                else if hint.is_empty() || current.navigated { "Tab: accept" } else { hint.clone() }
+            current.drawn = den.view.paint_completion(mut grid, pane, at, rows.view_of(), current.selected,
+                current.prefix.text, docs, mut current.docs_top, tab, s.theme)
+        }
+        let shown = current.drawn
+        s.completion.menu = .Some(move current)
+        if shown { return }
+    }
+    if !hint.is_empty() { den.view.paint_call_hint(mut grid, pane, at, s.completion.signature, hint, s.theme) }
+}

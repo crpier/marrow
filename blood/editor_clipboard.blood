@@ -1,0 +1,208 @@
+namespace den.editing
+
+const CLIPBOARD: u8 = 43 // Explicit '+' destination, never a local register.
+priv const BUSY: str = "Clipboard request already in progress"
+priv const PASTE_CANCELED: str = "Clipboard paste canceled (editing context changed)"
+
+@derive(Copy)
+priv enum ClipboardJob { Copy, Cut, Export, Paste { revision: u64, cursor: u64 }, CanceledPaste }
+
+@derive(Copy)
+priv struct ClipboardFlight { id: u64, job: ClipboardJob }
+
+struct Clipboard {
+    priv next: u64 = 1,
+    priv flight: Option<ClipboardFlight> = .None,
+    priv outgoing: Option<den.clipboard.Request> = .None,
+    priv last_cut: Option<Register> = .None,
+    priv oversized: Option<str> = .None,
+    priv notice: Option<str> = .None,
+}
+
+/// Take the next explicit clipboard action once. It stays busy until completed.
+/// The frontend delivers completions to the editor holding the same workspace Bank.
+pub fn Editor.take_clipboard_request(mut e: Editor) -> Option<den.clipboard.Request> {
+    std.mem.replace(mut e.clipboard.outgoing, .None)
+}
+
+/// Take feedback from the last clipboard action. Successful copies are silent.
+pub fn Editor.take_clipboard_message(mut e: Editor) -> Option<str> {
+    std.mem.replace(mut e.clipboard.notice, .None)
+}
+
+/// Invalidate paste before newer input or focus/owner changes not routed to
+/// Editor.handle. Moving away and back still invalidates it. A dispatched read
+/// remains busy until completed, even after cancellation.
+pub fn Editor.cancel_clipboard_paste(mut e: Editor) {
+    let .Some(flight) = e.clipboard.flight else { return }
+    if flight.job is .Paste { .. } {
+        e.clipboard.flight = .Some(ClipboardFlight { id: flight.id, job: .CanceledPaste })
+    }
+}
+
+/// Completes a taken request. An unmatched/duplicate completion is ignored.
+/// Paste applies one literal, undoable put at the original Normal-mode caret.
+pub fn Editor.finish_clipboard(mut e: Editor, id: u64, completion: den.clipboard.Completion) -> bool {
+    let .Some(flight) = e.clipboard.flight else { return false }
+    if flight.id != id || e.clipboard.outgoing.is_some() { return false }
+    e.clipboard.flight = .None
+    match (flight.job, completion) {
+        (.CanceledPaste, _) => e.clipboard.notice = .Some(PASTE_CANCELED),
+        (.Copy, .Done) => {},
+        (.Cut, .Done) => e.clipboard.notice = .Some("Cut sent (unconfirmed); :putcut or :retrycut"),
+        (.Cut, .Failed(error)) => e.clipboard.notice = .Some("Cut retained; :putcut or :retrycut — $error"),
+        (.Export, .Done) => {
+            e.clipboard.oversized = .None
+            e.clipboard.notice = .Some("Exported oversized copy")
+        },
+        (.Export, .Failed(error)) => e.clipboard.notice = .Some("Export failed: $error; retry :copyfile PATH"),
+        (.Paste { revision, cursor }, .Text(text)) => {
+            if e.text_revision() != revision || e.cursor() != cursor || !(e.mode is .Normal) {
+                e.clipboard.notice = .Some(PASTE_CANCELED)
+            } else if text.len() > den.clipboard.TEXT_LIMIT {
+                e.clipboard.notice = .Some("Clipboard text exceeds 16 MiB")
+            } else if !text.is_empty() {
+                let value = Register { text: text.replace("\r\n", "\n").replace("\r", "\n"), kind: .Characterwise }
+                e.begin_changes()
+                if e.put_value(PutPlacement { before: false }, 1, value, 2 * den.clipboard.TEXT_LIMIT) {
+                    e.clipboard.notice = .Some("Pasted clipboard text")
+                }
+            }
+        },
+        (_, .Failed(error)) => e.clipboard.notice = .Some("Clipboard: $error"),
+        _ => e.clipboard.notice = .Some("Unexpected clipboard response"),
+    }
+    true
+}
+
+/// Handle a submitted Normal-mode clipboard command, without the leading ':'.
+/// False means it belongs to a different command handler. No I/O is performed.
+pub fn Editor.clipboard_command(mut e: Editor, command: str) -> bool {
+    let text = command.trim()
+    let verb = text[0..clipboard_verb_end(text)]
+    if !(text == "copy" || text == "retrycut" || text == "putcut" || text == "paste" || verb == "copyfile") {
+        return false
+    }
+    if !e.begin_clipboard_action() { return true }
+    if e.discarding_clipboard_change() { return true }
+    if !(e.mode is .Normal) {
+        e.clipboard.notice = .Some("Clipboard command requires Normal mode")
+        return true
+    }
+    e.cancel_pending()
+    match verb {
+        "copy" => {
+            if e.clipboard.flight.is_some() { e.clipboard.notice = .Some(BUSY); return true }
+            let .Some(value) = e.registers.lookup(UNNAMED) else {
+                e.clipboard.notice = .Some("Unnamed register is empty")
+                return true
+            }
+            e.send_clipboard_text(value.text, .Copy)
+        },
+        "retrycut" => {
+            if e.clipboard.last_cut is .Some(value) {
+                let text = value.text.clone()
+                e.send_clipboard_text(text, .Cut)
+            } else { e.clipboard.notice = .Some("No clipboard cut to retry") }
+        },
+        "putcut" => {
+            if e.clipboard.last_cut is .Some(value) {
+                let copy = value.clone()
+                e.begin_changes()
+                if !e.put_value(PutPlacement { before: false }, 1, copy) {
+                    e.clipboard.notice = .Some("Cannot put clipboard cut at this caret")
+                }
+            } else { e.clipboard.notice = .Some("No clipboard cut to recover") }
+        },
+        "copyfile" => {
+            let path = text[verb.len()..text.len()].trim()
+            if path.is_empty() { e.clipboard.notice = .Some("Usage: :copyfile PATH"); return true }
+            if e.clipboard.flight.is_some() { e.clipboard.notice = .Some(BUSY); return true }
+            let .Some(saved) = e.clipboard.oversized else {
+                e.clipboard.notice = .Some("No oversized copy to export")
+                return true
+            }
+            let action = den.clipboard.Action.Export { path, text: saved.clone() }
+            e.queue_clipboard(.Export, move action)
+        },
+        "paste" => {
+            if e.clipboard.flight.is_some() { e.clipboard.notice = .Some(BUSY); return true }
+            e.queue_clipboard(.Paste { revision: e.text_revision(), cursor: e.cursor() }, .ReadText)
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn clipboard_verb_end(text: str) -> u64 {
+    let at = 0u64
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    at
+}
+
+// Playback uses keys, so protect the action itself as well as today's recorder.
+fn Editor.begin_clipboard_action(mut e: Editor) -> bool {
+    if !e.macros.stack.is_empty() { e.fail_macro(.Unsupported); return false }
+    e.invalidate_macro_recording()
+    e.clipboard.notice = .None
+    true
+}
+
+fn Editor.unavailable_clipboard_read(mut e: Editor) -> bool {
+    if e.begin_clipboard_action() {
+        e.clipboard.notice = .Some("Terminal clipboard reads are unavailable; use :paste")
+    }
+    true
+}
+
+priv fn Editor.prepare_clipboard_copy(mut e: Editor, text: str) -> Option<str> {
+    if e.clipboard.flight.is_some() { e.clipboard.notice = .Some(BUSY); return .None }
+    e.clipboard.oversized = .None
+    try { .Some(den.clipboard.osc5522_text(text)?) } catch {
+        den.clipboard.EncodeError.TooLarge => {
+            if text.len() <= den.clipboard.TEXT_LIMIT {
+                e.clipboard.oversized = .Some(text.clone())
+                e.clipboard.notice = .Some("Clipboard copy exceeds 64 KiB; export with :copyfile PATH")
+            } else {
+                e.clipboard.notice = .Some("Clipboard copy exceeds 64 KiB; file export limited to 16 MiB")
+            }
+            .None
+        },
+    }
+}
+
+priv fn Editor.queue_clipboard(mut e: Editor, job: ClipboardJob, move action: den.clipboard.Action) {
+    let id = e.clipboard.next
+    e.clipboard.next += 1
+    e.clipboard.flight = .Some(ClipboardFlight { id, job })
+    e.clipboard.outgoing = .Some(den.clipboard.Request { id, action: move action })
+}
+
+priv fn Editor.send_clipboard_text(mut e: Editor, text: str, job: ClipboardJob) {
+    if move e.prepare_clipboard_copy(text) is .Some(wire) {
+        e.queue_clipboard(job, .WriteOsc5522(move wire))
+    }
+}
+
+fn Editor.store_yank(mut e: Editor, slot: u8, move value: Register) {
+    if slot == CLIPBOARD {
+        if !value.text.is_empty() { e.send_clipboard_text(value.text, .Copy) }
+    } else { e.store_register(slot, move value, true) }
+}
+
+fn Editor.prepare_clipboard_cut(mut e: Editor, operator: Operator, value: Register) -> Option<str> {
+    let wire = e.prepare_clipboard_copy(value.text)
+    if wire.is_none() && operator is .Change { e.rejected_clipboard_change = true }
+    wire
+}
+
+fn Editor.store_cut(mut e: Editor, slot: u8, move value: Register, move wire: Option<str>) {
+    if move wire is .Some(packet) {
+        e.clipboard.last_cut = .Some(move value)
+        e.queue_clipboard(.Cut, .WriteOsc5522(move packet))
+    } else { e.store_register(slot, move value, false) }
+}

@@ -1,0 +1,70 @@
+namespace den.windows
+
+/// Translate parked positions using the recorded byte span. For an aggregate
+/// replacement, preserve unchanged interior islands when the bounded local
+/// match can identify them. Never compare the document around the replacement.
+fn Workspace.remap_recorded_splice(mut w: Workspace, id: den.buffers.Id, after: str,
+    patch: den.history.SpliceView, removed_lines: u64, inserted_lines: u64, source: den.layout.PaneId)
+{
+    let removed = patch.removed.len()
+    let inserted = patch.inserted.len()
+    if removed >= 4 && inserted >= 4 {
+        let local = Splice { start: 0, removed, inserted }
+        let islands = split_interior(patch.removed, patch.inserted, local)
+        if islands.len() > 1 || (islands.len() == 1 && (islands[0].splice.removed != removed ||
+            islands[0].splice.inserted != inserted)) {
+            let changes: Vec<Change> = []
+            let row = std.bytes.count_byte(after[0..patch.start], 10)
+            let prior_end = 0u64
+            for island in islands {
+                let p = island.splice
+                row += newlines(patch.removed, prior_end, island.old)
+                let added = newlines(patch.inserted, p.start, p.start + p.inserted)
+                let old_end = island.old + p.removed
+                let cut = p.removed == 0 && (if island.old != 0 { patch.removed.byte(island.old - 1) == 10 }
+                    else { patch.start == 0 || after.byte(patch.start - 1) == 10 })
+                let lines = LineShift { first: row, removed: newlines(patch.removed, island.old, old_end),
+                    inserted: added, move_first: cut, move_last: p.removed != 0 && patch.removed.byte(old_end - 1) == 10 }
+                changes.push(Change { bytes: Splice { start: patch.start + p.start, ..p }, lines })
+                row += added
+                prior_end = old_end
+            }
+            remap_recorded_changes(mut w, id, after, changes.view_of(), source)
+            return
+        }
+    }
+    if removed_lines == 0 && inserted_lines == 0 {
+        w.remap_splice(id, after, patch.start, removed, inserted, .Some(source))
+        return
+    }
+    // Bytes before the splice are unchanged. Only a line-changing splice
+    // needs its row number; count LF in bulk, including CRLF as one break.
+    let lines = LineShift { first: std.bytes.count_byte(after[0..patch.start], 10),
+        removed: removed_lines, inserted: inserted_lines,
+        move_first: removed == 0 && (patch.start == 0 || after.byte(patch.start - 1) == 10),
+        move_last: removed != 0 && patch.removed.byte(removed - 1) == 10 }
+    let changes = [Change { bytes: Splice { start: patch.start, removed, inserted }, lines }]
+    remap_recorded_changes(mut w, id, after, changes[0..1], source)
+}
+
+// The legacy snapshot path's Workspace.remap_changes method is file-private.
+priv fn remap_recorded_changes(mut w: Workspace, id: den.buffers.Id, after: str, changes: [Change],
+    source: den.layout.PaneId)
+{
+    for t in mut w.tabs {
+        for entry in mut t.items {
+            if entry.item == id { entry.position = remap_position(entry.position, after, changes) }
+        }
+        for window in mut t.windows {
+            if window.current.item == id && window.id != source {
+                window.current.position = remap_position(window.current.position, after, changes)
+            }
+            if window.alternate is .Some(visit) && visit.item == id {
+                window.alternate = .Some(Visit { position: remap_position(visit.position, after, changes), ..visit })
+            }
+            if window.before_review is .Some(visit) && visit.item == id {
+                window.before_review = .Some(Visit { position: remap_position(visit.position, after, changes), ..visit })
+            }
+        }
+    }
+}

@@ -1,0 +1,107 @@
+namespace den.editing
+
+test "named register prefixes append one shot and dot preserves a named destination" {
+    let e = Editor.new("one two three")
+    e.visual_keys("\"ayww\"Ayw")
+    assert_register(e, "A", "one two ", .Characterwise)
+    assert_register(e, "\"", "one two ", .Characterwise)
+    assert e.register("0").is_none()
+    e.visual_keys("w\"bxx\"aP")
+    assert e.text() == "one two one two ree"
+    assert_register(e, "b", "t", .Characterwise)
+    assert_register(e, "-", "h", .Characterwise)
+    let c = Editor.new("long x longer")
+    c.visual_keys("\"acwnew\x1bw.")
+    assert c.text() == "new new longer"
+    assert_register(c, "a", "x", .Characterwise)
+    c.visual_keys("u")
+    assert_register(c, "a", "x", .Characterwise)
+}
+
+test "automatic register history rotates nine deletes independently of yank zero" {
+    let e = Editor.new("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nend")
+    e.visual_keys("yy")
+    for _ in 0..10 { e.visual_keys("dd") }
+    assert_register(e, "0", "0\n", .Linewise)
+    assert_register(e, "1", "9\n", .Linewise)
+    assert_register(e, "9", "1\n", .Linewise)
+    e.visual_keys("\"0P")
+    assert e.text() == "0\nend"
+    e.visual_keys("\"_dd.\"_p")
+    assert e.text().is_empty()
+    assert_register(e, "1", "9\n", .Linewise)
+}
+
+test "registers normalize CRLF, adopt the appended shape and bypass automatic slots" {
+    let e = Editor.new("abc\r\ndef\r\nghi")
+    e.visual_keys("yl\"ayl\"Ayyj\"byy")
+    assert_register(e, "a", "aabc\n", .Linewise)
+    assert_register(e, "0", "a", .Characterwise)
+    e.visual_keys("\"aP")
+    assert e.text() == "abc\r\naabc\r\ndef\r\nghi"
+    e.visual_keys("u\"a\x1bx")
+    assert_register(e, "-", "d", .Characterwise)
+    assert_register(e, "a", "aabc\n", .Linewise)
+    assert e.handle(.Text("\""))
+    assert !e.handle(.Text("*"))
+    assert e.pending().is_empty()
+}
+
+test "macros record Visual and named-register actions, append, and play counts and @@" {
+    let e = Editor.new("abc\ndef\nghi\njkl")
+    e.visual_keys("qa")
+    assert e.recording_macro() == .Some("a")
+    e.visual_keys("v\"_xjq0qAr!q")
+    assert e.recording_macro().is_none()
+    assert e.text() == "bc\n!ef\nghi\njkl"
+    e.visual_keys("k0@a@@")
+    assert e.text() == "c\nef\n!hi\njkl"
+    assert e.register("_").is_none()
+    e.visual_keys("u")
+    assert e.text() == "c\nef\nghi\njkl"
+    let counted = Editor.new("abcde")
+    counted.visual_keys("qaxq2@a")
+    assert counted.text() == "de"
+}
+
+test "nested playback shares limits and recursion stops without rolling back earlier undo groups" {
+    let e = Editor.new("abcde")
+    e.visual_keys("qbxqqa@b@aq")
+    assert e.macro_error() == .Some(.Empty)
+    e.visual_keys("@a")
+    assert e.text() == "de"
+    assert e.macro_error() == .Some(.Recursion)
+    e.visual_keys("u")
+    assert e.text() == "cde"
+    let limited = Editor.new("x")
+    limited.visual_keys("qai!\x1bq10000@a")
+    assert limited.macro_error() == .Some(.Limit)
+    assert limited.mode() == .Normal
+    assert limited.text().ends_with("x")
+    assert limited.text().len() < 10002
+}
+
+test "macro mode mismatches and invalidated recordings preserve prior slots" {
+    let e = Editor.new("x y z")
+    e.visual_keys("qai!\x1bq")
+    e.visual_keys("qax")
+    assert !e.handle(.Text(":"))
+    assert e.macro_error() == .Some(.Unsupported)
+    assert e.recording_macro().is_none()
+    e.visual_keys("@a")
+    assert e.text() == "!x y z"
+    e.visual_keys("qax")
+    e.invalidate_macro_recording()
+    e.visual_keys("@a")
+    assert e.text() == "!x y z"
+    let changed = Editor.new("a\nb")
+    changed.visual_keys("qacj#\x1bq@a")
+    assert changed.text() == "#"
+    assert changed.macro_error() == .Some(.Refused)
+    assert changed.mode() == .Normal
+    let reselect = Editor.new("abc")
+    reselect.visual_keys("xv\x1bqagv\x1bqu@a")
+    assert reselect.text() == "abc"
+    assert reselect.macro_error() == .Some(.ModeMismatch)
+    assert reselect.mode() == .Normal
+}

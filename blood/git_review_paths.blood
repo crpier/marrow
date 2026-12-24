@@ -1,0 +1,135 @@
+namespace den.git
+
+struct ReviewPath { path: str, label: str }
+struct ReviewPaths {
+    root: str,
+    paths: Vec<ReviewPath>,
+    index: std.path.OsPath,
+    before: std.sys.Stat,
+    marker: std.sys.Stat,
+}
+
+fn ReviewPaths.validate(list: ReviewPaths) needs { std.sys.Fs } fails { Error } {
+    if stat_optional(list.index)? != .Some(list.before) || checkout_marker(list.root)? != list.marker {
+        fail Error { message: "Git worktree or index changed during Changes scan" }
+    }
+}
+
+const REVIEW_PATH_LIMIT: u64 = 8192
+const REVIEW_SCAN_BYTES: u64 = 32 * 1024 * 1024
+
+// Do not use status/diff-files here: a racy or changed entry can run a
+// repository's clean filter. ls-files lists stage records without inspecting
+// working bytes. For uncertain stat-cache entries, compare raw text ourselves.
+fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let now = std.sys.Clock.now()
+    let .Some(repo) = discover_live_directory(start, now)? else { fail Error { message: "No Git worktree for Changes" } }
+    if !expected.is_empty() && repo.directory != expected { fail Error { message: "Git worktree changed" } }
+    let index = index_path(repo, now)?
+    let marker = checkout_marker(repo.directory)?
+    let .Some(before) = stat_optional(index)? else { fail Error { message: "No Git index" } }
+    if before.kind != .File || before.len > INDEX_LIMIT { fail Error { message: "Unsupported Git index" } }
+    let out = run(repo.directory, ["ls-files", "--stage", "--debug", "-z"], RECORD_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Git Changes listing", out) }
+    let raw = out.stdout.view_of()
+    let result: Vec<ReviewPath> = []
+    let at = 0u64
+    let budget = REVIEW_SCAN_BYTES
+    while at < raw.len {
+        if std.sys.Clock.now().saturating_sub(now) >= JOB_NS { fail Error { message: "Git Changes scan timed out" } }
+        let end = std.bytes.find_byte(raw, at, raw.len, 0)
+        let tab = std.bytes.find_byte(raw, at, end, 9)
+        if end == raw.len || tab == end { fail malformed("Git index") }
+        let first = std.bytes.find_byte(raw, at, tab, 32)
+        let second = std.bytes.find_byte(raw, std.num.min(first + 1, tab), tab, 32)
+        if second + 2 != tab { fail malformed("Git index stage") }
+        let regular = std.bytes.eq(raw[at..first], "100644") || std.bytes.eq(raw[at..first], "100755")
+        let stage0 = raw[second + 1] == '0'
+        let mode = raw[at..first]
+        let oid = raw[first + 1..second]
+        let name = std.path.OsPath.from_bytes(raw[tab + 1..end])
+        let meta = end + 1
+        let cursor = meta
+        let last = meta
+        for _ in 0..5 {
+            last = cursor
+            cursor = std.bytes.find_byte(raw, last, raw.len, 10)
+            if cursor == raw.len { fail malformed("Git index metadata") }
+            cursor += 1
+        }
+        at = cursor
+        if !regular || !stage0 || !name.is_valid_utf8() { continue }
+        let flag_at = std.bytes.find(raw, last, cursor, "\tflags: ")
+        if flag_at == cursor { fail malformed("Git index flags") }
+        let pos = flag_at + 8
+        let flags = try { std.bytes.parse_u64(raw[0..cursor - 1], 16, mut pos)? } catch { _ => fail malformed("Git index flags") }
+        if pos + 1 != cursor { fail malformed("Git index flags") }
+        if (flags & (INTENT_TO_ADD | SKIP_WORKTREE | ASSUME_UNCHANGED)) != 0 { continue }
+        let file = try { repo.file(name)? } catch { Error { .. } => continue }
+        let path = utf8(file.full_path.view_of(), "Git file path")?
+        let disk = try { check_live_disk(file)? } catch { Error { .. } => continue }
+        let buffer = live.get_view_str(path)
+        if buffer.is_none() && stat_cache_matches(raw, meta, flag_at, disk, before) { continue }
+        // Bounded raw comparison, with no clean-filter or submodule execution.
+        let saved: str = if buffer.is_some() { "" } else {
+            try {
+                let .Some(saved) = read_disk(file)? else { continue }
+                if saved.stat != disk { continue }
+                saved_text(.Some(move saved))?
+            } catch { Error { .. } => continue }
+        }
+        let source: view str = buffer ?? saved
+        if source.len() > TEXT_LIMIT || std.bytes.find_byte(source, 0, source.len(), 0) != source.len() { continue }
+        let e = entry(mode, oid, flags)?
+        let base = try { blob(repo, .Some(move e), now)? } catch { Error { .. } => continue }
+        let bytes = source.len() + base.len()
+        if bytes > budget { fail Error { message: "Git Changes exceeds the 32 MiB scan budget" } }
+        budget -= bytes
+        if source != base {
+            if result.len() >= REVIEW_PATH_LIMIT { fail Error { message: "Git Changes exceeds 8192 paths" } }
+            result.push(ReviewPath { path: move path, label: den.project.path_label(name) })
+        }
+    }
+    check_worktree(repo, now)?
+    result.sort_by(|a, b| a.path.cmp(b.path))
+    let review = ReviewPaths { root: repo.directory.clone(), paths: move result, index, before, marker }
+    review.validate()?
+    move review
+}
+
+fn stat_cache_matches(raw: [u8], start: u64, flags: u64, disk: std.sys.Stat, index: std.sys.Stat) -> bool {
+    // Reject empty/smudged/racy cache records. Full metadata equality is an
+    // optimization only; a nonmatch means reading the file, never listing it blindly.
+    if disk.changed.ns <= 0 || disk.modified.ns <= 0 || disk.modified.ns >= index.modified.ns || disk.len == 0 { return false }
+    let at = start
+    try {
+        let changed = cached_time(raw, mut at, "  ctime: ")?
+        let modified = cached_time(raw, mut at, "  mtime: ")?
+        let dev = cached_field(raw, mut at, "  dev: ", 9)?
+        let ino = cached_field(raw, mut at, "ino: ", 10)?
+        let lf = std.bytes.find_byte(raw, at, flags, 10)
+        if lf == flags { return false }
+        at = lf + 1
+        let len = cached_field(raw, mut at, "  size: ", 9)?
+        at == flags + 1 && len == disk.len && changed == disk.changed.ns.to_u64() && modified == disk.modified.ns.to_u64() &&
+            dev == (disk.dev & 0xffffffff) && ino == (disk.inode & 0xffffffff)
+    } catch { Error { .. } => false }
+}
+
+fn cached_time(raw: [u8], mut at: u64, label: str) -> u64 fails { Error } {
+    let seconds = cached_field(raw, mut at, label, 58)?
+    let nanos = cached_field(raw, mut at, "", 10)?
+    if nanos >= 1_000_000_000 || seconds > 9_223_372_035 { fail malformed("Git index timestamp") }
+    seconds * 1_000_000_000 + nanos
+}
+
+fn cached_field(raw: [u8], mut at: u64, label: str, end: u8) -> u64 fails { Error } {
+    if label.len() > raw.len - at || !std.bytes.eq(raw[at..at + label.len()], label) { fail malformed("Git index stat") }
+    at += label.len()
+    let value = try { std.bytes.parse_u64(raw, 10, mut at)? } catch { _ => fail malformed("Git index stat") }
+    if at == raw.len || raw[at] != end { fail malformed("Git index stat") }
+    at += 1
+    value
+}

@@ -1,0 +1,297 @@
+namespace den.history;
+
+// The sidecar and revision limits apply to encoded history, not source text.
+priv const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+priv const MAX_NODES: u64 = 100000;
+priv const MAX_CHANGES: u64 = 262144;
+
+// The piece walk borrows the document and payloads, so allow large documents
+// without allocating another copy. Bound the initial saved-text hash with a
+// separate 128 MiB document ceiling, including intermediate replay lengths.
+// The replay budgets cover subsequent byte reads and metadata traversal.
+priv const MAX_DOCUMENT_BYTES: u64 = 128 * 1024 * 1024;
+priv const MAX_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
+priv const MAX_REPLAY_PIECES: u64 = 8 * 1024 * 1024;
+
+// v1: magic, SHA-256 of the saved text, current id, node count. Each node is
+// parent, preferred child (0 = none), before/after carets, change count; each
+// change is start, removed/inserted byte counts, and those UTF-8 bytes. Integers
+// are fixed-width little-endian u32. The persisted current revision IS saved.
+priv const MAGIC: str = "DENUNDO1";
+priv const HEADER_BYTES: u64 = 48;
+priv const NODE_BYTES: u64 = 20;
+priv const CHANGE_BYTES: u64 = 12;
+
+/// Resolve the state base, not the undo directory. Ignore relative env paths.
+pub fn state_root() -> Option<str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if absolute_path(xdg) { return .Some(move xdg) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !absolute_path(home) { return .None }
+    let fallback = if std.os.target() == .MacOs { "Library/Application Support" } else { ".local/state" }
+    .Some(std.path.join(home, fallback))
+}
+
+priv fn absolute_path(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path) && !std.path.OsPath.from_str(path).has_nul()
+}
+
+priv fn state_dirs(root: str) -> (str, str) {
+    let parent = std.path.join(root, "den")
+    let dir = std.path.join(parent, "undo-blood-v1")
+    (move parent, move dir)
+}
+
+priv fn sidecar_path(dir: str, resolved_path: str) -> str {
+    let key = std.enc.hex_32(std.crypto.sha256(resolved_path))
+    std.path.join(dir, "$key.bin")
+}
+
+priv fn stat_maybe(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+priv fn require_dir(path: str, private_dir: bool) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(st) = stat_maybe(path)? else { return false }
+    if st.kind != .Dir || (private_dir && (st.mode & 0o077u16) != 0) { fail Error.UnsafeStorage }
+    true
+}
+
+priv fn prepare_dir(path: str, private_dir: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if require_dir(path, private_dir)? { return }
+    try { std.sys.Fs.create_dir_mode(path, 0o700u32)? } catch {
+        // Another writer may have created the directory. Still check privacy
+        // and type before accepting it rather than treating Exists as success.
+        e => if e.kind != .Exists || !require_dir(path, private_dir)? { fail e },
+    }
+}
+
+priv fn require_private_file(st: std.sys.Stat) fails { Error } {
+    if st.kind != .File || (st.mode & 0o077u16) != 0 { fail Error.UnsafeStorage }
+}
+
+priv fn read_sidecar(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(entry) = stat_maybe(path)? else { return .None }
+    require_private_file(entry)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    require_private_file(opened)?
+    if opened.len > MAX_FILE_BYTES { fail Error.Limit }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < MAX_FILE_BYTES {
+        if std.sys.Fs.read_some_max(fd, mut bytes, MAX_FILE_BYTES - bytes.len())? == 0 { return .Some(move bytes) }
+    }
+    // Probe separately so accepting a full sidecar doesn't double its buffer.
+    let probe = std.bytes.Bytes.new()
+    if std.sys.Fs.read_some_max(fd, mut probe, 1)? != 0 { fail Error.Limit }
+    .Some(move bytes)
+}
+
+/// Try to restore history for an already opened document. Missing history and
+/// mismatched hashes are ordinary misses. A malformed matching file is an error;
+/// the caller can warn and start History.new with the unchanged document text.
+pub fn restore(state: str, resolved_path: str, text: str) -> Option<History>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    restore_with_digest(state, resolved_path, text, .None)?
+}
+
+// Open may already have hashed these same bytes for the initial revision.
+// Public snapshot callers never get to supply a digest in lieu of their text.
+fn restore_with_digest(state: str, resolved_path: str, text: str, known: Option<[u8; 32]>) -> Option<History>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !absolute_path(state) || !absolute_path(resolved_path) { fail Error.InvalidPath }
+    let (parent, dir) = state_dirs(state)
+    if !require_dir(parent, false)? || !require_dir(dir, true)? { return .None }
+    let path = sidecar_path(dir, resolved_path)
+    let .Some(bytes) = read_sidecar(path)? else { return .None }
+    let data = bytes.view_of()
+    if data.len < HEADER_BYTES || !std.bytes.starts_with(data, MAGIC) { fail Error.Invalid }
+    if text.len() > MAX_DOCUMENT_BYTES { fail Error.Limit }
+    let digest = known ?? std.crypto.sha256(text)
+    if !std.bytes.eq(data[8..40], digest) { return .None }
+    let current = std.bytes.load_u32_le(data, 40).to_u64()
+    let nodes = decode_nodes(data)?
+    let _ = encoded_size(nodes, current)?
+    let root_digest = validate_replay(ReplayInput { nodes, text }, current, digest, .None)?
+    .Some(History { nodes: move nodes, current, saved: current, root_digest, digest: .Some(digest) })
+}
+
+/// Persist only after the backing file has been saved and mark_saved called.
+/// The format is isolated from Rust's den/undo state. A failed sidecar write
+/// does not change the live history or invalidate the backing-file save.
+pub fn History.persist(h: History, state: str, resolved_path: str, saved_text: str)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !absolute_path(state) || !absolute_path(resolved_path) { fail Error.InvalidPath }
+    if h.current != h.saved || h.grouping { fail Error.Unsaved }
+    if saved_text.len() > MAX_DOCUMENT_BYTES { fail Error.Limit }
+    let digest = std.crypto.sha256(saved_text)
+    let known: Option<[u8; 32]> = if h.current == 0 { .Some(h.root_digest) } else { h.digest }
+    if known is .Some(expected) && expected != digest { fail Error.StaleText }
+    let size = encoded_size(h.nodes, h.current)?
+    let _ = validate_replay(ReplayInput { nodes: h.nodes, text: saved_text }, h.current, digest, .Some(h.root_digest))?
+    let bytes = encode(h, size, digest)
+    let (parent, dir) = state_dirs(state)
+    std.sys.Fs.make_dir_all(state)?
+    prepare_dir(parent, false)?
+    prepare_dir(dir, true)?
+    let path = sidecar_path(dir, resolved_path)
+    if stat_maybe(path)? is .Some(st) { require_private_file(st)? }
+    let file = std.sys.AtomicFile.create(path, 0o600u32)?
+    try { file.write_all(bytes.view_of())? } catch {
+        e => { std.sys.AtomicFile.abort(move file); fail e },
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+// Apply the same structural and encoded-size checks on load and write. Offsets
+// must also be checked in the text they actually address (validate_replay).
+priv fn encoded_size(nodes: [Revision], current: u64) -> u64 fails { Error } {
+    if nodes.len == 0 || current >= nodes.len { fail Error.Invalid }
+    if nodes.len > MAX_NODES { fail Error.Limit }
+    let size = HEADER_BYTES + nodes.len * NODE_BYTES
+    let all_changes = 0u64
+    for id in 0..nodes.len {
+        let n = nodes[id]
+        if id == 0 {
+            if n.parent != 0 || n.before != 0 || n.after != 0 || !n.changes.is_empty() { fail Error.Invalid }
+        } else if n.parent >= id || n.changes.is_empty() { fail Error.Invalid }
+        if n.preferred != 0 && (n.preferred <= id || n.preferred >= nodes.len || nodes[n.preferred].parent != id) {
+            fail Error.Invalid
+        }
+        if n.before > MAX_DOCUMENT_BYTES || n.after > MAX_DOCUMENT_BYTES { fail Error.Limit }
+        if n.changes.len() > MAX_CHANGES - all_changes { fail Error.Limit }
+        all_changes += n.changes.len()
+        for c in n.changes {
+            if c.start > MAX_DOCUMENT_BYTES || MAX_FILE_BYTES - size < CHANGE_BYTES { fail Error.Limit }
+            size += CHANGE_BYTES
+            if c.removed.len() > MAX_FILE_BYTES - size { fail Error.Limit }
+            size += c.removed.len()
+            if c.inserted.len() > MAX_FILE_BYTES - size { fail Error.Limit }
+            size += c.inserted.len()
+            if c.removed == c.inserted { fail Error.Invalid }
+        }
+    }
+    size
+}
+
+priv fn take_word(data: [u8], mut at: u64) -> u64 fails { Error } {
+    if data.len - at < 4 { fail Error.Invalid }
+    let word = std.bytes.load_u32_le(data, at)
+    at += 4
+    word.to_u64()
+}
+
+priv fn take_text(data: [u8], mut at: u64, len: u64) -> str fails { Error } {
+    if len > data.len - at { fail Error.Invalid }
+    let start = at
+    at += len
+    try { std.bytes.to_str(data[start..at])? } catch {
+        std.Malformed { .. } => fail Error.Invalid,
+    }
+}
+
+priv fn decode_nodes(data: [u8]) -> Vec<Revision> fails { Error } {
+    let at = HEADER_BYTES - 4
+    let count = take_word(data, mut at)?
+    if count > MAX_NODES { fail Error.Limit }
+    if count == 0 || count > (data.len - at) / NODE_BYTES { fail Error.Invalid }
+    let nodes = Vec.with_capacity<Revision>(count)
+    let all_changes = 0u64
+    for _ in 0..count {
+        let parent = take_word(data, mut at)?
+        let preferred = take_word(data, mut at)?
+        let before = take_word(data, mut at)?
+        let after = take_word(data, mut at)?
+        let change_count = take_word(data, mut at)?
+        if change_count > MAX_CHANGES - all_changes { fail Error.Limit }
+        if change_count > (data.len - at) / CHANGE_BYTES { fail Error.Invalid }
+        all_changes += change_count
+        let changes = Vec.with_capacity<Change>(change_count)
+        for _ in 0..change_count {
+            let start = take_word(data, mut at)?
+            let removed_len = take_word(data, mut at)?
+            let inserted_len = take_word(data, mut at)?
+            let removed = take_text(data, mut at, removed_len)?
+            let inserted = take_text(data, mut at, inserted_len)?
+            changes.push(Change { start, removed: move removed, inserted: move inserted })
+        }
+        nodes.push(Revision { parent, preferred, before, after, changes: move changes })
+    }
+    if at != data.len { fail Error.Invalid }
+    nodes
+}
+
+priv fn encode(h: History, size: u64, digest: [u8; 32]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    bytes.push_str(MAGIC)
+    bytes.push_bytes(digest)
+    bytes.push_u32_le(h.current.to_u32())
+    bytes.push_u32_le(h.nodes.len().to_u32())
+    for node in h.nodes {
+        bytes.push_u32_le(node.parent.to_u32())
+        bytes.push_u32_le(node.preferred.to_u32())
+        bytes.push_u32_le(node.before.to_u32())
+        bytes.push_u32_le(node.after.to_u32())
+        bytes.push_u32_le(node.changes.len().to_u32())
+        for c in node.changes {
+            bytes.push_u32_le(c.start.to_u32())
+            bytes.push_u32_le(c.removed.len().to_u32())
+            bytes.push_u32_le(c.inserted.len().to_u32())
+            bytes.push_str(c.removed)
+            bytes.push_str(c.inserted)
+        }
+    }
+    bytes
+}
+
+// Recover and authenticate the root, then traverse every branch. Visit the
+// path back to the saved revision last so the initial rewind serves as its
+// reverse traversal. Every edge is exercised both ways, at most once each.
+priv fn validate_replay(src: ReplayInput, current: u64, saved_digest: [u8; 32], expected_root: Option<[u8; 32]>)
+    -> [u8; 32] fails { Error } {
+    let budget = ReplayBudget { max_text: MAX_DOCUMENT_BYTES, bytes_left: MAX_REPLAY_BYTES, pieces_left: MAX_REPLAY_PIECES }
+    let replay = new_replay(src.text.len, budget)?
+    let saved_child: Vec<u64> = [0 for _ in 0..src.nodes.len]
+    let id = current
+    while id != 0 {
+        try { UndoReplay.apply(mut replay, src, id, false)? } catch {
+            Error.Invalid => fail if expected_root.is_some() { Error.StaleText } else { Error.Invalid },
+            e => fail e,
+        }
+        let parent = src.nodes[id].parent
+        saved_child[parent] = id
+        id = parent
+    }
+    let root_digest = if current == 0 { saved_digest } else { UndoReplay.digest(mut replay, src)? }
+    if expected_root is .Some(expected) && expected != root_digest { fail Error.StaleText }
+    let first: Vec<u64> = [0 for _ in 0..src.nodes.len]
+    let next: Vec<u64> = [0 for _ in 0..src.nodes.len]
+    for child in 1..src.nodes.len {
+        let parent = src.nodes[child].parent
+        if saved_child[parent] == child { continue }
+        next[child] = first[parent]
+        first[parent] = child
+    }
+    let anchor = 0u64
+    loop {
+        let child = first[id]
+        if child != 0 {
+            first[id] = next[child]
+            UndoReplay.apply(mut replay, src, child, true)?
+            id = child
+        } else if id != anchor {
+            UndoReplay.apply(mut replay, src, id, false)?
+            id = src.nodes[id].parent
+        } else if anchor != current {
+            anchor = saved_child[id]
+            UndoReplay.apply(mut replay, src, anchor, true)?
+            id = anchor
+        } else { break }
+    }
+    UndoReplay.check_saved(mut replay, src)?
+    root_digest
+}

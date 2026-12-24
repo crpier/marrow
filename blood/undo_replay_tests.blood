@@ -1,0 +1,160 @@
+namespace den.history;
+
+// A v1 sidecar fixture keeps setup independent of the live edit path and its
+// representation. Repeated sidecar validation, not setup, is under test.
+priv fn replay_fixture(nodes: [Revision], current: u64, saved: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("DENUNDO1")
+    out.push_bytes(std.crypto.sha256(saved))
+    out.push_u32_le(current.to_u32())
+    out.push_u32_le(nodes.len.to_u32())
+    for node in nodes {
+        out.push_u32_le(node.parent.to_u32())
+        out.push_u32_le(node.preferred.to_u32())
+        out.push_u32_le(node.before.to_u32())
+        out.push_u32_le(node.after.to_u32())
+        out.push_u32_le(node.changes.len().to_u32())
+        for change in node.changes {
+            out.push_u32_le(change.start.to_u32())
+            out.push_u32_le(change.removed.len().to_u32())
+            out.push_u32_le(change.inserted.len().to_u32())
+            out.push_str(change.removed)
+            out.push_str(change.inserted)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn replay_fixture_path(state: str, doc: str, saved: str) -> str
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // Establish the storage permissions through the real writer.
+    let seed = History.new(saved)
+    seed.persist(state, doc, saved)?
+    let key = std.enc.hex_32(std.crypto.sha256(doc))
+    std.path.join(state, "den/undo-blood-v1/$key.bin")
+}
+
+test "undo replay persists 193 small edits to a 1 MiB document" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-undo-replay")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note.txt")?
+        let txns = 193u64
+        let base_len = 1024 * 1024
+        let anchor = base_len / 2
+        let prefix = std.text.repeat("a", anchor)
+        let suffix = std.text.repeat("b", base_len - anchor)
+        let run = std.text.repeat("!", txns)
+        let saved = "$prefix$run$suffix"
+        let path = replay_fixture_path(state, doc, saved)?
+        let nodes: Vec<Revision> = [Revision { preferred: 1 }]
+        for id in 1..txns + 1 {
+            let at = anchor + id - 1
+            nodes.push(Revision { parent: id - 1, preferred: if id == txns { 0 } else { id + 1 }, before: at,
+                after: at + 1, changes: [Change { start: at, removed: "", inserted: "!" }] })
+        }
+        std.sys.Fs.write(path, replay_fixture(nodes, txns, saved))?
+        let .Some(restored) = restore(state, doc, saved)? else { assert false; return }
+        assert restored.len() == txns + 1 && restored.saved_id() == txns
+        restored.persist(state, doc, saved)?
+        let .Some(reopened) = restore(state, doc, saved)? else { assert false; return }
+        let .Some(undone) = reopened.undo(saved)? else { assert false; return }
+        let preceding = std.text.repeat("!", txns - 1)
+        assert undone.text == "$prefix$preceding$suffix" && undone.caret == anchor + txns - 1
+    }
+}
+
+test "undo replay accepts 100000 revisions and rewinds the full route without a recursive walk" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-undo-replay-count")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note.txt")?
+        let h = History.new("a")
+        for id in 1..100000 {
+            let (old, new) = if id % 2 == 0 { ("b", "a") } else { ("a", "b") }
+            h.record_live_splice(0, move old, move new, 0, 0)
+        }
+        h.mark_saved()
+        h.persist(state, doc, "b")?
+        let .Some(reopened) = restore(state, doc, "b")? else { assert false; return }
+        assert reopened.len() == 100000 && reopened.saved_id() == 99999
+        let .Some(at) = reopened.visit("b", 0)? else { assert false; return }
+        assert at.text == "a" && at.caret == 0
+    }
+}
+
+test "undo replay checks both carets and exact splice bytes on an abandoned Unicode branch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-undo-replay-fork")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note.txt")?
+        let saved = "a\r\né🙃!\r\n"
+        let path = replay_fixture_path(state, doc, saved)?
+        let nodes = [Revision { preferred: 2 },
+            Revision { before: 5, after: 9, changes: [
+                Change { start: 3, removed: "é🙃", inserted: "🙂" },
+                Change { start: 0, removed: "a\r\n", inserted: "界\r\n" },
+                Change { start: 9, removed: "z", inserted: "" },
+            ] },
+            Revision { before: 9, after: 12, changes: [Change { start: 9, removed: "z", inserted: "!\r\n" }] }]
+        std.sys.Fs.write(path, replay_fixture(nodes, 2, saved))?
+        let .Some(restored) = restore(state, doc, saved)? else { assert false; return }
+        let .Some(alternate) = restored.visit(saved, 1)? else { assert false; return }
+        assert alternate.text == "界\r\n🙂" && alternate.caret == 9
+        for which in 0..4 {
+            let bad = nodes.clone()
+            match which {
+                0 => { bad[1].before = 4 }, // Continuation in é before applying the group.
+                1 => { bad[1].after = 6 }, // Continuation in 🙂 after applying it.
+                2 => { bad[1].changes[0].start = 4 },
+                _ => { bad[1].changes[0].removed = "ö🙃" }, // Same length, wrong bytes.
+            }
+            std.sys.Fs.write(path, replay_fixture(bad, 2, saved))?
+            let rejected = try { let _ = restore(state, doc, saved)?; false } catch {
+                Error.Invalid => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "undo replay bounds intermediate text and actual byte and piece work" {
+    let nodes = [Revision {}, Revision { changes: [Change { start: 2, removed: "s", inserted: "XYZ" }] }]
+    let src = ReplayInput { nodes, text: "base" }
+    let size = new_replay(4, ReplayBudget { max_text: 5 })?
+    let size_limit = try { UndoReplay.apply(mut size, src, 1, true)?; false } catch { e => e is .Limit }
+    assert size_limit && UndoReplay.materialize(size, src)? == "base"
+    let bytes = new_replay(4, ReplayBudget { max_text: 6, bytes_left: 1 })?
+    UndoReplay.apply(mut bytes, src, 1, true)?
+    assert UndoReplay.materialize(bytes, src)? == "baXYZe"
+    let byte_limit = try { UndoReplay.apply(mut bytes, src, 1, false)?; false } catch { e => e is .Limit }
+    assert byte_limit && UndoReplay.materialize(bytes, src)? == "baXYZe"
+    let pieces = new_replay(4, ReplayBudget { pieces_left: 2 })?
+    // Seek one span to the splice, consume one piece of old text, then seek
+    // across more than zero pieces to finish validating the after caret.
+    let piece_limit = try { UndoReplay.apply(mut pieces, src, 1, true)?; false } catch { e => e is .Limit }
+    assert piece_limit
+}
+
+test "undo replay visits distant changes without copying intervening source bytes" {
+    let middle = std.text.repeat("·", 128 * 1024)
+    let saved = "a${middle}z"
+    let edits: Vec<Change> = []
+    for i in 0..128 {
+        let start = if i % 2 == 0 { 0u64 } else { saved.len() - 1 }
+        let original = if start == 0 { "a" } else { "z" }
+        let (old, new) = if i % 4 < 2 { (original, "!") } else { ("!", original) }
+        edits.push(Change { start, removed: move old, inserted: move new })
+    }
+    let nodes = [Revision {}, Revision { changes: move edits }]
+    let src = ReplayInput { nodes, text: saved }
+    let r = new_replay(saved.len(), ReplayBudget { bytes_left: 256, pieces_left: 2048 })?
+    UndoReplay.apply(mut r, src, 1, true)?
+    assert UndoReplay.materialize(r, src)? == saved
+    UndoReplay.apply(mut r, src, 1, false)?
+    assert UndoReplay.materialize(r, src)? == saved
+}

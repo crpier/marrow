@@ -1,0 +1,326 @@
+namespace den.navigation
+
+priv const MAX_EXITS: u64 = 10
+
+@derive(Eq)
+pub struct SavedMark { project: str, name: u8, position: SavedPosition }
+
+@derive(Eq, Hash)
+priv struct MarkKey { project: str, name: u8 }
+
+priv struct Named { position: SavedPosition, changed: bool }
+priv struct Anchor { key: MarkKey, offset: u64 }
+priv struct LiveMarks { buffer: den.buffers.Id, anchors: Vec<Anchor> = [] }
+priv struct BufferMarks { buffer: den.buffers.Id, marks: AutoMarks = AutoMarks {} }
+
+pub struct Marks {
+    priv named: Map<MarkKey, Named>,
+    priv exits: Vec<SavedPosition>,
+    priv left: Map<str, SavedPosition>,
+    priv live: Vec<LiveMarks> = [],
+    priv auto: Vec<BufferMarks> = [],
+    priv latest: u64 = 0,
+}
+
+@derive(Copy)
+pub enum MarkError { Reserved, Unnamed, OutsideProject }
+
+/// The nineteen lowercase names not used by bookmarks and the project shell.
+pub fn named_key(name: u8) -> bool {
+    if name < 97 || name > 122 { return false }
+    let reserved = "asdfmqg"
+    for i in 0..reserved.len() { if reserved.byte(i) == name { return false } }
+    true
+}
+
+priv fn in_project(path: str, project: str) -> bool {
+    if !valid_path(path) || !valid_path(project) || !path.starts_with(project) { return false }
+    let flavor = std.path.host_flavor()
+    path.len() == project.len() || std.path.is_sep_in(flavor, project.byte(project.len() - 1))
+        || std.path.is_sep_in(flavor, path.byte(project.len()))
+}
+
+/// The caller supplies resolved pinned/checkout roots (or empty strings).
+/// Outside them, scope a named buffer to its containing directory.
+pub fn mark_scope(path: str, pinned: str, checkout: str) -> str {
+    if valid_path(pinned) { return pinned.clone() }
+    if valid_path(checkout) { return checkout.clone() }
+    if valid_path(path) { return std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+    ""
+}
+
+priv fn mark_key(m: SavedMark) -> MarkKey { MarkKey { project: m.project.clone(), name: m.name } }
+
+priv fn valid_mark(m: SavedMark) -> bool {
+    named_key(m.name) && in_project(m.position.path, m.project)
+}
+
+/// Restore the startup snapshot. Numbered marks are ordered exits, not a
+/// distinct-file list; repeated exits at the same position each count.
+pub fn Marks.new(move saved: Vec<SavedMark>, move exits: Vec<SavedPosition>) -> Marks {
+    let m = Marks { named: Map.new(), exits: move exits, left: Map.new() }
+    for mark in move saved {
+        if !valid_mark(mark) { continue }
+        let key = mark_key(mark)
+        let t = mark.position.timestamp
+        if m.named.get_view(key) is .Some(old) && old.position.timestamp > t { continue }
+        m.latest = std.num.max(m.latest, t)
+        let SavedMark { position, .. } = move mark
+        m.named.insert(move key, Named { position: move position, changed: false })
+    }
+    m
+}
+
+priv fn Marks.live_index(m: Marks, buffer: den.buffers.Id) -> Option<u64> {
+    for i in 0..m.live.len() { if m.live[i].buffer == buffer { return .Some(i) } }
+    .None
+}
+
+priv fn Marks.ensure_live(mut m: Marks, buffer: den.buffers.Id) -> u64 {
+    if m.live_index(buffer) is .Some(i) { return i }
+    let i = m.live.len()
+    m.live.push(LiveMarks { buffer })
+    i
+}
+
+/// Bind all named marks pointing to the opened path. Idempotent for a buffer;
+/// call reload instead when replacing its text from disk.
+pub fn Marks.bind(mut m: Marks, buffer: den.buffers.Id, path: str, text: str) {
+    if !valid_path(path) || m.live_index(buffer).is_some() { return }
+    let anchors: Vec<Anchor> = []
+    m.named.for_each(|key, named| {
+        if named.position.path == path {
+            anchors.push(Anchor { key: key.clone(), offset: named.position.offset(text) })
+        }
+    })
+    m.live.push(LiveMarks { buffer, anchors: move anchors })
+}
+
+/// Update the double-quote mark on departure, including for a named buffer
+/// that has never been saved. Unlike remembered visits, this is session-only.
+pub fn Marks.leave(mut m: Marks, buffer: den.buffers.Id, path: str, text: str, cursor: u64, time: u64) {
+    if !valid_path(path) { return }
+    m.left.insert(path.clone(), SavedPosition.at(path, text, cursor, time))
+    m.bind(buffer, path, text)
+}
+
+pub fn Marks.reload(mut m: Marks, buffer: den.buffers.Id, path: str, text: str) {
+    m.unload(buffer)
+    m.bind(buffer, path, text)
+}
+
+/// Discard live anchors and automatic buffer marks. Call `sync_saved` first
+/// only for a clean, named buffer, so discarded edits cannot shift disk marks.
+pub fn Marks.unload(mut m: Marks, buffer: den.buffers.Id) {
+    if m.live_index(buffer) is .Some(i) { let _ = m.live.try_remove(i) }
+    if m.auto_index(buffer) is .Some(i) { let _ = m.auto.try_remove(i) }
+}
+
+/// Synchronize mark coordinates from a clean buffer after save or before
+/// orderly exit/close. Keep the time of the last explicit mark setting, so a
+/// stale instance shifting its marks cannot overrule a newer explicit setting.
+pub fn Marks.sync_saved(mut m: Marks, buffer: den.buffers.Id, text: str) {
+    let .Some(i) = m.live_index(buffer) else { return }
+    for anchor in m.live[i].anchors {
+        m.named.modify(anchor.key, |mut named| {
+            let pos = SavedPosition.at(named.position.path, text, anchor.offset, named.position.timestamp)
+            if pos.line != named.position.line || pos.column != named.position.column {
+                named.position = move pos
+                named.changed = true
+            }
+        })
+    }
+}
+
+/// Set a named mark at an exact Normal-mode landing. Newer settings win the
+/// gutter even if the clock did not advance since a prior set in this session.
+pub fn Marks.set(mut m: Marks, buffer: den.buffers.Id, project: str, name: u8,
+    path: str, text: str, cursor: u64, time: u64) -> () fails { MarkError } {
+    if !named_key(name) { fail MarkError.Reserved }
+    if !valid_path(path) { fail MarkError.Unnamed }
+    if !in_project(path, project) { fail MarkError.OutsideProject }
+    let latest = m.latest
+    let stamp = std.num.max(time, latest + std.num.min(1u64, std.u64.MAX - latest))
+    m.latest = stamp
+    let key = MarkKey { project: project.clone(), name }
+    let offset = normal_offset(text, cursor)
+    for live in mut m.live { live.clear_key(key) }
+    let i = m.ensure_live(buffer)
+    m.live[i].anchors.push(Anchor { key: key.clone(), offset })
+    m.named.insert(move key, Named { position: capture(path, text, offset, stamp), changed: true })
+}
+
+priv fn LiveMarks.clear_key(mut live: LiveMarks, key: MarkKey) {
+    live.anchors.retain(|anchor| anchor.key != key)
+}
+
+pub fn Marks.named(m: Marks, project: str, name: u8) -> Option<Location> {
+    let key = MarkKey { project: project.clone(), name }
+    let .Some(saved) = m.named.get_view(key) else { return .None }
+    for live in m.live {
+        for anchor in live.anchors {
+            if anchor.key == key { return .Some(.Loaded { buffer: live.buffer, offset: anchor.offset }) }
+        }
+    }
+    .Some(saved.position.location())
+}
+
+pub fn Marks.exit_mark(m: Marks, digit: u64) -> Option<Location> {
+    if digit >= MAX_EXITS || digit >= m.exits.len() { return .None }
+    .Some(m.exits[digit].location())
+}
+
+/// Exit delta only. `sync_saved` on clean buffers before collecting it to
+/// persist anchors shifted by edits; dirty buffers only retain explicit sets.
+pub fn Marks.changes(m: Marks) -> Vec<SavedMark> {
+    let out: Vec<SavedMark> = []
+    m.named.for_each(|key, named| {
+        if named.changed { out.push(SavedMark { project: key.project.clone(), name: key.name,
+            position: named.position.clone() }) }
+    })
+    out
+}
+
+@derive(Copy)
+pub struct GutterMark { line: u64, name: u8, timestamp: u64 }
+
+/// One winner per logical line for the supplied project, sorted by line.
+pub fn Marks.gutter(m: Marks, buffer: den.buffers.Id, project: str, text: str) -> Vec<GutterMark> {
+    let rows: Map<u64, GutterMark> = Map.new()
+    let .Some(i) = m.live_index(buffer) else { return [] }
+    for anchor in m.live[i].anchors {
+        if anchor.key.project != project { continue }
+        let .Some(mark) = m.named.get_view(anchor.key) else { continue }
+        let row = line_number(text, std.num.min(anchor.offset, text.len()))
+        let time = mark.position.timestamp
+        if rows.get_view(row) is .Some(previous) && (time < previous.timestamp
+            || (time == previous.timestamp && anchor.key.name >= previous.name)) { continue }
+        rows.insert(row, GutterMark { line: row, name: anchor.key.name, timestamp: time })
+    }
+    let out = rows.values()
+    out.sort_by_key(|row| row.line)
+    out
+}
+
+// Automatic edit/selection marks are buffer-local and never serialized.
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+priv struct AutoMarks {
+    change: Option<Span> = .None, // half-open edited extent
+    operation: Option<Span> = .None, // inclusive yank or Insert exit endpoints
+    visual: Option<Span> = .None,
+    insert_exit: Option<u64> = .None,
+}
+
+priv fn Marks.auto_index(m: Marks, buffer: den.buffers.Id) -> Option<u64> {
+    for i in 0..m.auto.len() { if m.auto[i].buffer == buffer { return .Some(i) } }
+    .None
+}
+
+priv fn Marks.ensure_auto(mut m: Marks, buffer: den.buffers.Id) -> u64 {
+    if m.auto_index(buffer) is .Some(i) { return i }
+    let i = m.auto.len()
+    m.auto.push(BufferMarks { buffer })
+    i
+}
+
+/// Map named and automatic anchors through an exact splice. For an edit/undo
+/// transaction, pass `continuing=true` after the first splice of its group.
+pub fn Marks.splice(mut m: Marks, buffer: den.buffers.Id, start: u64, removed: u64, inserted: u64, continuing: bool) {
+    if removed == 0 && inserted == 0 { return }
+    if m.live_index(buffer) is .Some(i) { m.live[i].splice(start, removed, inserted) }
+    let i = m.ensure_auto(buffer)
+    m.auto[i].marks.splice(start, removed, inserted, continuing)
+}
+
+priv fn LiveMarks.splice(mut l: LiveMarks, start: u64, removed: u64, inserted: u64) {
+    for entry in mut l.anchors { entry.offset = translated(entry.offset, start, removed, inserted) }
+}
+
+priv fn AutoMarks.splice(mut m: AutoMarks, start: u64, removed: u64, inserted: u64, continuing: bool) {
+    if m.insert_exit is .Some(at) { m.insert_exit = .Some(translated(at, start, removed, inserted)) }
+    if m.visual is .Some(v) { m.visual = .Some(Span {
+        start: translated(v.start, start, removed, inserted), end: translated(v.end, start, removed, inserted) }) }
+    m.operation = .None
+    let next = Span { start, end: start + std.num.min(std.u64.MAX - start, inserted) }
+    if continuing && m.change is .Some(prior) {
+        next.start = std.num.min(next.start, prior.start)
+        next.end = std.num.max(next.end, translated(prior.end, start, removed, inserted))
+    }
+    m.change = .Some(next)
+}
+
+/// Save the sorted, inclusive Visual endpoints when the selection ends.
+pub fn Marks.visual(mut m: Marks, buffer: den.buffers.Id, a: u64, b: u64) {
+    let i = m.ensure_auto(buffer)
+    m.auto[i].marks.visual = .Some(Span { start: std.num.min(a, b), end: std.num.max(a, b) })
+}
+
+/// Remember the inclusive byte endpoints of a yank, without changing `.`.
+pub fn Marks.yanked(mut m: Marks, buffer: den.buffers.Id, start: u64, end: u64) {
+    let i = m.ensure_auto(buffer)
+    m.auto[i].marks.operation = .Some(Span { start, end })
+}
+
+/// `o`/`O` can splice a preceding line break: the change starts on the opened row.
+pub fn Marks.open_line(mut m: Marks, buffer: den.buffers.Id, start: u64) {
+    let .Some(i) = m.auto_index(buffer) else { return }
+    if m.auto[i].marks.change is .Some(span) {
+        m.auto[i].marks.change = .Some(Span { start, end: std.num.max(start, span.end) })
+    }
+}
+
+/// Pass the insertion point before backing up a grapheme on leaving Insert.
+/// `grouped` means this Insert changed text in the current edit group.
+pub fn Marks.insert_exit(mut m: Marks, buffer: den.buffers.Id, cursor: u64, grouped: bool) {
+    let i = m.ensure_auto(buffer)
+    m.auto[i].marks.insert_exit = .Some(cursor)
+    let start = if grouped && m.auto[i].marks.change is .Some(span) { span.start } else { cursor }
+    m.auto[i].marks.operation = .Some(Span { start, end: cursor })
+}
+
+pub fn Marks.automatic(m: Marks, buffer: den.buffers.Id, name: u8, text: str) -> Option<u64> {
+    let i = m.auto_index(buffer)?
+    let a = m.auto[i].marks
+    let at = match name {
+        46 => a.change?.start, // .
+        94 => a.insert_exit?, // ^
+        60 => a.visual?.start, // <
+        62 => a.visual?.end, // >
+        91 | 93 => { // [ and ]
+            if a.operation is .Some(op) { if name == 91 { op.start } else { op.end } }
+            else {
+                let span = a.change?
+                let end = text.floor_char_boundary(std.num.min(text.len(), span.end))
+                if name == 91 || span.end <= span.start || end == 0 { span.start }
+                else { text.prev_grapheme(end) }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(grapheme_floor(text, at))
+}
+
+@derive(Copy)
+pub struct MarkContext {
+    pane: den.layout.PaneId,
+    buffer: den.buffers.Id,
+    project: view str,
+    path: view str,
+    text: view str,
+}
+
+/// Resolve all backtick targets, without changing focus or recording a jump.
+/// Normalize loaded offsets on landing and use `offset_at` for saved targets.
+pub fn Marks.target(m: Marks, key: u8, here: MarkContext, jumps: Jumps, positions: Positions) -> Option<Location> {
+    if key == 96 { return jumps.previous(here.pane) }
+    if key == 34 {
+        if m.left.get_view_str(here.path) is .Some(left) { return .Some(left.location()) }
+        return .Some(positions.last_departure(here.path)?.location())
+    }
+    if key >= 48 && key <= 57 { return m.exit_mark((key - 48).to_u64()) }
+    if named_key(key) { return m.named(here.project, key) }
+    let offset = m.automatic(here.buffer, key, here.text)?
+    .Some(.Loaded { buffer: here.buffer, offset })
+}

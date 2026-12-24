@@ -1,0 +1,81 @@
+namespace den.view
+
+@derive(Copy)
+struct DiffPaint { patch: view den.git.ReviewPatch, split: bool }
+
+fn DiffPaint.display_top(d: DiffPaint, logical: u64, caret: u64, count: u64, height: u64) -> u64 {
+    let top = d.patch.working_row(std.num.min(logical, count - 1), d.split, .Hunk)
+    let row = d.patch.working_row(caret, d.split)
+    let tail = d.patch.working_row(count, d.split).saturating_sub(height)
+    std.num.min(keep_visible(top, height, row, 1), tail)
+}
+
+fn DiffPaint.visible_working(d: DiffPaint, top: u64, height: u64, wanted: u64, count: u64,
+    backward: bool) -> Option<u64>
+{
+    // Search only the visible page. Virtual rows never yield a caret target.
+    let before = wanted
+    let after = wanted
+    for _ in 0..height {
+        let first = if backward { before } else { after }
+        let second = if backward { after } else { before }
+        if first < height && d.patch.display_row(top + first, d.split, count).work is .Some(row) { return .Some(row) }
+        if second < height && d.patch.display_row(top + second, d.split, count).work is .Some(row) { return .Some(row) }
+        if before == 0 { before = height } else if before < height { before -= 1 }
+        after += 1
+    }
+    .None
+}
+
+fn diff_number(mut g: terminal.Grid, x: u64, y: u64, width: u64, number: u64, ink: terminal.Style) {
+    let len = std.text.decimal_len(number)
+    if len <= width { let _ = terminal.put_u64(mut g, x + width - len, y, len, number, ink) }
+}
+
+fn diff_scissor(mut g: terminal.Grid, area: den.layout.Area, y: u64) -> ui.tokens.Area {
+    terminal.push_clip(mut g, terminal.rect(area.x, y, area.width, 1))
+    let row = scissor_row(g, y)
+    terminal.pop_clip(mut g)
+    row
+}
+
+fn diff_gap(mut g: terminal.Grid, area: den.layout.Area, y: u64, theme: den.theme.Theme) {
+    let row = diff_scissor(mut g, area, y)
+    if row.w == 0 { return }
+    terminal.push_clip(mut g, row)
+    defer { terminal.pop_clip(mut g) }
+    let ink = style(theme.indent_guide, theme.background)
+    let _ = terminal.put_str_clipped(mut g, area.x, y, area.width, "╱╱╱╱╱╱╱╱", ink)
+}
+
+fn paint_index_row(mut g: terminal.Grid, area: den.layout.Area, y: u64, left: u64, numbers: u64,
+    patch: den.git.ReviewPatch, row: den.git.ReviewRow, theme: den.theme.Theme)
+{
+    let .Some(index) = row.index else { diff_gap(mut g, area, y, theme); return }
+    let gutter = if area.width > numbers + 2 { numbers + 2 } else { 0u64 }
+    let bg = if row.changed { theme.git.deleted_background } else { theme.background }
+    let base = style(theme.foreground, bg)
+    let rect = diff_scissor(mut g, area, y)
+    if rect.w == 0 { return }
+    terminal.push_clip(mut g, rect)
+    defer { terminal.pop_clip(mut g) }
+    terminal.clear_rect(mut g, rect, base)
+    if gutter != 0 {
+        let ink = style(if row.changed { theme.git.deleted } else { theme.line_number }, bg)
+        diff_number(mut g, area.x, y, numbers, index + 1, ink)
+        if row.changed { let _ = terminal.put_str(mut g, area.x + numbers, y, "−", ink) }
+    }
+    let text = patch.index_row(index)
+    let width = area.width - gutter
+    let line = Row { x: area.x + gutter, y, width, left }
+    let ink = DocumentInk { plain: base, selected: base, found: base }
+    paint_row(mut g, line, text, 0, text.len(), text.len(), ink, SelectionPaint {}, .None, .None, .None, theme.syntax)
+    // Mark an unterminated index row if its end is actually visible. The mark
+    // is not part of its text and may disappear when horizontally clipped.
+    if row.changed && patch.index_end(index) && text.len() <= left + width {
+        let (col, _) = caret_metrics(g, text, 0, text.len(), text.len())
+        if col >= left && col - left < width {
+            let _ = terminal.put_str_clipped(mut g, line.x + col - left, y, width - (col - left), " ∅", base)
+        }
+    }
+}

@@ -1,0 +1,198 @@
+namespace den.editing
+
+/// Primary edit ends at the current Insert caret. Additional edits address the
+/// same preimage; stops and exit are absolute positions in the final text.
+pub struct InsertCompletion {
+    primary: RangeEdit,
+    additional: Vec<RangeEdit> = [],
+    stops: Vec<SelectedSpan> = [],
+    exit: u64,
+}
+
+struct InsertCall { stops: Vec<SelectedSpan>, exit: u64, current: u64 = 0, selected: bool = true }
+
+pub fn Editor.completion_eligible(e: Editor) -> bool {
+    e.mode is .Insert && e.insert.is_some() && e.mirror.is_none() && !e.rejected_clipboard_change
+}
+
+pub fn Editor.call_active(e: Editor) -> bool { e.call.is_some() }
+pub fn Editor.call_tab_exits(e: Editor) -> bool {
+    e.call is .Some(call) && call.current + 1 == call.stops.len()
+}
+pub fn Editor.cancel_call(mut e: Editor) { e.call = .None }
+
+pub fn Editor.call_selection(e: Editor) -> Option<SelectedSpan> {
+    if e.call is .Some(call) && call.selected { .Some(call.stops[call.current]) } else { .None }
+}
+
+fn completion_edge(text: den.text_store.Text, at: u64, count: u64, forward: bool) -> Option<u64> {
+    if count == 0 { return .Some(at) }
+    let limit = if forward { text.row_end(at) } else { text.row_start(at) }
+    let edge = at
+    for _ in 0..count {
+        if edge == limit { return .None }
+        edge = if forward { text.next(edge) } else { text.prev(edge) }
+    }
+    .Some(edge)
+}
+
+fn completion_steps(text: den.text_store.Text, start: u64, end: u64) -> u64 {
+    let at = start
+    let count = 0u64
+    while at < end { at = text.next(at); count += 1 }
+    count
+}
+
+pub fn Editor.complete_insert(mut e: Editor, move completion: InsertCompletion) -> bool {
+    if !e.completion_eligible() { return false }
+    if e.quote_capable && !completion.additional.is_empty() { return false }
+    let source = e.storage
+    let primary = completion.primary.span
+    let text = completion.primary.text
+    if primary.end != e.cursor() || primary.start > primary.end || primary.end - primary.start > 4096 ||
+        primary.start < source.row_start(primary.end) || !source.grapheme_boundary(primary.start) ||
+        text.is_empty() || text.len() > 4096 || completion_controls(text, false) || completion.stops.len() > 8 ||
+        completion.additional.len() > 8 { return false }
+    let first = if completion.stops.is_empty() { completion.exit } else { completion.stops[0].start }
+    let insertion = primary.start
+    let prior: Option<SelectedSpan> = .None
+    let budget = 8192u64
+    for edit in completion.additional {
+        let span = edit.span
+        let before = span.end <= primary.start
+        let prepend = span.start == 0 && span.end == 0 && primary.start == 0 && primary.end > 0 && edit.text.ends_with("\n")
+        if (prior is .Some(old) && (span.start < old.end || span.start == old.start)) ||
+            span.end < span.start || span.end > source.len() || !(span.end < primary.start || span.start > primary.end || prepend) ||
+            !source.grapheme_boundary(span.start) || !source.grapheme_boundary(span.end) ||
+            edit.text.len() > budget || completion_controls(edit.text, true) { return false }
+        budget -= edit.text.len()
+        if span.end - span.start > budget { return false }
+        budget -= span.end - span.start
+        prior = .Some(span)
+        if before { insertion = insertion - (span.end - span.start) + edit.text.len() }
+    }
+    let end = insertion + text.len()
+    if !e.can_splice_quote_draft(den.text_store.Span { start: primary.start, end: primary.end }, text, text.len()) { return false }
+    if completion.exit < insertion || completion.exit > end || !completion_text_edge(text, completion.exit - insertion) { return false }
+    for i in 0..completion.stops.len() {
+        let stop = completion.stops[i]
+        if stop.start < insertion || stop.end < stop.start || stop.end > end ||
+            !completion_text_edge(text, stop.start - insertion) || !completion_text_edge(text, stop.end - insertion) { return false }
+        for j in 0..i {
+            let other = completion.stops[j]
+            if stop.start < other.end && other.start < stop.end { return false }
+        }
+    }
+
+    // Seal the Insert envelope before distant edits, retaining this undo node
+    // until the regular Insert boundary. Never capture the gap between splices.
+    let left = completion_steps(source, primary.start, primary.end)
+    let action = InsertAction.Complete { left, right: 0, text: text.clone(), back: end - first }
+    let bytes = text.len()
+    if completion.stops.is_empty() && completion.additional.is_empty() && move e.call.take() is .Some(call) {
+        let current = call.stops[call.current]
+        if current.start <= primary.start && primary.end <= current.end {
+            call.selected = false
+            e.call = .Some(move call)
+        }
+    } else { e.call = .None }
+    e.cancel_clipboard_paste()
+    e.begin_changes()
+    e.record_insert_action(action.clone())
+    if e.macros.recording.is_some() { e.capture_macro(.Insert, .Insert(move action), bytes) }
+    if !completion.additional.is_empty() {
+        let before = if e.insert is .Some(group) { group.before } else { e.cursor() }
+        if !e.import_group { e.history.begin_group(); e.import_group = true }
+        let _ = e.record_insert_spans(before)
+        let old_end = 0u64
+        let new_end = 0u64
+        for edit in completion.additional {
+            let span = edit.span
+            let base = if span.start > primary.end { span.start - (primary.end - primary.start) + bytes }
+                else { span.start }
+            let start = new_end + (base - old_end)
+            let range = den.text_store.Span { start, end: start + span.end - span.start }
+            if e.storage.range_equals(range, edit.text) { continue }
+            let removed = e.storage.slice(range.start, range.end)
+            e.apply_splice(range, edit.text)
+            e.history.record_live_splice(start, move removed, edit.text.clone(), before, start, .Exact)
+            e.text_revision += 1
+            old_end = base + span.end - span.start
+            new_end = start + edit.text.len()
+        }
+        e.cursor = e.storage.caret(first, true)
+        e.repair_previous_visual()
+    }
+    if !completion.stops.is_empty() && e.cursor() == first {
+        let InsertCompletion { stops, exit, .. } = move completion
+        e.call = .Some(InsertCall { stops: move stops, exit })
+    }
+    true
+}
+
+priv fn completion_controls(text: str, multiline: bool) -> bool {
+    for c in text.chars() {
+        if (c < 32 || (c >= 127 && c <= 159)) && !(multiline && (c == 9 || c == 10 || c == 13)) { return true }
+    }
+    false
+}
+
+priv fn completion_text_edge(text: str, at: u64) -> bool {
+    text.is_char_boundary(at) && (at == 0 || at == text.len() || text.next_grapheme(text.prev_grapheme(at)) == at)
+}
+
+fn Editor.call_key(mut e: Editor, key: Key) -> bool {
+    let .Some(call) = e.call.take() else { return false }
+    if key is .Tab {
+        let next = call.current + 1
+        let at = if next == call.stops.len() { call.exit } else { call.stops[next].start }
+        if !e.storage.grapheme_boundary(at) { return false }
+        let here = e.cursor()
+        let count = completion_steps(e.storage, std.num.min(here, at), std.num.max(here, at))
+        let action = InsertAction.MoveArgument { count, forward: at >= here }
+        e.record_insert_action(action.clone())
+        if e.macros.recording.is_some() { e.capture_macro(.Insert, .Insert(move action), 0) }
+        if next < call.stops.len() {
+            call.current = next
+            call.selected = true
+            e.call = .Some(move call)
+        }
+        return true
+    }
+    if key is .Text(_) | .Backspace | .Delete | .CtrlW | .CtrlU {
+        let part = if key is .Text(text) { text } else { "" }
+        if !part.contains("\r") && !part.contains("\n") {
+            if call.selected {
+                let stop = call.stops[call.current]
+                if e.cursor() != stop.start || !e.storage.grapheme_boundary(stop.end) { return false }
+                let right = completion_steps(e.storage, stop.start, stop.end)
+                let action = InsertAction.Complete { left: 0, right, text: part.clone() }
+                call.selected = false
+                e.call = .Some(move call)
+                e.record_insert_action(action.clone())
+                if e.macros.recording.is_some() { e.capture_macro(.Insert, .Insert(move action), part.len()) }
+                return true
+            }
+            e.call = .Some(move call)
+        }
+    }
+    false
+}
+
+fn Editor.update_call(mut e: Editor, span: den.text_store.Span, text: str) {
+    let .Some(call) = e.call.take() else { return }
+    let current = call.stops[call.current]
+    if span.start < current.start || span.end > current.end || text.contains("\n") || text.contains("\r") { return }
+    let removed = span.end - span.start
+    call.stops[call.current].end = current.end - removed + text.len()
+    for i in 0..call.stops.len() {
+        if i == call.current { continue }
+        let stop = call.stops[i]
+        if stop.start >= current.end && !(stop.start == current.start && i < call.current) {
+            call.stops[i] = SelectedSpan { start: stop.start - removed + text.len(), end: stop.end - removed + text.len() }
+        }
+    }
+    if call.exit >= current.end { call.exit = call.exit - removed + text.len() }
+    else if call.exit > current.start { e.call = .None; return }
+    e.call = .Some(move call)
+}

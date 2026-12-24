@@ -1,0 +1,349 @@
+namespace den.frontend
+
+const REVIEW_WAIT_NS: u64 = 45_000_000_000
+const REVIEW_REPORT_PAGE_BYTES: u64 = 16 * 1024
+
+@derive(Copy)
+struct ReviewPinRequest {
+    origin: den.picker_ui.Origin,
+    epoch: u64,
+    list: u64,
+    row: Option<u64>,
+    all: bool,
+    deadline: u64,
+}
+
+struct ReviewLive { scope: den.quickfix.ReviewScope, snapshot: den.roam.ReviewSnapshot }
+struct ReviewReport {
+    pin: den.quickfix.ReviewPin,
+    reader: Inspection,
+    text: str = "",
+    pages: Vec<u64> = [],
+    page: u64 = 0,
+    toward_end: bool = false,
+}
+struct ReviewInbox {
+    lifetime: u64 = 0,
+    unavailable: bool = false,
+    live: Option<ReviewLive> = .None,
+    pin: Option<ReviewPinRequest> = .None,
+    report: Option<ReviewReport> = .None,
+}
+
+fn Session.retire_review(mut s: Session, renew: bool) {
+    s.inbox.live = .None
+    s.inbox.unavailable = false
+    s.inbox.pin = .None
+    s.inbox.report = .None
+    if renew { s.inbox.lifetime += 1 }
+}
+
+fn Session.start_review_pin(mut s: Session, t: TerminalUi, mut roam: den.roam.Client, all: bool, now: u64)
+    needs { std.sys.Clock } {
+    try {
+        if !s.review_editor(t) { fail den.roam.Error { message: "Open the review inbox from an editing tab" } }
+        let .Some(a) = roam.attachment() else { fail den.roam.Error { message: "Attach a Pi Roam session first" } }
+        let epoch = a.epoch
+        roam.check_review_recipient(epoch)?
+        if roam.review_unavailable() || s.inbox.unavailable { fail den.roam.Error { message: "Pi review watch unavailable; Quickfix unchanged" } }
+        if !roam.review_watching() { roam.watch_reviews(epoch)?; s.pi.poll_at = now }
+        let q = s.workspace.quickfix()
+        let row: Option<u64> = if q.focused && q.list is .Some(list) { .Some(list.row()) } else { .None }
+        s.inbox.pin = .Some(ReviewPinRequest { origin: s.picker_origin(), epoch, list: q.epoch, row, all,
+            deadline: now.saturating_add(REVIEW_WAIT_NS) })
+        s.pi_fence()
+        if s.inbox.live.is_none() { s.notify("Waiting for Pi review · Esc cancels pin", now) }
+    } catch { den.roam.Error { message } => s.notify(move message, now) }
+}
+
+fn Session.review_editor(s: Session, t: TerminalUi) -> bool {
+    t.jobs.focused().is_none() && t.confirm.is_none() && s.completion.focused && !s.pi_tab() &&
+        !s.diff_list_focused() && !s.read_only() && !s.picker.active() && s.quickfix.search.is_none() &&
+        s.quickfix.visit.is_none() && s.search.prompt.is_none() && s.review.is_none() &&
+        s.refactor.phase.is_none() && s.navigation.list.is_none()
+}
+
+fn Session.install_review(mut s: Session, roam: den.roam.Client, move snapshot: den.roam.ReviewSnapshot, now: u64)
+    -> bool needs { std.os.Libc } {
+    let .Some(a) = roam.attachment() else { return false }
+    if a.epoch != snapshot.epoch || s.pi.epoch != .Some(a.epoch) { return false }
+    let .Ok(checkout) = try den.files.review_checkout(snapshot.root, a.directory) else {
+        if s.inbox.pin.is_some() { s.notify("Pi review checkout unavailable; Quickfix unchanged", now) }
+        s.retire_review(false)
+        s.inbox.unavailable = true
+        return true
+    }
+    let scope = den.quickfix.ReviewScope { lifetime: s.inbox.lifetime, session: a.identity.session.clone(),
+        person: a.identity.person.clone(), root: snapshot.root.clone(), checkout }
+    // Never adopt a recreated repository as the same review checkout.
+    if s.inbox.live is .Some(prior) {
+        if prior.scope.root == scope.root && prior.scope.checkout != checkout {
+            if s.inbox.pin.is_some() { s.notify("Pi review checkout changed; Quickfix unchanged", now) }
+            s.retire_review(true)
+            s.inbox.unavailable = true
+            return true
+        }
+    }
+    s.inbox.unavailable = false
+    s.inbox.live = .Some(ReviewLive { scope: move scope, snapshot: move snapshot })
+    if move s.inbox.report.take() is .Some(report) && s.review_index(report.pin) is .Some(i) &&
+        s.inbox.live is .Some(current) {
+        let thread = current.snapshot.threads[i]
+        report.refresh(review_report(thread))
+        s.inbox.report = .Some(move report)
+    }
+    true
+}
+
+fn Session.finish_review_pin(mut s: Session, t: TerminalUi, now: u64) -> bool {
+    let .Some(pending) = s.inbox.pin else { return false }
+    if !s.review_editor(t) || pending.origin != s.picker_origin() || s.workspace.quickfix().epoch != pending.list ||
+        s.workspace.quickfix().focused != pending.row.is_some() || s.pi.epoch != .Some(pending.epoch) ||
+        !(s.pi.phase is .Idle | .Running) || s.command.is_some() || s.document_mode() != .Normal {
+        s.inbox.pin = .None
+        return false
+    }
+    if pending.row is .Some(row) && !(s.workspace.quickfix().list is .Some(list) && list.row() == row) {
+        s.inbox.pin = .None
+        return false
+    }
+    let .Some(live) = s.inbox.live else {
+        if now < pending.deadline { return false }
+        s.inbox.pin = .None
+        s.notify("Pi review watch unavailable; Quickfix unchanged", now)
+        return true
+    }
+    if pending.epoch != live.snapshot.epoch { s.inbox.pin = .None; return false }
+    s.inbox.pin = .None
+    let entries: Vec<den.quickfix.Entry> = []
+    for thread in live.snapshot.threads {
+        if !pending.all && !thread.open() { continue }
+        let anchor = thread.anchor
+        let path = "${live.scope.root}/${anchor.path}"
+        let tags = if thread.draft { "[draft] " } else if thread.resolved { "[resolved] " } else { "" }
+        let side = if anchor.side is .Old { "[old] " } else { "" }
+        // The bridge may append this person's private draft replies to the
+        // published root. A pinned row is only a single root excerpt; keep
+        // private draft text out of snapshots that can outlive attachment.
+        let excerpt = if thread.draft { "$tags${side}Private draft · :pithread" }
+            else {
+                let end = std.bytes.find_byte(thread.body, 0, thread.body.len(), '\n')
+                "$tags$side${pi_label(thread.body[0..end], 1024)}"
+            }
+        let pin = den.quickfix.ReviewPin { scope: live.scope.clone(), anchor: anchor.clone() }
+        let label = if terminal.has_term_hazard(anchor.path) { terminal.sanitize_visible(anchor.path) } else { anchor.path.clone() }
+        entries.push(den.quickfix.Entry { path: move path, label: move label, line: anchor.first - 1,
+            excerpt: move excerpt, review: .Some(move pin) })
+    }
+    if entries.is_empty() { s.notify("No matching Pi review threads; Quickfix unchanged", now); return true }
+    let count = entries.len()
+    let q = s.workspace.take_quickfix()
+    q.pin(move entries)
+    s.workspace.put_quickfix(move q)
+    s.quickfix.offer = .None
+    if s.show_quickfix(document_body(t), now) { s.notify("Pinned $count Pi review thread(s)", now) }
+    true
+}
+
+fn Session.review_index(s: Session, pin: den.quickfix.ReviewPin) -> Option<u64> {
+    if !(s.pi.phase is .Idle | .Running) { return .None }
+    let .Some(live) = s.inbox.live else { return .None }
+    if s.pi.epoch != .Some(live.snapshot.epoch) || live.scope != pin.scope { return .None }
+    let i = live.snapshot.by_id.get_view(pin.anchor.id)?
+    if live.snapshot.threads[i].anchor != pin.anchor { return .None }
+    .Some(i.to_owned())
+}
+
+fn Session.review_selection(s: Session, body: den.layout.Area) -> Option<den.quickfix.ReviewPin> {
+    let q = s.workspace.quickfix()
+    let .Some(list) = q.list else { return .None }
+    let row = if q.focused {
+        if !s.quickfix_has_row(body) { return .None }
+        list.row()
+    } else {
+        let .Visited(row) = list.current else { return .None }
+        row
+    }
+    let .Some(entry) = list.entries.get_view(row) else { return .None }
+    if !q.focused && !(s.buffers.get(s.active.id) is .Some(b) && b.path() == entry.path) { return .None }
+    match entry.review { .Some(pin) => .Some(pin.clone()), .None => .None }
+}
+
+fn review_command_name(name: str) -> bool { name is "pireview" | "pithread" | "piask" | "pireply" | "piresolve" | "pireopen" }
+
+fn Session.review_command(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, name: str, arg: str,
+    now: u64) needs { std.sys.Clock, std.os.Libc } {
+    if name == "pireview" && arg.trim_view() is "" | "all" {
+        s.start_review_pin(t, mut roam, arg.trim_view() == "all", now)
+        return
+    }
+    if name == "pireview" || (name != "pireply" && !arg.trim_view().is_empty()) {
+        s.notify("Use :pireview [all] or a review action without arguments", now)
+        return
+    }
+    try {
+        if !s.review_editor(t) { fail den.roam.Error { message: "Select or visit a Quickfix review row first" } }
+        let .Some(pin) = s.review_selection(document_body(t)) else {
+            fail den.roam.Error { message: "Select or visit a Quickfix review row first" }
+        }
+        let .Some(a) = roam.attachment() else { fail den.roam.Error { message: "Attach Pi Roam and refresh with :pireview" } }
+        let epoch = a.epoch
+        roam.check_review_recipient(epoch)?
+        if !(s.pi.identity is .Some(identity) && identity == a.identity && s.pi.epoch == .Some(epoch)) {
+            fail den.roam.Error { message: "Wait for the verified Pi attachment" }
+        }
+        let .Some(i) = s.review_index(pin) else { fail den.roam.Error { message: "Pi review changed or unavailable; refresh with :pireview" } }
+        let .Some(live) = s.inbox.live else { return }
+        let thread = live.snapshot.threads[i]
+        let checked = try { den.files.review_checkout(pin.scope.root, a.directory)? } catch {
+            _ => fail den.roam.Error { message: "Pi review checkout unavailable" },
+        }
+        if checked != pin.scope.checkout { fail den.roam.Error { message: "Pi review checkout changed" } }
+        if name == "pithread" {
+            let reader = Inspection { origin: s.picker_origin(), content: .Symbol(""), focused: true }
+            let report = ReviewReport { pin: move pin, reader: move reader }
+            report.refresh(review_report(thread))
+            s.inbox.report = .Some(move report)
+            s.pi_fence()
+            return
+        }
+        if thread.draft { fail den.roam.Error { message: "Use a published Pi review thread" } }
+        try { pin.path().check_action()? } catch { e => fail den.roam.Error { message: e.message() } }
+        if name == "piask" {
+            let comment = thread.anchor.id
+            if !review_reference_id(comment) { fail den.roam.Error { message: "Cannot safely reference this review thread" } }
+            let question = "Please check Roam review thread $comment. "
+            s.prepare_review_question(mut t, mut roam, question, epoch, now)?
+        } else {
+            let action: den.roam.ReviewAction = match name { "pireply" => .Reply, "piresolve" => .Resolve, _ => .Reopen }
+            if action is .Resolve && thread.resolved || action is .Reopen && !thread.resolved {
+                fail den.roam.Error { message: "Thread is already in the requested state; check :pithread" }
+            }
+            roam.review_action(epoch, action, thread.anchor.id, arg)?
+            s.pi.pending = true
+            s.pi.poll_at = now
+            s.notify("Waiting for Roam review receipt", now)
+        }
+    } catch { den.roam.Error { message } => s.notify(move message, now) }
+}
+
+priv fn review_reference_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 { return false }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '_' | '-' | ':' | '.') { return false }
+    }
+    true
+}
+
+priv fn Session.prepare_review_question(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client,
+    text: str, epoch: u64, now: u64) fails { den.roam.Error } {
+    let .Some(tab) = s.pi.tab else { fail den.roam.Error { message: "No Pi draft is attached" } }
+    if s.pi_bytes() != 0 || s.pi.quote.is_some() || s.pi.annotation.is_some() || roam.draft().attempt.is_some() ||
+        !(roam.attachment() is .Some(a) && a.epoch == epoch && roam.draft().home is .Some(home) && a.identity == home) {
+        fail den.roam.Error { message: "Use an empty current agent draft; nothing changed" }
+    }
+    s.pi_sync(mut roam)?
+    if !roam.draft().text.is_empty() || !roam.draft().notes.is_empty() {
+        fail den.roam.Error { message: "Use an empty current agent draft; nothing changed" }
+    }
+    s.pi_focus(mut t, true, now)
+    if s.active.id != tab.prompt { fail den.roam.Error { message: "Pi prompt needs more room; nothing changed" } }
+    let .Some(buffer) = s.buffers.get(tab.prompt) else { fail den.roam.Error { message: "Pi draft is unavailable" } }
+    let revision = buffer.revision()
+    if !s.buffers.replace_range(tab.prompt, revision, 0, 0, text, 0) {
+        fail den.roam.Error { message: "Pi draft is not ready for a Normal edit; nothing changed" }
+    }
+    s.pi_sync(mut roam)?
+    s.pi_fence()
+    s.notify("Draft for ${s.pi.recipient} · edit before sending", now)
+}
+
+priv fn review_report(thread: den.roam.ReviewThread) -> str {
+    let anchor = thread.anchor
+    let side = if anchor.side is .Old { "old" } else { "new" }
+    let state = if thread.draft { "draft" } else if thread.resolved { "resolved" } else { "open" }
+    let body = safe_inspection_text(thread.body, true)
+    let quote = safe_inspection_text(anchor.quote, true)
+    let path = safe_inspection_text(anchor.path, false)
+    "$path:${anchor.first}–${anchor.last} · $side side · $state\n\n$body\n\nOriginal quote:\n$quote"
+}
+
+// Keep the full bounded report available, but lay out only the section the
+// reader is using. Even a watch with millions of empty lines cannot allocate
+// one visual row per line on the input thread.
+priv fn ReviewReport.refresh(mut report: ReviewReport, move text: str) {
+    if report.text == text && !report.pages.is_empty() { return }
+    let row = report.reader.row
+    report.text = move text
+    report.pages.clear()
+    report.pages.push(0)
+    let at = 0u64
+    while at < report.text.len() {
+        let end = report.text.floor_char_boundary(std.num.min(report.text.len(), at + REVIEW_REPORT_PAGE_BYTES))
+        let cut = end
+        if end < report.text.len() {
+            let floor = at + REVIEW_REPORT_PAGE_BYTES / 2
+            while cut > floor && report.text.byte(cut - 1) != '\n' { cut -= 1 }
+            if cut <= floor { cut = end }
+        }
+        report.pages.push(cut)
+        at = cut
+    }
+    report.show_page(std.num.min(report.page, report.pages.len().saturating_sub(2)), false)
+    report.reader.row = row
+}
+
+priv fn ReviewReport.show_page(mut report: ReviewReport, page: u64, toward_end: bool) {
+    report.page = page
+    report.toward_end = toward_end
+    report.reader.row = 0
+    report.reader.top = 0
+    report.reader.column = 0
+    report.reader.width = 0
+    report.reader.content = .Symbol(report.text[report.pages[page]..report.pages[page + 1]].clone())
+}
+
+fn Session.review_report_input(mut s: Session, event: terminal.Event) {
+    if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+        if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
+            if kind == terminal.KEY_PRESS { s.inbox.report = .None; s.pi_fence() }
+        } else if move s.inbox.report.take() is .Some(report) {
+            let down = mods == terminal.MOD_CTRL && code == 'd' || no_modifier(mods) && (code == 'j' || code == terminal.KEY_DOWN)
+            let up = mods == terminal.MOD_CTRL && code == 'u' || no_modifier(mods) && (code == 'k' || code == terminal.KEY_UP)
+            if report.reader.width == 0 { s.inbox.report = .Some(move report); return }
+            if down && report.reader.row + 1 >= report.reader.rows.len() && report.page + 2 < report.pages.len() {
+                report.show_page(report.page + 1, false)
+            } else if up && report.reader.row == 0 && report.page > 0 {
+                report.show_page(report.page - 1, true)
+            } else { report.reader.scroll(code, mods) }
+            s.inbox.report = .Some(move report)
+        }
+    }
+}
+
+fn Session.paint_review_report(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area) {
+    let .Some(report) = s.inbox.report.take() else { return }
+    let width = std.num.min(body.width, 88)
+    if width >= 12 && body.height >= 4 {
+        report.reader.wrap(grid, width - 2)
+        let height = std.num.min(body.height, report.reader.rows.len() + 2)
+        let area = den.layout.Area { width, height, x: body.x + (body.width - width) / 2,
+            y: body.y + (body.height - height) / 2 }
+        report.reader.height = height - 2
+        if report.toward_end {
+            report.reader.row = report.reader.rows.len().saturating_sub(1)
+            report.toward_end = false
+        }
+        report.reader.fit_cursor()
+        let count = report.pages.len() - 1
+        let title = if count > 1 { "PI REVIEW · ${report.page + 1}/$count · j/k · q" } else { "PI REVIEW · j/k · q" }
+        den.view.inspection_border(mut grid, area, title, .None, report.reader.rows.len() > height - 2, s.theme)
+        if report.reader.content is .Symbol(text) {
+            for i in report.reader.top..std.num.min(report.reader.rows.len(), report.reader.top + height - 2) {
+                den.view.inspection_row(mut grid, area, area.y + 1 + i - report.reader.top,
+                    text, report.reader.rows[i], .None, s.theme)
+            }
+        }
+    }
+    s.inbox.report = .Some(move report)
+}

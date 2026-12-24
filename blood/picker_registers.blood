@@ -1,0 +1,48 @@
+namespace den.picker
+
+fn register_rows(regs: den.editing.Registers) -> Vec<Candidate> {
+    let rows: Vec<Candidate> = []
+    for slot in [34u8, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 45,
+        97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+        110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122] {
+        let .Some(value) = regs.peek(slot) else { continue }
+        let name = std.text.from_scalar(slot.to_u32())
+        let shape = match value.kind() { .Characterwise => "Char", .Linewise => "Line", .Blockwise => "Block" }
+        rows.push(Candidate { target: .Register(slot), label: "[$name] $shape",
+            detail: register_excerpt(value.text()) })
+    }
+    move rows
+}
+
+// A row retains only the prefix used for filtering and preview. Preserve line
+// structure in the preview, but never let raw controls or bidi overrides reach
+// the host terminal (including when the saved text looks like an escape code).
+fn register_excerpt(text: str) -> str {
+    let out = ""
+    let chars = 0u64
+    let lines = 1u64
+    for ch in text.chars() {
+        if chars == 512 || lines == 24 && ch == 10 { out.push("…"); break }
+        match ch {
+            10 => { out.push("\n"); lines += 1 },
+            13 => out.push("\\r"),
+            9 => out.push("\\t"),
+            _ => if terminal.is_term_hazard(ch) { out.push("�") } else { std.text.push_scalar(mut out, ch) },
+        }
+        chars += 1
+    }
+    move out
+}
+
+fn Picker.remove_selected_register(mut p: Picker, slot: u8) -> bool {
+    if !(p.active is .Some(.Registers)) { return false }
+    let .Some(id) = row_id(p, p.cursor) else { return false }
+    if p.rows[id].target != .Register(slot) { return false }
+    let at = p.cursor
+    p.search_bytes -= p.rows[id].label.len() + p.rows[id].detail.len()
+    let _ = p.rows.try_remove(id)
+    p.generation += 1
+    p.refilter(false)
+    if p.count() > 0 { p.select(std.num.min(at, p.count() - 1)) }
+    true
+}

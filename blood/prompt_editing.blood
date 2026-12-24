@@ -1,0 +1,87 @@
+namespace den.editing
+
+@derive(Copy)
+pub enum PromptEdit { Edited, Ignored, Refused, Clipboard }
+
+pub fn Editor.prompt_rejected_insert(e: Editor) -> bool { e.discarding_insert_body() }
+
+pub fn Editor.prompt_replacing(e: Editor) -> bool { e.command.prefix is .Replace }
+
+/// The field's deliberate replacements start a separate undo transaction.
+pub fn Editor.prompt_recall(mut e: Editor, text: str) {
+    e.prompt_cancel_input()
+    let _ = e.replace_range(0, e.source().len(), text, text.len())
+    let _ = e.handle(.Text("A"))
+}
+
+/// Leave a refused edit without expanding its counted Insert tail.
+pub fn Editor.prompt_cancel_input(mut e: Editor) {
+    if e.mode is .Insert { e.finish_insert(false) }
+    else { let _ = e.handle(.Escape) }
+    e.invalidate_macro_recording()
+}
+
+/// Dispatch to the same modal editor as documents. Fast-path ordinary Insert
+/// keys; a modal edit or replay can generate text indirectly (put, o, dot,
+/// counted Insert, macros). Sandbox those transitions before taking ownership
+/// of their result. A refused operation cannot update the draft, undo or bank.
+pub fn Editor.prompt_edit(mut e: Editor, key: Key, limit: u64) -> PromptEdit {
+    if key is .Text(text) && (!den.prompt.single_line(text) || text.len() > limit) {
+        e.invalidate_macro_recording()
+        return .Refused
+    }
+    if e.mode is .Insert && e.mirror.is_none() && !(key is .Escape | .Enter | .Tab | .Cancel) {
+        if key is .Text(text) && text.len() > limit - e.source().len() {
+            e.invalidate_macro_recording()
+            return .Refused
+        }
+        return if e.handle(key) { .Edited } else { .Ignored }
+    }
+    let uncomplicated_escape = key is .Escape && e.mirror.is_none() &&
+        (e.mode != .Insert || (e.insert is .Some(group) && group.recipe.count < 2))
+    if uncomplicated_escape || (e.mode != .Insert && e.prompt_motion(key)) {
+        return if e.handle(key) { .Edited } else { .Ignored }
+    }
+    let first = e.history().len()
+    // Never clone, dispatch or replace a real clipboard flight while trying an
+    // indirect prompt edit. The scratch clipboard detects attempted actions.
+    let clipboard = std.mem.replace(mut e.clipboard, Clipboard {})
+    let candidate = e.clone()
+    let handled = candidate.handle(key)
+    let external = candidate.clipboard.flight.is_some() || candidate.clipboard.notice.is_some()
+        || candidate.discarding_clipboard_change()
+    e.clipboard = move clipboard
+    if external {
+        e.cancel_pending()
+        return .Clipboard
+    }
+    let bytes = candidate.source().len()
+    if candidate.prompt_rejected_insert() || bytes > limit
+        || !den.prompt.single_line(candidate.text())
+        || !candidate.history().prompt_edits_valid(first, bytes, limit) {
+        e.invalidate_macro_recording()
+        if key is .Escape { e.prompt_cancel_input() }
+        return .Refused
+    }
+    candidate.clipboard = std.mem.replace(mut e.clipboard, Clipboard {})
+    e = move candidate
+    if handled { .Edited } else { .Ignored }
+}
+
+// Common caret motions, bare counts and non-editing prefixes need neither
+// a copy of the range store nor a copy of the shared register/macro bank.
+fn Editor.prompt_motion(e: Editor, key: Key) -> bool {
+    let pending = e.command
+    if pending.operator.is_some() || pending.surround.is_some() || pending.surround_target { return false }
+    if pending.prefix is .Find(_) | .Register { return true }
+    if !(pending.prefix is .None) { return false }
+    let symbol = key.symbol()
+    if key is .BlockVisual { return pending.register != CLIPBOARD }
+    if e.mode is .Normal && pending.outer <= MAX_COUNT && pending.register != CLIPBOARD {
+        if symbol is "i" | "I" | "a" | "A" | "q" | "@" | "d" | "c" | "y" | "r" { return true }
+        if pending.echo.is_empty() && (key is .Redo || symbol == "u") { return true }
+    }
+    symbol is "h" | "j" | "k" | "l" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        | "w" | "W" | "b" | "B" | "e" | "E" | "^" | "$" | "G" | "v" | "V" | "<Home>" | "<End>"
+        | "f" | "F" | "t" | "T" | "\"" | "g"
+}

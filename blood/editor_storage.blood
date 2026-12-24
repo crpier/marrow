@@ -1,0 +1,125 @@
+namespace den.editing
+
+struct InverseSplice { start: u64, inserted: u64, removed: str }
+
+/// One mutation seam for regular edits and multi-range commands. Only
+/// speculative counted expansion needs an inverse byte journal; ordinary
+/// edits retain positional metadata and let their history group own preimages.
+fn Editor.apply_splice(mut e: Editor, range: den.text_store.Span, inserted: str) {
+    let none: [QuoteSlot; 0] = []
+    e.apply_projected_splice(range, inserted, inserted, none[..])
+}
+
+fn Editor.apply_projected_splice(mut e: Editor, range: den.text_store.Span, inserted: str, wire: str, add: [QuoteSlot]) {
+    if e.rollback.is_some() {
+        let removed = e.storage.slice(range.start, range.end)
+        if move std.mem.replace(mut e.rollback, .None) is .Some(journal) {
+            journal.push(InverseSplice { start: range.start, inserted: inserted.len(), removed: move removed })
+            e.rollback = .Some(move journal)
+        }
+    }
+    if e.call.is_some() { e.update_call(range, inserted) }
+    let delta = den.history.LiveSplice.before(e.storage, range, inserted)
+    if !e.explorer_rows.is_empty() { delta.first_row = .Some(e.storage.line_of(range.start)) }
+    if !e.draft.is_empty() { e.splice_projection(range, inserted, wire, add) }
+    let applied = e.storage.splice(range, inserted)
+    assert applied
+    e.changes.push(delta)
+    e.remap_visual(range.start, range.end, inserted.len())
+}
+
+fn Editor.revert_expansion(mut e: Editor, base: u64) {
+    let .Some(journal) = move std.mem.replace(mut e.rollback, .None) else { return }
+    for i in 0..journal.len() {
+        let patch = journal[journal.len() - 1 - i]
+        let span = den.text_store.Span { start: patch.start, end: patch.start + patch.inserted }
+        let reverted = e.storage.splice(span, patch.removed)
+        assert reverted
+    }
+    e.changes.truncate(base)
+}
+
+fn storage_indent(text: den.text_store.Text, row: u64, end: u64) -> str {
+    let at = row
+    while at < end && at - row < MAX_AUTO_INDENT {
+        let c = text.byte(at)
+        if c != 32 && c != 9 { break }
+        at += 1
+    }
+    text.slice(row, at)
+}
+
+fn storage_opens_brace(kind: FileKind, text: den.text_store.Text, row: u64, end: u64) -> bool {
+    if !(kind is .Rust | .JavaScript | .TypeScript) || text.len() > BRACE_SCAN_BYTES { return false }
+    let .Some(parts) = move text.pieces(den.text_store.Span { start: row, end }) else { return false }
+    loop {
+        let .Some(part) = parts.next() else { return false }
+        if std.bytes.find_byte(part, 0, part.len(), '{') < part.len() { break }
+    }
+    // Only brace candidates need the bounded lexical check for a preceding
+    // multiline literal/comment. Ordinary Enter never exports a prefix.
+    opens_brace(kind, text.slice(0, end), row, end)
+}
+
+/// A planned replacement in the byte coordinates of one unchanged generation.
+pub struct RangeEdit { span: SelectedSpan, text: str }
+
+/// Preflight a planner's ordered, disjoint scalar ranges without mutating text.
+fn Editor.can_replace_ranges(e: Editor, generation: u64, edits: [RangeEdit], caret: u64) -> bool {
+    if e.read_only { return false }
+    if !(e.mode is .Normal) || e.text_revision != generation { return false }
+    let source = e.storage
+    let prior = 0u64
+    let size = source.len()
+    for edit in edits {
+        let span = edit.span
+        if span.start < prior || span.end < span.start || span.end > source.len()
+            || !source.is_boundary(span.start) || !source.is_boundary(span.end) { return false }
+        size -= span.end - span.start
+        if edit.text.len() > u64.MAX - size { return false }
+        size += edit.text.len()
+        prior = span.end
+    }
+    !edits.is_empty() && caret <= size && size <= e.byte_limit
+}
+
+/// One undo transaction for all ranges. Like regex replacement this uses
+/// scalar boundaries; a protocol planner can require grapheme boundaries too.
+pub fn Editor.replace_ranges(mut e: Editor, generation: u64, move edits: Vec<RangeEdit>, caret: u64) -> bool {
+    if !e.can_replace_ranges(generation, edits.view_of(), caret) { return false }
+    let rows: Vec<Rewrite> = Vec.with_capacity(edits.len())
+    for edit in move edits {
+        let RangeEdit { span, text } = move edit
+        rows.push(Rewrite { span, text: move text })
+    }
+    e.begin_changes()
+    if !e.rewrite_rows(rows, caret) { return false }
+    e.cancel_pending()
+    true
+}
+
+/// The contiguous selection for paint. Block selections are projected in
+/// display columns; the renderer never needs their per-row edit ranges.
+fn Editor.linear_selection(e: Editor) -> Option<SelectedSpan> {
+    let .Some(s) = e.selection() else { return .None }
+    if s.kind is .Blockwise { .None } else { .Some(s.range(e.storage)) }
+}
+
+fn Editor.rename_seed(e: Editor, limit: u64) -> str {
+    let at = e.cursor()
+    let text = e.source()
+    if word_class(text, at, false) != 1 { return "" }
+    let start = at
+    let end = text.next(at)
+    while start > 0 {
+        let prior = text.prev(start)
+        if word_class(text, prior, false) != 1 { break }
+        start = prior
+        if end - start > limit { return "" }
+    }
+    while end < text.len() && word_class(text, end, false) == 1 {
+        end = text.next(end)
+        if end - start > limit { return "" }
+    }
+    if end - start <= limit { text.slice(start, end) } else { "" }
+}

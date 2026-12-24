@@ -1,0 +1,159 @@
+namespace den.theme;
+
+priv fn parse_error(bytes: [u8]) -> str {
+    try { let _ = Theme.parse(bytes)?; "" } catch { e => e.message() }
+}
+
+priv fn load_error(path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    try { let _ = Theme.load_startup(path)?; "" } catch { e => e.message() }
+}
+
+priv fn args_error(args: [str]) -> str {
+    try { let _ = parse_args(args)?; "" } catch { e => e.message() }
+}
+
+test "theme parses the README override and inherits the rest of Macchiato" {
+    let theme = Theme.parse("{\n  \"background\": \"terminal\",\n  \"foreground\": \"#cdd6f4\",\n  \"overlay_background\": \"#181825\",\n  \"overlay_border\": \"#89b4fa\",\n  \"picker_selection\": \"#313244\",\n  \"syntax\": { \"comment\": \"#a6adc8\" }\n}")?
+    let defaults = Theme.macchiato()
+    assert defaults.background == .Rgb { r: 0x24, g: 0x27, b: 0x3a }
+    assert defaults.foreground == ThemeColor.rgb(0xcad3f5)
+    assert defaults.status_background == ThemeColor.rgb(0x1e2030)
+    assert theme == Theme {
+        background: .Terminal,
+        foreground: ThemeColor.rgb(0xcdd6f4),
+        overlay_background: ThemeColor.rgb(0x181825),
+        overlay_border: ThemeColor.rgb(0x89b4fa),
+        picker_selection: ThemeColor.rgb(0x313244),
+        syntax: SyntaxTheme { comment: ThemeColor.rgb(0xa6adc8), ..defaults.syntax },
+        ..defaults
+    }
+}
+
+test "theme overrides from the Rust renderer fixture preserve each color role" {
+    let theme = Theme.parse("{\"background\":\"terminal\",\"foreground\":\"#112233\",\"selection\":\"#445566\",\"indent_guide\":\"#667788\",\"active_indent_guide\":\"#99AABB\",\"overlay_background\":\"#123456\",\"overlay_border\":\"#89ABCD\",\"virtual_text\":{\"error_foreground\":\"#ABCDEF\"},\"exploration\":{\"unexplored_background\":\"#445566\"}}")?
+    let defaults = Theme.macchiato()
+    assert theme == Theme {
+        background: .Terminal,
+        foreground: ThemeColor.rgb(0x112233),
+        selection: ThemeColor.rgb(0x445566),
+        indent_guide: ThemeColor.rgb(0x667788),
+        active_indent_guide: ThemeColor.rgb(0x99aabb),
+        overlay_background: ThemeColor.rgb(0x123456),
+        overlay_border: ThemeColor.rgb(0x89abcd),
+        virtual_text: VirtualTextTheme { error_foreground: ThemeColor.rgb(0xabcdef), ..defaults.virtual_text },
+        exploration: ExplorationTheme { unexplored_background: ThemeColor.rgb(0x445566), ..defaults.exploration },
+        ..defaults
+    }
+    assert theme.virtual_text.error_background == ThemeColor.rgb(0x373043)
+    assert theme.exploration.explored_background == ThemeColor.rgb(0x293c40)
+}
+
+test "theme nested groups accept partial objects, decoded keys and terminal color strings" {
+    let defaults = Theme.macchiato()
+    assert Theme.parse("\r\n{\"picker_icons\":{},\"syntax\":{},\"virtual_text\":{},\"git\":{},\"exploration\":{}}\t")? == defaults
+    let theme = Theme.parse("{\"picker_icons\":{\"rust\":\"#010203\"},\"git\":{\"added_background\":\"terminal\"},\"syntax\":{\"\\u0074ype\":\"\\u0023FeDC01\",\"receiver\":\"terminal\"}}")?
+    assert defaults.picker_icons.rust == ThemeColor.rgb(0xdea584)
+    assert defaults.git.added_background == ThemeColor.rgb(0x3b474a)
+    assert defaults.syntax.r#type == ThemeColor.rgb(0xeed49f)
+    assert theme.picker_icons == PickerIconTheme { rust: ThemeColor.rgb(0x010203), ..defaults.picker_icons }
+    assert theme.git == GitTheme { added_background: .Terminal, ..defaults.git }
+    assert theme.syntax == SyntaxTheme { r#type: ThemeColor.rgb(0xfedc01), receiver: .Terminal, ..defaults.syntax }
+    assert Theme.parse(std.json.encode<Theme>(theme))? == theme
+}
+
+test "theme errors reject unknown and duplicate fields at every object level" {
+    assert parse_error("{\"backgroud\":\"terminal\"}") == "unknown field `backgroud`"
+    for group in ["picker_icons", "syntax", "virtual_text", "git", "exploration"] {
+        assert parse_error("{\"$group\":{\"typo\":\"terminal\"}}") == "unknown field `typo`"
+        assert parse_error("{\"$group\":null}") != ""
+        assert parse_error("{\"$group\":[]}") != ""
+        assert parse_error("{\"$group\":\"terminal\"}") != ""
+        assert parse_error("{\"$group\":{},\"$group\":{}}") != ""
+    }
+    assert parse_error("{\"foreground\":\"terminal\",\"foreground\":\"#112233\"}") != ""
+    assert parse_error("{\"syntax\":{\"comment\":\"terminal\",\"co\\u006dment\":\"#112233\"}}") != ""
+    assert parse_error("{\"syntax\":{\"type\":\"terminal\",\"type\":\"#112233\"}}") != ""
+}
+
+test "theme rejects malformed JSON, non-string colors and bad color spelling" {
+    for input in ["", "[]", "null", "{", "{} {}", "{\"background\"}", "{\"background\":\"terminal\",}", "{\"syntax\":{\"string\":\"#010203\",}}", "{\"syntax\":{\"string\":\"#010203\" // trailing comment\n}}"] {
+        assert parse_error(input) != ""
+    }
+    for value in ["null", "42", "false", "{}", "[]", "\"#abc\"", "\"#12345678\"", "\"#+12345\"", "\"#12G456\"", "\"#１２３\"", "\"#１２３４５６\"", "\"123456\"", "\"Terminal\"", "\"terminal \"", "\"#123456\\u0000\"", "\"\\uD800\""] {
+        assert parse_error("{\"background\":$value}") != ""
+        assert parse_error("{\"syntax\":{\"string\":$value}}") != ""
+    }
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("{\"foreground\":\"")
+    bad_utf8.push_byte(255u8)
+    bad_utf8.push_str("\"}")
+    assert parse_error(bad_utf8.view_of()) != ""
+}
+
+test "theme startup allows only a missing default, and an explicit path wins" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let root = std.r#test.TempDir.with_prefix("den-theme-startup")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        assert Theme.load_startup(.None)? == Theme.macchiato()
+        let home = root.join("home")?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative-config")
+        std.sys.Fs.make_dir_all(root.join("home/.config/den")?)?
+        let default_path = root.join("home/.config/den/theme.json")?
+        assert Theme.load_startup(.None)? == Theme.macchiato()
+        let explicit = root.join("my theme.json")?
+        let missing_explicit = load_error(.Some(explicit.clone()))
+        assert missing_explicit.starts_with("theme $explicit: ")
+        std.sys.write_text(default_path, "{\"typo\":\"terminal\"}")?
+        assert load_error(.None) == "theme $default_path: unknown field `typo`"
+        std.sys.write_text(explicit, "{\"foreground\":\"terminal\"}")?
+        assert Theme.load_startup(.Some(explicit.clone()))?.foreground == .Terminal
+        assert Theme.load(explicit)?.foreground == .Terminal
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root.path())
+        std.sys.Fs.make_dir_all(root.join("den")?)?
+        assert Theme.load_startup(.None)? == Theme.macchiato()
+        std.sys.write_text(root.join("den/theme.json")?, "{\"background\":\"#ABCDEF\"}")?
+        assert Theme.load_startup(.None)?.background == ThemeColor.rgb(0xabcdef)
+    }
+}
+
+test "theme startup bounds files at 16 KiB and reports a non-file default" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let root = std.r#test.TempDir.with_prefix("den-theme-limit")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root.path())
+        std.sys.Fs.make_dir_all(root.join("den")?)?
+        let path = root.join("den/theme.json")?
+        let maximum = "{}${std.text.repeat(" ", 16382u64)}"
+        std.sys.write_text(path, maximum)?
+        assert Theme.load_startup(.None)? == Theme.macchiato()
+        std.sys.write_text(path, "$maximum\n")?
+        let oversized = load_error(.None)
+        assert oversized.starts_with("theme $path: ") && oversized.contains("16 KiB")
+        assert parse_error("$maximum\n").contains("16 KiB")
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        let directory = load_error(.None)
+        assert directory.starts_with("theme $path: ") && directory.contains("directory")
+    }
+}
+
+test "theme argument extraction preserves order and respects the option terminator" {
+    let no_flag = parse_args([])?
+    assert no_flag.path.is_none() && no_flag.remaining.len() == 0
+    let standard = parse_args(["--theme", "my theme.json", "notes.txt"])?
+    assert standard.path == .Some("my theme.json")
+    assert standard.remaining == ["notes.txt"]
+    let after_file = parse_args(["notes.txt", "--theme", "-palette.json", "--", "--theme"])?
+    assert after_file.path == .Some("-palette.json")
+    assert after_file.remaining == ["notes.txt", "--", "--theme"]
+    let escaped = parse_args(["--", "--theme", "literal"])?
+    assert escaped.path.is_none()
+    assert escaped.remaining == ["--", "--theme", "literal"]
+    let dash_path = parse_args(["--theme", "--", "notes.txt"])?
+    assert dash_path.path == .Some("--")
+    assert dash_path.remaining == ["notes.txt"]
+    assert args_error(["--theme"]) == "expected a path after --theme"
+    assert args_error(["--theme", "first", "--theme"]) == "expected at most one --theme PATH"
+}

@@ -1,0 +1,91 @@
+namespace den.view
+
+fn explorer_badge(mark: den.explorer.Mark, theme: den.theme.Theme) -> (str, den.theme.ThemeColor) {
+    match mark {
+        .Clean => ("", theme.foreground),
+        .Untracked => ("?", theme.overlay_muted),
+        .Deleted => ("-", theme.git.deleted),
+        .Modified => ("○", theme.git.changed),
+        .Staged => ("●", theme.virtual_text.hint_foreground),
+        .Conflict => ("!", theme.git.deleted),
+    }
+}
+
+fn explorer_prefix(row: den.explorer.Row, area: den.layout.Area) -> u64 {
+    if area.width < 5 { return 0 }
+    std.num.min(row.entry.depth * 2, area.width / 2 - 2) + 2
+}
+
+fn draw_explorer(mut g: terminal.Grid, pane: den.layout.Area, mut viewport: Viewport, editor: den.editing.Editor,
+    cursor: u64, focused: bool, rows: [den.explorer.Row], revealed: Option<u64>, search: Option<SearchPaint>,
+    theme: den.theme.Theme) -> DocumentCaret
+{
+    let area = bounded_area(g, pane)
+    let text = editor.source()
+    let preview: Option<u64> = if search is .Some(paint) { paint.preview_cursor } else { .None }
+    let at = preview ?? cursor
+    let line = text.line_of(at)
+    let metrics_line = text.line(line) ?? den.text_store.Line { start: 0, end: 0, next: 0 }
+    let scratch = ""
+    let (column, span) = storage_metrics(g, text, metrics_line, at, mut scratch)
+    let result = DocumentCaret { line, column, cell: .None }
+    if area.height == 0 || area.width == 0 { return result }
+    terminal.push_clip(mut g, grid_rect(area))
+    defer { terminal.pop_clip(mut g) }
+    terminal.clear_rect(mut g, grid_rect(area), style(theme.foreground, theme.background))
+    if rows.len == 0 {
+        let _ = terminal.put_str_clipped(mut g, area.x, area.y, area.width, "(empty)", style(theme.overlay_muted, theme.background))
+        return result
+    }
+    let selection = SelectionPaint {}
+    if focused && editor.mode() is .Visual(kind) {
+        selection.linewise = kind == .Linewise
+        if kind == .Blockwise { selection.block = editor.block_selection() }
+        else { selection.span = editor.linear_selection() }
+    }
+    let anchor = if focused { line } else { revealed ?? line }
+    let top = std.num.min(keep_visible(viewport.top, area.height, anchor, 1), rows.len.saturating_sub(area.height))
+    let badge_space = if area.width >= 9 { 2u64 } else { 0u64 }
+    let caret_prefix = if line < rows.len { explorer_prefix(rows[line], area) } else { 0u64 }
+    let width = area.width - caret_prefix - badge_space
+    let left = if focused { keep_visible(viewport.left, width, column, std.num.min(span, width)) } else { 0u64 }
+    if focused { viewport.top = top; viewport.left = left; viewport.width = width }
+    for i in top..std.num.min(rows.len, top + area.height) {
+        let row = rows[i]
+        let y = area.y + i - top
+        let bg = if focused && i == line { theme.picker_selection }
+            else if revealed == .Some(i) { theme.overlay_background } else { theme.background }
+        let .Some(content) = text.line(i) else { continue }
+        let range = den.text_store.Span { start: content.start, end: content.end }
+        let trash = text.range_equals(range, den.editing.EXPLORER_TRASH)
+        let (badge, fg) = if trash { ("×", theme.git.deleted) }
+            else if row.entry.creation is .Some(kind) { (if kind == .Directory { "⊞" } else { "+" }, theme.git.added) }
+            else if !text.range_equals(range, row.entry.name()) { ("~", theme.git.changed) }
+            else { explorer_badge(row.mark, theme) }
+        let plain = style(fg, bg)
+        let ink = DocumentInk { plain, ..document_ink(theme) }
+        let clip = scissor_row(g, y)
+        terminal.clear_rect(mut g, clip, ink.plain)
+        let prefix = explorer_prefix(row, area)
+        if prefix > 0 {
+            let (glyph, icon_ink) = if row.entry.directory || row.entry.creation == .Some(.Directory) {
+                (if row.expanded { "\u{f07c}" } else { "\u{f07b}" }, theme.overlay_border)
+            } else { den.picker_view.file_icon(row.entry.name(), theme) }
+            let _ = terminal.put_str_clipped(mut g, area.x + prefix - 2, y, 2, glyph, style(icon_ink, bg))
+        }
+        let visible = Row { x: area.x + prefix, y, width: area.width - prefix - badge_space, left }
+        if trash {
+            let struck = terminal.Style { attr: terminal.ATTR_STRIKE, ..plain }
+            let _ = terminal.put_str_clipped(mut g, visible.x, y, visible.width, row.entry.name(), struck)
+        } else {
+            paint_storage_row(mut g, visible, text, content, ink, selection, search, preview, .None, theme.syntax, mut scratch)
+        }
+        if badge_space != 0 && !badge.is_empty() {
+            let _ = terminal.put_str_clipped(mut g, area.x + area.width - 1, y, 1, badge, style(fg, bg))
+        }
+        if focused && i == line {
+            result.cell = .Some(ScreenCaret { x: visible.x + column - left, y, span: std.num.min(span, width) })
+        }
+    }
+    result
+}

@@ -1,0 +1,66 @@
+namespace den.editing
+
+fn convenience_keys(mut e: Editor, keys: str) {
+    for key in keys.chars() { assert e.handle(.Text(std.text.from_scalar(key))) }
+}
+
+test "a refused Visual numeric edit preserves the live selection and its undo revision" {
+    let source = "a 1\r\nb 0xffffffffffffffff\r\nc 2"
+    let e = Editor.new(source.clone())
+    convenience_keys(mut e, "VGg")
+    assert e.pending() == "g"
+    let spans = e.selected_spans()
+    let caret = e.cursor()
+    assert e.handle(.CtrlA)
+    assert e.selected_spans() == spans && e.cursor() == caret && e.mode() == .Visual(.Linewise)
+    assert e.text() == source && e.current_revision() == 0 && !e.is_dirty()
+    assert e.pending().is_empty()
+    assert e.handle(.Escape)
+    convenience_keys(mut e, "ggVj")
+    assert e.handle(.CtrlX)
+    assert e.text() == "a 0\r\nb 0xfffffffffffffffe\r\nc 2" && e.mode() == .Normal
+    convenience_keys(mut e, "u")
+    assert e.text() == source && !e.is_dirty()
+    assert e.handle(.Redo)
+    assert e.text() == "a 0\r\nb 0xfffffffffffffffe\r\nc 2"
+}
+
+test "comment recipes resolve the destination file type and leave register and undo state intact" {
+    let e = Editor.new("one\r\n\ttwo\r\nthree")
+    convenience_keys(mut e, "yiw")
+    e.set_file_path("source.lua")
+    convenience_keys(mut e, "gconote")
+    assert e.handle(.Escape)
+    e.set_file_path("source.py")
+    convenience_keys(mut e, "j.")
+    assert e.text() == "one\r\n-- note\r\n\ttwo\r\n\t# note\r\nthree"
+    e.set_file_path("")
+    convenience_keys(mut e, "j.")
+    assert e.mode() == .Normal
+    let revision = e.current_revision()
+    convenience_keys(mut e, "gcOignored")
+    assert e.handle(.Escape)
+    assert e.current_revision() == revision && e.mode() == .Normal
+    let value = e.register("\"")
+    assert value is .Some(r) && r.text() == "one"
+    convenience_keys(mut e, "uu")
+    assert e.text() == "one\r\n\ttwo\r\nthree"
+}
+
+test "macros replay the new Insert and Normal keys with ordinary undo branches" {
+    let e = Editor.new("a1\nb2\nc3")
+    convenience_keys(mut e, "qaA")
+    assert e.handle(.CtrlW)
+    convenience_keys(mut e, "n2")
+    assert e.handle(.Escape)
+    assert e.handle(.CtrlA)
+    convenience_keys(mut e, "qu")
+    let fork = e.current_revision()
+    convenience_keys(mut e, "j@a")
+    assert e.text() == "n2\nn3\nc3"
+    let alternate = e.current_revision()
+    assert e.visit_revision(fork)
+    assert e.history().redo_branches().len() == 2
+    assert e.visit_revision(alternate)
+    assert e.text() == "n2\nn3\nc3"
+}

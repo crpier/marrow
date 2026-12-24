@@ -1,0 +1,316 @@
+/// Synchronous, terminal-independent lexical colors for a UTF-8 document snapshot.
+namespace den.syntax;
+
+pub const MAX_BYTES: u64 = 512 * 1024
+pub const MAX_SPANS: u64 = 65_536
+
+@derive(Copy, Eq, std.Show)
+pub enum Language {
+    Plain, Blood, Rust, Python, Lua, Markdown, Toml, Json, Yaml, Bash, Dockerfile,
+    JavaScript, Jsx, TypeScript, Tsx, AngularHtml,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Role {
+    Keyword, Conditional, Comment, Todo, String, Literal, Function, Type, Operator,
+    Attribute, Punctuation, Property, Parameter, Receiver, Interpolation, Emphasis, Strong,
+}
+
+/// No foreground override for weight-only Markdown roles.
+pub fn Role.foreground(role: Role, colors: den.theme.SyntaxTheme) -> Option<den.theme.ThemeColor> {
+    .Some(match role {
+        .Keyword | .Conditional => colors.keyword,
+        .Comment => colors.comment,
+        .Todo | .Literal => colors.literal,
+        .String => colors.string,
+        .Function => colors.function,
+        .Type => colors.r#type,
+        .Operator => colors.operator,
+        .Attribute => colors.attribute,
+        .Punctuation => colors.punctuation,
+        .Property => colors.property,
+        .Parameter => colors.parameter,
+        .Receiver => colors.receiver,
+        .Interpolation => colors.interpolation,
+        .Emphasis | .Strong => return .None,
+    })
+}
+
+pub fn Role.bold(role: Role) -> bool { role is .Todo | .Strong }
+pub fn Role.italic(role: Role) -> bool { role is .Emphasis | .Conditional }
+
+/// Half-open UTF-8 byte range, not a grapheme index or a display-cell range.
+@derive(Copy, Eq, std.Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub role: Role,
+}
+
+@derive(Copy, Eq)
+priv struct Key {
+    revision: u64,
+    language: Language,
+    enabled: bool,
+}
+
+/// Keep one cache per buffer (or preview source), and share it across that buffer's windows.
+/// Change the revision on every text change, including undo, reload and preview replacement.
+pub struct Syntax {
+    key: Option<Key> = .None,
+    styles: Vec<Span> = [],
+    snapshot: std.bytes.Bytes = std.bytes.Bytes.new(),
+    checkpoints: Vec<Checkpoint> = [],
+    patch: Patch = Patch {},
+}
+
+pub fn Syntax.new() -> Syntax { Syntax {} }
+
+/// Update only on a changed key. Returns whether the key changed, not whether styled
+/// spans exist. Disabled, plain, oversized and over-span-budget snapshots have no styling.
+@inline
+pub fn Syntax.refresh(mut cache: Syntax, revision: u64, language: Language, text: str, enabled: bool) -> bool {
+    let key = Key { revision, language, enabled }
+    if cache.key == .Some(key) { return false }
+    refresh_snapshot(mut cache, key, text)
+    true
+}
+
+/// Sorted, nonoverlapping spans of the current revision; gaps use ordinary foreground.
+pub fn Syntax.spans(cache: Syntax) -> [Span] { cache.styles.view_of() }
+
+pub fn Syntax.role_at(cache: Syntax, byte: u64) -> Option<Role> {
+    let spans = cache.styles.view_of()
+    let at = first_ending_after(spans, byte)
+    if at < spans.len && spans[at].start <= byte { .Some(spans[at].role) } else { .None }
+}
+
+/// Borrow the original spans intersecting [start, end), without cutting spans at the edges.
+/// Binary searches skip offscreen spans, so a renderer can paint the slice in one pass.
+pub fn Syntax.intersecting(cache: Syntax, start: u64, end: u64) -> [Span] {
+    let spans = cache.styles.view_of()
+    if start >= end { return spans[..0] }
+    let first = first_ending_after(spans, start)
+    let low = first
+    let high = spans.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        if spans[mid].start < end { low = mid + 1 } else { high = mid }
+    }
+    spans[first..low]
+}
+
+priv fn first_ending_after(spans: [Span], byte: u64) -> u64 {
+    let low: u64 = 0
+    let high = spans.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        if spans[mid].end <= byte { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Standalone highlighting for captured snippets and already-extracted Markdown code.
+/// Result offsets are relative to the supplied text. For rendered code, the caller uses its
+/// ordinary code color as the fallback and adds the projected block's byte base.
+pub fn highlight(language: Language, text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    highlight_into(language, text, mut out)
+    out
+}
+
+priv fn highlight_into(language: Language, text: str, mut out: Vec<Span>) {
+    if language is .Plain || text.len() > MAX_BYTES { return }
+    let state = line_state(language)
+    let scratch: Vec<syntax.Span> = []
+    let at: u64 = 0
+    while at < text.len() && out.len() <= MAX_SPANS {
+        let base = at
+        let end = std.bytes.next_line(text, mut at)
+        lex_line(mut state, language, text[base..end], base, mut scratch, mut out)
+    }
+    if out.len() > MAX_SPANS { out.clear() }
+}
+
+@derive(Copy, Eq)
+priv struct LineState {
+    code: CodeState,
+    fence: Option<Fence>,
+    html_comment: bool,
+}
+
+priv fn line_state(language: Language) -> LineState {
+    LineState { code: code_state(language), fence: .None, html_comment: false }
+}
+
+priv fn lex_line(mut state: LineState, language: Language, line: str, base: u64,
+    mut scratch: Vec<syntax.Span>, mut out: Vec<Span>) {
+    if language is .Markdown {
+        markdown_line(line, base, mut state.fence, mut state.code, mut state.html_comment, mut scratch, mut out)
+    } else {
+        code_line(mut state.code, line, base, mut scratch, mut out)
+    }
+}
+
+/// Use the basename of a local path. For web documents pass the parsed URL path,
+/// not a full URL with its query or fragment.
+pub fn Language.for_path(path: str) -> Language {
+    let name = basename(path)
+    if name == "Cargo.lock" || name == "uv.lock" { return .Toml }
+    if name == "Dockerfile" { return .Dockerfile }
+    if name.ends_with(".component.html") { return .AngularHtml }
+    match extension(name) {
+        "blood" => .Blood,
+        "rs" => .Rust,
+        "py" | "pyi" => .Python,
+        "lua" => .Lua,
+        "md" | "markdown" => .Markdown,
+        "toml" => .Toml,
+        "json" | "jsonc" => .Json,
+        "yaml" | "yml" => .Yaml,
+        "sh" | "bash" => .Bash,
+        "js" => .JavaScript,
+        "jsx" => .Jsx,
+        "ts" => .TypeScript,
+        "tsx" => .Tsx,
+        _ => .Plain,
+    }
+}
+
+/// As for_path, plus a bounded shell shebang check on extensionless named files only.
+/// Pass an empty path for scratch, or select a Language explicitly for a generated buffer.
+pub fn Language.detect(path: str, text: str) -> Language {
+    let known = Language.for_path(path)
+    if !(known is .Plain) { return known }
+    let name = basename(path)
+    if name.len() == 0 || has_extension(name) || text.len() < 3 || !text.starts_with("#!") { return .Plain }
+    let limit = if text.len() > 258 { 258 } else { text.len() }
+    let lf = std.bytes.find_byte(text, 0, limit, '\n')
+    let end = if lf < text.len() && lf > 0 && text.byte(lf - 1) == '\r' { lf - 1 } else { lf }
+    if end > 256 { return .Plain }
+    let raw = text[..end]
+    let cmd_start = space_end(raw, 2)
+    if cmd_start == end || raw.byte(cmd_start) != '/' { return .Plain }
+    let cmd_end = nonspace_end(raw, cmd_start)
+    let cmd = basename(raw[cmd_start..cmd_end])
+    if cmd != "env" { return if shell_name(cmd) { .Bash } else { .Plain } }
+    let arg_start = space_end(raw, cmd_end)
+    let arg_end = nonspace_end(raw, arg_start)
+    let arg = raw[arg_start..arg_end]
+    if arg != "-S" { return if shell_name(arg) { .Bash } else { .Plain } }
+    let start = space_end(raw, arg_end)
+    if shell_name(raw[start..nonspace_end(raw, start)]) { .Bash } else { .Plain }
+}
+
+priv fn shell_name(name: str) -> bool { name == "sh" || name == "bash" || name == "dash" || name == "ash" }
+
+/// Match the first fence info word, ASCII case-insensitively. Unknown means code fallback.
+pub fn Language.for_fence(tag: str) -> Language {
+    // All supported aliases fit inline, so the ASCII fold never allocates a long tag.
+    if tag.len() > 12 { return .Plain }
+    match std.text.ascii_lower_str(tag) {
+        "blood" => .Blood,
+        "rust" | "rs" => .Rust,
+        "python" | "py" => .Python,
+        "lua" => .Lua,
+        "toml" => .Toml,
+        "json" | "jsonc" => .Json,
+        "yaml" | "yml" => .Yaml,
+        "shell" | "sh" | "bash" => .Bash,
+        "dockerfile" | "docker" => .Dockerfile,
+        "javascript" | "js" => .JavaScript,
+        "jsx" => .Jsx,
+        "typescript" | "ts" => .TypeScript,
+        "tsx" => .Tsx,
+        "angular-html" => .AngularHtml,
+        _ => .Plain,
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..]
+}
+
+priv fn last_dot(name: str) -> u64 {
+    let at = name.len()
+    while at > 0 {
+        at -= 1
+        if name.byte(at) == '.' { return at }
+    }
+    0
+}
+
+priv fn has_extension(name: str) -> bool { last_dot(name) > 0 && name != ".." }
+
+priv fn extension(name: str) -> str {
+    let at = last_dot(name)
+    if at == 0 { "" } else { name[at + 1..] }
+}
+
+priv fn ascii_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+priv fn space_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && ascii_space(text.byte(at)) { at += 1 }
+    at
+}
+priv fn nonspace_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && !ascii_space(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn emit(mut out: Vec<Span>, start: u64, end: u64, role: Role) {
+    if start >= end || out.len() > MAX_SPANS { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].end == start && out[n - 1].role == role {
+        let previous = out[n - 1]
+        out[n - 1] = Span { start: previous.start, end, role }
+    } else {
+        out.push(Span { start, end, role })
+    }
+}
+
+/// A whole tag is an ASCII tag bounded by non-word Unicode scalars, as in Rust Den.
+priv fn comment(line: str, base: u64, start: u64, end: u64, mut out: Vec<Span>) {
+    let tail = start
+    let at = start
+    while at < end && out.len() <= MAX_SPANS {
+        let begin = at
+        while at < end && todo_word(line, at) { at = next_scalar(line, at) }
+        if at == begin {
+            at = next_scalar(line, at)
+            continue
+        }
+        if at - begin < 3 || at - begin > 5 { continue }
+        let token = line[begin..at]
+        if token is "TODO" | "FIXME" | "HACK" | "NOTE" | "BUG" | "XXX" {
+            emit(mut out, base + tail, base + begin, .Comment)
+            emit(mut out, base + begin, base + at, .Todo)
+            tail = at
+        }
+    }
+    emit(mut out, base + tail, base + end, .Comment)
+}
+
+priv fn todo_word(line: str, at: u64) -> bool {
+    let c = std.text.decode_char(line, at).c
+    c == 95u32 || std.text.is_alphanumeric(c)
+}
+
+priv fn next_scalar(line: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < line.len() && (line.byte(end) & 0xC0) == 0x80 { end += 1 }
+    end
+}
+
+priv fn at_text(line: str, at: u64, needle: str) -> bool {
+    let bytes: [u8] = line
+    let prefix: [u8] = needle
+    at <= bytes.len && std.bytes.starts_with(bytes[at..], prefix)
+}
+
+priv fn find_from(line: str, at: u64, needle: str) -> u64 {
+    std.bytes.find(line, at, line.len(), needle)
+}

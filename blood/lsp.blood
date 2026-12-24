@@ -1,0 +1,798 @@
+/// A single language-and-root connection. The owner schedules discovery, ticks and restarts;
+/// the editor does not wait on a server reply or depend on a terminal frontend.
+namespace den.lsp
+
+priv const INITIALIZE_ID: u64 = 1
+priv const INITIALIZE_NS: u64 = 15_000_000_000
+priv const SHUTDOWN_NS: u64 = 300_000_000
+priv const EXIT_POLL_NS: u64 = 100_000_000
+priv const MAX_TIMEOUT_NS: u64 = 60_000_000_000
+priv const MAX_DOCUMENTS: u64 = 128
+priv const MAX_SYNC_BYTES: u64 = 32 * 1024 * 1024
+priv const MAX_VERSION: u64 = 2147483647
+
+@derive(Copy, Eq)
+pub enum Phase { Starting, Ready, ShuttingDown, Exiting, Stopped, Failed }
+
+priv struct Document {
+    revision: u64, version: u64, end: Position, text: str, clean_first: bool,
+    diagnosed: Option<u64> = .None,
+    ts_attempt: Option<u64> = .None,
+}
+
+priv enum Query {
+    Simple,
+    RenameForReview,
+    Complete(ByteSpan),
+    Resolve(CompletionItem),
+}
+priv struct Pending { ticket: Ticket, deadline: u64, query: Query }
+
+/// Owns the child. Even after an error or orderly exit, consume with `Session.abort` to
+/// release all descriptors (and kill/reap the process group if still running).
+pub struct Session {
+    priv child: std.sys.IoChild,
+    priv wire: Wire,
+    priv root: str,
+    priv language: Language,
+    priv connection: (u32, u64),
+    priv generation: u64 = 0,
+    priv changed_component: bool = false,
+    priv completion_triggers: Vec<str> = [],
+    priv phase: Phase = .Starting,
+    priv deadline: u64,
+    priv next_id: u64 = 2,
+    priv shutdown_id: u64 = 0,
+    priv encoding: Encoding = .Utf16,
+    priv incremental: bool = false,
+    priv supported: Vec<Lookup> = [],
+    priv documents: Map<str, Document> = Map.new<str, Document>(),
+    priv closed: Set<str> = Set.new<str>(),
+    priv source_bytes: u64 = 0,
+    priv version: u64 = 0,
+    priv pending: Option<Pending> = .None,
+    priv ts_enabled: bool = false,
+    priv ts_check: Option<TsCheck> = .None,
+    priv stdout_closed: bool = false,
+    priv check_exit_at: u64 = 0,
+}
+
+/// Spawn the discovered server immediately, but do not wait for initialization. Discovery and
+/// spawn may do filesystem/process work; run off an event loop that cannot wait for setup.
+pub fn Session.start(language: Language, root: str) -> Session
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let (program, args) = language.command()?
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    Session.start_command(language, root, cmd)?
+}
+
+/// Explicit invocation for callers that supply their own tool location or environment.
+/// Overrides cwd, stream modes and command lifetime; the client owns all protocol deadlines.
+pub fn Session.start_command(language: Language, root: str, cmd: std.sys.Command) -> Session
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    // These are Unix file paths, and std's nonblocking write_some guarantees are POSIX-only.
+    if !(std.os.linux() || std.os.macos()) { fail invalid_lsp("LSP stdio requires Linux or macOS") }
+    if !absolute_path(root) { fail invalid_lsp("LSP workspace root must be absolute") }
+    let clean = std.path.normalize(root)
+    let wire = Wire {}
+    let body = message("initialize", .Some(INITIALIZE_ID))
+    body.push_str("{\"processId\":")
+    body.push_u64(std.sys.Process.pid().to_u64())
+    body.push_str(",\"rootUri\":")
+    let uri = file_uri(clean) ?? ""
+    push_json_string(mut body, uri)
+    body.push_str(",\"workspaceFolders\":")
+    push_folders(mut body, clean, uri)
+    body.push_str(",\"clientInfo\":{\"name\":\"den\"},\"initializationOptions\":")
+    body.push_str(match language {
+        .Rust => "{\"checkOnSave\":false}",
+        .JsTs => "{\"hostInfo\":\"den\"}",
+        _ => "{}",
+    })
+    body.push_str(",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\",\"utf-8\",\"utf-32\"]},")
+    body.push_str("\"experimental\":{\"serverStatusNotification\":true},")
+    body.push_str("\"textDocument\":{\"definition\":{\"linkSupport\":true},\"implementation\":{\"linkSupport\":true},")
+    body.push_str("\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"publishDiagnostics\":{\"versionSupport\":true,\"dataSupport\":true},")
+    body.push_str("\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},")
+    body.push_str("\"completion\":{\"contextSupport\":true,\"completionItem\":{\"snippetSupport\":true,\"insertReplaceSupport\":true,\"labelDetailsSupport\":true,")
+    body.push_str("\"documentationFormat\":[\"markdown\",\"plaintext\"],\"resolveSupport\":{\"properties\":[\"documentation\",\"detail\",\"additionalTextEdits\"]}},")
+    body.push_str("\"completionList\":{\"itemDefaults\":[\"editRange\",\"insertTextFormat\",\"data\"]}},")
+    body.push_str("\"signatureHelp\":{\"signatureInformation\":{\"documentationFormat\":[\"markdown\",\"plaintext\"],\"parameterInformation\":{\"labelOffsetSupport\":true},\"activeParameterSupport\":true}},")
+    body.push_str("\"codeAction\":{\"isPreferredSupport\":true,\"disabledSupport\":true,\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\"]}}}},")
+    body.push_str("\"workspace\":{\"workspaceFolders\":true,\"configuration\":true,\"workspaceEdit\":{\"documentChanges\":true}}}}}")
+    enqueue_frame(mut wire, body.view_of())?
+    let command = cmd.clone()
+    command.cwd = clean.clone()
+    command.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(command, options)?
+    let started = std.sys.Clock.now()
+    let connection = (child.pid(), started)
+    Session { child: move child, wire: move wire, root: move clean, language, connection, deadline: started + INITIALIZE_NS }
+}
+
+priv fn push_folders(mut body: std.bytes.Bytes, root: str, uri: str) {
+    body.push_str("[{\"uri\":")
+    push_json_string(mut body, uri)
+    body.push_str(",\"name\":")
+    let name = try { std.path.file_name_in(std.path.host_flavor(), root)? } catch { std.NotFound { .. } => root.clone() }
+    push_json_string(mut body, name)
+    body.push_str("}]")
+}
+
+pub fn Session.phase(s: Session) -> Phase { s.phase }
+pub fn Session.root(s: Session) -> view str { s.root }
+pub fn Session.language(s: Session) -> Language { s.language }
+pub fn Session.encoding(s: Session) -> Encoding { s.encoding }
+pub fn Session.supports(s: Session, kind: Lookup) -> bool { s.supported.contains(kind) }
+pub fn Session.completion_triggers(s: Session) -> [str] { s.completion_triggers }
+
+/// The same connection and all workspace inputs must still match. The owner additionally
+/// checks window/input generation and caret, which are outside the protocol session.
+pub fn Ticket.is_current(ticket: Ticket, s: Session) -> bool {
+    ticket.connection == s.connection && ticket.generation == s.generation && s.is_current(ticket.path, ticket.revision, ticket.version)
+}
+
+/// Both revision (editor ownership) and version (LSP ownership across close/reopen) must match.
+pub fn Session.is_current(s: Session, path: str, revision: u64, version: u64) -> bool {
+    if s.phase != .Ready { return false }
+    let .Some(doc) = s.documents.get_view(path) else { return false }
+    doc.revision == revision && doc.version == version
+}
+
+/// Queue didOpen or didChange and return the wire version. Revisions must distinguish
+/// different snapshots of an open buffer; call `close_document` before reusing a revision
+/// for a new buffer at the same path. The caller must route nested-workspace documents to
+/// their correct session (containment alone only checks the outer root).
+pub fn Session.sync(mut s: Session, path: str, text: str, revision: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    s.sync_snapshot(path, text, revision, false)?
+}
+
+/// Use only when the owner knows this snapshot is clean on disk. A versionless push
+/// can then be admitted for this connection's first open, never after change/reopen.
+pub fn Session.sync_clean(mut s: Session, path: str, text: str, revision: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    s.sync_snapshot(path, text, revision, true)?
+}
+
+priv fn Session.sync_snapshot(mut s: Session, path: str, text: str, revision: u64, clean_on_disk: bool) -> u64
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    if s.phase != .Ready { fail invalid_lsp("language server is not ready") }
+    if !absolute_path(path) || text.len() > MAX_SOURCE_BYTES { fail invalid_lsp("unsupported LSP source path or size") }
+    let clean = std.path.normalize(path)
+    if !within(clean, s.root) || clean == s.root { fail invalid_lsp("LSP source is outside the workspace") }
+    let .Some(id) = language_id(s.language, clean) else { fail invalid_lsp("source language does not match the LSP session") }
+    let prior = s.documents.get_view(clean)
+    let old_bytes = 0u64
+    if prior is .Some(doc) {
+        if doc.revision == revision {
+            if doc.text != text { fail invalid_lsp("a changed snapshot must advance its LSP revision") }
+            return doc.version
+        }
+        old_bytes = doc.text.len()
+    } else if s.documents.len() >= MAX_DOCUMENTS {
+        fail invalid_lsp("too many open LSP documents")
+    }
+    let total = s.source_bytes - old_bytes + text.len()
+    if total > MAX_SYNC_BYTES || s.version >= MAX_VERSION { fail invalid_lsp("LSP synchronization limit reached") }
+    let version = s.version + 1
+    let uri = file_uri(clean) ?? ""
+    let body = message(if prior.is_some() { "textDocument/didChange" } else { "textDocument/didOpen" }, .None)
+    body.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut body, uri)
+    body.push_str(",\"version\":")
+    body.push_u64(version)
+    if prior is .Some(old) {
+        body.push_str("},\"contentChanges\":[{")
+        if s.incremental {
+            body.push_str("\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":")
+            push_position(mut body, old.end)
+            body.push_str("},")
+        }
+        body.push_str("\"text\":")
+        push_json_string(mut body, text)
+        body.push_str("}]}}")
+    } else {
+        body.push_str(",\"languageId\":")
+        push_json_string(mut body, id)
+        body.push_str(",\"text\":")
+        push_json_string(mut body, text)
+        body.push_str("}}}")
+    }
+    let .Some(end) = s.encoding.position(text, text.len()) else { fail invalid_lsp("invalid LSP document end") }
+    enqueue_frame(mut s.wire, body.view_of())?
+    let clean_first = clean_on_disk && prior.is_none() && s.closed.len() < 1024 && !s.closed.contains(clean) &&
+        !(s.changed_component && id == "html")
+    if id == "typescript" && s.language == .Angular && !clean_first { s.changed_component = true }
+    s.documents.insert(move clean, Document { revision, version, end, text: text.clone(), clean_first })
+    s.version = version
+    s.generation += 1
+    s.source_bytes = total
+    // Any changed workspace input can invalidate cross-file navigation, help and pulls.
+    s.cancel_diagnostic_check()
+    let _ = s.cancel()
+    version
+}
+
+pub fn Session.close_document(mut s: Session, path: str) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if s.phase != .Ready { fail invalid_lsp("language server is not ready") }
+    let clean = std.path.normalize(path)
+    let .Some(doc) = s.documents.get_view(clean) else { return }
+    let bytes = doc.text.len()
+    let uri = file_uri(clean) ?? ""
+    let body = message("textDocument/didClose", .None)
+    body.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut body, uri)
+    body.push_str("}}}")
+    enqueue_frame(mut s.wire, body.view_of())?
+    if s.language == .Angular && clean.ends_with(".ts") { s.changed_component = true }
+    let _ = s.documents.remove(clean)
+    s.source_bytes -= bytes
+    s.generation += 1
+    if s.closed.len() < 1024 { s.closed.insert(move clean) }
+    s.cancel_diagnostic_check()
+    let _ = s.cancel()
+}
+
+/// Queue synchronization before a lookup. `offset` is an absolute UTF-8 byte offset.
+/// Only one application request is in flight; this supersedes the older request. References
+/// include the declaration. Symbols ignore `offset`; plain `.Completion` inserts at `offset`
+/// if the server doesn't specify a range. Match the ID and the editor context on reply.
+pub fn Session.request(mut s: Session, kind: Lookup, path: str, text: str, revision: u64, offset: u64, timeout_ns: u64)
+    -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    if kind is .Completion { return s.request_completion(path, text, revision, ByteSpan { start: offset, end: offset }, .Invoked, timeout_ns)? }
+    if kind is .Rename || kind is .CodeActions || kind is .CompletionResolve {
+        fail invalid_lsp("use the LSP request method with parameters for this operation")
+    }
+    s.check_request(kind, text, timeout_ns)?
+    let body = document_request(kind, s.next_id, path)
+    if kind != .Symbols {
+        let .Some(p) = s.encoding.position(text, offset) else { fail invalid_lsp("invalid LSP lookup position") }
+        body.push_str(",\"position\":")
+        push_position(mut body, p)
+    }
+    if kind is .References { body.push_str(",\"context\":{\"includeDeclaration\":true}") }
+    s.send_lookup(kind, path, text, revision, mut body, .Simple, timeout_ns)?
+}
+
+/// Explicit completion with a caller-chosen fallback range for items without a textEdit.
+/// `prefix.end` is the caret, both coordinates are absolute UTF-8 bytes.
+pub fn Session.request_completion(mut s: Session, path: str, text: str, revision: u64, prefix: ByteSpan,
+    trigger: CompletionTrigger, timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let kind = Lookup.Completion
+    s.check_request(kind, text, timeout_ns)?
+    let body = s.completion_request(path, text, prefix, trigger)?
+    s.send_lookup(kind, path, text, revision, mut body, .Complete(prefix), timeout_ns)?
+}
+
+/// The worker has already sent the unsaved snapshots ahead of this request.
+/// Borrow the exact synchronized source rather than copying it to call sync again.
+pub fn Session.request_synced_completion(mut s: Session, path: str, revision: u64, prefix: ByteSpan,
+    trigger: CompletionTrigger, timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let kind = Lookup.Completion
+    s.check_request(kind, "", timeout_ns)?
+    let .Some(doc) = s.documents.get_view(path) else { fail invalid_lsp("completion snapshot is missing") }
+    if doc.revision != revision { fail invalid_lsp("completion snapshot changed") }
+    let version = doc.version
+    let body = s.completion_request(path, doc.text, prefix, trigger)?
+    body.push_byte('}')
+    let _ = s.cancel()
+    s.enqueue_lookup(kind, path, revision, version, mut body, .Complete(prefix), timeout_ns)?
+}
+
+priv fn Session.completion_request(s: Session, path: str, text: str, prefix: ByteSpan, trigger: CompletionTrigger)
+    -> std.bytes.Bytes fails { std.sys.IoError } {
+    if prefix.start > prefix.end || !grapheme_edge(text, prefix.start) || !grapheme_edge(text, prefix.end) ||
+        text[prefix.start..prefix.end].contains("\r") || text[prefix.start..prefix.end].contains("\n") {
+        fail invalid_lsp("completion prefix must be a same-line grapheme range")
+    }
+    let .Some(end) = s.encoding.position(text, prefix.end) else { fail invalid_lsp("invalid completion end") }
+    let body = document_request(.Completion, s.next_id, path)
+    body.push_str(",\"position\":")
+    push_position(mut body, end)
+    body.push_str(",\"context\":{\"triggerKind\":")
+    match trigger {
+        .Invoked => body.push_byte('1'),
+        .Incomplete => body.push_byte('3'),
+        .Character(c) => {
+            if !s.completion_triggers.contains(c) { fail invalid_lsp("unadvertised completion trigger") }
+            body.push_str("2,\"triggerCharacter\":")
+            push_json_string(mut body, c)
+        },
+    }
+    body.push_byte('}')
+    move body
+}
+
+/// Resolve an item from the given response without allowing the server to change its
+/// primary edit. The owner must cancel on newer caret/input context, including movement.
+pub fn Session.resolve_completion(mut s: Session, ticket: Ticket, item: CompletionItem, timeout_ns: u64)
+    -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let kind = Lookup.CompletionResolve
+    s.check_request(kind, "", timeout_ns)?
+    if ticket.kind != .Completion || !ticket.is_current(s) || ticket_key(ticket) != item.origin || item.resolve_params.is_empty() {
+        fail invalid_lsp("stale or non-resolvable completion item")
+    }
+    let body = message(lookup_method(kind), .Some(s.next_id))
+    body.push_str(item.resolve_params)
+    let _ = s.cancel()
+    s.enqueue_lookup(kind, ticket.path, ticket.revision, ticket.version, mut body, .Resolve(item.clone()), timeout_ns)?
+}
+
+pub fn Session.request_rename(mut s: Session, path: str, text: str, revision: u64, offset: u64, new_name: str, timeout_ns: u64)
+    -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let body = rename_body(s, path, text, offset, new_name, timeout_ns)?
+    s.send_lookup(.Rename, path, text, revision, mut body, .Simple, timeout_ns)?
+}
+
+priv fn rename_body(s: Session, path: str, text: str, offset: u64, new_name: str, timeout_ns: u64)
+    -> std.bytes.Bytes fails { std.sys.IoError } {
+    s.check_request(.Rename, text, timeout_ns)?
+    if new_name.len() > 512 || new_name.trim().is_empty() || controls(new_name, false) { fail invalid_lsp("invalid new symbol name") }
+    let .Some(p) = s.encoding.position(text, offset) else { fail invalid_lsp("invalid rename position") }
+    let body = document_request(.Rename, s.next_id, path)
+    body.push_str(",\"position\":")
+    push_position(mut body, p)
+    body.push_str(",\"newName\":")
+    push_json_string(mut body, new_name)
+    body
+}
+
+/// Request only explicit quick fixes. Diagnostic context comes from a current Event;
+/// passing None requests actions without diagnostics. No commands or resolve follow-ups.
+pub fn Session.request_code_actions(mut s: Session, path: str, text: str, revision: u64, selection: ByteSpan,
+    diagnostics: Option<Diagnostics>, timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let body = actions_body(s, path, text, revision, selection, diagnostics, timeout_ns)?
+    s.send_lookup(.CodeActions, path, text, revision, mut body, .Simple, timeout_ns)?
+}
+
+priv fn actions_body(s: Session, path: str, text: str, revision: u64, selection: ByteSpan,
+    diagnostics: Option<Diagnostics>, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let kind = Lookup.CodeActions
+    s.check_request(kind, text, timeout_ns)?
+    let .Some(start) = s.encoding.position(text, selection.start) else { fail invalid_lsp("invalid quick-fix range") }
+    let .Some(end) = s.encoding.position(text, selection.end) else { fail invalid_lsp("invalid quick-fix range") }
+    if selection.start > selection.end { fail invalid_lsp("reversed quick-fix range") }
+    let body = document_request(kind, s.next_id, path)
+    body.push_str(",\"range\":{\"start\":")
+    push_position(mut body, start)
+    body.push_str(",\"end\":")
+    push_position(mut body, end)
+    body.push_str("},\"context\":{\"only\":[\"quickfix\"],\"triggerKind\":1,\"diagnostics\":[")
+    if diagnostics is .Some(batch) {
+        if !batch.is_current(s) || batch.generation != s.generation || batch.path != std.path.normalize(path) || batch.revision != revision {
+            fail invalid_lsp("stale quick-fix diagnostics")
+        }
+        let first = true
+        for d in batch.entries {
+            if d.context.is_empty() || d.range.start.line > end.line || d.range.end.line < start.line { continue }
+            if !first { body.push_byte(',') }
+            body.push_str(d.context)
+            first = false
+        }
+    }
+    body.push_str("]}")
+    body
+}
+
+priv fn document_request(kind: Lookup, id: u64, path: str) -> std.bytes.Bytes {
+    let body = message(lookup_method(kind), .Some(id))
+    body.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut body, file_uri(std.path.normalize(path)) ?? "")
+    body.push_byte('}')
+    body
+}
+
+priv fn Session.check_request(s: Session, kind: Lookup, text: str, timeout_ns: u64) fails { std.sys.IoError } {
+    if s.phase != .Ready || !s.supports(kind) { fail invalid_lsp("lookup is not supported by this language server") }
+    if text.len() > MAX_SOURCE_BYTES || timeout_ns == 0 || timeout_ns > MAX_TIMEOUT_NS || s.next_id > MAX_VERSION {
+        fail invalid_lsp("unsupported LSP lookup size, ID or timeout")
+    }
+}
+
+/// The chosen document is already synchronized by the navigation owner, along with
+/// the other eligible snapshots. Do not copy or resynchronize it for each request.
+pub fn Session.navigate(mut s: Session, navigation: Navigation, path: str, revision: u64, offset: u64, timeout_ns: u64)
+    -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let kind: Lookup = match navigation {
+        .Definition => .Definition, .References => .References,
+        .Implementation => .Implementation, .Symbols => .Symbols,
+    }
+    s.inspect_synced(kind, path, revision, offset, timeout_ns)?
+}
+
+/// Request help against the already synchronized workspace, without copying
+/// the source or emitting another didChange.
+pub fn Session.hover(mut s: Session, path: str, revision: u64, offset: u64, timeout_ns: u64)
+    -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    s.inspect_synced(.Hover, path, revision, offset, timeout_ns)?
+}
+
+priv fn Session.inspect_synced(mut s: Session, kind: Lookup, path: str, revision: u64, offset: u64, timeout_ns: u64)
+    -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(document) = s.documents.get_view(path) else { fail invalid_lsp("source is not synchronized") }
+    let version = document.version
+    if document.revision != revision { fail invalid_lsp("source changed before lookup") }
+    s.check_request(kind, "", timeout_ns)?
+    let body = document_request(kind, s.next_id, path)
+    if kind != .Symbols {
+        let .Some(p) = s.encoding.position(document.text, offset) else { fail invalid_lsp("invalid LSP lookup position") }
+        body.push_str(",\"position\":")
+        push_position(mut body, p)
+    }
+    if kind is .References { body.push_str(",\"context\":{\"includeDeclaration\":false}") }
+    body.push_byte('}')
+    let _ = s.cancel()
+    s.enqueue_lookup(kind, path, revision, version, mut body, .Simple, timeout_ns)?
+}
+
+priv fn Session.send_lookup(mut s: Session, kind: Lookup, path: str, text: str, revision: u64, mut body: std.bytes.Bytes,
+    move query: Query, timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let version = s.sync(path, text, revision)?
+    body.push_byte('}')
+    let _ = s.cancel()
+    s.enqueue_lookup(kind, path, revision, version, mut body, move query, timeout_ns)?
+}
+
+fn Session.enqueue_lookup(mut s: Session, kind: Lookup, path: str, revision: u64, version: u64, mut body: std.bytes.Bytes,
+    move query: Query, timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let id = s.next_id
+    body.push_byte('}')
+    enqueue_frame(mut s.wire, body.view_of())?
+    s.next_id += 1
+    s.pending = .Some(Pending {
+        ticket: Ticket { id, path: std.path.normalize(path), revision, version, kind, encoding: s.encoding, connection: s.connection, generation: s.generation },
+        deadline: std.sys.Clock.now() + timeout_ns, query: move query,
+    })
+    id
+}
+
+priv fn Session.cancel_id(mut s: Session, id: u64) -> bool needs { std.sys.Clock } {
+    (try send_params(mut s.wire, "$/cancelRequest", .None, "{\"id\":$id}")).is_ok()
+}
+
+/// Invalidate the current lookup immediately. Returns true if its cancellation was queued.
+/// A backpressured server may still finish, but its eventual reply cannot be delivered.
+pub fn Session.cancel(mut s: Session) -> bool needs { std.sys.Clock } {
+    let item = std.mem.replace(mut s.pending, .None)
+    if item is .Some(work) { s.cancel_id(work.ticket.id) } else { false }
+}
+
+/// Begin LSP shutdown, canceling active lookup. Continue pumping until `Stopped` or failure,
+/// then consume the session with `abort`. To quit before `Ready`, skip straight to `abort`.
+pub fn Session.begin_shutdown(mut s: Session) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if s.phase != .Ready { fail invalid_lsp("language server is not ready for shutdown") }
+    let _ = s.cancel()
+    s.cancel_diagnostic_check()
+    send_params(mut s.wire, "shutdown", .Some(s.next_id), "null")?
+    s.shutdown_id = s.next_id
+    s.phase = .ShuttingDown
+    s.deadline = std.sys.Clock.now() + SHUTDOWN_NS
+}
+
+/// Close all pipes and reap; kills any surviving child group. This cleanup may wait on the OS.
+pub fn Session.abort(move s: Session) needs { std.sys.Process } {
+    let Session { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+/// Advance the protocol with zero-wait pipe polling and bounded work per tick. The owner should
+/// call regularly (including while idle), and replace/abort this session on a transport error.
+pub fn Session.pump(mut s: Session) -> Vec<Event> needs { std.sys.Clock } fails { std.sys.IoError } {
+    if s.phase == .Stopped || s.phase == .Failed { return [] }
+    try { s.tick()? } catch {
+        std.sys.IoError { kind, path } => {
+            s.phase = .Failed
+            s.pending = .None
+            s.ts_check = .None
+            fail std.sys.io(kind, path)
+        },
+    }
+}
+
+priv fn Session.tick(mut s: Session) -> Vec<Event> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if s.phase != .Ready && now >= s.deadline {
+        fail std.sys.io(.TimedOut, if s.phase == .Starting { "LSP initialize timed out" } else { "LSP shutdown timed out" })
+    }
+    let events = Vec.new<Event>()
+    let timed_out = match s.pending { .Some(work) => now >= work.deadline, .None => false }
+    if timed_out {
+        let .Some(work) = std.mem.replace(mut s.pending, .None) else { fail invalid_lsp("missing LSP request") }
+        let _ = s.cancel_id(work.ticket.id)
+        events.push(.Reply { ticket: move work.ticket, result: .TimedOut })
+    }
+    if s.ts_check is .Some(check) && now >= check.deadline {
+        let id = check.id
+        s.ts_check = .None
+        let _ = s.cancel_id(id)
+    }
+    flush_wire(mut s.wire, mut s.child)?
+    let idle = false
+    for _ in 0..8 {
+        if next_frame(mut s.wire)? is .Some(body) {
+            s.dispatch(body, mut events)?
+        } else {
+            if s.stdout_closed { break }
+            match read_wire(mut s.wire, mut s.child)? {
+                .Pending => { idle = true; break },
+                .Data => (),
+                .Eof => {
+                    s.stdout_closed = true
+                    if s.phase != .Exiting || s.wire.start != s.wire.rx.len() || s.wire.length.is_some() {
+                        fail std.sys.io(.UnexpectedEof, "language server closed stdout")
+                    }
+                    break
+                },
+            }
+        }
+    }
+    // A descendant can inherit the pipe after the server itself dies. Don't depend on EOF.
+    if s.stdout_closed || (idle && now >= s.check_exit_at) {
+        s.check_exit_at = now + EXIT_POLL_NS
+        if s.child.try_wait()? is .Some(status) {
+            if s.phase != .Exiting || s.wire.sent != s.wire.tx.len() ||
+                s.wire.start != s.wire.rx.len() || s.wire.length.is_some() {
+                fail std.sys.io(.UnexpectedEof, "language server exited unexpectedly")
+            }
+            s.phase = .Stopped
+            events.push(.Stopped(status))
+        }
+    }
+    events
+}
+
+priv fn Session.dispatch(mut s: Session, body: str, mut events: Vec<Event>) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let root = std.json.Cursor.new(body)
+    let validator = root
+    try { validator.skip_value()? } catch { _ => fail invalid_lsp("malformed LSP JSON") }
+    if !validator.at_end() || field_text(root, "jsonrpc") != .Some("2.0") {
+        fail invalid_lsp("invalid JSON-RPC envelope")
+    }
+    if field_cursor(root, "method") is .Some(method_value) {
+        let method = try { method_value.as_str()? } catch {
+            std.json.Bad { .. } => fail invalid_lsp("invalid JSON-RPC method"),
+        }
+        let params = field_cursor(root, "params")
+        if field_cursor(root, "id") is .Some(id) {
+            s.answer_request(id, method, params)?
+        } else if params is .Some(value) {
+            if s.phase == .Ready && method == "textDocument/publishDiagnostics" {
+                s.publish_diagnostics(value, mut events)
+            } else if method == "experimental/serverStatus" {
+                if field_bool(value, "quiescent") is .Some(quiescent) { events.push(.ServerStatus { quiescent }) }
+            }
+        }
+        return
+    }
+    let .Some(id) = field_count(root, "id") else { return }
+    if s.phase == .Starting && id == INITIALIZE_ID {
+        s.initialize(root)?
+        events.push(.Ready)
+    } else if s.phase == .ShuttingDown && id == s.shutdown_id {
+        let valid = try { root.field("result")?.kind()? is .Null } catch { std.json.Bad { .. } => false }
+        if !valid { fail invalid_lsp("language server rejected shutdown") }
+        send_params(mut s.wire, "exit", .None, "null")?
+        s.phase = .Exiting
+    } else if s.phase == .Ready && s.ts_check is .Some(check) && check.id == id {
+        s.accept_ts_diagnostics(root, mut events)
+    } else if s.phase == .Ready && s.pending.is_some() {
+        let .Some(work) = s.pending else { return }
+        if work.ticket.id != id { return }
+        let .Some(done) = std.mem.replace(mut s.pending, .None) else { return }
+        let ticket = move done.ticket
+        if ticket.is_current(s) {
+            let result = s.decode_reply(ticket, done.query, root)
+            events.push(.Reply { ticket: move ticket, result: move result })
+        }
+    }
+}
+
+priv fn Session.decode_reply(s: Session, ticket: Ticket, query: Query, reply: std.json.Cursor) -> LookupResult {
+    try {
+        if reply.get_field("error")? is .Some(error) {
+            return .ServerError(clip(error.str_or("message", "language server error")?, 512))
+        }
+        let value = reply.field("result")?
+        match ticket.kind {
+            .Definition | .References | .Implementation => return locations(value)?,
+            .Hover => return hover_result(value)?,
+            .Signature => return .Signature(signature_help(value)?),
+            .Rename => {
+                if query is .RenameForReview {
+                    if value.kind()? is .Null { return .Rename(.None) }
+                    return .RenameDraft(RenameDraft { inputs: edit_documents(value, s, ticket, false)? })
+                }
+                return .Rename(workspace_edit(value, s, ticket, false)?)
+            },
+            .CodeActions => return .CodeActions(code_actions(value, s, ticket)?),
+            _ => (),
+        }
+        let .Some(doc) = s.documents.get_view(ticket.path) else { return .InvalidReply }
+        let map = source_map(doc.text, ticket.encoding)
+        match ticket.kind {
+            .Symbols => .Symbols(symbols(value, ticket.path, map)?),
+            .Highlights => .Highlights(highlights(value, map)?),
+            .Completion => {
+                let .Complete(prefix) = query else { return .InvalidReply }
+                .Completions(completions(value, map, prefix, s.language, s.supports(.CompletionResolve), ticket_key(ticket))?)
+            },
+            .CompletionResolve => {
+                let .Resolve(item) = query else { return .InvalidReply }
+                .ResolvedCompletion(resolved_completion(value, map, item, ticket, s.language)?)
+            },
+            _ => .InvalidReply,
+        }
+    } catch { std.json.Bad { .. } => .InvalidReply }
+}
+
+priv fn provider(c: std.json.Cursor, key: str) -> bool {
+    try {
+        let value = c.field(key)?
+        value.kind()? is .Object || (value.kind()? is .Bool && value.as_bool()?)
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn Session.initialize(mut s: Session, reply: std.json.Cursor) needs { std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        if reply.get_field("error")? is .Some(error) {
+            let text = clip(error.str_or("message", "initialize rejected")?, 512)
+            fail invalid_lsp(text)
+        }
+        let caps = reply.field("result")?.field("capabilities")?
+        s.encoding = match caps.str_or("positionEncoding", "utf-16")? {
+            "utf-16" => .Utf16,
+            "utf-8" => .Utf8,
+            "utf-32" => .Utf32,
+            _ => fail invalid_lsp("unsupported LSP position encoding"),
+        }
+        let sync = caps.field("textDocumentSync")?
+        let change = if sync.kind()? is .Number { sync.as_u64()? } else {
+            if sync.opt_bool("openClose")? == .Some(false) {
+                fail invalid_lsp("language server disabled document open/close sync")
+            }
+            sync.field("change")?.as_u64()?
+        }
+        if change != 1 && change != 2 { fail invalid_lsp("language server does not support document sync") }
+        s.incremental = change == 2
+        s.ts_enabled = s.language == .JsTs && s.encoding == .Utf16 && ts_diagnostics_supported(caps)
+        if provider(caps, "definitionProvider") { s.supported.push(.Definition) }
+        if provider(caps, "referencesProvider") { s.supported.push(.References) }
+        if provider(caps, "implementationProvider") { s.supported.push(.Implementation) }
+        if provider(caps, "hoverProvider") { s.supported.push(.Hover) }
+        if provider(caps, "documentSymbolProvider") { s.supported.push(.Symbols) }
+        if provider(caps, "signatureHelpProvider") { s.supported.push(.Signature) }
+        if provider(caps, "documentHighlightProvider") { s.supported.push(.Highlights) }
+        if s.language != .Angular && provider(caps, "renameProvider") { s.supported.push(.Rename) }
+        if s.language != .Angular && provider(caps, "codeActionProvider") { s.supported.push(.CodeActions) }
+        if provider(caps, "completionProvider") {
+            s.supported.push(.Completion)
+            let options = caps.field("completionProvider")?
+            if field_bool(options, "resolveProvider") == .Some(true) { s.supported.push(.CompletionResolve) }
+            if field_cursor(options, "triggerCharacters") is .Some(triggers) {
+                let list = triggers
+                for _ in 0..32 {
+                    let .Some(entry) = list.next_elem()? else { break }
+                    let ch = entry.as_str()?
+                    if !ch.is_empty() && ch.len() <= 4 && std.text.decode_char(ch, 0).len == ch.len() && !controls(ch, false) {
+                        s.completion_triggers.push(move ch)
+                    }
+                }
+            }
+        }
+        send_params(mut s.wire, "initialized", .None, "{}")?
+        s.phase = .Ready
+    } catch {
+        std.json.Bad { .. } => fail invalid_lsp("invalid LSP initialize result"),
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+}
+
+priv fn Session.answer_request(mut s: Session, id: std.json.Cursor, method: str, params: Option<std.json.Cursor>)
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        let kind = id.kind()?
+        if !(kind is .Str || kind is .Number) { fail invalid_lsp("invalid server request ID") }
+        let raw = id.raw()?
+        if raw.len > 4096 { fail invalid_lsp("oversized server request ID") }
+        let body = std.bytes.Bytes.new()
+        body.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        body.push_bytes(raw)
+        match method {
+            "workspace/configuration" => {
+                let .Some(p) = params else { fail invalid_lsp("missing LSP configuration parameters") }
+                let it = p.field("items")?
+                body.push_str(",\"result\":[")
+                let count = 0u64
+                while it.next_elem()? is .Some(_) {
+                    if count >= 1024 { fail invalid_lsp("too many server configuration items") }
+                    if count != 0 { body.push_byte(',') }
+                    count += 1
+                    body.push_str("null")
+                }
+                body.push_byte(']')
+            },
+            "workspace/workspaceFolders" => {
+                body.push_str(",\"result\":")
+                push_folders(mut body, s.root, file_uri(s.root) ?? "")
+            },
+            "window/workDoneProgress/create" => body.push_str(",\"result\":null"),
+            _ => body.push_str(",\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}"),
+        }
+        body.push_byte('}')
+        enqueue_frame(mut s.wire, body.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail invalid_lsp("invalid JSON-RPC server request"),
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+}
+
+/// Start at most one read-only TypeScript pull for this dirty, synchronized
+/// focused file and workspace generation. Ordinary lookup IDs are independent.
+pub fn Session.check_diagnostics(mut s: Session, path: str) needs { std.sys.Clock } {
+    if !s.ts_enabled || s.phase != .Ready || s.ts_check.is_some() || s.output_pending() { return }
+    let .Some(doc) = s.documents.get_view(path) else { return }
+    let generation = s.generation
+    if doc.clean_first || doc.diagnosed == .Some(generation) || doc.ts_attempt == .Some(generation) { return }
+    let _ = s.documents.modify(path, |mut document| document.ts_attempt = .Some(generation))
+    s.send_ts_check(TsCheck { path: path.clone(), generation })
+}
+
+/// The frontend switched owners; do not keep a speculative background pull
+/// alive or suppress a new check when returning to this unchanged file.
+pub fn Session.cancel_diagnostic_check(mut s: Session) needs { std.sys.Clock } {
+    let .Some(check) = s.ts_check.take() else { return }
+    let _ = s.documents.modify(check.path, |mut document| document.ts_attempt = .None)
+    let _ = s.cancel_id(check.id)
+}
+
+priv fn Session.send_ts_check(mut s: Session, move check: TsCheck) needs { std.sys.Clock } {
+    if s.next_id > MAX_VERSION { return }
+    let .Some(uri) = file_uri(check.path) else { return }
+    let body = ts_diagnostic_request(uri, check.step)
+    let params = std.bytes.Bytes.into_str_lossy(move body)
+    if (try send_params(mut s.wire, "workspace/executeCommand", .Some(s.next_id), params)).is_ok() {
+        check.id = s.next_id
+        s.next_id += 1
+        check.deadline = std.sys.Clock.now() + 4_000_000_000
+        s.ts_check = .Some(move check)
+    }
+}
+
+priv fn Session.accept_ts_diagnostics(mut s: Session, reply: std.json.Cursor, mut events: Vec<Event>) needs { std.sys.Clock } {
+    let .Some(check) = s.ts_check.take() else { return }
+    let generation = s.generation
+    if check.generation != generation { return }
+    let .Some(doc) = s.documents.get_view(check.path) else { return }
+    if doc.diagnosed == .Some(generation) { return }
+    if !(try read_ts_diagnostics(reply, check.step, mut check.items)).is_ok() { return }
+    if check.step < 2 {
+        check.step += 1
+        s.send_ts_check(move check)
+        return
+    }
+    let entries = try { map_ts_diagnostics(move check.items, doc.text)? } catch { std.json.Bad { .. } => return }
+    let batch = Diagnostics { path: check.path.clone(), revision: doc.revision, version: doc.version, encoding: .Utf16,
+        entries: move entries, connection: s.connection, unversioned: false, generation, checked_workspace: true }
+    let _ = s.documents.modify(check.path, |mut document| document.diagnosed = .Some(generation))
+    events.push(.Diagnostics(move batch))
+}
+
+priv fn Session.publish_diagnostics(mut s: Session, params: std.json.Cursor, mut events: Vec<Event>) {
+    let .Some(uri) = field_text(params, "uri") else { return }
+    let .Some(file) = uri_path(uri) else { return }
+    let path = std.path.normalize(file)
+    let .Some(doc) = s.documents.get_view(path) else { return }
+    let version = try { params.opt_u64("version")? } catch { std.json.Bad { .. } => return }
+    let unversioned = version.is_none()
+    if unversioned {
+        if !doc.clean_first || (s.changed_component && path.ends_with(".html")) { return }
+    } else if version != .Some(doc.version) { return }
+    let entries = try { diagnostics_from_json(params, doc.text, s.encoding)? } catch { std.json.Bad { .. } => return }
+    let batch = Diagnostics { path: path.clone(), revision: doc.revision, version: doc.version, encoding: s.encoding,
+        entries: move entries, connection: s.connection, unversioned, generation: s.generation }
+    let generation = s.generation
+    let _ = s.documents.modify(path, |mut document| document.diagnosed = .Some(generation))
+    events.push(.Diagnostics(move batch))
+}

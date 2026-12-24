@@ -1,0 +1,89 @@
+namespace den.web
+
+const BODY_LIMIT: u64 = 2 * 1024 * 1024
+const FETCH_NS: u64 = 8_000_000_000
+priv const SLICE_NS: u64 = 12_000_000
+
+struct Snapshot { text: str, fetched: std.time.Timestamp }
+
+priv fn curl(url: std.url.Url) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    let redirects = if url.scheme == "https" { "=https" } else { "=http,https" }
+    cmd.args = ["--disable", "--silent", "--globoff", "--location", "--max-redirs", "5",
+        "--proto", "=http,https", "--proto-redir", redirects, "--disallow-username-in-url",
+        "--max-time", "8", "--max-filesize", "2097152", "--write-out", "%{http_code}",
+        "--url", url.href()]
+    // PATH lookup is by the parent. Do not pass curl proxy/auth settings,
+    // config locations, CA overrides, TLS key logging or preload variables.
+    cmd.env = .Some([])
+    cmd.timeout_ns = FETCH_NS
+    move cmd
+}
+
+priv fn timeout() -> Error { Error { message: "Web request timed out" } }
+priv fn too_big() -> Error { Error { message: "Web document exceeds 2 MiB" } }
+priv fn not_text() -> Error { Error { message: "Web document is not UTF-8 text" } }
+
+fn fetch(url: std.url.Url, generation: std.sync.Atomic<u64>, serial: u64, deadline: u64) -> Snapshot
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let _ = time_left(generation, serial, deadline)?
+    let child = try {
+        std.sys.spawn_io(curl(url), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+    } catch { e => fail Error { message: "Cannot start curl: ${e.kind.message()}" } }
+    defer std.sys.IoChild.abort(move child)
+    let output = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        let wait = time_left(generation, serial, deadline)?
+        let read = try { child.read_stdout_within(mut output, wait)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => continue,
+            _ => fail Error { message: "Cannot read web response" },
+        }
+        if output.len() > BODY_LIMIT + 3 { fail too_big() }
+        if read == 0 { break }
+    }
+    let status = loop {
+        let wait = time_left(generation, serial, deadline)?
+        let exited = try { child.try_wait()? } catch { _ => fail Error { message: "Cannot finish web request" } }
+        if exited is .Some(code) { break code }
+        std.sys.Clock.sleep(std.time.nanos(wait))
+    }
+    match status {
+        .Code { code: 0 } => {},
+        .Code { code: 28 } => fail timeout(),
+        .Code { code: 63 } => fail too_big(),
+        .Code { code } => fail Error { message: "Web request failed (curl exit $code)" },
+        _ => fail Error { message: "Web request failed" },
+    }
+    let text = take_text(move output)?
+    Snapshot { text: move text, fetched: std.sys.Clock.wall() }
+}
+
+priv fn time_left(generation: std.sync.Atomic<u64>, serial: u64, deadline: u64) -> u64 fails { Error } {
+    if generation.load(.Acquire) != serial { fail Error { message: "Web open canceled" } }
+    let left = deadline.saturating_sub(std.perf.now_ns())
+    if left == 0 { fail timeout() }
+    std.num.min(left, SLICE_NS)
+}
+
+fn take_text(move output: std.bytes.Bytes) -> str fails { Error } {
+    let end = output.len().saturating_sub(3)
+    if end > BODY_LIMIT { fail too_big() }
+    let status = output.view_range(end, output.len())
+    if status.len != 3 || status[0] < '1' || status[0] > '5' ||
+        status[1] < '0' || status[1] > '9' || status[2] < '0' || status[2] > '9' {
+        fail Error { message: "Missing HTTP status" }
+    }
+    if status[0] != '2' {
+        let code = (status[0] - '0').to_u64() * 100 + (status[1] - '0').to_u64() * 10 + (status[2] - '0').to_u64()
+        fail Error { message: "HTTP $code" }
+    }
+    output.truncate(end)
+    let text = try { output.into_str()? } catch { std.Malformed { .. } => fail not_text() }
+    for c in text.chars() {
+        if (c < 32 && !(c is '\t' | '\r' | '\n')) || (c >= 127 && c <= 159) { fail not_text() }
+    }
+    move text
+}

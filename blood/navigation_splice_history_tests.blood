@@ -1,0 +1,28 @@
+namespace den.history
+
+test "navigation lends only a single adjacent history splice in the requested direction" {
+    let h = History.new("aaaa")
+    h.record_live_splice(2, "", "a", 1, 2)
+    let .Some(put) = h.single_splice_from(0) else { assert false; return }
+    assert put.start == 2 && put.removed == "" && put.inserted == "a"
+    let first = h.current_id()
+    assert h.single_splice_from(first).is_none()
+    assert h.single_splice_from(100).is_none()
+    assert h.undo("aaaaa")? is .Some(_)
+    let .Some(undo) = h.single_splice_from(first) else { assert false; return }
+    assert undo.start == 2 && undo.removed == "a" && undo.inserted == ""
+
+    h.begin_group()
+    h.record_live_splice(3, "a", "b", 3, 3)
+    h.record_live_splice(0, "a", "c", 0, 0)
+    h.end_group()
+    let branch = h.current_id()
+    assert h.single_splice_from(0).is_none() // two splices in this edge
+    assert h.single_splice_from(first).is_none() // a sibling, not a parent
+    assert h.adjacent_has_multiple_splices(false)
+    assert h.undo("caab")? is .Some(_)
+    assert h.single_splice_from(branch).is_none()
+    assert h.adjacent_has_multiple_splices(true)
+    assert h.choose_redo_branch(first)
+    assert !h.adjacent_has_multiple_splices(true)
+}

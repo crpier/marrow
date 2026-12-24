@@ -1,0 +1,268 @@
+namespace den.frontend
+
+@derive(Eq)
+enum PiQueueItem {
+    Remote { steer: bool, text: str },
+    Inactive(u64),
+    Recovery { id: u64, revision: u64 },
+}
+
+struct PiQueueRow { line: u64, item: PiQueueItem }
+
+struct PiQueue {
+    id: Option<den.buffers.Id> = .None,
+    pane: Option<den.layout.PaneId> = .None,
+    return_to: Option<den.layout.PaneId> = .None,
+    position: den.windows.Position = den.windows.Position {},
+    rows: Vec<PiQueueRow> = [],
+    stamp: Option<u64> = .None,
+    epoch: Option<u64> = .None,
+    dirty: bool = true,
+    requested: bool = false,
+}
+
+fn Session.pi_queue_focused(s: Session) -> bool { s.pi_tab() && s.pi.queue.id == .Some(s.active.id) }
+
+fn pi_queue_fits(body: den.layout.Area) -> bool { body.width >= 12 && body.height >= 10 }
+
+fn pi_send_intent(intent: den.roam.Intent) -> str { if intent is .Steer { "Steer" } else { "Send/follow-up" } }
+
+fn pi_attempt(attempt: den.roam.Attempt) -> str {
+    let status = if attempt.status is .Unknown { "Uncertain" } else { "Unconfirmed" }
+    "$status ${pi_send_intent(attempt.intent)} #${attempt.id} rev ${attempt.revision}"
+}
+
+fn queue_excerpt(text: str, limit: u64) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), limit))
+    let display = safe_inspection_text(text[0..end], false)
+    if end == text.len() { move display } else { "$display…" }
+}
+
+struct PiQueueProjection {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rows: Vec<PiQueueRow> = [],
+    next_line: u64 = 0,
+}
+
+fn PiQueueProjection.line(mut p: PiQueueProjection, text: str) {
+    if p.next_line != 0 { p.bytes.push_byte('\n') }
+    p.bytes.push_str(text)
+    p.next_line += 1
+}
+
+fn PiQueueProjection.item(mut p: PiQueueProjection, move item: PiQueueItem, label: str, excerpt: str) {
+    p.rows.push(PiQueueRow { line: p.next_line, item: move item })
+    p.line("$label · $excerpt")
+}
+
+fn PiQueueProjection.remote(mut p: PiQueueProjection, items: [str], steer: bool) {
+    let label = if steer { "Steer · Roam" } else { "Follow-up · Roam" }
+    for text in items {
+        p.item(.Remote { steer, text: text.clone() }, label, queue_excerpt(text, 64 * 1024))
+    }
+}
+
+fn pi_queue_origin(home: den.roam.Identity) -> str {
+    "${safe_inspection_text(home.session, false)} / ${safe_inspection_text(home.conversation, false)}"
+}
+
+fn pi_queue_projection(roam: den.roam.Client, a: den.roam.Attachment) -> PiQueueProjection {
+    let p = PiQueueProjection {}
+    p.line("Pi queue · server-owned · Space Space u")
+    if roam.snapshot() is .Some(snapshot) && snapshot.epoch == a.epoch {
+        p.remote(snapshot.steering.view_of(), true)
+        p.remote(snapshot.follow_up.view_of(), false)
+    }
+    if p.rows.is_empty() { p.line("No pending Roam messages") }
+    let server = p.rows.len()
+    p.line("Local drafts · not queued")
+    // Never project another Roam person's local work into this attachment.
+    for draft in roam.inactive_drafts() {
+        if draft.home is .Some(home) && home.person == a.identity.person {
+            let note = if draft.attempt is .Some(attempt) { "Inactive draft · ${pi_attempt(attempt)}" } else { "Inactive draft" }
+            let action = if home.session == a.identity.session { ":pirecover to return" } else { "Return via :pisessions" }
+            p.item(.Inactive(draft.revision), "$note [${pi_queue_origin(home)}] · $action", queue_excerpt(draft.text, 512))
+        }
+    }
+    for item in roam.recoveries() {
+        if item.draft.home is .Some(home) && home.person == a.identity.person {
+            let note = if home == a.identity { ":pirecover into empty prompt" } else { "Return to origin" }
+            let attempt = item.attempt
+            p.item(.Recovery { id: attempt.id, revision: attempt.revision },
+                "${pi_attempt(attempt)} [${pi_queue_origin(home)}] · $note", queue_excerpt(item.draft.text, 512))
+        }
+    }
+    if p.rows.len() == server { p.line("No retained drafts for this identity") }
+    move p
+}
+
+fn queue_row(rows: [PiQueueRow], line: u64) -> Option<view PiQueueRow> from { rows } {
+    for row in rows { if row.line == line { return .Some(row) } }
+    .None
+}
+
+fn queue_survivor(rows: [PiQueueRow], previous: [PiQueueRow], row: u64) -> u64 {
+    if queue_row(previous, row) is .Some(old) {
+        // The wire has no remote item IDs. Do not guess which identical
+        // excerpt survived; the header is an inert fallback, never a draft.
+        if old.item is .Remote { .. } {
+            for other in previous {
+                if other.line != row && other.item == old.item { return 0 }
+            }
+        }
+        let found: Option<u64> = .None
+        for next in rows {
+            if next.item == old.item {
+                if found.is_some() { return 0 }
+                found = .Some(next.line)
+            }
+        }
+        return found ?? 0
+    }
+    0
+}
+
+fn Session.pi_queue_publish(mut s: Session, move p: PiQueueProjection, reset: bool) {
+    let .Some(id) = s.pi.queue.id else { return }
+    let PiQueueProjection { bytes, rows, .. } = move p
+    let position = den.windows.Position {}
+    let editor = den.editing.Editor.reader(std.bytes.Bytes.into_str_lossy(move bytes), [])
+    if !reset && s.buffers.get(id) is .Some(old) {
+        let parked = if s.pi.queue.pane is .Some(pane) && s.workspace.window(pane) is .Some(w) { w.current.position }
+            else { s.pi.queue.position }
+        let before = den.windows.Position { cursor: old.editor().cursor(),
+            viewport: if s.active.id == id { s.active.viewport } else { parked.viewport } }
+        let source = old.editor().source()
+        let row = source.line_of(before.cursor)
+        let next = queue_survivor(rows.view_of(), s.pi.queue.rows.view_of(), row)
+        if next != 0 && editor.source().line(next) is .Some(line) {
+            let column = before.cursor - (source.line_start(row) ?? 0)
+            let caret = editor.source().caret(line.start + std.num.min(column, line.end - line.start), false)
+            position = den.windows.Position { cursor: caret, viewport: before.viewport }
+            position.viewport.set_top_line(next.saturating_sub(row.saturating_sub(before.viewport.top_line())))
+        }
+    }
+    s.pi.queue.rows = move rows
+    s.pi.queue.position = position
+    s.buffers.replace_pi_reader(id, move editor, reset)
+    if s.pi.queue.pane is .Some(pane) { let _ = s.workspace.set_position(pane, position) }
+    let _ = s.buffers.jump_to(id, position.cursor)
+    if s.active.id == id {
+        s.active.viewport = position.viewport
+        s.reset_search_view()
+    }
+}
+
+fn Session.pi_queue_discard_route(mut s: Session) {
+    s.close_command()
+    s.cancel_search()
+    s.pi.chord = .Idle
+    s.window_keys = den.windows.WindowKeys.new()
+    s.item_prefix = 0
+    s.item_count = .None
+    s.wrap_prefix = 0
+    s.buffers.cancel_pending(s.active.id)
+    s.pi.draining = true
+}
+
+fn Session.pi_queue_clear(mut s: Session, label: str) {
+    s.pi.queue.epoch = .None
+    s.pi.queue.stamp = .None
+    s.pi.queue.dirty = true
+    if s.pi_queue_focused() { s.pi_queue_discard_route() }
+    let p = PiQueueProjection {}
+    p.line(label)
+    s.pi_queue_publish(move p, true)
+}
+
+fn Session.pi_queue_project(mut s: Session, roam: den.roam.Client) -> bool {
+    if !s.pi_tab() || !s.pi.queue.requested || !(s.pi.phase is .Idle | .Running) { return false }
+    let version = roam.queue_version()
+    if !s.pi.queue.dirty && s.pi.queue.stamp == .Some(version) { return false }
+    let .Some(a) = roam.attachment() else { return false }
+    if s.pi.epoch != .Some(a.epoch) || !(s.pi.identity is .Some(home) && home == a.identity) { return false }
+    if s.pi.queue.id is .Some(id) && s.buffers.get(id) is .Some(b) &&
+        (b.editor().mode() != .Normal || !b.editor().pending().is_empty()) { return false }
+    if s.pi_queue_focused() && (s.command.is_some() || s.search.prompt.is_some() ||
+        s.window_keys.pending() || s.pi.chord != .Idle) { return false }
+    let projected = pi_queue_projection(roam, a)
+    s.pi_queue_publish(move projected, s.pi.queue.epoch != .Some(a.epoch))
+    s.pi.queue.epoch = .Some(a.epoch)
+    s.pi.queue.stamp = .Some(version)
+    s.pi.queue.dirty = false
+    true
+}
+
+fn Session.pi_queue_default_pane(s: Session, tab: PiTab) -> den.layout.PaneId {
+    s.pi.queue.return_to ?? tab.prompt_pane ?? tab.reader_pane
+}
+
+fn Session.pi_queue_layout(mut s: Session, t: TerminalUi) -> bool {
+    if !s.pi_tab() || !s.pi.queue.requested || t.jobs.focused().is_some() { return false }
+    let .Some(tab) = s.pi.tab else { return false }
+    let .Some(id) = s.pi.queue.id else { return false }
+    let .Some(prompt) = tab.prompt_pane else { return false }
+    let body = document_body(t)
+    if s.pi.queue.pane is .Some(pane) {
+        if pi_queue_fits(body) { return false }
+        let focused = s.pi_queue_focused()
+        let back = if focused { s.pi_queue_default_pane(tab) } else { s.active.pane }
+        if focused { s.pi_queue_discard_route() }
+        s.park_document()
+        if s.workspace.window(pane) is .Some(w) { s.pi.queue.position = w.current.position }
+        let _ = s.workspace.focus(pane)
+        let _ = s.workspace.close_pane(body)
+        s.pi.queue.pane = .None
+        let _ = s.workspace.focus(back)
+        s.activate_document()
+        return true
+    }
+    if !pi_queue_fits(body) { return false }
+    let before = s.active.pane
+    let prompt_rows = if pane_area(s.workspace.geometry(body), prompt) is .Some(area) { area.height } else { 2u64 }
+    s.park_document()
+    let _ = s.workspace.focus(tab.reader_pane)
+    let visit = den.windows.Visit { item: id, position: s.pi.queue.position }
+    if s.workspace.split(.Rows, .After, .Some(visit), body) is .Ok(pane) {
+        s.pi.queue.pane = .Some(pane)
+        s.workspace.set_wrap(false)
+        let _ = s.workspace.set_position(pane, s.pi.queue.position)
+        let _ = s.workspace.focus(prompt)
+        let _ = s.workspace.resize_to(.Rows, std.num.max(2, std.num.min(prompt_rows, body.height / 3)), body)
+        let _ = s.workspace.focus(pane)
+        let _ = s.workspace.resize_to(.Rows, std.num.clamp(body.height / 4, 2u64, 8u64), body)
+    }
+    let _ = s.workspace.focus(before)
+    s.pi.queue.pane.is_some()
+}
+
+fn Session.pi_queue_toggle(mut s: Session, mut t: TerminalUi, roam: den.roam.Client, now: u64) {
+    s.pi_fence()
+    if s.pi_queue_focused() { s.pi_queue_return(); return }
+    let .Some(tab) = s.pi.tab else { s.notify("Use :pi to open the Pi tab", now); return }
+    if !pi_queue_fits(document_body(t)) {
+        s.notify("Pi queue needs more room above the prompt; resize then use :piqueue", now)
+        return
+    }
+    let prior: Option<den.layout.PaneId> = if s.pi_tab() { .Some(s.active.pane) } else { .None }
+    if !s.pi_tab() || tab.prompt_pane.is_none() || t.jobs.focused().is_some() { s.pi_focus(mut t, true, now) }
+    s.pi.queue.requested = true
+    let _ = s.pi_queue_project(roam)
+    let _ = s.pi_queue_layout(t)
+    if s.pi.queue.pane is .Some(pane) {
+        s.pi.queue.return_to = prior
+        s.prepare_workspace()
+        let _ = s.workspace.focus(pane)
+        s.activate_document()
+    } else { s.notify("Pi queue needs more room above the prompt", now) }
+}
+
+fn Session.pi_queue_return(mut s: Session) {
+    let .Some(tab) = s.pi.tab else { return }
+    s.prepare_workspace()
+    let pane = s.pi_queue_default_pane(tab)
+    s.pi.queue.return_to = .None
+    let _ = s.workspace.focus(pane)
+    s.activate_document()
+    s.pi_fence()
+}

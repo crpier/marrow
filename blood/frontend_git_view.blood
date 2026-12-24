@@ -1,0 +1,174 @@
+namespace den.frontend
+
+struct GitPreview {
+    origin: den.picker_ui.Origin,
+    title: str,
+    rows: Vec<GitPreviewRow>,
+    bordered: bool = false,
+    focused: bool = false,
+    stale: bool = false,
+    prefix: bool = false,
+    row: u64 = 0,
+    column: u64 = 0,
+    top: u64 = 0,
+    height: u64 = 0,
+    width: u64 = 0,
+}
+
+struct GitPreviewRow {
+    text: str,
+    kind: Option<den.git.LineKind> = .None,
+    inline: Option<den.git.Span> = .None,
+    inserted: bool = false,
+}
+
+fn GitPreview.hunk(origin: den.picker_ui.Origin, move patch: den.git.Preview) -> GitPreview {
+    let rows: Vec<GitPreviewRow> = []
+    for row in patch.rows {
+        let safe = safe_inspection_text(row.text, false)
+        rows.push(GitPreviewRow { kind: .Some(row.kind), inline: if safe == row.text { row.inline } else { .None },
+            inserted: row.inserted, text: if row.no_final_newline { "$safe ∅" } else { move safe } })
+    }
+    if patch.truncated { rows.push(GitPreviewRow { text: "… remaining hunk rows omitted" }) }
+    GitPreview { origin, title: patch.title.clone(), rows }
+}
+
+fn GitPreview.blame(origin: den.picker_ui.Origin, move blame: den.git.BlameRow) -> GitPreview {
+    let rows: Vec<GitPreviewRow> = []
+    if blame.origin is .Some(author) {
+        let name = safe_inspection_text(author.author, false)
+        let subject = safe_inspection_text(author.subject, false)
+        rows.push(GitPreviewRow { text: "${author.commit[0..8]} · $name" })
+        rows.push(GitPreviewRow { text: move subject })
+    } else { rows.push(GitPreviewRow { text: "Uncommitted line" }) }
+    GitPreview { origin, title: "Git blame", rows, bordered: true }
+}
+
+fn Session.git_preview_input(mut s: Session, event: terminal.Event) -> bool {
+    let .Some(box) = s.git.preview.take() else { return false }
+    if s.picker_origin() != box.origin { return false }
+    let .Key { code, mods, kind, .. } = event else {
+        if box.focused { s.git.preview = .Some(move box); return true }
+        return false
+    }
+    if cancel_key(code, mods) || (box.focused && no_modifier(mods) && code == 'q') {
+        if box.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
+        return true
+    }
+    if box.focused {
+        let last = box.rows.len().saturating_sub(1)
+        let page = std.num.max(1, box.height / 2)
+        if mods == terminal.MOD_CTRL && code == 'd' { box.row = std.num.min(last, box.row + page) }
+        else if mods == terminal.MOD_CTRL && code == 'u' { box.row = box.row.saturating_sub(page) }
+        else if no_modifier(mods) {
+            match code {
+                key if key == 'j' || key == terminal.KEY_DOWN => box.row = std.num.min(last, box.row + 1),
+                key if key == 'k' || key == terminal.KEY_UP => box.row = box.row.saturating_sub(1),
+                key if key == 'h' || key == terminal.KEY_LEFT => box.column = box.column.saturating_sub(1),
+                key if key == 'l' || key == terminal.KEY_RIGHT => box.column += 1,
+                '0' => box.column = 0,
+                '$' => box.column = box.width,
+                'g' => box.row = 0,
+                'G' => box.row = last,
+                _ => {},
+            }
+        }
+        s.git.preview = .Some(move box)
+        return true
+    }
+    if box.prefix && no_modifier(mods) && code == (if box.bordered { 'l' } else { '/' }) {
+        if kind == terminal.KEY_PRESS {
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            box.focused = box.height != 0
+            box.prefix = false
+        }
+        s.git.preview = .Some(move box)
+        return true
+    }
+    if !box.prefix && no_modifier(mods) && code == 'g' && kind == terminal.KEY_PRESS {
+        box.prefix = true
+        s.git.preview = .Some(move box)
+    }
+    false
+}
+
+fn git_box(pane: den.layout.Area, at: den.view.ScreenCaret, width: u64, rows: u64, bordered: bool) -> Option<den.layout.Area> {
+    if pane.width < 12 || at.y < pane.y || at.y - pane.y >= pane.height { return .None }
+    let x = at.x + std.num.max(at.span, 1) + 1
+    let right = pane.x + pane.width
+    let size = std.num.min(pane.width, width)
+    if !bordered && x < right && right - x >= std.num.min(size, 24) && pane.height >= 2 {
+        let height = std.num.min(rows, pane.height)
+        let y = std.num.min(at.y, pane.y + pane.height - height)
+        return .Some(den.layout.Area { x, y, width: std.num.min(size, right - x), height })
+    }
+    let above = at.y - pane.y
+    let below = pane.height - above - 1
+    let down = below >= rows || (above < rows && below >= above)
+    let height = std.num.min(rows, if down { below } else { above })
+    if height <= (if bordered { 2 } else { 1 }) { return .None }
+    .Some(den.layout.Area { x: std.num.clamp(at.x, pane.x, right - size), y: if down { at.y + 1 } else { at.y - height },
+        width: size, height })
+}
+
+fn Session.paint_git_preview(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area, at: den.view.ScreenCaret)
+    -> Option<den.view.ScreenCaret>
+{
+    let .Some(box) = s.git.preview.take() else { return .None }
+    if box.origin != s.picker_origin() { return .None }
+    let pane = pane_area(s.workspace.geometry(body), box.origin.pane) ?? den.layout.Area { width: 0, height: 0 }
+    let edge = if box.bordered { 2u64 } else { 1u64 }
+    let title = if box.stale { "${box.title} · snapshot" } else { box.title.clone() }
+    let width = ui.tokens.str_width_with(title, grid.width_method) + 4
+    for row in box.rows { width = std.num.max(width, ui.tokens.str_width_with(row.text, grid.width_method) + 4) }
+    let .Some(area) = git_box(pane, at, std.num.min(width, 96), box.rows.len() + edge, box.bordered) else {
+        box.height = 0
+        box.focused = false
+        s.git.preview = .Some(move box)
+        return .None
+    }
+    box.height = area.height - edge
+    box.width = area.width - if box.bordered { 2 } else { 0 }
+    box.top = std.num.min(box.top, box.row)
+    if box.row >= box.top + box.height { box.top = box.row - box.height + 1 }
+    box.top = std.num.min(box.top, box.rows.len().saturating_sub(box.height))
+    let x = area.x + if box.bordered { 1 } else { 0 }
+    let skin = s.theme
+    let ink = den.view.style(skin.overlay_foreground, skin.overlay_background)
+    if box.bordered { den.view.inspection_border(mut grid, area, title, .None, box.rows.len() > box.height, skin) }
+    else {
+        terminal.clear_rect(mut grid, terminal.rect(area.x, area.y, area.width, area.height), ink)
+        let _ = terminal.put_str_clipped(mut grid, x, area.y, box.width, " $title",
+            den.view.style(skin.overlay_border, skin.overlay_background))
+    }
+    let caret: Option<den.view.ScreenCaret> = .None
+    for i in box.top..std.num.min(box.rows.len(), box.top + box.height) {
+        let y = area.y + 1 + i - box.top
+        let used = paint_git_row(mut grid, x, y, box.width, box.rows[i], skin)
+        if box.focused && i == box.row {
+            box.column = std.num.min(box.column, used.saturating_sub(1))
+            caret = .Some(den.view.ScreenCaret { x: x + box.column, y })
+        }
+    }
+    s.git.preview = .Some(move box)
+    caret
+}
+
+fn paint_git_row(mut grid: terminal.Grid, x: u64, y: u64, width: u64, row: GitPreviewRow, theme: den.theme.Theme) -> u64 {
+    let .Some(kind) = row.kind else {
+        return terminal.put_str_clipped(mut grid, x, y, width, row.text, den.view.style(theme.overlay_foreground, theme.overlay_background)) - x
+    }
+    let removed = kind == .Removed
+    let bg = if removed { theme.git.deleted_background } else { theme.git.added_background }
+    let tint = den.view.style(theme.foreground, bg)
+    terminal.clear_rect(mut grid, terminal.rect(x, y, width, 1), tint)
+    let col = terminal.put_str_clipped(mut grid, x, y, width, if removed { "- " } else { "+ " }, tint)
+    let right = x + width
+    if row.inline is .Some(span) {
+        col = terminal.put_str_range(mut grid, col, y, right - col, row.text, 0, span.start, tint)
+        let bg = if removed { theme.git.deleted_inline } else if row.inserted { theme.git.added_inline } else { theme.git.changed_inline }
+        col = terminal.put_str_range(mut grid, col, y, right - col, row.text, span.start, span.end, den.view.style(theme.foreground, bg))
+        col = terminal.put_str_range(mut grid, col, y, right - col, row.text, span.end, row.text.len(), tint)
+    } else { col = terminal.put_str_clipped(mut grid, col, y, right - col, row.text, tint) }
+    col - x
+}

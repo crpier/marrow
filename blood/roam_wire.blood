@@ -1,0 +1,181 @@
+/// Local child transport for the existing roam/bridge.mjs protocol.
+namespace den.roam
+
+priv const MAX_RECORD: u64 = 16 * 1024 * 1024
+priv const MAX_INPUT: u64 = 64 * 1024
+priv const WRITE_CHUNK: u64 = 4096
+priv const WRITE_NS: u64 = 3_000_000_000
+priv const MAX_POLL_NS: u64 = 50_000_000
+
+pub struct Error { pub message: str }
+
+/// The default is supplied by the caller (the bridge path in the Den checkout).
+/// Only this override is read by Blood; the Node script owns any Roam configuration.
+pub struct BridgeConfig {
+    pub script: str,
+    pub executable: str = "node",
+    pub env: Option<Vec<str>> = .None,
+}
+
+pub fn BridgeConfig.with_override(default_script: str) -> BridgeConfig needs { std.sys.Env } {
+    BridgeConfig { script: std.sys.Env.var("DEN_ROAM_BRIDGE") ?? default_script.clone() }
+}
+
+priv struct OutputLine {
+    bytes: std.bytes.Bytes,
+    sent: u64 = 0,
+    deadline: u64,
+}
+
+priv struct Transport {
+    child: std.sys.IoChild,
+    chunk: std.bytes.Bytes,
+    offset: u64 = 0,
+    frame: std.bytes.Bytes,
+    output: Option<OutputLine> = .None,
+}
+
+priv fn start_transport(config: BridgeConfig, mode: str) -> Transport needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    if !absolute_path(config.script) {
+        fail Error { message: "Set DEN_ROAM_BRIDGE to the absolute path of roam/bridge.mjs" }
+    }
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(config.script))? } catch {
+        std.sys.IoError { .. } => fail Error { message: "Cannot find roam/bridge.mjs; check DEN_ROAM_BRIDGE" },
+    }
+    if stat.kind != .File { fail Error { message: "Roam bridge must be a regular file" } }
+    let cmd = std.sys.command(config.executable)
+    cmd.args = [config.script.clone(), mode.clone()]
+    cmd.env = config.env.clone()
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: if mode == "attach" { .Pipe } else { .Null },
+            stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+    } catch { std.sys.IoError { kind, .. } => fail Error { message: "Cannot start Pi Roam bridge (requires Node): ${kind.message()}" } }
+    Transport { child: move child, chunk: std.bytes.Bytes.new(), frame: std.bytes.Bytes.new() }
+}
+
+priv fn close_transport(move t: Transport) needs { std.sys.Process } {
+    let Transport { child, .. } = move t
+    // Local child cleanup, never a Roam Stop request. Do not drain unchecked
+    // output during error cleanup or wait for Node to finish a server request.
+    child.abort()
+}
+
+priv fn enqueue_line(mut t: Transport, move bytes: std.bytes.Bytes, now: u64) fails { Error } {
+    if t.output.is_some() { fail Error { message: "Roam bridge input is busy" } }
+    if bytes.len() > MAX_INPUT { fail Error { message: "Roam request is too large" } }
+    t.output = .Some(OutputLine { bytes: move bytes, deadline: now.saturating_add(WRITE_NS) })
+}
+
+priv fn flush_line(mut child: std.sys.IoChild, mut line: OutputLine, now: u64) -> bool fails { Error } {
+    if now >= line.deadline { fail Error { message: "Roam bridge input stalled" } }
+    let end = std.num.min(line.bytes.len(), line.sent + WRITE_CHUNK)
+    let n = try { child.write_some(line.bytes.view_of()[line.sent..end])? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+        std.sys.IoError { kind, .. } => fail Error { message: "Roam bridge input: ${kind.message()}" },
+    }
+    line.sent += n
+    line.sent == line.bytes.len()
+}
+
+priv fn flush_input(mut t: Transport, now: u64) fails { Error } {
+    let line = std.mem.replace(mut t.output, .None)
+    if move line is .Some(out) {
+        if !flush_line(mut t.child, mut out, now)? { t.output = .Some(move out) }
+    }
+}
+
+/// At most one frame and a bounded burst of pipe reads per poll. Wait only
+/// for the first read; a partial frame must not stall the editor or incur a
+/// full poll interval for every already-available chunk.
+priv fn read_record(mut t: Transport, wait_ns: u64) -> Option<std.bytes.Bytes> fails { Error } {
+    for i in 0u64..16 {
+        if t.offset == t.chunk.len() {
+            t.chunk.clear()
+            t.offset = 0
+            let n = try { t.child.read_stdout_within(mut t.chunk, if i == 0 { wait_ns } else { 0 })? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => return .None,
+                std.sys.IoError { kind, .. } => fail Error { message: "Roam bridge output: ${kind.message()}" },
+            }
+            if n == 0 {
+                if !t.frame.is_empty() { fail Error { message: "Incomplete Roam bridge record" } }
+                fail Error { message: "Pi Roam disconnected; check bridge setup in docs/roam.md" }
+            }
+        }
+        let bytes = t.chunk.view_of()
+        let start = t.offset
+        let end = start
+        while end < bytes.len && bytes[end] != 10 { end += 1 }
+        let complete = end < bytes.len
+        if t.frame.len() + (end - start) >= MAX_RECORD { fail Error { message: "Roam bridge record exceeds 16 MiB" } }
+        t.frame.push_bytes(bytes[start..end])
+        t.offset = if complete { end + 1 } else { end }
+        if complete { return .Some(std.mem.replace(mut t.frame, std.bytes.Bytes.new())) }
+    }
+    .None
+}
+
+priv fn parse_record(bytes: std.bytes.Bytes) -> std.json.Doc from { bytes } fails { Error } {
+    try { std.json.Doc.parse_bytes(bytes.view_of())? } catch {
+        std.json.Bad { .. } => fail Error { message: "Malformed Roam bridge JSON" },
+    }
+}
+
+priv fn absolute_path(path: str) -> bool {
+    !path.contains("\u{0}") && std.path.OsPath.from_str(path).is_absolute()
+}
+
+priv fn command_line(kind: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    std.json.push_str(mut out, kind)
+    move out
+}
+
+priv fn line_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_byte(44)
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    std.json.push_str(mut out, value)
+}
+
+priv fn open_line(directory: str, session: Option<str>) -> std.bytes.Bytes {
+    let out = command_line("open")
+    out.push_str(",\"version\":1")
+    line_field(mut out, "directory", directory)
+    if session is .Some(id) { line_field(mut out, "session", id) } else { out.push_str(",\"session\":null") }
+    out.push_str("}\n")
+    move out
+}
+
+priv fn action_line(kind: str) -> std.bytes.Bytes {
+    let out = command_line(kind)
+    out.push_str("}\n")
+    move out
+}
+
+priv fn select_line(key: str) -> std.bytes.Bytes {
+    let out = command_line("select")
+    line_field(mut out, "key", key)
+    out.push_str("}\n")
+    move out
+}
+
+priv fn abort_line(id: u64) -> std.bytes.Bytes {
+    let out = command_line("abort")
+    out.push_str(",\"id\":")
+    out.push_u64(id)
+    out.push_str("}\n")
+    move out
+}
+
+priv fn send_line(id: u64, text: str, intent: Intent) -> std.bytes.Bytes {
+    let out = command_line("send")
+    out.push_str(",\"id\":")
+    out.push_u64(id)
+    line_field(mut out, "text", text)
+    line_field(mut out, "whenBusy", if intent is .Steer { "steer" } else { "followUp" })
+    out.push_str("}\n")
+    move out
+}

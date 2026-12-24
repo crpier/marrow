@@ -1,0 +1,258 @@
+namespace den.editing
+
+fn Editor.visual_keys(mut e: Editor, script: str) {
+    for c in script.chars() {
+        let key: Key = match c {
+            22 => .BlockVisual, 27 => .Escape, 3 => .Cancel, 8 => .Backspace,
+            10 => .Enter, 127 => .Delete, 18 => .Redo,
+            _ => .Text(std.text.from_scalar(c)),
+        }
+        assert e.handle(key)
+    }
+}
+
+fn assert_span(e: Editor, expected: str) {
+    let spans = e.selected_spans()
+    assert spans.len() == 1
+    let span = spans[0]
+    assert e.text()[span.start..span.end] == expected
+}
+
+fn assert_register(e: Editor, name: str, expected: str, kind: SelectionKind) {
+    let .Some(value) = e.register(name) else { assert false; return }
+    assert value.kind() == kind
+    assert value.text() == expected
+}
+
+test "characterwise Visual is inclusive and gv exchanges reversed live selections" {
+    let e = Editor.new("é👩‍💻界abc")
+    e.visual_keys("v2l")
+    assert e.mode() == .Visual(.Characterwise)
+    assert e.mode().name() == "VISUAL"
+    assert_span(e, "é👩‍💻界")
+    e.visual_keys("oh")
+    assert_span(e, "é👩‍💻界")
+    e.visual_keys("ol\x1b")
+    e.visual_keys("v")
+    assert_span(e, "a")
+    e.visual_keys("gv")
+    assert_span(e, "é👩‍💻界a")
+    e.visual_keys("gv")
+    assert_span(e, "a")
+    e.visual_keys("gvd")
+    assert e.text() == "bc"
+    assert_register(e, "-", "é👩‍💻界a", .Characterwise)
+    e.visual_keys("ugv")
+    assert e.mode() == .Normal
+    assert e.text() == "é👩‍💻界abc"
+}
+
+test "linewise Visual yanks named CRLF selection and deletions undo in one step" {
+    let e = Editor.new("one\r\ntwo\r\nthree\r\nfour")
+    e.visual_keys("V2j\"ay")
+    assert e.cursor() == 0
+    assert_register(e, "a", "one\ntwo\nthree\n", .Linewise)
+    assert e.register("0").is_none()
+    e.visual_keys("gvd")
+    assert e.text() == "four"
+    assert_register(e, "1", "one\ntwo\nthree\n", .Linewise)
+    e.visual_keys("u\x12")
+    assert e.text() == "four"
+}
+
+test "Visual end of line includes CRLF and percent begins on the last glyph" {
+    let e = Editor.new("abc\r\ndefgh\r\nlast")
+    e.visual_keys("lv$$d")
+    assert e.text() == "adefgh\r\nlast"
+    assert_register(e, "1", "bc\n", .Characterwise)
+    e.visual_keys("l.")
+    assert e.text() == "adlast"
+    let nested = Editor.new("if {\r\n  f([界]);\r\n}\r\ntail")
+    nested.visual_keys("v$%")
+    assert_span(nested, "if {\r\n  f([界]);\r\n}")
+    let missing = Editor.new("{  \r\n}\r\n")
+    missing.visual_keys("v$%")
+    assert_span(missing, "{  \r\n")
+}
+
+test "Visual word objects, toggles, cancellation and repeated multi-row extents" {
+    let e = Editor.new("abc\ndef\nghi\njkl\nmno")
+    e.visual_keys("lvjdj0.")
+    assert e.text() == "af\nl\nmno"
+    e.visual_keys("G$.")
+    assert e.text() == "af\nl\nmn"
+    let object = Editor.new("one two")
+    object.visual_keys("wvaw")
+    assert_span(object, " two")
+    object.visual_keys("V")
+    assert_span(object, "one two")
+    object.visual_keys("\x03u")
+    assert object.text() == "one two"
+    assert object.selected_spans().is_empty()
+}
+
+test "Visual Change restores only exact inserted bytes even after newline or joining" {
+    let e = Editor.new("abc\r\ntail")
+    e.visual_keys("lvcX\n\x1bgv")
+    assert_span(e, "X\r\n")
+    e.visual_keys("d")
+    assert e.text() == "ac\r\ntail"
+    let joined = Editor.new("abc\nKEEP")
+    joined.visual_keys("VcX\x7f\x1bgv")
+    assert joined.mode() == .Visual(.Characterwise)
+    assert_span(joined, "X")
+    let merged = Editor.new("👩x💻")
+    merged.visual_keys("lvc\u{200d}\x1bgv")
+    assert merged.mode() == .Normal
+    assert merged.text() == "👩‍💻"
+}
+
+test "Visual Change repeat uses grapheme extent; line Change keeps a separator" {
+    let e = Editor.new("é界 two end")
+    e.visual_keys("vlcX\x1bw.")
+    assert e.text() == "X Xo end"
+    e.visual_keys("u")
+    assert e.text() == "X two end"
+    let line = Editor.new("one\r\ntwo\r\nthree\r\nfour")
+    line.visual_keys("Vjcnew\x1bj.")
+    assert line.text() == "new\r\nnew"
+    line.visual_keys("u")
+    assert line.text() == "new\r\nthree\r\nfour"
+}
+
+test "Visual joins only selected rows and dot rejoins the same number of rows" {
+    let e = Editor.new("  one\r\n  two\r\nthree\r\nfour\r\n  five\r\nsix")
+    e.visual_keys("VJ")
+    assert e.mode() == .Visual(.Linewise)
+    assert_span(e, "  one\r\n")
+    e.visual_keys("2jJj.")
+    assert e.text() == "  one two three\r\nfour five six"
+    e.visual_keys("uugg0VjgJ")
+    assert e.text() == "  one  two\r\nthree\r\nfour\r\n  five\r\nsix"
+}
+
+test "Visual put is atomic, p keeps displaced text and P preserves registers" {
+    let e = Editor.new("abc defghi")
+    e.visual_keys("3vp")
+    assert_span(e, "abc")
+    e.visual_keys("d2.")
+    assert e.text() == "i"
+    let put = Editor.new("one two three")
+    put.visual_keys("\"ayiwvw\"ap")
+    assert put.text() == "onewo three"
+    assert_register(put, "\"", "one t", .Characterwise)
+    put.visual_keys("u0vw\"aP")
+    assert put.text() == "onewo three"
+    assert_register(put, "\"", "one t", .Characterwise)}
+
+test "block spans use whole graphemes, expose virtual columns, and remember after edits above" {
+    let e = Editor.new("zz\nabcd\nx\nabcd")
+    e.visual_keys("2G03l\x16jv\x16j\x1bgg0xgv")
+    let .Some(block) = e.block_selection() else { assert false; return }
+    assert block.left == 3 && block.right == 4
+    let spans = e.selected_spans()
+    assert spans.len() == 3
+    assert e.text()[spans[0].start..spans[0].end] == "d"
+    assert spans[1].start == spans[1].end
+    e.visual_keys("d")
+    assert e.text() == "z\nabc\nx\nabc"
+    let wide = Editor.new("abcd\r\na\t界x")
+    wide.visual_keys("l\x16jly")
+    assert_register(wide, "0", "bcd\n 界", .Blockwise)
+    assert wide.text() == "abcd\r\na\t界x"
+}
+
+test "block dollar follows each row end on append, delete and dot" {
+    let e = Editor.new("abcd\n1234567\nwxyz\nfoo\nabcdef\nqqq")
+    e.visual_keys("l\x162j$$A!\x1b4G0l.")
+    assert e.text() == "abcd!\n1234567!\nwxyz!\nfoo!\nabcdef!\nqqq!"
+    e.visual_keys("uu0l\x162j$$d4G0l.")
+    assert e.text() == "a\n1\nw\nf\na\nq"
+}
+
+test "block insertion defers padding, supports mirrored edits and preserves prior dot when canceled" {
+    let e = Editor.new("abcdef\na")
+    e.visual_keys("rX3l\x16jI\x1b0l.")
+    assert e.text() == "XXcdef\na"
+    e.visual_keys("uu3l\x16jI#?\x08!\x1b")
+    assert e.text() == "abc#!def\na  #!"
+    e.visual_keys("u")
+    assert e.text() == "abcdef\na"
+}
+
+test "block change mirrors literal text, rejects multiline input and remembers the replacement" {
+    let e = Editor.new("abcd\nefgh")
+    e.visual_keys("l\x16ljcX")
+    assert e.handle(.Text("bad\npaste"))
+    e.visual_keys("Y\x1bgv")
+    let spans = e.selected_spans()
+    assert spans.len() == 2
+    for span in spans { assert e.text()[span.start..span.end] == "XY" }
+    e.visual_keys("d")
+    assert e.text() == "ad\neh"
+    e.visual_keys("uu")
+    assert e.text() == "abcd\nefgh"
+}
+
+test "mirrored dot keeps Unicode key boundaries when the first key merges adjacent graphemes" {
+    let e = Editor.new("👩💻!\n👩💻!\n👩💻!\n👩💻!")
+    e.visual_keys("l\x16jI\u{200d}#\x1b3G0l.")
+    assert e.text() == "👩‍💻#!\n👩‍💻#!\n👩‍💻#!\n👩‍💻#!"
+}
+
+test "block put pads short rows, creates rows, and cycles source on a taller selection" {
+    let e = Editor.new("abcd\nefgh\nx\nz")
+    e.visual_keys("l\x16jlyG0\"0p")
+    assert e.text() == "abcd\nefgh\nx\nzbc\n fg"
+    e.visual_keys("u3G0\x16jP")
+    assert e.text() == "abcd\nefgh\nbc\nfg"
+    let cycle = Editor.new("abc\nxyz\n111\n222\n333")
+    cycle.visual_keys("\x16jy3G0\x162jP")
+    assert cycle.text() == "abc\nxyz\na11\nx22\na33"
+}
+
+test "mixed Visual and register keys keep range endpoints and caret grapheme aligned" (seed: u64) {
+    let e = Editor.new("👩x💻\r\n\t界\nabc\rX\n\né\n👩💻\n")
+    let state = seed
+    let keys: Vec<str> = ["v", "V", "h", "j", "k", "l", "o", "g", "G", "0", "$$", "%", "w", "e", "d", "x", "y", "c", "I", "A", "p", "P", ".", "u", "a", "\"", "_", "z", "\u{200d}", "\u{301}"]
+    for _ in 0..180 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let key: Key = match state % 37 {
+            30 => .BlockVisual, 31 => .Escape, 32 => .Redo, 33 => .Delete,
+            34 => .Backspace, 35 => .Enter, 36 => .Cancel,
+            n => .Text(keys[n].clone()),
+        }
+        let _ = e.handle(key)
+        let text = e.text()
+        assert grapheme_boundary(text, e.cursor())
+        for span in e.selected_spans() {
+            assert span.start <= span.end
+            assert grapheme_boundary(text, span.start)
+            assert grapheme_boundary(text, span.end)
+        }
+    }
+}
+
+test "external jumps and edits validate byte bounds, snap carets and preserve undo and dot" {
+    let e = Editor.new("é界\r\nlast")
+    e.visual_keys("rX")
+    e.jump_to(2)
+    assert e.cursor() == 1
+    assert !e.replace_range(2, 4, "bad", 0)
+    assert !e.replace_range(0, 5, "bad", 0)
+    assert !e.replace_range(4, 1, "bad", 0)
+    assert !e.replace_range(0, 999, "bad", 0)
+    assert !e.replace_range(0, 1, "Z", 999)
+    e.visual_keys("v")
+    assert !e.replace_range(0, 1, "Z", 0)
+    e.visual_keys("\x1b")
+    assert e.replace_range(1, 4, "👩‍💻", 4)
+    assert e.text() == "X👩‍💻\r\nlast"
+    assert e.cursor() == 1
+    e.visual_keys("u\x12u.")
+    assert e.text() == "XX\r\nlast"
+    e.jump_to(18446744073709551615)
+    assert e.cursor() == e.text().len() - 1
+}

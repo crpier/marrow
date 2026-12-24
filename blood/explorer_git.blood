@@ -1,0 +1,142 @@
+namespace den.explorer
+
+const GIT_LIMIT: u64 = 4 * 1024 * 1024
+const GIT_ROWS: u64 = 65536
+
+struct GitSnapshot {
+    ignored: Set<str> = Set.new(),
+    tracked: Set<str> = Set.new(),
+    marks: Map<str, Mark> = Map.new(),
+}
+
+fn mark_rank(mark: Mark) -> u8 {
+    match mark { .Clean => 0, .Untracked => 1, .Deleted => 2, .Modified => 3, .Staged => 4, .Conflict => 5 }
+}
+
+fn status_mark(index: u8, work: u8) -> Mark {
+    if index == 'U' || work == 'U' || (index == work && index is 'A' | 'D') { return .Conflict }
+    if index == '?' { return .Untracked }
+    if work == 'D' || index == 'D' { return .Deleted }
+    if index != ' ' { return .Staged }
+    .Modified
+}
+
+fn GitSnapshot.mark(git: GitSnapshot, path: str) -> Mark { if git.marks.get_view_str(path) is .Some(mark) { mark.to_owned() } else { .Clean } }
+
+fn GitSnapshot.hides(git: GitSnapshot, path: str) -> bool {
+    if git.tracked.contains_str(path) { return false }
+    git.ignored.contains_str(path) || below_ignored(git, path)
+}
+
+fn below_ignored(git: GitSnapshot, path: str) -> bool {
+    for i in 0..path.len() { if path.byte(i) == '/' && git.ignored.contains_str(path[0..i]) { return true } }
+    false
+}
+
+fn bad_status() -> Error { Error { message: "Malformed Git explorer snapshot" } }
+
+fn status_path(bytes: [u8]) -> Option<str> {
+    let name = try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => return .None }
+    let at = if name.ends_with("/") { name.len() - 1 } else { name.len() }
+    let path: view str = name[0..at]
+    if safe_relative(path) { .Some(path.to_owned()) } else { .None }
+}
+
+fn GitSnapshot.parse(mut git: GitSnapshot, input: [u8], prefix: str, cached: bool) fails { Error } {
+    let at = 0u64
+    let count = 0u64
+    while at < input.len {
+        if count == GIT_ROWS { fail Error { message: "Explorer Git snapshot row limit reached" } }
+        count += 1
+        let end = den.project.delimiter(input, at, 0) ?? { fail bad_status() }
+        let from = if cached { at } else { at + 3 }
+        if from >= end || (!cached && input[at + 2] != ' ') { fail bad_status() }
+        if status_path(input[from..end]) is .Some(name) && name.starts_with(prefix) && name.len() > prefix.len() {
+            let path: view str = name[prefix.len()..]
+            if cached {
+                // Only tracks intersecting an ignored directory need a second
+                // table; other cached files are already visible by default.
+                if git.ignored.contains_str(path) || below_ignored(git, path) {
+                    for i in 0..path.len() {
+                        if path.byte(i) == '/' { let _ = git.tracked.insert(path[0..i].clone()) }
+                    }
+                    let _ = git.tracked.insert(path.to_owned())
+                }
+            } else if input[at] == '!' && input[at + 1] == '!' {
+                let _ = git.ignored.insert(path.to_owned())
+            } else {
+                let mark = status_mark(input[at], input[at + 1])
+                for i in 0..path.len() {
+                    if path.byte(i) == '/' { git.remember_mark(path[0..i].clone(), mark) }
+                }
+                git.remember_mark(path.to_owned(), mark)
+            }
+        }
+        if git.marks.len() + git.tracked.len() + git.ignored.len() > GIT_ROWS {
+            fail Error { message: "Explorer Git snapshot row limit reached" }
+        }
+        at = end + 1
+    }
+}
+
+fn GitSnapshot.remember_mark(mut git: GitSnapshot, move path: str, mark: Mark) {
+    if mark_rank(mark) > mark_rank(git.mark(path)) { git.marks.insert(move path, mark) }
+}
+
+// Refreshing stat information for `git status` can otherwise invoke a
+// configured filter's process or clean program. Read names (never values),
+// and shadow each driver setting on this read-only invocation. With external
+// transformations disabled, a filter-managed path may look modified.
+fn status_command(base: str, spec: str) -> std.sys.Command from {}
+    needs { std.sys.Env, std.sys.Process } fails { den.project.Error, Error }
+{
+    let read = den.project.git_command(base, ["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"])
+    let config = den.project.capture(read, 64 * 1024)?
+    if !(den.project.exit_code(config, 0) || den.project.exit_code(config, 1)) {
+        fail den.project.command_error("Explorer Git filter names", config)
+    }
+    let command = den.project.git_command(base, [])
+    let seen = Set.new<str>()
+    let input = config.stdout.view_of()
+    let at = 0u64
+    while at < input.len {
+        let end = den.project.delimiter(input, at, 0) ?? { fail bad_status() }
+        let name = try { std.bytes.to_str(input[at..end])? } catch { std.Malformed { .. } => fail bad_status() }
+        at = end + 1
+        if name.contains("=") || terminal.has_term_hazard(name) { fail bad_status() }
+        if !seen.insert(name.clone()) { continue }
+        if seen.len() > 128 { fail Error { message: "Explorer Git filter limit reached" } }
+        let value = if name.ends_with(".required") { "false" } else { "" }
+        command.args.push("-c")
+        command.args.push("$name=$value")
+    }
+    for arg in ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=dirty",
+        "--ignored=matching", "--untracked-files=all", "--", spec.clone()] { command.args.push(arg.clone()) }
+    move command
+}
+
+fn git_snapshot(root: Root) -> GitSnapshot needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let git = GitSnapshot {}
+    let .Some(checkout) = root.scope.checkout() else { return move git }
+    try {
+        let base = checkout.to_str()?
+        let prefix = if root.path() == base { "" } else {
+            let sub = relative(base, root.path()) ?? { fail path_error() }
+            "$sub/"
+        }
+        let spec = if prefix.is_empty() { "." } else { ":(literal)$prefix" }
+        let status = den.project.capture(status_command(base, spec)?, GIT_LIMIT)?
+        if !den.project.exit_code(status, 0) { fail den.project.command_error("Explorer Git status", status) }
+        git.parse(status.stdout.view_of(), prefix, false)?
+        if git.ignored.len() != 0 {
+            let cached = den.project.capture(den.project.git_command(base, ["ls-files", "--cached", "--deduplicate", "-z", "--", spec]), GIT_LIMIT)?
+            if !den.project.exit_code(cached, 0) { fail den.project.command_error("Explorer Git index", cached) }
+            git.parse(cached.stdout.view_of(), prefix, true)?
+        }
+        move git
+    } catch {
+        den.project.Error { message } => fail Error { message: message.clone() },
+        std.Malformed { .. } => fail path_error(),
+        _ => ?,
+    }
+}

@@ -1,0 +1,141 @@
+namespace den.frontend
+
+// A quote produces exact Markdown and provenance together, never by scanning pasted text.
+const ANNOTATION_HEADER: str = "Annotation from "
+
+struct QuoteCapture {
+    text: str,
+    // The full selection fit within the bounded read, before adding Markdown.
+    complete: bool,
+}
+
+fn capture_quote(source: den.text_store.Text, start: u64, head: u64, linewise: bool, room: u64) -> QuoteCapture {
+    let end = if linewise { source.row_after(head) } else { source.len() }
+    let cap = std.num.min(start + room, end)
+    // Read one scalar past the budget to distinguish a complete last grapheme
+    // (including CRLF) from a truncated one, even across piece boundaries.
+    let probe = if cap < end { cap + 1 } else { cap }
+    while !source.is_boundary(probe) { probe += 1 }
+    let text = source.slice(start, probe)
+    let picked = if !linewise && head < probe { text.next_grapheme(head - start) }
+        else if linewise || head == end { end - start }
+        else { probe - start }
+    let limit = std.num.min(picked, cap - start)
+    if picked == limit && (linewise || head < probe || head == end) {
+        return QuoteCapture { text: clean_quote(text[0..picked]), complete: true }
+    }
+    let keep = 0u64
+    while keep < limit {
+        let next = text.next_grapheme(keep)
+        if next > limit { break }
+        keep = next
+    }
+    QuoteCapture { text: clean_quote(text[0..keep]), complete: false }
+}
+
+// Keep LF, CRLF and tabs verbatim. Substitute the same number of bytes for
+// unsafe scalars, so sanitizing does not expand or silently alter the budget.
+fn clean_quote(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let at = 0u64
+    let copied = 0u64
+    for code in text.chars() {
+        let len = std.text.scalar_len(text.byte(at))
+        if terminal.is_term_hazard(code) && code != 9 && code != 10 &&
+            !(code == 13 && at + 1 < text.len() && text.byte(at + 1) == 10) {
+            out.push(text[copied..at])
+            for _ in 0..len { out.push_byte(63) }
+            copied = at + len
+        }
+        at += len
+    }
+    out.push(text[copied..])
+    out
+}
+
+fn annotation_label(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for code in text.chars() {
+        if terminal.is_term_hazard(code) { out.push(" ") }
+        else {
+            // Treat the label as literal text, not an inline Markdown link,
+            // image, HTML element, emphasis run, or entity.
+            if code is '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' { out.push("\\") }
+            out.push_scalar(code)
+        }
+    }
+    out
+}
+
+fn annotation_room(used: u64) -> u64 {
+    let limit = std.num.min(den.roam.MAX_DRAFT_BYTES, den.roam.MAX_SEND_BYTES)
+    limit.saturating_sub(used + annotation_separator(used).len())
+}
+
+fn annotation_separator(used: u64) -> view str { if used == 0 { "" } else { "\n\n" } }
+
+@derive(Copy)
+struct QuoteFence {
+    run: u64 = 0,
+    width: u64 = 3,
+}
+
+fn QuoteFence.advance(mut f: QuoteFence, text: str) {
+    let bytes: [u8] = text
+    for byte in bytes {
+        if byte == '~' {
+            f.run += 1
+            f.width = std.num.max(f.width, f.run + 1)
+        } else { f.run = 0 }
+    }
+}
+
+fn quote_bytes(label: str, len: u64, newline: bool, fence: u64) -> u64 {
+    // ':' + blank line, newline after opening fence, optional body
+    // terminator, newline after closing fence. The separator is reserved above.
+    ANNOTATION_HEADER.len() + label.len() + len + fence * 2 + 5 + (if newline { 0u64 } else { 1u64 })
+}
+
+fn fenced_quote(label: str, text: str, fence_width: u64, trailing: bool = true) -> str {
+    let fence = "~".repeat(fence_width)
+    let newline = if text.ends_with("\n") { "" } else { "\n" }
+    let suffix = if trailing { "\n" } else { "" }
+    "$ANNOTATION_HEADER$label:\n\n$fence\n$text$newline$fence$suffix"
+}
+
+fn quote_content(label: str, body: str, fence: u64, trailing: bool = true) -> den.annotation.Content {
+    let text = fenced_quote(label, body, fence, trailing)
+    let body_start = ANNOTATION_HEADER.len() + label.len() + 4 + fence
+    let note = den.annotation.Note { start: 0, end: text.len() - (if trailing { 1u64 } else { 0u64 }),
+        body_start, body_end: body_start + body.len() }
+    den.annotation.Content { text: move text, notes: [note] }
+}
+
+fn full_quote(label: str, capture: QuoteCapture, room: u64) -> Option<den.annotation.Content> {
+    if !capture.complete || capture.text.is_empty() { return .None }
+    let fence = QuoteFence {}
+    fence.advance(capture.text)
+    if quote_bytes(label, capture.text.len(), capture.text.ends_with("\n"), fence.width) > room { return .None }
+    .Some(quote_content(label, capture.text, fence.width))
+}
+
+fn excerpt_quote(label: str, text: str, room: u64) -> Option<den.annotation.Content> {
+    let excerpt = "$label (excerpt)"
+    let fence = QuoteFence {}
+    let at = 0u64
+    let width = fence.width
+    // Keep the longest grapheme-aligned prefix whose own fence fits. The
+    // byte cost never decreases as we advance, even when a final LF is added.
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        fence.advance(text[at..next])
+        if quote_bytes(excerpt, next, text.byte(next - 1) == 10, fence.width) > room { break }
+        width = fence.width
+        at = next
+    }
+    if at == 0 { .None } else { .Some(quote_content(excerpt, text[0..at], width)) }
+}
+
+fn annotation_lines(first: u64, last: u64) -> str {
+    if first == last { "$first" } else { "$first-$last" }
+}

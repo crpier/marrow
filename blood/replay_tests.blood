@@ -1,0 +1,106 @@
+namespace den.replay
+
+test "replay maps Visual Block and cancel without terminal dependencies" {
+    assert apply("abcd\nx\n1234", "2l<C-v>2jI!<Esc>")? == "ab!cd\nx !\n12!34"
+    assert apply("abc\r\ndef", "Vj<C-c>gvd")? == ""
+    assert apply("abcde", "qaxq2@a@@")? == "e"
+    assert apply("one two", "\"ayiwv2l\"_d\"aP")? == "one two"
+}
+
+test "replay handles named keys, Unicode and literal less-than" {
+    let text = apply("one\r\ntwo\r\n", "A<Enter>👩‍💻<<x<BS>!<Esc>")?
+    assert text == "one\r\n👩‍💻<!\r\ntwo\r\n"
+    assert apply("", "ihjklx")? == "hjklx"
+    assert apply("", "ia\r\nb\nc\rd")? == "a\nb\nc\nd"
+    assert apply("raw\r\n", "")? == "raw\r\n"
+    assert apply("ab", "xd")? == "b" // A trailing operator is pending, not unsupported.
+}
+
+test "replay reports the byte offset of malformed tokens and unsupported keys" {
+    let invalid = try apply("", "i界<unknown>")
+    let unfinished = try apply("", "i<")
+    let unsupported = try apply("ab", "xz")
+    assert invalid is .Err(.InvalidToken { offset: 4 })
+    assert unfinished is .Err(.InvalidToken { offset: 1 })
+    assert unsupported is .Err(.UnsupportedKey { offset: 1 })
+}
+
+test "replay multiplies operator counts and treats counted redo and undo as transactions" {
+    let source = "one two three four five six seven"
+    assert apply(source.clone(), "2d3w")? == "seven"
+    assert apply(source.clone(), "2d3wu<C-r>")? == "seven"
+    assert apply(source.clone(), "2d3wu")? == source
+    assert apply("é👩‍💻界abc", "3xu3l2dh")? == "éabc"
+    assert apply("first second third", "deuwwdbd$$d0")? == " "
+    assert apply("one\r\ntwo\r\nthree\r\nfour\r\n", "2d2d")? == ""
+    assert apply("one\ntwo\nthree\nfour", "3Gdk")? == "one\nfour"
+    assert apply("one\ntwo\nthree\nfour", "2ggdG")? == "one\n"
+    assert apply("one\ntwo\nthree\nfour", "3ggd1G")? == "four"
+    assert apply("one\ntwo\nthree\nfour\nfive", "2Gd3G3.")? == "one\n"
+    assert apply("one\ntwo\nthree", "d2$")? == "\nthree"
+}
+
+test "word and linewise operators preserve CRLF boundaries and blocked vertical motion does nothing" {
+    for script in ["2dw", "d2w", "2d1W"] {
+        assert apply("one two\r\n  three four", script)? == "\r\n  three four"
+    }
+    assert apply("one\r\n\r\n  two", "wdw")? == "one\r\n  two"
+    assert apply("one\r\n\r\n  two\r\n", "wcwX<Esc>")? == "one\r\nX\r\n  two\r\n"
+    for script in ["dk", "ck", "Gdj", "Gcj"] {
+        assert apply("alpha\r\nbeta", script)? == "alpha\r\nbeta"
+    }
+    assert apply("alpha\r\nbeta", "2dj")? == ""
+    assert apply("a\r\n", "Gdd")? == "a"
+}
+
+test "change plus typed text is one undo item and dot resolves its motion again" {
+    let source = "long x longer"
+    assert apply(source.clone(), "cwnew<Esc>w.")? == "new new longer"
+    assert apply(source.clone(), "cwnew<Esc>w.u")? == "new x longer"
+    assert apply(source, "cwnew<Esc>w.2u<C-r>")? == "new x longer"
+    assert apply("first\r\nsecond\r\nthird", "2ccok<Esc>j.ucc<Esc>")? == "ok\r\n"
+    assert apply("first\r\nsecond\r\nthird", "2ccok<Esc>j.")? == "ok\r\nok"
+    assert apply("a bb ccc dddd eeeee ffffff ggggggg", "2dw3.u.")? == "ffffff ggggggg"
+    assert apply("abc\ndef", "xhi<Esc>d0j.")? == "bc\nef"
+    assert apply("first second\nthird", "wCnew<Esc>j0.")? == "first new\nnew"
+    assert apply("first second\nthird", "wD")? == "first \nthird"
+}
+
+test "linewise puts handle empty, unterminated and editable EOF lines" {
+    assert apply("last", "yyp")? == "last\nlast\n"
+    assert apply("last", "yyP")? == "last\nlast"
+    assert apply("", "yyp")? == "\n"
+    assert apply("a\n", "GyyP")? == "a\n\n"
+    assert apply("a\n", "Gyyp")? == "a\n\n\n"
+    assert apply("one\r\ntwo\r\nthree\r\nfour", "2Y2p")? == "one\r\none\r\ntwo\r\none\r\ntwo\r\ntwo\r\nthree\r\nfour"
+    assert apply("one\r\ntwo\r\nthree", "d2wP")? == "one\r\ntwo\r\nthree"
+}
+
+test "counted Insert, open line and inherited indentation are contextual and undo together" {
+    assert apply("one two three", "2iX<Esc>3.")? == "XXXXXone two three"
+    assert apply("one two three", "2iX<Esc>3.u")? == "XXone two three"
+    assert apply("one", "3iX")? == "Xone" // Escape completes the count, not EOF.
+    assert apply("base", "3A!<Right>?<Esc>")? == "base!?!?!?"
+    assert apply("one\r\ntwo", "3o界<Esc>")? == "one\r\n界\r\n界\r\n界\r\ntwo"
+    assert apply("one\r\ntwo", "3O界<Esc>u")? == "one\r\ntwo"
+    assert apply("\t first\r\n    second", "ox<Esc>2j.")? == "\t first\r\n\t x\r\n    second\r\n    x"
+    assert apply("\t first\r\n    second", "Oy<Esc>")? == "\t y\r\n\t first\r\n    second"
+    assert apply("\t first\r\n    second", "AI<Esc>Ij<Esc>")? == "\t jfirstI\r\n    second"
+    assert apply("\t first\r\n    second", "A<Enter>z<Esc>")? == "\t first\r\n\t z\r\n    second"
+}
+
+test "find, replace, word objects, paragraphs and joins compose with counts and repeat" {
+    assert apply("  a界x界y界z\r\n  a界m界n界o", "^d2f界j^.")? == "  y界z\r\n  n界o"
+    assert apply("a x x x z", "fxd;")? == "a  x z"
+    assert apply("é👩‍💻x\r\n\tworld\r\n\tfin", "2r界3J")? == "界界x world fin"
+    assert apply("one\r\n\t two\r\n three\r\nfour\r\n five\r\nsix\r\n", "3gJj2.")? == "one\t two three\r\nfour five\r\nsix\r\n"
+    assert apply("alpha élan.foo last", "wdiW")? == "alpha  last"
+    assert apply("one two three", "w2daw")? == "one"
+    for distance in [10u64, 11u64] {
+        let gap = std.text.repeat(" \r\n", distance)
+        assert apply("${gap}  word!", "diW")? == (if distance == 10 { "${gap}  " } else { "${gap}  word!" })
+    }
+    assert apply("a\n\n  bee\ncee\n\ndee", "}diw")? == "a\n\n  \ncee\n\ndee"
+    assert apply("first\r\nsecond\r\n\r\nthird", "d}")? == "\r\nthird"
+    assert apply("first\r\nsecond\r\n\r\nthird", "ld}")? == "f\r\n\r\nthird"
+}

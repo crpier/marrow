@@ -1,0 +1,98 @@
+namespace den.view
+
+// One eight-byte checkpoint per 64 logical rows. Before capacity rounding,
+// that's 1/512 of the text for 64-byte rows and 1/8 for an all-LF document.
+const LINE_STRIDE: u64 = 64
+
+/// Optional line checkpoints for a caller-owned flat snapshot. Live editors
+/// use tree weights instead; never call refresh on each live edit.
+pub struct DocumentIndex {
+    revision: Option<u64> = .None,
+    starts: Vec<u64> = [],
+    count: u64 = 1,
+}
+
+/// Borrowed line map for exactly the snapshot passed to refresh. Never retains
+/// document text or stores a cursor, selection, theme or viewport.
+@derive(Copy)
+pub struct LineMap {
+    priv starts: [u64],
+    priv count: u64,
+}
+
+pub fn DocumentIndex.refresh(mut index: DocumentIndex, revision: u64, text: str) {
+    if index.revision == .Some(revision) { return }
+    index.starts.clear()
+    let bytes: [u8] = text
+    let at = 0u64
+    let breaks = 0u64
+    let stride = LINE_STRIDE
+    let lf = std.simd.u8x32.splat('\n')
+    while bytes.len - at >= 32 {
+        let mask = (std.simd.u8x32.load(bytes, at) == lf).bitmask()
+        let count = mask.popcount().to_u64()
+        if count >= stride {
+            for _ in 1..stride { mask &= mask - 1 }
+            index.starts.push(at + mask.trailing_zeros().to_u64() + 1)
+            stride += LINE_STRIDE
+        }
+        stride -= count
+        breaks += count
+        at += 32
+    }
+    while at < bytes.len {
+        if bytes[at] == '\n' {
+            breaks += 1
+            stride -= 1
+            if stride == 0 { index.starts.push(at + 1); stride = LINE_STRIDE }
+        }
+        at += 1
+    }
+    index.count = breaks + 1
+    index.revision = .Some(revision)
+}
+
+pub fn DocumentIndex.lines(index: DocumentIndex) -> LineMap {
+    LineMap { starts: index.starts.view_of(), count: index.count }
+}
+
+fn LineMap.at(map: LineMap, text: str, cursor: u64) -> LineInfo {
+    let lo = 0u64
+    let hi = map.starts.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if map.starts[mid] <= cursor { lo = mid + 1 } else { hi = mid }
+    }
+    let start = if lo == 0 { 0u64 } else { map.starts[lo - 1] }
+    let row = lo * LINE_STRIDE
+    let from = start
+    while from < cursor {
+        let lf = std.bytes.find_byte(text, from, cursor, '\n')
+        if lf == cursor { break }
+        from = lf + 1
+        start = from
+        row += 1
+    }
+    LineInfo { row, start, count: map.count }
+}
+
+fn LineMap.start_of(map: LineMap, text: str, row: u64, cursor: LineInfo) -> u64 {
+    if row == cursor.row { return cursor.start }
+    let checkpoint = row / LINE_STRIDE
+    let first = checkpoint * LINE_STRIDE
+    // Walk from whichever known boundary is closer; both walks stay local to
+    // the requested rows. Backward traversal is also used by indent guides.
+    if cursor.row - row < row - first {
+        let at = cursor.start
+        for _ in row..cursor.row { at = previous_start(text, at) }
+        return at
+    }
+    let at = if checkpoint == 0 { 0u64 } else { map.starts[checkpoint - 1] }
+    for _ in first..row { at = line_feed(text, at) + 1 }
+    at
+}
+
+fn storage_line_info(text: den.text_store.Text, caret: u64) -> LineInfo {
+    let row = text.line_of(caret)
+    LineInfo { row, start: text.line_start(row) ?? 0, count: text.line_count() }
+}

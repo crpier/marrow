@@ -1,0 +1,33 @@
+namespace den.picker
+
+test "register excerpts have bounded Unicode and no terminal controls" {
+    let sample = "界\tfirst\r\n\u{001b}]52;forged\u{0007}\u{009b}\u{202e}"
+    assert register_excerpt(sample) == "界\\tfirst\\r\n�]52;forged���"
+    let many = std.text.repeat("🧪", 100_000)
+    let preview = register_excerpt(many)
+    assert preview == "${std.text.repeat("🧪", 512)}…"
+    assert register_excerpt(std.text.repeat("line\n", 600)).count("\n") == 23
+}
+
+test "register picker filtering and clear don't replace the resumable source" {
+    let p = Picker.new()
+    let old = p.begin(.Buffers)
+    assert p.install(old, [Candidate { label: "original", target: .File(std.path.OsPath.from_str("/original")) }])
+    p.set_query("original")
+    p.close()
+
+    let list = p.begin(.Registers)
+    assert p.install(list, [
+        Candidate { label: "[a] Line", detail: "first\nprivate needle", target: .Register('a') },
+        Candidate { label: "[b] Char", detail: "second", target: .Register('b') }
+    ])
+    p.set_query("needle")
+    assert p.count() == 1
+    assert p.plan(.Current).is_none()
+    assert p.remove_selected_register('a')
+    assert p.count() == 0 && p.query() == "needle"
+    p.set_query("")
+    assert p.count() == 1 && p.selected() is .Some(b) && b.target == .Register('b')
+    p.close()
+    assert p.resume().is_some() && p.source() is .Some(.Buffers) && p.query() == "original"
+}

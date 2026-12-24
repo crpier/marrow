@@ -1,0 +1,116 @@
+namespace den.frontend
+
+const LIVE_GREP_DELAY_NS: u64 = 45_000_000
+
+struct LivePicker {
+    // The modal draft owns the ripgrep pattern. It is not the Fuzzy draft of
+    // the result controller and never filters/ranks ripgrep's returned rows.
+    draft: den.picker_ui.Controller,
+}
+
+fn Session.live_picker_begin(mut s: Session, req: den.project.Grep, origin: den.picker_ui.Origin) {
+    let draft = den.picker_ui.Controller.new()
+    draft.start_grep_request(req.clone(), origin)
+    s.picker.live = .Some(LivePicker { draft: move draft })
+}
+
+fn Session.start_live_grep(mut s: Session, move scope: den.project.Scope, pattern: den.project.GrepPattern,
+    origin: den.picker_ui.Origin, now: u64) {
+    let req = den.project.Grep { scope: move scope, query: "", pattern, casing: .Smart }
+    s.live_picker_begin(req, origin)
+    let work = s.picker.control.begin(.Grep(move req), origin)
+    s.picker_action(.Discover(move work), now)
+}
+
+// True means the live draft consumed this input. Result actions still go
+// through the same Controller and the same atomic handoff as fixed grep.
+fn Session.live_picker_input(mut s: Session, input: den.picker_ui.Input, rows: u64, now: u64) -> bool {
+    let .Some(live) = s.picker.live else { return false }
+    if s.picker.control.has_pending_open() { return false }
+    if !live.draft.draft_blocked() && (input is .Edit(.Enter | .Up | .Down | .Tab) | .Control('j' | 'k' | 's' | 'g' | 'z' | 'q')
+        || (input is .Control('v') && live.draft.editor().mode() == .Insert)) { return false }
+    if s.picker.control.picker().reviewing() && !(input is .Edit(.Escape | .Cancel | .Text("Q")) | .Control('c')) {
+        return true
+    }
+    let origin = s.picker_origin()
+    let revision = live.draft.editor().text_revision()
+    let live = s.picker.live.take()
+    let .Some(draft) = move live else { return false }
+    let action = draft.draft.handle(input, rows, origin)
+    if action is .Closed {
+        s.picker.control.close()
+        s.picker_action(.Closed, now)
+        return true
+    }
+    let changed = draft.draft.editor().text_revision() != revision || input is .Control('y' | 'd')
+    let req: Option<den.project.Grep> = if changed { draft.draft.draft_grep() } else { .None }
+    s.picker.live = .Some(move draft)
+    if changed || input is .Edit(.Escape | .Cancel) | .Control('c') { s.picker.accept = .None }
+    else if s.picker.accept.is_some() { s.picker.feedback = "Opening when ready · Esc cancels" }
+    if move req is .Some(request) {
+        let work = s.picker.control.begin(.Grep(move request), origin)
+        s.picker_action(.Discover(move work), now)
+        s.picker.not_before = now + LIVE_GREP_DELAY_NS
+    }
+    true
+}
+
+namespace den.picker_view
+
+/// Replace only the header/input chrome. The shared picker draws the actual
+/// rows, highlights, previews, borders, and mark review underneath it.
+pub fn live_query(mut g: terminal.Grid, layout: Geometry, editor: den.editing.Editor,
+    controls: den.picker_ui.GrepControls, controller: den.picker_ui.Controller, theme: den.theme.Theme) -> Drawing {
+    let row = layout.input
+    if row.width == 0 { return Drawing {} }
+    terminal.push_clip(mut g, rect(layout.body))
+    defer { terminal.pop_clip(mut g) }
+    let stroke = ink(theme.overlay_border, theme.overlay_background)
+    let fg = ink(theme.overlay_foreground, theme.overlay_background)
+    let muted = ink(theme.picker_muted, theme.overlay_background)
+    if layout.bordered && layout.main.width > 5 {
+        let interior = layout.main.width - 2
+        let y = layout.main.y
+        terminal.hline(mut g, layout.main.x + 1, y, interior, .Single, stroke)
+        let title = if controller.picker().reviewing() { " Marked results " }
+            else if controls.pattern == .RegexWord { " Live Grep · Whole Word " } else { " Live Grep · Regex " }
+        let w = width(g, title)
+        if w <= interior {
+            let x = layout.main.x + 1 + (interior - w) / 2
+            let _ = terminal.put_str(mut g, x, y, title, ink(theme.picker_title, theme.overlay_background))
+        }
+        if !controller.picker().reviewing() && controller.picker().mark_count() == 0 {
+            terminal.hline(mut g, layout.rule.x, layout.rule.y, layout.rule.width, .Single, stroke)
+        }
+    }
+    terminal.clear_rect(mut g, rect(row), fg)
+    let count = controller.picker().count()
+    let marks = controller.picker().mark_count()
+    let n = if marks != 0 { "$count · $marks marked" } else { "$count" }
+    let label = "${den.picker_ui.case_name(controls.casing)} · $n"
+    let count_width = width(g, label)
+    let available = row.width
+    if count_width + 5 < available {
+        available -= count_width + 1
+        let _ = terminal.put_str(mut g, row.x + available, row.y, label, muted)
+    }
+    if controller.picker().reviewing() { return Drawing {} }
+    let text = editor.text()
+    let at = editor.cursor()
+    let span = if at < text.len() { std.num.max(1, cluster_width(g, text, at, text.next_grapheme(at))) } else { 1 }
+    let cursor = std.num.min(span, available)
+    let from = at
+    let used = cursor
+    while from != 0 && used < available {
+        let previous = text.prev_grapheme(from)
+        let w = cluster_width(g, text, previous, from)
+        if used + w > available { break }
+        from = previous
+        used += w
+    }
+    let selection = editor.selected_spans()
+    let style = TextStyle { ink: fg, visual_bg: color(theme.picker_selection), roles: [], matches: [] }
+    let _ = paint_text(mut g, den.layout.Area { width: available, ..row }, text, from, style, selection.view_of())
+    Drawing { caret: .Some(den.view.ScreenCaret { x: row.x + used - cursor, y: row.y, span: cursor }),
+        shape: den.view.cursor_shape(editor.mode(), editor.pending()) }
+}

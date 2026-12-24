@@ -1,0 +1,136 @@
+namespace den.picker_ui;
+
+pub enum Intent {
+    Open(den.picker.OpenPlan),
+    InsertPath(std.path.OsPath),
+    Pin(den.picker.PinPlan),
+    RemoveQuickfix(den.quickfix.Key),
+}
+
+/// One acceptance, owned by its originating controller. Do not retain it
+/// after cancellation; always revalidate immediately before applying it.
+pub struct Handoff {
+    priv serial: u64,
+    pub origin: Origin,
+    pub intent: Intent,
+}
+
+pub struct PreparedOpen {
+    priv serial: u64,
+    priv landings: Vec<den.picker.Landing>,
+    priv order: Vec<u64>,
+}
+
+/// First occurrence per live buffer or raw disk path, in marked order. All
+/// locations (also duplicates) were checked and are checked again at commit.
+pub fn PreparedOpen.count(prepared: PreparedOpen) -> u64 { prepared.order.len() }
+pub fn PreparedOpen.landing(prepared: PreparedOpen, index: u64) -> Option<view den.picker.Landing> {
+    prepared.landings.get_view(prepared.order.get_cloned(index)?)
+}
+
+pub fn Handoff.prepare_open(h: Handoff, store: den.buffers.Store, ids: [den.buffers.Id]) -> PreparedOpen
+    needs { std.sys.Fs } fails { den.picker.Error } {
+    let .Open(plan) = h.intent else { fail den.picker.Error { message: "Not a picker open" } }
+    let landings = plan.prepare(store, ids)?
+    let order: Vec<u64> = []
+    let visited: Vec<den.buffers.Id> = []
+    let paths = Set.new<std.path.OsPath>()
+    for i in 0..landings.len() {
+        let landing = landings[i]
+        if landing.buffer is .Some(id) {
+            if visited.contains(id) { continue }
+            visited.push(id)
+        } else if landing.target is .File(path) {
+            if !paths.insert(path.clone()) { continue }
+        } else if landing.target is .Location(loc) {
+            if !paths.insert(loc.path.clone()) { continue }
+        }
+        order.push(i)
+    }
+    PreparedOpen { serial: h.serial, landings: move landings, order: move order }
+}
+
+/// `rows` comes from the current frame's geometry, not the layout at the key
+/// press. The caller also preflights current split geometry and stages *all*
+/// buffer additions before selecting any of them. Neither check mutates state.
+pub fn Controller.can_commit(c: Controller, h: Handoff, origin: Origin, rows: u64) -> bool {
+    if c.pending != .Some(h.serial) || c.origin != origin || h.origin != origin || !c.can_use_results(rows) {
+        return false
+    }
+    match h.intent {
+        .Open(plan) => c.core.is_current(plan),
+        .InsertPath(path) => !c.core.reviewing() && c.core.mark_count() == 0 && c.has_visible_selection(rows) &&
+            c.core.selected() is .Some(row) && row.target is .File(selected) && selected == path,
+        .Pin(plan) => c.core.pin_is_current(plan),
+        .RemoveQuickfix(key) => !c.core.anchor_check && c.has_visible_selection(rows) && c.core.selected() is .Some(row)
+            && row.target is .Pinned(hit) && hit.key == key,
+    }
+}
+
+pub fn Controller.can_commit_open(c: Controller, h: Handoff, prepared: PreparedOpen,
+    origin: Origin, rows: u64, store: den.buffers.Store, ids: [den.buffers.Id]) -> bool needs { std.sys.Fs } {
+    if !c.can_commit(h, origin, rows) || prepared.serial != h.serial { return false }
+    for landing in prepared.landings {
+        if !landing.is_current(store, ids) { return false }
+    }
+    true
+}
+
+/// Call only after a successful commit or with a failure message. An obsolete
+/// completion cannot close a new picker. A failure keeps drafts and marks.
+/// The event loop must drain the accepting burst before exposing a new owner.
+pub fn Controller.finish(mut c: Controller, h: Handoff, move problem: Option<str>) -> bool {
+    if c.pending != .Some(h.serial) { return false }
+    c.pending = .None
+    if move problem is .Some(message) { c.feedback = move message }
+    else { c.close() }
+    true
+}
+
+priv fn Controller.can_use_results(c: Controller, rows: u64) -> bool {
+    // Explicit marks may survive a valid filter that hides every match, but
+    // must not act in a frame with no result area at all.
+    rows > 0 && c.grep.is_none() && !c.core.pending()
+        && (c.has_visible_selection(rows) || c.core.count() == 0 && c.core.mark_count() > 0)
+}
+
+fn Controller.handoff(mut c: Controller, move intent: Intent, origin: Origin) -> Action {
+    if origin != c.origin {
+        c.feedback = "Original pane or buffer changed; reopen the picker"
+        return .Stay
+    }
+    c.serial += 1
+    c.pending = .Some(c.serial)
+    .Commit(Handoff { serial: c.serial, origin, intent: move intent })
+}
+
+fn Controller.open(mut c: Controller, mode: den.picker.OpenMode, rows: u64, origin: Origin) -> Action {
+    if !c.can_use_results(rows) { return .Stay }
+    if c.core.source() is .Some(.MarkdownHeadings(_)) {
+        if mode != .Current { c.feedback = "Headings open in this window only"; return .Stay }
+        if c.core.mark_count() > 1 { c.feedback = "Choose one heading · Ctrl-z clears marks"; return .Stay }
+    }
+    if c.core.mark_count() > 64 { c.feedback = "Open at most 64 marked rows at a time"; return .Stay }
+    if mode == .Existing && c.core.mark_count() > 0 {
+        c.feedback = "Clear marks before focusing a window"
+        return .Stay
+    }
+    let .Some(plan) = c.core.plan(mode) else { return .Stay }
+    c.handoff(.Open(move plan), origin)
+}
+
+fn Controller.insert_path(mut c: Controller, rows: u64, origin: Origin) -> Action {
+    if c.core.mark_count() > 0 { c.feedback = "Clear marks before inserting a path (Ctrl-z)"; return .Stay }
+    if !c.has_visible_selection(rows) || origin.item.is_none() { return .Stay }
+    let .Some(row) = c.core.selected() else { return .Stay }
+    let .File(path) = row.target else { return .Stay }
+    let target = path.clone()
+    c.handoff(.InsertPath(move target), origin)
+}
+
+fn Controller.pin(mut c: Controller, rows: u64, origin: Origin) -> Action {
+    if !c.core.pinnable() { c.feedback = "This picker does not pin local files"; return .Stay }
+    if !c.can_use_results(rows) { c.feedback = "No visible current file results to pin"; return .Stay }
+    let .Some(plan) = c.core.plan_pin() else { c.feedback = "No current file results to pin"; return .Stay }
+    c.handoff(.Pin(plan), origin)
+}

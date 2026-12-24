@@ -1,0 +1,189 @@
+namespace den.follow
+
+test "follow source selects a token at or after the caret and validates display coordinates" {
+    let r = source_reference("ignore | `é\\ file.txt:42:7`", 8, true)?
+    assert r.path == "é file.txt"
+    assert r.landing is .Position(pos) && pos == Cells { line: 42, column: 7 }
+    let p = source_reference("note.txt @ 3", 4, true)?
+    assert p.path == "note.txt" && p.landing is .Position(pos) && pos == Cells { line: 3 }
+    let diag = source_reference("note.txt: 2: diagnostic", 0, true)?
+    assert diag.landing is .Position(pos) && pos == Cells { line: 2 }
+    let line = source_reference("note.txt#L4-L8", 0, true)?
+    assert line.path == "note.txt" && line.landing is .Position(pos) && pos == Cells { line: 4 }
+    let plain = source_reference("note.txt#L4-L8", 0, false)?
+    assert plain.path == "note.txt" && plain.landing is .Remembered
+    let plain = source_reference("note.txt:2:7", 0, false)?
+    assert plain.path == "note.txt" && plain.landing is .Remembered
+}
+
+test "follow refuses malformed coordinates and never opens a suffix inside an unsupported URI" {
+    for input in ["x.txt:0", "x.txt:2:0", "x.txt:2:bogus", "x.txt:2:-5", "x.txt:2::5",
+        "x.txt:2:9bad", "x.txt:18446744073709551616", "x.txt @ -1", "x.txt @", "x.txt#L2-L1", "x.txt#L0",
+        "x.txt\x00", "name\x1btarget.txt", "name\u{202e}.txt", "//host/file", "a\\b", "  "] {
+        assert (try source_reference(input, 0, true)).is_err()
+        assert (try source_reference(input, 0, false)).is_err()
+    }
+    for uri in ["https://user@host/file.txt?q=target.txt", "sftp://[::1]/target.txt", "file:///target.txt", "data:text/plain,target.txt", "HtTpS:443", "tel:555"] {
+        for at in 0..uri.len() { assert (try source_reference(uri, at, true)).is_err() }
+    }
+}
+
+test "follow Markdown preserves real destination, decodes once, and separates headings and positions" {
+    let r = link_reference("nested/other%20notes.markdown#caf%C3%A9", false)?
+    assert r.path == "nested/other notes.markdown" && r.landing is .Anchor(title) && title == "café"
+    let s = link_reference("#some-heading", false)?
+    assert s.path.is_empty() && s.landing is .Anchor(title) && title == "some-heading"
+    let c = link_reference("target.txt#L2-L4", true)?
+    assert c.path == "target.txt" && c.landing is .Position(pos) && pos == Cells { line: 2 }
+    let literal = link_reference("literal%2520%23.md", false)?
+    assert literal.path == "literal%20#.md"
+    let web = link_reference("https://host/notes.md?raw=1#heading", false)?
+    assert web.web is .Some(url) && url.text == "https://host/notes.md?raw=1"
+    assert web.landing is .Anchor(title) && title == "heading"
+    for link in ["//host/file", "ssh:other.md", "file:///note.md", "?query", "a.txt?query", "a#",
+        "a%2fb.txt", "a%5Cb.txt", "a%3ab.txt", "a%00b.txt", "a%C2%9Bb.txt", "a%FFb.txt", "a%4b%", "a\x7fb.txt"] {
+        assert (try link_reference(link, true)).is_err()
+    }
+}
+
+namespace den.files
+
+priv fn follow_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "follow fallback is only for missing paths, not a bad, dangling, or changed path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-follow-path-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let near = dir.join("near")?
+        let far = dir.join("far")?
+        let absent = dir.join("absent")?
+        follow_test_write(far, "fallback")?
+        let picked = follow_target(near, far)?
+        assert picked.canonical == std.sys.Fs.resolve(far)?
+        follow_test_write(near, "winner")?
+        assert (try picked.check()).is_err()
+        let first = follow_target(near, far)?
+        assert first.canonical == std.sys.Fs.resolve(near)?
+        std.sys.Fs.remove(near)?
+        std.sys.Fs.create_dir(near)?
+        assert (try follow_target(near, far)).is_err()
+        std.sys.Fs.symlink("missing", absent)?
+        assert (try follow_target(absent, far)).is_err()
+        assert (try follow_target(std.path.join(absent, "leaf"), far)).is_err()
+    }
+}
+
+test "follow checks alias targets and same-byte inode replacements, and never saves" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-follow-alias-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let second = dir.join("another")?
+        let alias = dir.join("alias")?
+        let same_target = dir.join("same-target")?
+        let saved = "text\r\nα👩‍💻 without final LF"
+        follow_test_write(path, saved)?
+        follow_test_write(second, saved)?
+        std.sys.Fs.symlink("original", alias)?
+        let target = follow_target(alias, "")?
+        if std.os.linux() { assert target.read(1024)? == saved }
+        assert (try target.read(4)).is_err()
+        std.sys.Fs.symlink("original", same_target)?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(same_target), std.path.OsPath.from_str(alias))?
+        assert (try target.check()).is_err()
+        let target = follow_target(alias, "")?
+        std.sys.Fs.remove(alias)?
+        std.sys.Fs.symlink("another", alias)?
+        assert (try target.check()).is_err()
+        assert (try target.read(1024)).is_err()
+        let direct = follow_target(path, "")?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(second), std.path.OsPath.from_str(path))?
+        assert (try direct.check()).is_err()
+        assert std.sys.Fs.read_text(path)? == saved
+    }
+}
+
+namespace den.frontend
+
+test "follow positions resolve tab, wide and joined grapheme cells and report actual positions" {
+    let text = den.text_store.Text.new("\t界é👩‍💻Z\r\n終尾")
+    let expected = [0u64, 0, 1, 1, 4, 7, 7, 18, 18]
+    let columns = [1u64, 1, 3, 3, 5, 6, 6, 8, 8]
+    for i in 0..expected.len() {
+        let column = i + 1
+        let point = follow_point(text, .None, .Position(den.follow.Cells { line: 1, column }), .Unicode)?
+        assert point.offset == .Some(expected[i])
+        assert point.clamped == (if column == columns[i] { .None }
+            else { .Some(den.follow.Cells { line: 1, column: columns[i] }) })
+    }
+    let short = follow_point(text, .None, .Position(den.follow.Cells { line: 999, column: 999 }), .Unicode)?
+    assert short.clamped == .Some(den.follow.Cells { line: 2, column: 3 })
+    let empty = den.text_store.Text.new("abc\n")
+    let eof = follow_point(empty, .None, .Position(den.follow.Cells { line: 7, column: 8 }), .Unicode)?
+    assert eof.offset == .Some(4) && eof.clamped == .Some(den.follow.Cells { line: 2, column: 1 })
+}
+
+priv fn answer_follow(mut s: Session, work: std.sync.Channel<FollowWork>, replies: std.sync.Channel<FollowReply>, now: u64)
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let .Ok(job) = move work.try_recv() else { assert false; return }
+    let FollowWork { serial, request } = move job
+    let result = try FollowRequest.run(move request, .None)
+    assert replies.try_send(FollowReply { serial, result: move result }).is_ok()
+    assert s.pump_follow(work, replies, true, now)
+}
+
+test "follow drops canceled and superseded worker replies and rechecks origin and destination before adoption" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-follow-tickets")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source.txt")?
+        let target = dir.join("target.txt")?
+        let replacement = dir.join("replacement")?
+        std.sys.write_text(target, "row one\nrow two")?
+        let s = navigation_edit_fixture(path, "target.txt:2:2")?
+        let origin = s.picker_origin()
+        let work = std.sync.Channel.new<FollowWork>(1)
+        let replies = std.sync.Channel.new<FollowReply>(1)
+        defer work.release()
+        defer replies.release()
+        s.begin_follow(true, dir.path(), 1)?
+        assert !s.pump_follow(work, replies, true, 2)
+        let .Ok(old) = move work.try_recv() else { assert false; return }
+        s.cancel_follow(3)
+        s.begin_follow(true, dir.path(), 4)?
+        let result = try FollowRequest.run(old.request.clone(), .None)
+        assert replies.try_send(FollowReply { serial: old.serial, result: move result }).is_ok()
+        assert !s.pump_follow(work, replies, true, 5)
+        assert s.picker_origin() == origin && s.buffers.open_ids().len() == 1
+        answer_follow(mut s, work, replies, 6)
+        assert !s.pump_follow(work, replies, true, 7)
+        let .Ok(job) = move work.try_recv() else { assert false; return }
+        let FollowWork { serial, request } = move job
+        let result = try FollowRequest.run(move request, .None)
+        std.sys.write_text(replacement, "row one\nrow two")?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(replacement), std.path.OsPath.from_str(target))?
+        assert replies.try_send(FollowReply { serial, result: move result }).is_ok()
+        assert s.pump_follow(work, replies, true, 8)
+        assert s.notice.contains("changed") && s.follow.pending.is_none()
+        assert s.picker_origin() == origin && s.buffers.open_ids().len() == 1
+        assert s.workspace.active().alternate.is_none()
+        s.begin_follow(true, dir.path(), 9)?
+        assert !s.pump_follow(work, replies, true, 10)
+        // A hypothetical background revision from the same pane must also
+        // invalidate the origin, without publishing or restoring old text.
+        s.document_input(.Text("A"), 11)
+        s.document_input(.Text("!"), 12)
+        s.document_input(.Escape, 13)
+        answer_follow(mut s, work, replies, 14)
+        assert s.notice == "File follow canceled"
+        assert origin.item == .Some(s.active.id) && s.picker_origin().revision != origin.revision
+        assert s.buffers.open_ids().len() == 1 && s.buffers.get(s.active.id) is .Some(b) && b.dirty()
+        assert std.sys.Fs.read_text(path)? == "target.txt:2:2"
+    }
+}

@@ -1,0 +1,328 @@
+namespace den.markdown;
+
+@derive(Copy, Eq, std.Show)
+pub enum Space { Source, Rendered }
+
+@derive(Copy, Eq, std.Show)
+pub enum Direction { Forward, Backward }
+
+/// The `headings` vector is the outline, in document order. This returns the destination byte
+/// for a counted `]]` / `[[` (or an exact-level `[1` through `]6`). No match leaves the caret alone.
+/// Backward motion excludes the heading containing the caret, but includes one ending at it.
+pub fn Snapshot.heading_jump(s: Snapshot, space: Space, cursor: u64, direction: Direction, count: u64, level: Option<u8>) -> Option<u64> {
+    jump_heading(s.headings.view_of(), space, cursor, direction, count, level)
+}
+
+/// The same motion over an outline without requiring a window or generated buffer.
+pub fn jump_heading(headings: [Heading], space: Space, cursor: u64, direction: Direction, count: u64, level: Option<u8>) -> Option<u64> {
+    let at = heading_partition(headings, space, cursor, direction)
+    let remaining = std.num.max(1, count)
+    while if direction is .Forward { at < headings.len } else { at > 0 } {
+        if direction is .Backward { at -= 1 }
+        let h = headings[at]
+        if level.is_none() || level == .Some(h.level) {
+            remaining -= 1
+            if remaining == 0 { return .Some(heading_range(h, space).start) }
+        }
+        if direction is .Forward { at += 1 }
+    }
+    .None
+}
+
+/// Parent indices from the outermost heading to the last heading at or before the caret.
+pub fn Snapshot.heading_trail(s: Snapshot, space: Space, cursor: u64) -> Vec<u64> {
+    heading_path(s.headings.view_of(), space, cursor)
+}
+
+/// Lookup is logarithmic plus at most six ancestors, independent of document size.
+fn heading_path(headings: [Heading], space: Space, cursor: u64) -> Vec<u64> {
+    let after = heading_partition(headings, space, cursor, .Forward)
+    let out: Vec<u64> = []
+    if after == 0 { return out }
+    let parent: Option<u64> = .Some(after - 1)
+    while parent is .Some(i) {
+        out.push(i)
+        parent = headings[i].parent
+    }
+    out.reverse()
+    out
+}
+
+pub fn Snapshot.media_jump(s: Snapshot, cursor: u64, direction: Direction, count: u64, kind: MediaKind) -> Option<u64> {
+    let remaining = std.num.max(1, count)
+    let items = s.media.view_of()
+    let at = 0u64
+    let high = items.len
+    while at < high {
+        let mid = at + (high - at) / 2
+        let range = items[mid].range
+        let before = if direction is .Forward { range.start <= cursor } else { range.end <= cursor }
+        if before { at = mid + 1 } else { high = mid }
+    }
+    while if direction is .Forward { at < items.len } else { at > 0 } {
+        if direction is .Backward { at -= 1 }
+        if items[at].kind == kind {
+            remaining -= 1
+            if remaining == 0 { return .Some(items[at].range.start) }
+        }
+        if direction is .Forward { at += 1 }
+    }
+    .None
+}
+
+/// Inspect, but do not resolve or open, the safe destination under a rendered caret.
+pub fn Snapshot.link_at(s: Snapshot, byte: u64) -> Option<view str> {
+    link_target(s.links.view_of(), byte)
+}
+
+priv fn link_target(links: [Link], byte: u64) -> Option<view str> {
+    let low = 0u64
+    let high = links.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        if links[mid].range.end <= byte { low = mid + 1 } else { high = mid }
+    }
+    if low < links.len && links[low].range.start <= byte { .Some(links[low].destination) } else { .None }
+}
+
+/// Look up a same-document heading fragment, without the leading `#`.
+pub fn Snapshot.anchor(s: Snapshot, fragment: str) -> Option<u64> {
+    let at = s.anchors.get(fragment) ?? { return .None }
+    .Some(at)
+}
+
+pub fn Snapshot.marks_at(s: Snapshot, byte: u64) -> Marks {
+    let spans = s.spans.view_of()
+    let low = 0u64
+    let high = spans.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        if spans[mid].range.end <= byte { low = mid + 1 } else { high = mid }
+    }
+    if low < spans.len && spans[low].range.start <= byte { spans[low].marks } else { Marks {} }
+}
+
+/// First projected row with an exact contribution from the given source row (for Git signs).
+pub fn Snapshot.rendered_row(s: Snapshot, source_row: u64) -> Option<u64> {
+    let rows = s.origins.view_of()
+    let i = first_origin(rows, source_row)
+    if i < rows.len && rows[i].source == source_row { .Some(rows[i].rendered) } else { .None }
+}
+
+/// First `gm` alignment: exact projection or the nearest preceding visible passage, else row 0.
+pub fn Snapshot.aligned_row(s: Snapshot, source_row: u64) -> u64 {
+    aligned_passage(s.origins.view_of(), source_row)
+}
+
+priv fn aligned_passage(rows: [RowOrigin], source_row: u64) -> u64 {
+    let i = first_origin(rows, source_row)
+    if i < rows.len && rows[i].source == source_row { rows[i].rendered }
+    else if i > 0 { rows[i - 1].rendered }
+    else { 0 }
+}
+
+/// First contributing source row, if any. Generated separators have no source row.
+pub fn Snapshot.source_row(s: Snapshot, rendered_row: u64) -> Option<u64> {
+    for row in s.origins { if row.rendered == rendered_row { return .Some(row.source) } }
+    .None
+}
+
+fn ReaderMetadata.source_passage(s: ReaderMetadata, rendered_row: u64) -> u64 {
+    let found = RowOrigin { source: 0, rendered: 0 }
+    for row in s.origins {
+        if row.rendered == rendered_row { return row.source }
+        if row.rendered < rendered_row && row.rendered >= found.rendered { found = row }
+    }
+    found.source
+}
+
+/// The editor owns projected text; the source stays in its original buffer.
+struct ReaderMetadata {
+    spans: Vec<StyleSpan>,
+    syntax: Vec<den.syntax.Span>,
+    headings: Vec<Heading>,
+    priv links: Vec<Link>,
+    priv anchors: Map<str, u64>,
+    priv origins: Vec<RowOrigin>,
+}
+
+struct ReaderText { text: str, verbatim: Vec<Range>, metadata: ReaderMetadata }
+
+fn Snapshot.into_reader(move s: Snapshot) -> ReaderText {
+    let Snapshot { text, spans, syntax, headings, links, anchors, origins, verbatim, .. } = move s
+    let metadata = ReaderMetadata { spans: move spans, syntax: move syntax, headings: move headings,
+        links: move links, anchors: move anchors, origins: move origins }
+    ReaderText { text: move text, verbatim: move verbatim, metadata: move metadata }
+}
+
+fn ReaderMetadata.link_at(s: ReaderMetadata, byte: u64) -> Option<view str> { link_target(s.links.view_of(), byte) }
+fn ReaderMetadata.anchor(s: ReaderMetadata, fragment: str) -> Option<u64> {
+    let at = s.anchors.get(fragment) ?? { return .None }
+    .Some(at)
+}
+fn ReaderMetadata.aligned_row(s: ReaderMetadata, row: u64) -> u64 { aligned_passage(s.origins.view_of(), row) }
+
+pub fn Snapshot.row_at(s: Snapshot, space: Space, byte: u64) -> u64 {
+    find_row(if space is .Source { s.source_starts.view_of() } else { s.rendered_starts.view_of() }, byte)
+}
+
+pub fn Snapshot.row_start(s: Snapshot, space: Space, row: u64) -> Option<u64> {
+    let starts = if space is .Source { s.source_starts.view_of() } else { s.rendered_starts.view_of() }
+    if row < starts.len { .Some(starts[row]) } else { .None }
+}
+
+priv fn first_origin(rows: [RowOrigin], row: u64) -> u64 {
+    let low = 0u64
+    let high = rows.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        if rows[mid].source < row { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+fn heading_range(h: Heading, space: Space) -> Range { if space is .Source { h.source } else { h.rendered } }
+
+priv fn heading_partition(headings: [Heading], space: Space, caret: u64, direction: Direction) -> u64 {
+    let low = 0u64
+    let high = headings.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        let range = heading_range(headings[mid], space)
+        let before = if direction is .Backward { range.end <= caret } else { range.start <= caret }
+        if before { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn line_starts(text: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at = 0u64
+    while at < text.len() {
+        let next = std.bytes.find_byte(text, at, text.len(), '\n')
+        if next == text.len() { break }
+        at = next + 1
+        starts.push(at)
+    }
+    starts
+}
+
+priv fn find_row(starts: [u64], byte: u64) -> u64 {
+    let low = 0u64
+    let high = starts.len
+    while low + 1 < high {
+        let mid = low + (high - low) / 2
+        if starts[mid] <= byte { low = mid } else { high = mid }
+    }
+    low
+}
+
+priv fn resolve_origins(raw: [Origin], source: [u64], rendered: [u64], end: u64) -> Vec<RowOrigin> {
+    let rows: Vec<RowOrigin> = []
+    for origin in raw {
+        if origin.source.start >= origin.source.end || origin.rendered >= end { continue }
+        let target = find_row(rendered, origin.rendered)
+        let start = find_row(source, origin.source.start)
+        let stop = find_row(source, origin.source.end - 1)
+        for row in start..stop + 1 { rows.push(RowOrigin { source: row, rendered: target }) }
+    }
+    rows.sort_by(|a, b| if a.source != b.source { a.source.cmp(b.source) } else { a.rendered.cmp(b.rendered) })
+    let keep = 0u64
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if keep == 0 || rows[keep - 1] != row { rows[keep] = row; keep += 1 }
+    }
+    rows.truncate(keep)
+    rows
+}
+
+priv fn normalize_title(bytes: [u8]) -> str {
+    let text = std.bytes.to_str(bytes) ?? ""
+    let title: str = ""
+    let gap = false
+    let at = 0u64
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if std.text.is_whitespace(c.c) { gap = title.len() > 0 }
+        else {
+            if gap { std.text.push_char(mut title, std.text.Char(32)); gap = false }
+            std.text.push_char(mut title, c.c)
+        }
+    }
+    title
+}
+
+priv fn slug(title: str) -> str {
+    let id: str = ""
+    let at = 0u64
+    while at < title.len() {
+        let ch = std.text.decode_char(title, at)
+        at += ch.len
+        if id.len() == 0 && !std.text.is_alphabetic(ch.c) { continue }
+        if ch.c == 32 { std.text.push_char(mut id, std.text.Char(45)) }
+        else if std.text.is_alphanumeric(ch.c) || ch.c == 45 || ch.c == 46 || ch.c == 95 {
+            std.text.push_char(mut id, std.text.lower_char(ch.c))
+        }
+    }
+    if id.len() == 0 { "section" } else { id }
+}
+
+priv fn add_heading(mut p: Projection, source: Range, rendered: Range, level: u8, move title: str) {
+    let id = slug(title)
+    let number = p.anchor_counts.get(id) ?? 0u64
+    let key = if number == 0 { id.clone() } else { "$id-$number" }
+    while p.anchors.contains(key) {
+        number += 1
+        key = "$id-$number"
+    }
+    p.anchor_counts.insert(move id, number + 1)
+    p.anchors.insert(key.clone(), rendered.start)
+    push_heading(mut p.headings, source, rendered, level, move title, move key)
+}
+
+priv fn push_heading(mut headings: Vec<Heading>, source: Range, rendered: Range, level: u8, move title: str, move anchor: str) {
+    let n = headings.len()
+    let parent: Option<u64> = if n == 0 { .None } else { .Some(n - 1) }
+    while parent is .Some(i) {
+        if headings[i].level < level { break }
+        parent = headings[i].parent
+    }
+    headings.push(Heading { source, rendered, level, title: move title, anchor: move anchor, parent })
+}
+
+/// Read the live source outline without projecting body text, mapping rows,
+/// styling fences, or building a reader. Headings use the reader's parser and
+/// title normalization; only their source offsets are populated here.
+fn source_headings(source: str) -> Vec<Heading> fails { TooLarge } {
+    if source.len() > MAX_SOURCE_BYTES { fail TooLarge { limit: MAX_SOURCE_BYTES } }
+    let headings: Vec<Heading> = []
+    let extension_end = 0u64
+    md.parse_events(source, .Gfm) { batch, mut parser =>
+        let containers = 0u64
+        for i in 0..batch.events.len {
+            let event = batch.events[i]
+            let range = raw_range(batch.sources[i])
+            if range.start < extension_end { continue }
+            if pandoc_slot(source, range.start, event, containers == 0) {
+                let next = range.start
+                if parse_pandoc(source, mut next).is_some() { extension_end = next; continue }
+            }
+            match event {
+                .Heading { level, text } => {
+                    let part = project_inline(batch, text, mut parser, Marks {}, false)
+                    let title = normalize_title(part.text.view_of())
+                    if !title.is_empty() {
+                        push_heading(mut headings, range, Range { start: 0, end: 0 }, level.to_u8(), move title, "")
+                    }
+                },
+                .Quote { count } => { containers += count },
+                .EndQuote { count } => { containers -= count },
+                .Item { position, .. } => if position is .First { containers += 1 },
+                .EndList { count, .. } => { containers -= count },
+                _ => (),
+            }
+        }
+    }
+    move headings
+}

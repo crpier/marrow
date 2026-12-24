@@ -1,0 +1,327 @@
+namespace den.history;
+
+priv fn landing(move step: Option<Landing>, text: str, caret: u64) -> bool {
+    match move step {
+        .Some(at) => at.text == text && at.caret == caret,
+        .None => false,
+    }
+}
+
+priv fn has_parent(h: History, child: u64, parent: u64) -> bool {
+    if h.entry(child) is .Some(e) { e.parent == Option<u64>.Some(parent) } else { false }
+}
+
+test "history retains forks and uses the selected route with recorded carets" {
+    let h = History.new("base")
+    assert !h.is_dirty() && h.saved_id() == 0
+    assert h.undo("base")?.is_none()
+    assert h.record_change("base", 1, "base!", 4)?
+    assert h.record_change("base!", 2, "old branch", 7)?
+    assert landing(h.undo("old branch")?, "base!", 2)
+    assert h.record_change("base!", 3, "new branch", 6)?
+    assert h.record_change("new branch", 1, "new leaf", 5)?
+    h.mark_saved()
+    assert h.saved_id() == 4 && !h.is_dirty()
+    assert landing(h.visit("new leaf", 2)?, "old branch", 7)
+    assert h.is_dirty() && h.len() == 5 && h.current_id() == 2
+    assert has_parent(h, 2, 1) && has_parent(h, 3, 1) && has_parent(h, 4, 3)
+    assert landing(h.undo("old branch")?, "base!", 2)
+    assert h.redo_branches() == [2u64, 3u64]
+    assert !h.choose_redo_branch(4) && !h.choose_redo_branch(0)
+    assert landing(h.redo("base!")?, "old branch", 7)
+    assert landing(h.undo("old branch")?, "base!", 2)
+    assert h.choose_redo_branch(3)
+    assert landing(h.redo("base!")?, "new branch", 6)
+    assert landing(h.redo("new branch")?, "new leaf", 5)
+    assert !h.is_dirty()
+    assert landing(h.visit("new leaf", 0)?, "base", 1)
+    assert h.visit("base", 999)?.is_none() && h.current_id() == 0
+}
+
+test "history groups overlapping changes with UTF-8 byte carets and exact newlines" {
+    let h = History.new("é\r\nαx")
+    h.begin_group()
+    // Shared leading byte (é/ê) and shared trailing byte (α/ñ) both straddle scalar boundaries.
+    assert h.record_change("é\r\nαx", 2, "ê\r\nñx", 4)?
+    assert h.record_change("ê\r\nñx", 6, "ê\r\n👩‍💻", 15)?
+    assert !h.record_change("ê\r\n👩‍💻", 0, "ê\r\n👩‍💻", 0)?
+    assert h.len() == 2
+    assert h.nodes[1].changes.len() == 2
+    assert h.nodes[1].changes[1].removed == "ñx"
+    h.mark_saved() // Seals even an active group, so the saved node cannot change.
+    assert h.record_change("ê\r\n👩‍💻", 4, "ê\r\n👩‍💻\n", 16)?
+    assert h.is_dirty() && h.saved_id() == 1 && h.len() == 3
+    assert landing(h.undo("ê\r\n👩‍💻\n")?, "ê\r\n👩‍💻", 4)
+    assert !h.is_dirty()
+    assert landing(h.undo("ê\r\n👩‍💻")?, "é\r\nαx", 2)
+    assert landing(h.redo("é\r\nαx")?, "ê\r\n👩‍💻", 15)
+}
+
+test "history rejects stale text and invalid caret without committing a revision" {
+    let h = History.new("café")
+    let stale = try { let _ = h.record_change("cafe", 0, "tea", 0)?; false } catch {
+        e => e is .StaleText,
+    }
+    let invalid = try { let _ = h.record_change("café", 4, "tea", 0)?; false } catch {
+        e => e is .Invalid,
+    }
+    assert stale && invalid && h.len() == 1
+    assert h.record_change("café", 0, "café!", 5)?
+    // Even if the splice matches, unrelated bytes may not have drifted.
+    let drifted = try { let _ = h.undo("cafè!")?; false } catch { e => e is .StaleText }
+    assert drifted && h.current_id() == 1
+    assert landing(h.undo("café!")?, "café", 0)
+}
+
+priv fn state_file(state: str, doc: str) -> str {
+    let (_, dir) = state_dirs(state)
+    sidecar_path(dir, doc)
+}
+
+test "history without a live digest authenticates untouched bytes before accepting a snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-live-history-digest")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = dir.join("state")?
+        let path = dir.join("note.txt")?
+        let h = History.new("base suffix")
+        h.record_live_splice(0, "base", "new", 0, 0)
+        h.mark_saved()
+        let current = h.current_id()
+        assert h.matches_saved_text("new suffix")
+        // Untouched drift passes splice checks but fails the root digest;
+        // drift in the inserted bytes fails during rewind itself.
+        for stale in ["new Suffix", "NEW suffix"] {
+            assert !h.matches_saved_text(stale)
+            let stale_undo = try { let _ = h.undo(stale)?; false } catch {
+                Error.StaleText => true,
+                _ => ?,
+            }
+            assert stale_undo
+            let stale_record = try { let _ = h.record_change(stale, 0, "other", 0)?; false } catch {
+                Error.StaleText => true,
+                _ => ?,
+            }
+            assert stale_record
+            let stale_save = try { h.persist(state, path, stale)?; false } catch {
+                Error.StaleText => true,
+                _ => ?,
+            }
+            assert stale_save
+            assert h.current_id() == current && h.saved_id() == current && h.len() == 2
+            assert !std.sys.Fs.exists(state)?
+        }
+        h.persist(state, path, "new suffix")?
+        let .Some(reopened) = move restore(state, path, "new suffix")? else { assert false; return }
+        let .Some(undone) = move reopened.undo("new suffix")? else { assert false; return }
+        assert undone.text == "base suffix"
+    }
+}
+
+test "history persists a fork privately and restores only matching bytes and path" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-history-fork")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("é notes.txt")?
+        let other_doc = temp.join("copy.txt")?
+        let h = History.new("old\r\n")
+        assert restore(state, doc, "old\r\n")?.is_none()
+        h.begin_group()
+        assert h.record_change("old\r\n", 1, "é\r\n", 2)?
+        assert h.record_change("é\r\n", 2, "é!\r\n", 3)?
+        h.end_group()
+        assert landing(h.undo("é!\r\n")?, "old\r\n", 1)
+        assert h.record_change("old\r\n", 0, "new\r\n👩‍💻", 5)?
+        let saved_text = "new\r\n👩‍💻"
+        std.sys.write_text(doc, saved_text)?
+        h.mark_saved()
+        h.persist(state, doc, std.sys.Fs.read_text(doc)?)?
+        let path = state_file(state, doc)
+        let (_, store) = state_dirs(state)
+        assert std.sys.Fs.stat(store)?.mode & 0o777u16 == 0o700u16
+        assert std.sys.Fs.stat(path)?.mode & 0o777u16 == 0o600u16
+        assert std.sys.Fs.list(store)?.len() == 1
+        assert restore(state, other_doc, saved_text)?.is_none()
+        std.sys.write_text(doc, "new\n👩‍💻")?
+        assert restore(state, doc, std.sys.Fs.read_text(doc)?)?.is_none()
+        std.sys.write_text(doc, saved_text)?
+        let .Some(reopened) = restore(state, doc, std.sys.Fs.read_text(doc)?)? else { assert false; return }
+        assert reopened.len() == 3 && reopened.saved_id() == 2 && reopened.current_id() == 2
+        assert !reopened.is_dirty()
+        assert landing(reopened.undo(saved_text)?, "old\r\n", 0)
+        assert reopened.redo_branches() == [1u64, 2u64]
+        assert landing(reopened.redo("old\r\n")?, saved_text, 5)
+        assert landing(reopened.visit(saved_text, 1)?, "é!\r\n", 3)
+        assert landing(reopened.undo("é!\r\n")?, "old\r\n", 1)
+        assert reopened.choose_redo_branch(2)
+        assert landing(reopened.redo("old\r\n")?, saved_text, 5)
+    }
+}
+
+test "history atomically replaces the sidecar without rewriting its old inode" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-history-replace")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note")?
+        let original = History.new("base")
+        original.persist(state, doc, "base")?
+        let path = state_file(state, doc)
+        let alias = temp.join("old inode")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        let bytes = std.sys.Fs.read(path)?
+        assert original.record_change("base", 0, "saved", 1)?
+        let unsaved = try { original.persist(state, doc, "saved")?; false } catch {
+            Error.Unsaved => true,
+            _ => ?,
+        }
+        assert unsaved && std.sys.Fs.read(path)? == bytes
+        original.mark_saved()
+        original.persist(state, doc, "saved")?
+        assert std.sys.Fs.read(alias)? == bytes
+        assert std.sys.Fs.read(path)? != bytes
+        assert restore(state, doc, "base")?.is_none()
+        assert restore(state, doc, "saved")?.is_some()
+        let (_, store) = state_dirs(state)
+        assert std.sys.Fs.list(store)?.len() == 1
+    }
+}
+
+priv fn invalid_restore(state: str, doc: str, text: str) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { let _ = restore(state, doc, text)?; false } catch {
+        Error.Invalid => true,
+        _ => ?,
+    }
+}
+
+test "history rejects corruption even on an abandoned branch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-history-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note")?
+        let h = History.new("base")
+        assert h.record_change("base", 0, "é", 2)?
+        assert landing(h.undo("é")?, "base", 0)
+        assert h.record_change("base", 1, "latest", 5)?
+        h.mark_saved()
+        h.persist(state, doc, "latest")?
+        let path = state_file(state, doc)
+        let good = std.sys.Fs.read(path)?
+        let abandoned = HEADER_BYTES + NODE_BYTES
+        let change = abandoned + NODE_BYTES
+        for offset in [abandoned, abandoned + 4, abandoned + 12, change, change + 8, change + CHANGE_BYTES] {
+            let bad = std.bytes.Bytes.from_vec(good.clone())
+            // Self-parent, non-child preferred revision, caret inside é,
+            // mismatched splice offset, truncated UTF-8, or wrong removed bytes.
+            bad.put_u32_le(offset, 1u32)
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bad))?
+            assert invalid_restore(state, doc, "latest")?
+        }
+        let extra = good.clone()
+        extra.push(0u8)
+        std.sys.Fs.write(path, extra)?
+        assert invalid_restore(state, doc, "latest")?
+        std.sys.Fs.write(path, good.slice(0, good.len() - 1))?
+        assert invalid_restore(state, doc, "latest")?
+    }
+}
+
+test "history rejects excessive reads and writes without publishing a partial replacement" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("den-history-bounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note")?
+        let h = History.new("base")
+        h.persist(state, doc, "base")?
+        let path = state_file(state, doc)
+        let initial = std.sys.Fs.read(path)?
+        // Synthesize the oversized tree directly; limits must not truncate live history.
+        for _ in 0..MAX_NODES { h.nodes.push(Revision {}) }
+        let write_limit = try { h.persist(state, doc, "base")?; false } catch {
+            Error.Limit => true,
+            _ => ?,
+        }
+        assert write_limit && std.sys.Fs.read(path)? == initial
+        let oversized = std.bytes.Bytes.from_vec(initial.clone())
+        oversized.put_u32_le(44, (MAX_NODES + 1).to_u32())
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move oversized))?
+        let count_limit = try { let _ = restore(state, doc, "base")?; false } catch {
+            Error.Limit => true,
+            _ => ?,
+        }
+        assert count_limit
+        let oversized = std.bytes.Bytes.from_vec(initial.clone())
+        oversized.put_u32_le(HEADER_BYTES + 16, (MAX_CHANGES + 1).to_u32())
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move oversized))?
+        let change_limit = try { let _ = restore(state, doc, "base")?; false } catch {
+            Error.Limit => true,
+            _ => ?,
+        }
+        assert change_limit
+        // A sparse file exercises the actual size gate without allocating 64 MiB.
+        {
+            let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            std.os.ftruncate(mut fd, MAX_FILE_BYTES + 1)?
+        }
+        let byte_limit = try { let _ = restore(state, doc, "base")?; false } catch {
+            Error.Limit => true,
+            _ => ?,
+        }
+        assert byte_limit
+    }
+}
+
+test "history persists and reopens 193 small middle edits in a 1 MiB document" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-large-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = dir.join("state")?
+        let path = dir.join("note.txt")?
+        let mid = 512 * 1024u64
+        let half = std.text.repeat("a", mid)
+        let before = "$half$half"
+        let h = History.new(before)
+        for i in 0..193u64 { h.record_live_splice(mid + i, "", "~", mid + i, mid + i) }
+        h.mark_saved()
+        let added = std.text.repeat("~", 193)
+        let saved = "$half$added$half"
+        h.persist(state, path, saved)?
+        let .Some(reopened) = move restore(state, path, saved)? else { assert false; return }
+        assert reopened.len() == 194 && reopened.saved_id() == 193
+        let .Some(undone) = move reopened.undo(saved)? else { assert false; return }
+        assert undone.text.len() == before.len() + 192 && undone.caret == mid + 192
+        let .Some(redo) = move reopened.redo(undone.text)? else { assert false; return }
+        assert redo.text == saved
+    }
+}
+
+test "history refuses symlink sidecars and leaves their targets untouched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-history-symlink")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note")?
+        let h = History.new("base")
+        h.persist(state, doc, "base")?
+        let path = state_file(state, doc)
+        let target = temp.join("outside")?
+        std.sys.Fs.rename(path, target)?
+        let initial = std.sys.Fs.read(target)?
+        std.sys.Fs.symlink(target, path)?
+        let unsafe_read = try { let _ = restore(state, doc, "base")?; false } catch {
+            Error.UnsafeStorage => true,
+            _ => ?,
+        }
+        let unsafe_write = try { h.persist(state, doc, "base")?; false } catch {
+            Error.UnsafeStorage => true,
+            _ => ?,
+        }
+        assert unsafe_read && unsafe_write
+        assert std.sys.Fs.read(target)? == initial
+        assert std.sys.Fs.stat(path)?.kind == .Symlink
+    }
+}

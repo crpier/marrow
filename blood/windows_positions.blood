@@ -1,0 +1,273 @@
+namespace den.windows
+
+@derive(Copy)
+priv struct Splice { start: u64, removed: u64, inserted: u64 }
+
+@derive(Copy)
+priv struct LineShift {
+    first: u64 = 0,
+    removed: u64 = 0,
+    inserted: u64 = 0,
+    move_first: bool = false,
+    move_last: bool = false,
+}
+
+@derive(Copy)
+priv struct Change { bytes: Splice, lines: LineShift = LineShift {} }
+
+/// Snapshot text only when another pane, alternate, or tab needs translation.
+/// The active tab's item position is captured when the active window parks.
+pub fn Workspace.has_parked_position(w: Workspace, id: den.buffers.Id, source: den.layout.PaneId) -> bool {
+    if w.open_elsewhere(id) { return true }
+    for entry in w.tabs[w.active_index].markdown_memory {
+        if entry.visit.item == id && entry.pane != source { return true }
+    }
+    for window in w.tabs[w.active_index].windows {
+        if window.id != source && window.current.item == id { return true }
+        if window.alternate is .Some(visit) && visit.item == id { return true }
+        if window.before_review is .Some(visit) && visit.item == id { return true }
+    }
+    false
+}
+
+/// Infer one replacement from a before/after pair, preferring the longest
+/// common prefix, then suffix. Repeated text can make the true edit location
+/// ambiguous; callers with the exact span should use `remap_splice` instead.
+pub fn Workspace.remap_edit(mut w: Workspace, id: den.buffers.Id, before: str, after: str,
+    source: Option<den.layout.PaneId>)
+{
+    w.remap_edit_near(id, before, after, source, .None)
+}
+
+/// For repeated bytes, choose the equally small splice closest to the editor's
+/// caret hint. An aggregate editor key may still affect several separate ranges.
+pub fn Workspace.remap_edit_near(mut w: Workspace, id: den.buffers.Id, before: str, after: str,
+    source: Option<den.layout.PaneId>, hint: Option<u64>)
+{
+    if before == after { return }
+    let first = infer_splice(before, after, hint)
+    let edits = split_interior(before, after, first)
+    let changes: Vec<Change> = []
+    let row = 0u64
+    let last_end = 0u64
+    for edit in edits {
+        let patch = edit.splice
+        let old_end = edit.old + patch.removed
+        let new_end = patch.start + patch.inserted
+        row += newlines(before, last_end, edit.old)
+        let added = newlines(after, patch.start, new_end)
+        let lines = shift_lines(before, edit.old, old_end, row, newlines(before, edit.old, old_end), added)
+        changes.push(Change { bytes: patch, lines })
+        row += added
+        last_end = old_end
+    }
+    w.remap_changes(id, after, changes.view_of(), source)
+}
+
+priv fn infer_splice(before: str, after: str, hint: Option<u64>) -> Splice {
+    let common = std.num.min(before.len(), after.len())
+    let prefix: u64 = 0
+    while prefix < common && before.byte(prefix) == after.byte(prefix) { prefix += 1 }
+    prefix = before.floor_char_boundary(prefix)
+    let tail: u64 = 0
+    let tail_limit = if hint is .Some(_) { common } else { common - prefix }
+    while tail < tail_limit && before.byte(before.len() - tail - 1) == after.byte(after.len() - tail - 1) {
+        tail += 1
+    }
+    let kept = std.num.min(common, prefix + tail)
+    let first = kept - tail
+    let wanted = std.num.clamp(hint ?? prefix, first, prefix)
+    let start = before.floor_char_boundary(wanted)
+    tail = std.num.min(tail, kept - start)
+    while !before.is_char_boundary(before.len() - tail) || !after.is_char_boundary(after.len() - tail) {
+        tail -= 1
+    }
+    Splice { start, removed: before.len() - start - tail, inserted: after.len() - start - tail }
+}
+
+// An editor key or its undo can touch multiple sites (e.g. a surround or
+// a substitute). Keep matching interior islands in small aggregate changes.
+// This is bounded, not a document diff: large/ambiguous edits use the splice.
+priv fn split_interior(before: str, after: str, first: Splice) -> Vec<IslandGap> {
+    let budget = 32 * 1024u64
+    let output: Vec<IslandGap> = []
+    let pending: Vec<IslandGap> = [IslandGap { old: first.start, splice: first }]
+    while move pending.try_pop() is .Some(gap) {
+        let p = gap.splice
+        if p.removed == 0 || p.inserted == 0 || p.removed > budget / p.inserted {
+            output.push(gap)
+            continue
+        }
+        budget -= p.removed * p.inserted
+        let old: view str = before[gap.old..gap.old + p.removed]
+        let new: view str = after[p.start..p.start + p.inserted]
+        if anchor(old, new) is .Some(kept) {
+            let end_old = kept.old + kept.len
+            let end_new = kept.new + kept.len
+            if end_old < p.removed || end_new < p.inserted {
+                pending.push(IslandGap { old: gap.old + end_old, splice: Splice { start: p.start + end_new,
+                    removed: p.removed - end_old, inserted: p.inserted - end_new } })
+            }
+            if kept.old != 0 || kept.new != 0 {
+                pending.push(IslandGap { old: gap.old, splice: Splice { start: p.start,
+                    removed: kept.old, inserted: kept.new } })
+            }
+        } else { output.push(gap) }
+    }
+    move output
+}
+
+@derive(Copy)
+priv struct IslandGap { old: u64, splice: Splice }
+@derive(Copy)
+priv struct Island { old: u64 = 0, new: u64 = 0, len: u64 = 0 }
+
+/// Longest common contiguous run, with cuts at UTF-8 boundaries. The caller
+/// charges the rectangle before this backward-in-place DP examines it.
+priv fn anchor(old: str, new: str) -> Option<Island> {
+    let runs = Vec.filled(new.len() + 1, 0u64)
+    let best = Island {}
+    for i in 1..old.len() + 1 {
+        let j = new.len()
+        while j > 0 {
+            let len = if old.byte(i - 1) == new.byte(j - 1) { runs[j - 1] + 1 } else { 0 }
+            runs[j] = len
+            if len >= 4 && len > best.len && old.is_char_boundary(i) && new.is_char_boundary(j) {
+                let a = i - len
+                let b = j - len
+                while a < i && (!old.is_char_boundary(a) || !new.is_char_boundary(b)) { a += 1; b += 1 }
+                if i - a >= 4 && i - a > best.len { best = Island { old: a, new: b, len: i - a } }
+            }
+            j -= 1
+        }
+    }
+    if best.len == 0 { .None } else { .Some(best) }
+}
+
+priv fn newlines(text: str, first: u64, end: u64) -> u64 {
+    let at = first
+    let count = 0u64
+    while at < end {
+        let lf = std.bytes.find_byte(text, at, end, '\n')
+        if lf == end { break }
+        count += 1
+        at = lf + 1
+    }
+    count
+}
+
+priv fn shift_lines(before: str, start: u64, end: u64, row: u64, removed: u64, inserted: u64) -> LineShift {
+    LineShift { first: row, removed, inserted,
+        move_first: start == end && (start == 0 || before.byte(start - 1) == '\n'),
+        move_last: removed != 0 && before.byte(end - 1) == '\n' }
+}
+
+/// Translate the disjoint, ordered ranges of an accepted substitute together.
+/// The unchanged text between replacements keeps its own caret and scroll anchors.
+pub fn Workspace.remap_substitute(mut w: Workspace, id: den.buffers.Id, before: str, after: str,
+    edits: [den.search.SubstituteEdit], source: den.layout.PaneId)
+{
+    let changes: Vec<Change> = []
+    let last_end = 0u64
+    let next_byte = 0u64
+    let row = 0u64
+    for edit in edits {
+        let span = edit.span
+        if span.start < last_end || span.end < span.start || span.end > before.len() { return }
+        next_byte += span.start - last_end
+        row += newlines(before, last_end, span.start)
+        let added = newlines(edit.text, 0, edit.text.len())
+        let old: view str = before[span.start..span.end]
+        if old != edit.text {
+            let lines = shift_lines(before, span.start, span.end, row, newlines(before, span.start, span.end), added)
+            changes.push(Change { bytes: Splice { start: next_byte, removed: span.end - span.start,
+                inserted: edit.text.len() }, lines })
+        }
+        next_byte += edit.text.len()
+        row += added
+        last_end = span.end
+    }
+    w.remap_changes(id, after, changes.view_of(), .Some(source))
+}
+
+/// Shift inactive carets and alternates in every tab. The editor owns the
+/// source window's result (including undo's caret); update it via set_position.
+/// `after` is the new text. `start`, `removed`, and `inserted` are byte counts
+/// of one actual replacement. Viewports keep their scroll state until paint.
+pub fn Workspace.remap_splice(mut w: Workspace, id: den.buffers.Id, after: str, start: u64,
+    removed: u64, inserted: u64, source: Option<den.layout.PaneId>)
+{
+    if (removed == 0 && inserted == 0) || start > after.len() || inserted > after.len() - start { return }
+    let changes = [Change { bytes: Splice { start, removed, inserted } }]
+    w.remap_changes(id, after, changes[0..1], source)
+}
+
+priv fn Workspace.remap_changes(mut w: Workspace, id: den.buffers.Id, after: str, changes: [Change],
+    source: Option<den.layout.PaneId>)
+{
+    for t in mut w.tabs {
+        for entry in mut t.items {
+            if entry.item == id { entry.position = remap_position(entry.position, after, changes) }
+        }
+        for entry in mut t.markdown_memory {
+            if entry.visit.item == id && source != .Some(entry.pane) {
+                entry.visit.position = remap_position(entry.visit.position, after, changes)
+            }
+        }
+        for window in mut t.windows {
+            if window.current.item == id && source != .Some(window.id) {
+                window.current.position = remap_position(window.current.position, after, changes)
+            }
+            if window.alternate is .Some(visit) && visit.item == id {
+                window.alternate = .Some(Visit { position: remap_position(visit.position, after, changes), ..visit })
+            }
+            if window.before_review is .Some(visit) && visit.item == id {
+                window.before_review = .Some(Visit { position: remap_position(visit.position, after, changes), ..visit })
+            }
+        }
+    }
+}
+
+priv fn remap_position(position: Position, after: str, changes: [Change]) -> Position {
+    let caret = position.cursor
+    let viewport = position.viewport
+    let top = viewport.top_line()
+    for change in changes {
+        caret = change.bytes.map_byte(caret)
+        top = change.lines.map_line(top)
+    }
+    viewport.set_top_line(top)
+    Position { cursor: normal_position(after, std.num.min(caret, after.len())), viewport }
+}
+
+priv fn Splice.map_byte(p: Splice, at: u64) -> u64 {
+    // Insertion attaches to the following text. A position inside removed
+    // bytes lands at the start of the replacement, not at its far edge.
+    if at < p.start { at }
+    else if at - p.start < p.removed { p.start }
+    else { std.num.min(at - p.removed, std.u64.MAX - p.inserted) + p.inserted }
+}
+
+priv fn LineShift.map_line(p: LineShift, at: u64) -> u64 {
+    if at < p.first { return at }
+    if at - p.first > p.removed { return at - p.removed + p.inserted }
+    if (at == p.first && p.move_first) || (at == p.first + p.removed && p.move_last) {
+        return p.first + p.inserted
+    }
+    p.first
+}
+
+priv fn normal_position(text: str, at: u64) -> u64 {
+    let caret = text.floor_char_boundary(at)
+    if caret == 0 { return 0 }
+    // prev_grapheme yields the last cluster of the prefix. If that cluster
+    // extends beyond the prefix in the full text, caret was inside it.
+    let prev = text.prev_grapheme(caret)
+    if text.next_grapheme(prev) > caret { caret = prev }
+    if caret == 0 || text.byte(caret - 1) == 10 { return caret }
+    if caret == text.len() || text.byte(caret) == 10
+        || (text.byte(caret) == 13 && caret + 1 < text.len() && text.byte(caret + 1) == 10) {
+        return text.prev_grapheme(caret)
+    }
+    caret
+}

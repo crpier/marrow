@@ -1,0 +1,392 @@
+namespace den.navigation
+
+/// Loaded locations are byte offsets on a stable buffer ID and follow splices.
+/// Saved locations reopen an existing file at explicit line/byte coordinates.
+@derive(Eq)
+pub enum Location {
+    Loaded { buffer: den.buffers.Id, offset: u64 },
+    Saved { path: str, line: u64, column: u64 },
+}
+
+pub fn SavedPosition.location(p: SavedPosition) -> Location {
+    .Saved { path: p.path.clone(), line: p.line, column: p.column }
+}
+
+@derive(Copy)
+pub enum Direction { Back, Forward }
+
+priv const PANE_JUMPS: u64 = 100
+priv const RUNS: u64 = 10000
+priv const RUN_PAUSE: u64 = 400000000
+
+priv struct Jump { target: Location, time: u64 }
+
+@derive(Copy)
+priv struct Run { motion: u64, count: u64, start: u64, end: u64 }
+
+priv struct Nearby {
+    buffer: den.buffers.Id,
+    runs: std.VecDeque<Run>,
+    last: Option<u64> = .None,
+}
+
+priv struct Trail {
+    pane: den.layout.PaneId,
+    entries: Vec<Jump> = [],
+    at: Option<u64> = .None,
+    previous: Option<Location> = .None,
+    definitions: Vec<Location> = [],
+    nearby: Option<Nearby> = .None,
+}
+
+pub struct Jumps {
+    priv panes: Vec<Trail> = [],
+    priv recorded: std.VecDeque<Jump>,
+    priv generation: u64 = 0,
+}
+
+/// Resolve the target without changing the trail; finish only after landing,
+/// forget a stale target, or discard the plan on cancellation. Plans belong to
+/// this Jumps instance and become invalid after incompatible trail changes.
+pub struct Travel {
+    target: Location,
+    priv pane: den.layout.PaneId,
+    priv generation: u64,
+    priv index: u64,
+    priv tip: Option<Jump>,
+}
+
+pub fn Jumps.new() -> Jumps { Jumps { recorded: std.VecDeque.new() } }
+
+priv fn Jumps.index(j: Jumps, pane: den.layout.PaneId) -> Option<u64> {
+    for i in 0..j.panes.len() {
+        if j.panes[i].pane == pane { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Jumps.ensure(mut j: Jumps, pane: den.layout.PaneId) -> u64 {
+    if j.index(pane) is .Some(i) { return i }
+    let i = j.panes.len()
+    j.panes.push(Trail { pane })
+    i
+}
+
+priv fn Trail.push(mut t: Trail, move jump: Jump) -> bool {
+    t.at = .None
+    if !t.entries.is_empty() && t.entries[t.entries.len() - 1].target == jump.target { return false }
+    while t.entries.len() >= PANE_JUMPS { let _ = t.entries.try_remove(0) }
+    t.entries.push(move jump)
+    true
+}
+
+/// Seed the initial pane from the newest up to 100 disk entries (oldest first).
+/// A loaded file should then be bound with `bind` before planning travel.
+pub fn Jumps.seed(mut j: Jumps, pane: den.layout.PaneId, saved: [SavedPosition]) {
+    let trail = Trail { pane }
+    let n = saved.len
+    for i in (n - std.num.min(n, PANE_JUMPS))..n {
+        trail.push(Jump { target: saved[i].location(), time: saved[i].timestamp })
+    }
+    let i = j.ensure(pane)
+    j.panes[i] = move trail
+    j.generation += 1
+}
+
+/// A new split inherits an independent copy, including the current position
+/// in traversal and definition origins, but not routine movement runs.
+pub fn Jumps.split(mut j: Jumps, source: den.layout.PaneId, destination: den.layout.PaneId) {
+    if source == destination { return }
+    let .Some(from) = j.index(source) else { return }
+    let old = j.panes[from]
+    let trail = Trail { pane: destination, entries: old.entries.clone(), at: old.at,
+        previous: old.previous.clone(), definitions: old.definitions.clone() }
+    let dest = j.ensure(destination)
+    j.panes[dest] = move trail
+    j.generation += 1
+}
+
+pub fn Jumps.remove(mut j: Jumps, pane: den.layout.PaneId) {
+    let .Some(i) = j.index(pane) else { return }
+    let _ = j.panes.try_remove(i)
+    j.generation += 1
+}
+
+pub fn Jumps.previous(j: Jumps, pane: den.layout.PaneId) -> Option<Location> {
+    let i = j.index(pane)?
+    j.panes[i].previous.clone()
+}
+
+pub fn Jumps.push_definition(mut j: Jumps, pane: den.layout.PaneId, move origin: Location) {
+    let i = j.ensure(pane)
+    j.panes[i].push_definition(move origin)
+}
+
+priv fn Trail.push_definition(mut t: Trail, move origin: Location) {
+    if t.definitions.len() == PANE_JUMPS { let _ = t.definitions.try_remove(0) }
+    t.definitions.push(move origin)
+}
+
+pub fn Jumps.pop_definition(mut j: Jumps, pane: den.layout.PaneId) -> Option<Location> {
+    let i = j.index(pane)?
+    j.panes[i].definitions.try_pop()
+}
+
+/// Record only successful deliberate departures, not routine movement or
+/// travel itself. Appending after a backward trip preserves newer entries.
+pub fn Jumps.record(mut j: Jumps, pane: den.layout.PaneId, move origin: Location, time: u64) {
+    let i = j.ensure(pane)
+    let entry = Jump { target: origin.clone(), time }
+    j.panes[i].previous = .Some(move origin)
+    j.panes[i].nearby = .None
+    if j.panes[i].push(entry.clone()) {
+        if j.recorded.len() == MAX_SAVED { let _ = j.recorded.pop_front() }
+        j.recorded.push_back(move entry)
+    }
+    j.generation += 1
+}
+
+pub fn Jumps.plan(j: Jumps, pane: den.layout.PaneId, current: Option<Location>,
+    direction: Direction, count: u64, time: u64) -> Option<Travel> {
+    if count == 0 { return .None }
+    let t = j.panes[j.index(pane)?]
+    let n = t.entries.len()
+    if n == 0 { return .None }
+    let tip: Option<Jump> = .None
+    let from = if t.at is .Some(i) { i }
+        else if direction is .Forward { return .None }
+        else if current is .Some(at) && at == t.entries[n - 1].target { n - 1 }
+        else {
+            if current is .Some(at) { tip = .Some(Jump { target: at.clone(), time }) }
+            n
+        }
+    let index = if direction is .Back { from - std.num.min(from, count) }
+        else { from + std.num.min(n - 1 - from, count) }
+    if index == from { return .None }
+    .Some(Travel { target: t.entries[index].target.clone(), pane, generation: j.generation, index, tip: move tip })
+}
+
+/// After a successful landing, update the previous-jump mark and retain the
+/// first backward trip's return point without sacrificing the oldest origin.
+/// Commit before binding a newly opened target file to its loaded buffer ID.
+pub fn Jumps.finish(mut j: Jumps, move travel: Travel, move origin: Option<Location>) -> bool {
+    if travel.generation != j.generation { return false }
+    let .Some(i) = j.index(travel.pane) else { return false }
+    j.panes[i].finish(move travel, move origin)
+    j.generation += 1
+    true
+}
+
+priv fn Trail.finish(mut t: Trail, move travel: Travel, move origin: Option<Location>) {
+    let Travel { index, tip, .. } = move travel
+    t.previous = move origin
+    if move tip is .Some(jump) { t.entries.push(move jump) }
+    t.at = .Some(index)
+    t.nearby = .None
+}
+
+/// Discard one missing/unusable destination without moving. A subsequent plan
+/// can reach an earlier destination instead of getting trapped on this entry.
+pub fn Jumps.forget(mut j: Jumps, travel: Travel) -> bool {
+    if travel.generation != j.generation { return false }
+    let .Some(i) = j.index(travel.pane) else { return false }
+    j.panes[i].forget(travel.index)
+    j.generation += 1
+    true
+}
+
+priv fn Trail.forget(mut t: Trail, index: u64) {
+    let _ = t.entries.try_remove(index)
+    if t.at is .Some(at) {
+        if at == index { t.at = .None }
+        else if at > index { t.at = .Some(at - 1) }
+    }
+}
+
+pub fn Jumps.end_run(mut j: Jumps, pane: den.layout.PaneId) {
+    let .Some(i) = j.index(pane) else { return }
+    j.panes[i].end_run()
+}
+
+priv fn Trail.end_run(mut t: Trail) {
+    let .Some(n) = std.mem.take(mut t.nearby) else { return }
+    n.last = .None
+    t.nearby = .Some(move n)
+}
+
+/// `motion` is a caller-defined identity (including direction) shared by
+/// identical routine moves. `time` is the current *monotonic* nanosecond time.
+pub fn Jumps.movement(mut j: Jumps, pane: den.layout.PaneId, buffer: den.buffers.Id,
+    motion: u64, count: u64, start: u64, end: u64, time: u64) {
+    if start == end || count == 0 { return }
+    let i = j.ensure(pane)
+    j.panes[i].movement(buffer, Run { motion, count, start, end }, time)
+}
+
+priv fn Trail.movement(mut t: Trail, buffer: den.buffers.Id, run: Run, time: u64) {
+    if !(t.nearby is .Some(n) && n.buffer == buffer) {
+        t.nearby = .Some(Nearby { buffer, runs: std.VecDeque.new() })
+    }
+    let .Some(n) = std.mem.take(mut t.nearby) else { return }
+    n.add(run, time)
+    t.nearby = .Some(move n)
+}
+
+priv fn Nearby.add(mut n: Nearby, run: Run, time: u64) {
+    let prior = n.runs.back()
+    let merge_run = n.last is .Some(last) && time >= last && time - last <= RUN_PAUSE
+        && prior is .Some(p) && p.motion == run.motion && p.end == run.start
+    if merge_run {
+        if n.runs.pop_back() is .Some(p) {
+            let count = p.count + std.num.min(std.u64.MAX - p.count, run.count)
+            n.runs.push_back(Run { count, end: run.end, ..p })
+        }
+    } else {
+        if n.runs.len() == RUNS { let _ = n.runs.pop_front() }
+        n.runs.push_back(run)
+    }
+    n.last = .Some(time)
+}
+
+pub fn Jumps.nearby_back(mut j: Jumps, pane: den.layout.PaneId, buffer: den.buffers.Id, current: u64) -> Option<u64> {
+    let i = j.index(pane)?
+    j.panes[i].nearby_back(buffer, current)
+}
+
+priv fn Trail.nearby_back(mut t: Trail, buffer: den.buffers.Id, current: u64) -> Option<u64> {
+    let .Some(n) = std.mem.take(mut t.nearby) else { return .None }
+    let target: Option<u64> = .None
+    if n.buffer == buffer {
+        n.last = .None
+        while n.runs.pop_back() is .Some(run) {
+            if run.start != current { target = .Some(run.start); break }
+        }
+    }
+    t.nearby = .Some(move n)
+    target
+}
+
+priv fn Jumps.each_location(mut j: Jumps, f: |mut Location| -> ()) {
+    for t in mut j.panes {
+        for entry in mut t.entries { f(mut entry.target) }
+        if std.mem.take(mut t.previous) is .Some(previous) {
+            f(mut previous)
+            t.previous = .Some(move previous)
+        }
+        for origin in mut t.definitions { f(mut origin) }
+    }
+    for _ in 0..j.recorded.len() {
+        if j.recorded.pop_front() is .Some(entry) {
+            f(mut entry.target)
+            j.recorded.push_back(move entry)
+        }
+    }
+}
+
+/// Bind all restored locations for a resolved path, so edits or undo/redo can
+/// move them while the buffer is open. Does not add stops or persist anything.
+pub fn Jumps.bind(mut j: Jumps, buffer: den.buffers.Id, path: str, text: str) {
+    let changed = false
+    j.each_location(|mut location| {
+        if location is .Saved { path: saved, line, column } && saved == path {
+            location = .Loaded { buffer, offset: offset_at(text, line, column) }
+            changed = true
+        }
+    })
+    if changed { j.generation += 1 }
+}
+
+/// Translate an exact byte splice using the same gravity as Rust Den. Do
+/// this for edits, undo and redo; normalize the byte offset when landing.
+pub fn Jumps.splice(mut j: Jumps, buffer: den.buffers.Id, start: u64, removed: u64, inserted: u64) {
+    if removed == 0 && inserted == 0 { return }
+    j.each_location(|mut location| {
+        if location is .Loaded { buffer: id, offset } && id == buffer {
+            location = .Loaded { buffer, offset: translated(offset, start, removed, inserted) }
+        }
+    })
+    for t in mut j.panes { t.splice_nearby(buffer, start, removed, inserted) }
+    j.generation += 1
+}
+
+priv fn Trail.splice_nearby(mut t: Trail, buffer: den.buffers.Id, start: u64, removed: u64, inserted: u64) {
+    let .Some(n) = std.mem.take(mut t.nearby) else { return }
+    if n.buffer == buffer {
+        n.last = .None
+        for _ in 0..n.runs.len() {
+            if n.runs.pop_front() is .Some(run) {
+                n.runs.push_back(Run { start: translated(run.start, start, removed, inserted),
+                    end: translated(run.end, start, removed, inserted), ..run })
+            }
+        }
+    }
+    t.nearby = .Some(move n)
+}
+
+priv fn Location.is_loaded_at(l: Location, buffer: den.buffers.Id) -> bool {
+    l is .Loaded { buffer: id, .. } && id == buffer
+}
+
+/// Hold clean named origins by path after close; discard scratch/dirty origins.
+/// Use empty `saved_path` unless the buffer is clean and has saved content.
+/// Definitions and routine runs for the closed buffer are always discarded.
+pub fn Jumps.unload(mut j: Jumps, buffer: den.buffers.Id, saved_path: str, text: str) {
+    let clean = valid_path(saved_path)
+    for t in mut j.panes { t.unload(buffer, clean) }
+    if clean {
+        j.each_location(|mut location| {
+            if location is .Loaded { buffer: id, offset } && id == buffer {
+                location = SavedPosition.at(saved_path, text, offset, 0).location()
+            }
+        })
+    } else {
+        for _ in 0..j.recorded.len() {
+            if j.recorded.pop_front() is .Some(entry) {
+                if !entry.target.is_loaded_at(buffer) { j.recorded.push_back(move entry) }
+            }
+        }
+    }
+    j.generation += 1
+}
+
+priv fn Trail.unload(mut t: Trail, buffer: den.buffers.Id, clean: bool) {
+    if t.nearby is .Some(n) && n.buffer == buffer { t.nearby = .None }
+    t.definitions.retain(|l| !l.is_loaded_at(buffer))
+    if clean { return }
+    if t.previous is .Some(p) && p.is_loaded_at(buffer) { t.previous = .None }
+    let size = t.entries.len()
+    t.entries.retain(|entry| !entry.target.is_loaded_at(buffer))
+    if t.entries.len() != size { t.at = .None }
+}
+
+priv fn Jump.resolve(j: Jump, resolve_loaded: |den.buffers.Id, u64| -> Option<SavedPosition>) -> Option<SavedPosition> {
+    if j.target is .Loaded { buffer, offset } {
+        let saved = resolve_loaded(buffer, offset)?
+        saved.timestamp = j.time
+        return .Some(move saved)
+    }
+    if j.target is .Saved { path, line, column } {
+        return .Some(SavedPosition { path: path.clone(), line, column, timestamp: j.time })
+    }
+    .None
+}
+
+/// Exit delta: successful new deliberate origins plus the eligible current
+/// position when any new origins were recorded. The resolver returns None for
+/// scratch, dirty, or never-saved buffers. Restored entries and temporary
+/// return tips are not re-emitted.
+pub fn Jumps.outgoing(j: Jumps, current: Option<Location>, time: u64,
+    resolve_loaded: |den.buffers.Id, u64| -> Option<SavedPosition>) -> Vec<SavedPosition> {
+    let out: Vec<SavedPosition> = []
+    if j.recorded.is_empty() { return out }
+    for i in 0..j.recorded.len() {
+        if j.recorded.get(i) is .Some(entry) && entry.resolve(resolve_loaded) is .Some(saved) {
+            out.push(move saved)
+        }
+    }
+    if current is .Some(target) {
+        let tip = Jump { target: target.clone(), time }
+        if tip.resolve(resolve_loaded) is .Some(saved) { out.push(move saved) }
+    }
+    out
+}

@@ -1,0 +1,162 @@
+namespace den.git;
+
+pub const LIVE_LIMIT: u64 = TEXT_LIMIT;
+
+/// The focused editor's tracked-path probe. Recheck cheap metadata at idle;
+/// invoke Git only when the index, working entry, or live revision changed.
+pub struct LiveFile {
+    priv file: File,
+    priv index: std.path.OsPath,
+    priv stamp: Option<LiveStamp> = .None,
+}
+
+@derive(Copy, Eq)
+struct LiveStamp { disk: std.sys.Stat, index: std.sys.Stat, marker: std.sys.Stat }
+
+/// Editor-only discovery. Do not fork Git for documents outside a checkout.
+/// Run Git in the captured directory, not in the launch/pinned project.
+pub fn LiveFile.open(path: str) -> Option<LiveFile>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let full = std.path.OsPath.from_str(path)
+    let .Some(raw_parent) = full.parent() else { return .None }
+    let dir = utf8(raw_parent, "Git file directory")?
+    let now = std.sys.Clock.now()
+    let .Some(repo) = discover_live_directory(dir, now)? else { return .None }
+    if !full.starts_with_bytes(repo.directory) { return .None }
+    let len = repo.directory.len()
+    let raw = full.view_of()
+    if len >= raw.len || (len != 1 && raw[len] != '/') { return .None }
+    let start = if len == 1 { len } else { len + 1 }
+    let file = repo.file(std.path.OsPath.from_bytes(raw[start..raw.len]))?
+    if !file.full_path.eq_bytes(path) { return .None }
+    let index = index_path(repo, now)?
+    .Some(LiveFile { file: move file, index: move index })
+}
+
+fn discover_live_directory(dir: str, now: u64) -> Option<Repository>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let scan = std.path.OsPath.from_str(dir)
+    if !scan.is_absolute() || scan.normalize() != scan { return .None }
+    for _ in 0..64 {
+        if stat_optional(scan.join(".git"))? is .Some(marker) {
+            if !(marker.kind is .Dir | .File) { return .None }
+            try {
+                if std.sys.Fs.resolve(dir)? != dir { return .None }
+            } catch { std.sys.IoError { kind, .. } => fail io_error("Git directory", kind) }
+            let out = run(dir, ["rev-parse", "--show-toplevel"], PATH_LIMIT + 1, now)?
+            if !exited(out, 0) { return .None }
+            let root = utf8(lf_record(out.stdout)?, "Git worktree")?
+            if !scan.eq_bytes(root) { return .None }
+            return .Some(Repository { directory: move root })
+        }
+        let .Some(up) = scan.parent() else { break }
+        if up.len == scan.len() { break }
+        scan = std.path.OsPath.from_bytes(up)
+    }
+    .None
+}
+
+fn checkout_marker(root: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_str(root).join(".git")
+    let .Some(marker) = stat_optional(path)? else { fail Error { message: "Git worktree disappeared" } }
+    if !(marker.kind is .Dir | .File) { fail Error { message: "Git worktree marker changed" } }
+    marker
+}
+
+fn check_live_disk(file: File) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    check_ancestors(file)?
+    let path = utf8(file.full_path.view_of(), "Git file path")?
+    let parent = std.path.parent(path) ?? ""
+    try {
+        if std.sys.Fs.resolve(parent)? != parent { fail unsupported_disk() }
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Git file directory", kind), _ => ? }
+    let .Some(st) = stat_optional(file.full_path)? else { fail unsupported_disk() }
+    if st.kind != .File || st.len > TEXT_LIMIT { fail unsupported_disk() }
+    st
+}
+
+fn LiveFile.observe(live: LiveFile) -> LiveStamp needs { std.sys.Fs } fails { Error } {
+    let disk = check_live_disk(live.file)?
+    let .Some(index) = stat_optional(live.index)? else { fail Error { message: "No Git index" } }
+    if index.kind != .File || index.len > INDEX_LIMIT { fail Error { message: "Unsupported Git index" } }
+    LiveStamp { disk, index, marker: checkout_marker(live.file.repo.directory)? }
+}
+
+pub fn LiveFile.changed(live: LiveFile) -> bool needs { std.sys.Fs } {
+    try { live.stamp != .Some(live.observe()?) } catch { Error { .. } => live.stamp.is_some() }
+}
+
+/// Only stage-0 regular tracked paths. Untracked/intent-to-add, conflicts,
+/// missing/binary/oversized/non-UTF-8 files have no live hunk UI.
+pub fn LiveFile.compare(mut live: LiveFile, source: str, move previous: Option<Comparison>) -> Option<Comparison>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let last = live.stamp.take()
+    let before = live.observe()?
+    live.stamp = .Some(before)
+    let now = std.sys.Clock.now()
+    if last is .Some(stamp) && stamp.index == before.index && stamp.marker == before.marker && move previous is .Some(diff) {
+        // Transfer the known baseline and its line map. Typing in a tracked
+        // file does not run discovery/ls-files/cat-file again for this index.
+        if diff.side == .Unstaged && diff.index_path == live.index && diff.file.full_path == live.file.full_path {
+            if diff.new.source != source {
+                diff.new = text(source.clone(), true)?
+                diff.changes = compare(diff.old, diff.new, now)?
+            }
+            if live.observe()? != before { fail Error { message: "Git index or working file changed during refresh" } }
+            return .Some(move diff)
+        }
+    }
+    if index_path(live.file.repo, now)? != live.index {
+        fail Error { message: "Git index path changed" }
+    }
+    let index = index_entry(live.file, .None, now)?
+    check_index_flags(index)?
+    let .Some(_) = index else { return .None }
+    let baseline = blob(live.file.repo, index, now)?
+    let old = text(move baseline, true)?
+    let new = text(source.clone(), true)?
+    let changes = compare(old, new, now)?
+    if live.observe()? != before { fail Error { message: "Git index or working file changed during refresh" } }
+    .Some(Comparison { file: copy_file(live.file), side: .Unstaged, old: move old, new: move new,
+        changes, index, base: .None, commit: .None, index_path: live.index.clone() })
+}
+
+pub fn Comparison.stage_live(diff: Comparison, selection: Selection)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let _ = check_live_disk(diff.file)?
+    diff.update_index(selection, .Some(diff.new.source.clone()))?
+}
+
+/// Return individual line-range edits in document order so untouched spans
+/// survive a whole-buffer reset (including marks and parked split carets).
+pub fn Comparison.reset_live(diff: Comparison, selection: Selection) -> Vec<den.editing.RangeEdit>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let _ = check_live_disk(diff.file)?
+    let edits: Vec<den.editing.RangeEdit> = []
+    for i in 0..diff.changes.len() {
+        if selection == .All || (selection is .Hunk { index } && index == i) {
+            let h = diff.changes[i]
+            let a = diff.new.offsets[h.new_rows.start]
+            let b = diff.new.offsets[h.new_rows.end]
+            let lo = diff.old.offsets[h.old_rows.start]
+            let hi = diff.old.offsets[h.old_rows.end]
+            edits.push(den.editing.RangeEdit { span: den.editing.SelectedSpan { start: a, end: b },
+                text: diff.old.source[lo..hi].clone() })
+        }
+    }
+    check_index(diff, std.sys.Clock.now())?
+    let _ = check_live_disk(diff.file)?
+    move edits
+}
+
+pub fn Comparison.blame_live(diff: Comparison, row: u64) -> BlameRow
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let _ = check_live_disk(diff.file)?
+    diff.file.blame(.Buffer { text: diff.new.source.clone() }, row)?
+}

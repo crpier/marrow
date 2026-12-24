@@ -1,0 +1,99 @@
+namespace den.frontend
+
+struct MarkRows {
+    rows: Vec<den.navigation.GutterMark>,
+    lines: u64 = 1,
+    last_anchor: u64 = 0,
+}
+
+fn line_breaks(text: str) -> u64 { std.bytes.count_byte(text, 10) }
+
+fn MarkRows.number_width(rows: MarkRows) -> u64 {
+    let count = rows.lines
+    let width = 1u64
+    while count >= 10 && width < 7 { count /= 10; width += 1 }
+    width
+}
+
+fn NavBuffer.remap_mark_rows(mut buffer: NavBuffer, patch: NavigationSplice) {
+    let .Some(cached) = buffer.gutter.take() else { return }
+    if !cached.rows.is_empty() {
+        if patch.start <= cached.last_anchor {
+            if patch.removed_lines != 0 || patch.inserted_lines != 0 { return }
+            let tail = cached.last_anchor - patch.start
+            cached.last_anchor = if tail < patch.removed { patch.start }
+                else { cached.last_anchor - patch.removed + patch.inserted }
+        }
+        cached.lines = cached.lines - patch.removed_lines + patch.inserted_lines
+    }
+    buffer.gutter = .Some(move cached)
+}
+
+// Cache logical mark rows; only the first display row of each logical line
+// can show its letter. Moving the caret or scrolling doesn't recalculate marks.
+fn mark_rows(marks: den.navigation.Marks, id: den.buffers.Id, buffer: den.buffers.Buffer,
+    project: str) -> MarkRows
+{
+    let text = buffer.editor().source()
+    let rows = marks.gutter_in(id, project, text)
+    if rows.is_empty() { return MarkRows { rows: move rows } }
+    let last_anchor = 0u64
+    for name in 97u64..123 {
+        if !den.navigation.named_key(name.to_u8()) { continue }
+        if marks.named(project, name.to_u8()) is .Some(.Loaded { buffer: other, offset }) && id == other {
+            last_anchor = std.num.max(last_anchor, offset)
+        }
+    }
+    MarkRows { rows: move rows, lines: text.line_count(), last_anchor }
+}
+
+fn Session.paint_navigation_marks(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area)
+    needs { std.sys.Fs }
+{
+    let geometry = s.workspace.geometry(body)
+    for pane in geometry.panes {
+        let .Some(window) = s.workspace.window(pane.id) else { continue }
+        let id = window.current.item
+        // The ordinary range here is in logical rows, not projected ones.
+        if s.diff_view(pane.id, id).is_some() { continue }
+        let .Some(buffer) = s.buffers.get(id) else { continue }
+        let path = buffer.path()
+        if !s.navigation.marked_paths.contains_str(path) { continue }
+        let .Some(i) = s.navigation.index(id) else { continue }
+        if s.navigation.loaded[i].gutter.is_none() {
+            if s.navigation.loaded[i].project.is_none() {
+                let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+                let scope = den.navigation.mark_scope(path, "", checkout_near(parent))
+                s.navigation.loaded[i].project = .Some(move scope)
+            }
+            let project = s.navigation.loaded[i].project ?? ""
+            let built = mark_rows(s.navigation.marks, id, buffer, project)
+            s.navigation.loaded[i].gutter = .Some(move built)
+        }
+        let .Some(gutter) = s.navigation.loaded[i].gutter else { continue }
+        let numbers = gutter.number_width()
+        if gutter.rows.is_empty() || pane.area.width <= numbers + 1 { continue }
+        let viewport = if pane.id == s.active.pane { s.active.viewport } else { window.current.position.viewport }
+        let wrapped = document_wrap(window.wrap, buffer, false)
+        let x = pane.area.x + numbers
+        let ink = terminal.style_fg_bg(row_color(s.theme.current_line_number), row_color(s.theme.background))
+        for mark in gutter.rows {
+            let .Some(row) = viewport.mark_row(buffer.editor().source(), mark.line, pane.area.height, wrapped) else { continue }
+            let y = pane.area.y + row
+            // Chrome has already been painted. Do not write over any
+            // prompt/toast occupying the separator cell.
+            if x >= grid.cols || y >= grid.rows || terminal.cell_width(grid, x, y) != 1 { continue }
+            let cell = terminal.cell_style(grid, x, y)
+            if cell.bg != ink.bg { continue }
+            let label = terminal.cell_text(grid, x, y)
+            let git = s.git.hunks(id, buffer.revision())
+            let replace_sign = if git is .Some(hunks) && den.git.sign_at(hunks, mark.line) is .Some(sign) {
+                let (glyph, color) = den.view.git_gutter_cell(sign, s.theme)
+                label == glyph && cell.fg == row_color(color)
+            } else { false }
+            if label == " " || replace_sign {
+                let _ = terminal.put_str(mut grid, x, y, std.text.from_scalar(mark.name.to_u32()), ink)
+            }
+        }
+    }
+}

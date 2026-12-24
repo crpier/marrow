@@ -1,0 +1,112 @@
+namespace den.quickfix
+
+test "Quickfix identity survives row deletion and relocation but not list replacement" {
+    let state = State {}
+    let duplicate = Entry { path: "/checkout/sample", label: "sample", line: 4, column: 1, captured: .Some("same") }
+    state.pin([duplicate.clone(), duplicate.clone(), duplicate.clone()])
+    let .Some(list) = move state.list.take() else { assert false; return }
+    let tab = provide { std.sys.SystemFs } {
+        let buffers = den.buffers.Store.new()
+        let id = buffers.open("")?
+        den.windows.Workspace.new(den.windows.Visit { item: id }).active_tab()
+    }
+    let first = Key { tab, list: list.identity, entry: list.ids[0] }
+    let last = Key { tab, list: list.identity, entry: list.ids[2] }
+    list.remove(0)
+    list.visit(1, .Some(8))
+    assert list.find(first).is_none() && list.find(last) == .Some(1)
+    state.list = .Some(move list)
+    state.pin([duplicate.clone(), duplicate.clone(), duplicate.clone()])
+    assert state.list is .Some(replacement) && replacement.find(last).is_none()
+    assert state.history(.Older)
+    assert state.list is .Some(restored) && restored.find(last) == .Some(1) && restored.entries[1].line == 8
+    assert state.history(.Newer)
+    assert state.list is .Some(replacement) && replacement.find(last).is_none()
+}
+
+priv fn row(line: u64, column: u64, move captured: Option<str> = .None) -> Entry {
+    Entry { path: "/checkout/sample.txt", label: "sample.txt", line, column, captured: move captured }
+}
+
+test "Quickfix verifies the complete UTF-8 line and keeps distinct byte columns" {
+    let source = den.text_store.Text.new("old\r\nα needle one\r\nneedle two\n")
+    let first = row(1, 3, .Some("α needle one"))
+    assert first.resolve(source) == .Exact(8)
+    assert row(1, 0, .Some("α needle one")).resolve(source) == .Exact(5)
+    assert row(1, 1, .Some("α needle one")).resolve(source) == .Stale
+    assert row(1, 3, .Some("α needle")).resolve(source) == .Missing
+    assert row(0, 0).resolve(source) == .Exact(0)
+    assert row(2, 0).resolve(source) == .Exact(20)
+    assert row(4, 0).resolve(source) == .Stale
+    assert row(2, 99).resolve(source) == .Stale
+}
+
+test "Quickfix offers only one complete nearby match within fifty rows" {
+    let e = row(1, 2, .Some("a needle"))
+    let text = den.text_store.Text.new("a\nb\nc\na needle\n")
+    assert e.resolve(text) == .Nearby { row: 3, offset: 8 }
+    let ambiguous = den.text_store.Text.new("a needle\nb\nc\na needle\n")
+    assert e.resolve(ambiguous) == .Ambiguous
+    let matches_at_origin = den.text_store.Text.new("a needle\na needle\n")
+    assert e.resolve(matches_at_origin) == .Exact(11)
+    let distant = ""
+    for _ in 0..51 { distant.push("\n") }
+    distant.push("a needle\na needle")
+    let edge = den.text_store.Text.new(move distant)
+    assert e.resolve(edge) == .Nearby { row: 51, offset: 53 }
+    assert row(0, 2, .Some("a needle")).resolve(edge) == .Missing
+}
+
+test "Quickfix cannot relocate blank or overlong captured evidence" {
+    let blank = den.text_store.Text.new("a\n \n")
+    assert row(0, 0, .Some(" ")).resolve(blank) == .Stale
+    assert row(1, 0, .Some(" ")).resolve(blank) == .Exact(2)
+    let full = std.text.with_capacity(MAX_LINE_BYTES + 1)
+    for _ in 0..MAX_LINE_BYTES + 1 { full.push("x") }
+    let source = den.text_store.Text.new("moved\n$full\n")
+    assert row(0, 1, .Some(full.clone())).resolve(source) == .Stale
+    assert row(1, 1, .Some(move full)).resolve(source) == .Exact(7)
+}
+
+test "Quickfix steps without wrap and retains the gap left by a removed visit" {
+    let list = List.new([row(1, 0), row(2, 3), row(3, 5), row(4, 3)])
+    assert list.step(.Next, 1) == .Some(0)
+    assert list.step(.Previous, 2) == .Some(2)
+    assert list.step(.Last, 2) == .Some(2)
+    assert list.step(.First, 2) == .Some(1)
+    assert list.step(.Last, 5).is_none()
+    list.visit(1, .None)
+    assert list.marker() == .Some(1)
+    assert list.step(.Next, 3).is_none()
+    assert list.step(.Previous, 2).is_none()
+    list.remove(1)
+    assert list.marker().is_none()
+    assert list.step(.Previous, 1) == .Some(0)
+    assert list.step(.Next, 1) == .Some(1)
+    assert list.entries[1].line == 3
+    assert list.editor.text() == "sample.txt|2 col 1|\nsample.txt|4 col 6|\nsample.txt|5 col 4|"
+}
+
+test "Quickfix history restores independent inspection and visit rows and pinning forks" {
+    let state = State {}
+    state.pin([row(0, 0), row(1, 0), row(2, 0)])
+    if move state.list.take() is .Some(list) {
+        list.visit(1, .None)
+        list.caret(2)
+        state.list = .Some(move list)
+    }
+    state.pin([row(20, 1)])
+    state.pin([row(30, 2)])
+    assert state.history(.Older)
+    assert state.history(.Older)
+    assert state.list is .Some(saved) && saved.row() == 2 && saved.marker() == .Some(1)
+    assert state.history(.Newer)
+    assert state.list is .Some(second) && second.entries[0].line == 20
+    assert state.history(.Swap)
+    assert state.list is .Some(swapped) && swapped.row() == 2 && swapped.marker() == .Some(1)
+    state.pin([row(40, 4)])
+    assert !state.history(.Newer)
+    for i in 0..MAX_HISTORY + 3 { state.pin([row(i, 0)]) }
+    assert state.older.len() == MAX_HISTORY
+    assert state.newer.is_empty()
+}

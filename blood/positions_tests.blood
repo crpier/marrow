@@ -1,0 +1,67 @@
+namespace den.navigation
+
+test "positions clamp changed text to whole graphemes and normal line bounds" {
+    let source = "prefix\r\na👩‍💻z"
+    let entry = SavedPosition { path: "/a", line: 1, column: 4, timestamp: 9 }
+    let positions = Positions.new([entry])
+    assert positions.resume("/a", source) == "prefix\r\na".len()
+    assert offset_at(source, std.u64.MAX, std.u64.MAX) == "prefix\r\na👩‍💻".len()
+    assert offset_at("a\r\n\r\nx\n", 1, 200) == 3
+    assert offset_at("a\r\n\r\nx\n", 200, 200) == 7
+    assert offset_at("", 99, 99) == 0
+    assert offset_at("éx", 0, 1) == 0
+    assert offset_at("🇨🇦🇬🇧!", 0, 12) == "🇨🇦".len()
+    assert normal_offset("aa\r\nb", 3) == 1
+    assert normal_offset("aa\r\nb", 4) == 4
+    assert normal_offset("a\rb", 1) == 1
+}
+
+test "positions use startup state for opens and live departures for quote mark and recent files" {
+    let old = SavedPosition { path: "/a", line: 0, column: 1, timestamp: 10 }
+    let b = SavedPosition { path: "/b", line: 1, column: 1, timestamp: 20 }
+    let p = Positions.new([b, old])
+    p.remember("/a", "one\r\néx\n", 8, 50)
+    p.remember("/c", "xy", 2, 20)
+    p.remember("", "scratch", 3, 60)
+    assert p.resume("/a", "one") == 1
+    let .Some(visit) = p.last_departure("/a") else { assert false; return }
+    assert visit.line == 1 && visit.column == 3 && visit.timestamp == 50
+    assert p.recent_paths() == ["/a", "/b", "/c"]
+    assert p.changes().len() == 2
+    assert offset_at("xy", 0, 2) == 1 // Insert departure may capture end-of-line.
+}
+
+test "positions reopen the latest usable real file and restore its precise caret" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-nav-last")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let earlier = temp.join("earlier")?
+        let newest = temp.join("é notes.txt")?
+        let bad = temp.join("bad utf8")?
+        let gone = temp.join("gone")?
+        let directory = temp.join("directory")?
+        let root = temp.join("state")?
+        std.sys.Fs.create_dir(directory)?
+        std.sys.write_text(earlier, "early")?
+        std.sys.write_text(newest, "old\r\na👩‍💻!")?
+        std.sys.Fs.write_atomic(bad, [255u8])?
+        let p = Positions.new([])
+        p.remember(earlier, "early", 1, 10)
+        p.remember(newest, "old\r\na👩‍💻!", 8, 20)
+        p.remember(gone, "removed", 2, 30)
+        p.remember(bad, "old", 2, 40)
+        p.remember(directory, "old", 2, 50)
+        assert p.last_file().is_none() // startup only, not current live visits
+        merge(root, State { positions: p.changes() })?
+        let State { positions, .. } = load(root)?
+        let next = Positions.new(move positions)
+        let .Some(last) = next.last_file() else { assert false; return }
+        assert last.file.path() == newest && last.caret == "old\r\na".len()
+        std.sys.Fs.remove(newest)?
+        let .Some(fallback) = next.last_file() else { assert false; return }
+        assert fallback.file.path() == earlier && fallback.caret == 1
+        std.sys.Fs.remove(earlier)?
+        assert next.last_file().is_none()
+        assert !std.sys.Fs.exists(gone)? && !std.sys.Fs.exists(newest)?
+    }
+}

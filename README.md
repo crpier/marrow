@@ -4,6 +4,8 @@ A personal, opinionated modal text editor: the main place you work, with code, t
 
 To rebuild the experience, start with the [design guide and decision record](docs/design.md) and the [terminal appearance reference](docs/appearance.md). This README is the reference for agreed scope, commands, and prototype status. [GLOSSARY.md](GLOSSARY.md) defines terms; [discussion context](docs/context.md) preserves workflow evidence and prior art. For contributing, see [AGENTS.md](AGENTS.md).
 
+The [Blood rewrite](blood/README.md) now supports interactive editing and headless replay. See its separate run and test instructions for the supported subset. The commands and verification suite below still refer to the Rust prototype.
+
 ## Run the prototype
 
 Builds require Rust 1.90 or newer, Git, and Zig 0.15.2 on `PATH`. The first build fetches the pinned Ghostty VT source and its Zig dependencies. The executable does not need Zig at runtime. Ghostty is the intended outer terminal.
@@ -185,7 +187,7 @@ The sections below describe the agreed target and design, not a claim that every
 
 ## Direction
 
-- Written in Rust, supporting Linux and macOS from the start.
+- Rewrite Den in Anomaly’s Blood. Linux and macOS remain the target platforms.
 - Targets Ghostty or terminals based on libghostty; exact required terminal capabilities remain to be defined.
 - Preserves selected Neovim behaviors initially, with permission to diverge later.
 - Built-in interactive interfaces, not a plugin platform or wrappers around existing TUIs.
@@ -330,7 +332,8 @@ This order is provisional, not a reduction of the agreed feature scope.
 
 ## Technology choices
 
-- Rust for implementation.
+The Rust prototype uses the following libraries. They describe the current implementation, not requirements for the [rewrite](docs/design.md#decision-record).
+
 - `portable-pty` for embedded shell PTY/process management on Linux and macOS. Its blocking I/O must stay off the editing thread. Validate job control, resize, shutdown/unblocking, and process termination policy on both platforms. Advertise the embedded emulator's capabilities rather than blindly inheriting the outer terminal's environment.
 - `libghostty-vt` for embedded terminal emulation, accessed through Rust bindings. Pin compatible library/binding versions and account for the native Zig build dependency. Create and retain each emulator on its owning worker thread to respect the bindings' thread-safety restrictions; communicate with the editor through bounded messages and coalesced display updates. PTY/process integration and Ratatui rendering remain Den's responsibility.
 - Tokio for asynchronous I/O and orchestration: subprocess communication, LSP transport, network requests, timers, and background-result delivery. Keep editing operations synchronous and independent of the runtime.

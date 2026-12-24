@@ -1,0 +1,89 @@
+namespace den.lsp
+
+priv const TS_DIAGNOSTICS: str = "typescript.tsserverRequest"
+
+priv struct TsCheck {
+    path: str,
+    generation: u64,
+    id: u64 = 0,
+    step: u64 = 0,
+    deadline: u64 = 0,
+    items: Vec<TsFinding> = [],
+}
+
+priv struct TsFinding { range: Range, severity: u64, message: str, source: str }
+
+priv fn ts_diagnostics_supported(caps: std.json.Cursor) -> bool {
+    try {
+        let list = caps.field("executeCommandProvider")?.field("commands")?
+        for _ in 0..128 {
+            let .Some(command) = list.next_elem()? else { break }
+            if command.as_str()? == TS_DIAGNOSTICS { return true }
+        }
+        false
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn ts_diagnostic_command(step: u64) -> str {
+    match step {
+        0 => "syntacticDiagnosticsSync", 1 => "semanticDiagnosticsSync", _ => "suggestionDiagnosticsSync",
+    }
+}
+
+priv fn ts_diagnostic_request(uri: str, step: u64) -> std.bytes.Bytes {
+    // Only the three fixed read-only operations above can reach this path.
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"command\":\"${TS_DIAGNOSTICS}\",\"arguments\":[\"${ts_diagnostic_command(step)}\",{\"file\":")
+    push_json_string(mut body, uri)
+    body.push_str(",\"includeLinePosition\":true}]}")
+    move body
+}
+
+priv fn ts_diagnostic_position(position: std.json.Cursor) -> Position fails { std.json.Bad } {
+    let line = position.field("line")?.as_u64()?
+    let column = position.field("offset")?.as_u64()?
+    if line == 0 || column == 0 { fail bad_reply() }
+    Position { line: line - 1, character: column - 1 }
+}
+
+priv fn read_ts_diagnostics(reply: std.json.Cursor, step: u64, mut items: Vec<TsFinding>) fails { std.json.Bad } {
+    let result = reply.field("result")?
+    if result.field("command")?.as_str()? != ts_diagnostic_command(step) || !result.bool_or("success", false)? {
+        fail bad_reply()
+    }
+    let list = result.field("body")?
+    if list.kind()? != .Array { fail bad_reply() }
+    let budget = 65536u64
+    for item in items { budget -= std.num.min(budget, item.message.len()) }
+    for _ in items.len()..DIAGNOSTIC_LIMIT {
+        if budget < 4 { break }
+        let .Some(item) = list.next_elem()? else { break }
+        let severity = match item.field("category")?.as_str()? {
+            "error" => 1u64, "warning" => 2u64, "message" => 3u64, "suggestion" => 4u64,
+            _ => fail bad_reply(),
+        }
+        let start = ts_diagnostic_position(item.field("startLocation")?)?
+        let end = ts_diagnostic_position(item.field("endLocation")?)?
+        let message = clip(item.field("message")?.as_str()?, std.num.min(4096, budget))
+        if message.trim().is_empty() { fail bad_reply() }
+        budget -= message.len()
+        let source = clip(item.str_or("source", "typescript")?, 128)
+        items.push(TsFinding { range: Range { start, end }, severity, message: move message, source: move source })
+    }
+}
+
+priv fn map_ts_diagnostics(move items: Vec<TsFinding>, text: str) -> Vec<Diagnostic> fails { std.json.Bad } {
+    if items.is_empty() { return [] }
+    let map = source_map(text, .Utf16)
+    let entries: Vec<Diagnostic> = []
+    for item in move items {
+        // TS can report zero-length follow-up errors a column past EOL.
+        // Never clamp those, but keep the other valid findings in the batch.
+        let .Some(span) = source_span(map, item.range) else { continue }
+        let TsFinding { range, severity, message, source } = move item
+        entries.push(Diagnostic { range, span, severity: .Some(severity), message: move message,
+            source: .Some(move source), context: "" })
+    }
+    if entries.is_empty() { fail bad_reply() }
+    move entries
+}

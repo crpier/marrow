@@ -1,0 +1,176 @@
+namespace den.prompt
+
+@derive(Copy, Eq)
+pub enum Kind { Command, Forward, Backward, Picker, Rename }
+
+/// The session owns submission, validation, focus, and picker/search effects.
+/// In particular, Submit neither closes the prompt nor records history.
+pub enum Action { None, Changed, Submit(str), Dismiss, Previous, Next, Mark, Refused(str) }
+
+pub const COMMAND_BYTES: u64 = 64 * 1024
+pub const QUERY_BYTES: u64 = 4096
+
+pub struct Prompt {
+    priv kind: Kind,
+    priv editor: den.editing.Editor,
+    priv blocked: bool = false,
+    priv rows: Vec<Suggestion> = [],
+    priv selected: Option<u64> = .None,
+    priv preview: Option<str> = .None,
+    priv automatic: bool = false,
+    priv visible: bool = true,
+    priv paths: Vec<str> = [],
+    priv path_ticket: Option<u64> = .None,
+}
+
+/// A bad seed is never truncated into a different actionable command. It
+/// opens an empty draft in a refused state until Escape or Ctrl-c.
+pub fn Prompt.new(kind: Kind, seed: str) -> Prompt {
+    let blocked = seed.len() > limit(kind) || !single_line(seed)
+    let e = den.editing.Editor.new(if blocked { "" } else { seed.clone() })
+    let _ = e.handle(.Text("A"))
+    Prompt { kind, editor: move e, blocked }
+}
+
+pub fn Prompt.kind(p: Prompt) -> Kind { p.kind }
+pub fn Prompt.prefix(p: Prompt) -> str {
+    match p.kind { .Command => ":", .Forward => "/", .Backward => "?", .Picker => "", .Rename => "Rename: " }
+}
+pub fn Prompt.text(p: Prompt) -> str {
+    if p.preview is .Some(text) { text.clone() } else { p.editor.text() }
+}
+pub fn Prompt.caret(p: Prompt) -> u64 {
+    if p.preview is .Some(text) { text.len() } else { p.editor.cursor() }
+}
+
+pub fn Prompt.editor(p: Prompt) -> view den.editing.Editor { p.editor }
+
+pub fn Prompt.preview_text(p: Prompt) -> Option<view str> {
+    if p.preview is .Some(text) { .Some(text) } else { .None }
+}
+
+pub fn Prompt.finish_clipboard(mut p: Prompt, id: u64, completion: den.clipboard.Completion) -> Option<str> {
+    let _ = p.editor.finish_clipboard(id, completion)
+    p.editor.take_clipboard_message()
+}
+
+/// Bracketed paste is literal input, never a stream of Normal commands.
+pub fn Prompt.paste(mut p: Prompt, bytes: [u8]) -> Action {
+    let replacing = p.editor.prompt_replacing()
+    if p.blocked || (!(p.mode() is .Insert) && !replacing) { return .None }
+    if bytes.len > limit(p.kind) { return p.refuse("Paste exceeds the prompt input limit") }
+    let text = try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => return p.refuse("Paste is not UTF-8"),
+    }
+    if replacing && (text.is_empty() || text.len() > QUERY_BYTES || text.next_grapheme(0) != text.len()) {
+        return p.refuse("Replace needs one complete grapheme")
+    }
+    p.handle(.Text(move text))
+}
+
+fn Prompt.refuse(mut p: Prompt, message: str) -> Action {
+    p.editor.invalidate_macro_recording()
+    p.blocked = true
+    p.clear_suggestions()
+    .Refused(message.clone())
+}
+pub fn Prompt.mode(p: Prompt) -> den.editing.Mode { p.editor.mode() }
+pub fn Prompt.pending(p: Prompt) -> str { p.editor.pending() }
+pub fn Prompt.selection(p: Prompt) -> Vec<den.editing.SelectedSpan> { p.editor.selected_spans() }
+
+/// True when a role-specific shortcut may run, rather than interrupting a
+/// modal prefix or accepting stale input from a rejected Insert/Change.
+pub fn Prompt.ready(p: Prompt) -> bool {
+    !p.blocked && !p.editor.prompt_rejected_insert() && p.editor.pending().is_empty()
+}
+
+/// Hand off on focus transitions, not every key: swap_bank cancels an
+/// unfinished macro. Undo and dot stay with the original editor.
+pub fn Prompt.swap_bank(mut p: Prompt, move bank: den.editing.Bank) -> den.editing.Bank {
+    p.editor.swap_bank(move bank)
+}
+
+pub fn Prompt.handle(mut p: Prompt, key: den.editing.Key) -> Action {
+    if key is .Cancel { return .Dismiss }
+    if p.blocked || p.editor.prompt_rejected_insert() {
+        if key is .Escape {
+            p.blocked = false
+            p.preview = .None
+            p.editor.prompt_cancel_input()
+        }
+        return .None
+    }
+    if key is .Escape && p.preview.is_some() {
+        p.preview = .None
+        p.selected = .None
+        return .Changed
+    }
+    if key is .Escape && p.mode() is .Normal && p.editor.pending().is_empty() { return .Dismiss }
+    if p.ready() {
+        if p.kind is .Picker {
+            match key {
+                .Up => return .Previous, .Down => return .Next, .Tab => return .Mark,
+                _ => {},
+            }
+        } else if p.mode() is .Insert {
+            if key is .Up | .Down { return p.browse(key is .Down) }
+            if key is .Tab { return p.complete() }
+        }
+        if key is .Enter {
+            p.commit_preview()
+            p.editor.invalidate_macro_recording()
+            return .Submit(p.editor.text())
+        }
+    }
+    let previewed = p.preview.is_some()
+    if previewed && key is .Text(text) && (!single_line(text) || text.len() > limit(p.kind) - p.caret()) {
+        return p.refuse("Prompt input must be printable and on one line within its limit")
+    }
+    p.commit_preview()
+    let before = p.editor.text_revision()
+    let caret = p.editor.cursor()
+    match p.editor.prompt_edit(key, limit(p.kind)) {
+        .Refused => {
+            // Do not let a queued body or Enter act on the pre-edit draft.
+            let refused = p.refuse("Prompt input must be printable and on one line within its limit")
+            if key is .Escape { p.blocked = false }
+            move refused
+        },
+        .Clipboard => p.refuse("System clipboard commands are not available inside a prompt"),
+        .Ignored | .Edited => {
+            let changed = previewed || p.editor.text_revision() != before
+            if changed || !(p.mode() is .Insert) { p.clear_suggestions() }
+            else if p.editor.cursor() != caret { p.invalidate_paths() }
+            if changed { .Changed } else { .None }
+        },
+    }
+}
+
+fn Prompt.commit_preview(mut p: Prompt) {
+    let preview = std.mem.replace(mut p.preview, .None)
+    if move preview is .Some(text) {
+        p.editor.prompt_recall(text)
+        p.clear_suggestions()
+    }
+}
+
+pub const RENAME_BYTES: u64 = 256
+
+fn limit(kind: Kind) -> u64 {
+    match kind { .Command => COMMAND_BYTES, .Rename => RENAME_BYTES, _ => QUERY_BYTES }
+}
+
+/// Tabs are literal, but reject other control bytes (including C1) and
+/// Unicode line separators rather than feeding them to a UI or a parser.
+pub fn single_line(text: str) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < 0x20 && b != 9 || b == 0x7f { return false }
+        if b < 0x80 { at += 1; continue }
+        let scalar = std.text.decode_char(text, at)
+        if (scalar.c >= 0x80 && scalar.c <= 0x9f) || scalar.c == 0x2028 || scalar.c == 0x2029 { return false }
+        at += scalar.len
+    }
+    true
+}

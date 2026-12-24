@@ -1,0 +1,232 @@
+namespace den.frontend
+
+struct RenameMember {
+    source: LspRevision,
+    path: str,
+    before: u64,
+    head: u64,
+    prior_dirty: bool,
+}
+
+/// The stored editor caret follows surviving text. Other panes replay the
+/// same real splices against their own cursor, viewport and alternate visits.
+fn refactor_caret(editor: den.editing.Editor, ranges: [den.editing.RangeEdit]) -> u64 {
+    let at = editor.cursor()
+    let old_end = 0u64
+    let new_end = 0u64
+    for edit in ranges {
+        let span = edit.span
+        if at < span.start { break }
+        let start = new_end + (span.start - old_end)
+        if at < span.end { return start + std.num.min(at - span.start, edit.text.len()) }
+        old_end = span.end
+        new_end = start + edit.text.len()
+    }
+    new_end + (at - old_end)
+}
+
+fn Session.checked_caret(s: Session, edit: CheckedEdit) -> Option<u64>
+    needs { std.sys.Fs } {
+    if !refactor_entry_current(edit.path, edit.observed) { return .None }
+    match edit.target {
+        .Live(source) => {
+            let buffer = s.buffers.get(source.id)?
+            if buffer.revision() != source.revision || buffer.path() != edit.path { return .None }
+            checked_edit_caret(buffer.editor(), edit.ranges.view_of())
+        },
+        .Unopened(file) => if s.buffers.by_path(edit.path).is_none() { checked_edit_caret(file.editor, edit.ranges.view_of()) } else { .None },
+    }
+}
+
+fn refactor_entry_current(path: str, observed: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    regular_entry(path) == .Some(observed) && (resolve_lsp_path(path) is .Some(resolved) && resolved == path)
+}
+
+fn checked_edit_caret(editor: den.editing.Editor, edits: [den.editing.RangeEdit]) -> Option<u64> {
+    let caret = refactor_caret(editor, edits)
+    if editor.can_replace_ranges(editor.text_revision(), edits, caret) { .Some(caret) } else { .None }
+}
+
+fn Session.apply_checked_edits(mut s: Session, rename: bool, move changes: Vec<CheckedEdit>, now: u64) needs { std.sys.Fs } {
+    if changes.is_empty() { s.notify("No refactor edits to apply", now); return }
+    let carets: Vec<u64> = []
+    // Last event-loop check. No edit, history change, ID allocation, focus
+    // change or publication occurs until *every* target passes this pass.
+    for edit in changes {
+        let .Some(caret) = s.checked_caret(edit) else {
+            s.notify("Refactor canceled: a target changed", now)
+            return
+        }
+        carets.push(caret)
+    }
+    let group: Vec<RenameMember> = []
+    let count = changes.len()
+    for edit in move changes {
+        let CheckedEdit { path, target, ranges, .. } = move edit
+        let (id, opened) = match move target {
+            .Live(source) => (source.id, false),
+            .Unopened(file) => (s.buffers.adopt_lsp_file(move file), true),
+        }
+        if opened { s.bind_navigation(id) }
+        let .Some(buffer) = s.buffers.get(id) else { assert false; return }
+        let revision = buffer.revision()
+        let before = buffer.editor().current_revision()
+        let generation = buffer.editor().text_revision()
+        let prior_dirty = buffer.dirty()
+        // Preflight proved this exact Normal editor and nonempty set of
+        // non-noop edits. No macro or other command can interleave here.
+        assert s.buffers.replace_ranges(id, revision, move ranges, carets[group.len()])
+        let _ = s.remap_buffer_edit(id, generation, false)
+        let .Some(after) = s.buffers.get(id) else { assert false; return }
+        group.push(RenameMember { source: LspRevision { id, revision: after.revision() }, path: move path, before,
+            head: after.editor().current_revision(), prior_dirty })
+        if opened {
+            s.workspace.retain_item(den.windows.Visit { item: id, position: den.windows.Position { cursor: after.editor().cursor() } })
+        }
+    }
+    s.finish_refactor_edit(now)
+    if rename && count > 1 {
+        s.refactor.group = move group
+        s.refactor.root = if s.lsp.workspace is .Some(space) { space.root.clone() } else { "" }
+        s.show_rename_review(now)
+        s.notify("Renamed in $count buffers; disk unchanged", now)
+    } else { s.notify(if rename { "Renamed in buffer; disk unchanged" } else { "Applied code action; disk unchanged" }, now) }
+}
+
+fn Session.finish_refactor_edit(mut s: Session, now: u64) {
+    s.park_document()
+    s.search.view_state.forget_landing()
+    s.queue_search_refresh(now)
+    // Some edits may have touched only a parked companion, not the source.
+    s.lsp.sync_at = now
+}
+
+fn Session.show_rename_review(mut s: Session, now: u64) {
+    if s.refactor.group.is_empty() { s.notify("No multi-file rename to review", now); return }
+    s.lsp.inspection = .None
+    s.refactor.phase = .Some(.Group(ReviewCursor {}))
+    s.refactor.draining = true
+}
+
+fn Session.rename_status(s: Session, member: RenameMember) -> Result<bool, str> {
+    let .Some(buffer) = s.buffers.get(member.source.id) else { return .Err("Closed or reopened") }
+    if buffer.path() != member.path || buffer.revision() != member.source.revision ||
+        buffer.editor().current_revision() != member.head || buffer.editor().history().parent() != .Some(member.before) {
+        return .Err("Changed since rename")
+    }
+    if buffer.editor().mode() != .Normal { return .Err("Editing in progress") }
+    .Ok(buffer.dirty())
+}
+
+fn Session.rename_member_label(s: Session, i: u64) -> str {
+    let member = s.refactor.group[i]
+    let path = refactor_display(edit_path_label(member.path, s.refactor.root), 512)
+    let state = match s.rename_status(member) {
+        .Err(reason) => reason.clone(),
+        .Ok(false) => "Saved",
+        .Ok(true) => if member.prior_dirty { "Earlier unsaved edits" } else { "Unsaved rename" },
+    }
+    "$state · $path"
+}
+
+fn Session.rename_group_input(mut s: Session, move cursor: ReviewCursor, event: terminal.Event, now: u64) needs { std.sys.Fs } {
+    if event is .Key { code, mods, kind, .. } && no_modifier(mods) && !s.refactor.group.is_empty() {
+        if cursor.shown && kind == terminal.KEY_PRESS {
+            if code == terminal.KEY_ENTER {
+                let member = s.refactor.group[cursor.selected]
+                let id = member.source.id
+                if s.buffers.get(id) is .Some(buffer) && buffer.path() == member.path {
+                    s.select(id)
+                    s.refactor.draining = true
+                    s.notify(":renamereview to return", now)
+                    return
+                }
+                s.notify("Rename target closed or moved", now)
+            } else if code == 's' || code == 'u' {
+                s.refactor.draining = true
+                s.act_on_rename_group(code == 's', cursor, now)
+                return
+            }
+        }
+        cursor.move_selection(code, s.refactor.group.len())
+    }
+    s.refactor.phase = .Some(.Group(cursor))
+}
+
+fn Session.act_on_rename_group(mut s: Session, save: bool, cursor: ReviewCursor, now: u64) needs { std.sys.Fs } {
+    let dirty: Vec<den.buffers.Id> = []
+    for i in 0..s.refactor.group.len() {
+        let member = s.refactor.group[i]
+        let id = member.source.id
+        let status = s.rename_status(member)
+        let problem = match status {
+            .Err(reason) => reason.clone(),
+            .Ok(true) if save && member.prior_dirty => "Earlier edits; review and :w separately",
+            .Ok(is_dirty) => {
+                if is_dirty { dirty.push(id) }
+                ""
+            },
+        }
+        if !problem.is_empty() {
+            let path = refactor_display(edit_path_label(member.path, s.refactor.root), 240)
+            s.group_refused(move cursor, i, "$problem: $path", now)
+            return
+        }
+    }
+    // Check even the clean members before writing the first dirty one; an
+    // individual :w does not exempt a target from the group's disk checks.
+    // Each Store.save independently rechecks before its atomic replacement.
+    let observed: Vec<std.sys.Stat> = []
+    for i in 0..s.refactor.group.len() {
+        let member = s.refactor.group[i]
+        let .Some(buffer) = s.buffers.get(member.source.id) else { assert false; return }
+        let .Some(baseline) = buffer.saved_baseline() else { assert false; return }
+        try { observed.push(den.files.verify_baseline(member.path, baseline)?) } catch { e => {
+            s.group_refused(move cursor, i, terminal.sanitize_visible(e.message()), now)
+            return
+        } }
+    }
+    for i in 0..observed.len() {
+        let path = s.refactor.group[i].path
+        if !refactor_entry_current(path, observed[i]) {
+            let label = refactor_display(edit_path_label(path, s.refactor.root), 240)
+            s.group_refused(move cursor, i, "Disk changed: $label", now)
+            return
+        }
+    }
+    if !save {
+        let group = std.mem.replace(mut s.refactor.group, [])
+        for member in group {
+            let id = member.source.id
+            let .Some(buffer) = s.buffers.get(id) else { assert false; return }
+            let generation = buffer.editor().text_revision()
+            assert s.buffers.visit_revision(id, member.before)
+            let _ = s.remap_buffer_edit(id, generation, false)
+        }
+        s.finish_refactor_edit(now)
+        s.notify("Undid rename in buffers; disk unchanged", now)
+        return
+    }
+    let written = 0u64
+    let warning = ""
+    for id in dirty {
+        try {
+            let _ = s.buffers.save(id, "")?
+            written += 1
+            s.navigation_written(id)
+            if move s.buffers.take_history_warning() is .Some(issue) { warning = terminal.sanitize_visible(issue.message()) }
+        } catch { e => {
+            let reason = terminal.sanitize_visible(e.message())
+            s.notify("Rename stopped after $written writes · $reason · :renamereview", now)
+            return
+        } }
+    }
+    s.notify(if warning.is_empty() { "Saved rename ($written written) · :renamereview" }
+        else { "Saved rename ($written written) · $warning" }, now)
+}
+
+fn Session.group_refused(mut s: Session, move cursor: ReviewCursor, row: u64, move problem: str, now: u64) {
+    cursor.selected = row
+    s.refactor.phase = .Some(.Group(cursor))
+    s.notify(move problem, now)
+}

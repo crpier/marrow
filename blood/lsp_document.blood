@@ -1,0 +1,267 @@
+namespace den.lsp
+
+@derive(Copy, Eq)
+pub struct ByteSpan { start: u64, end: u64 }
+
+/// One index for a bulk reply, not one full scan of the document per range. Reject
+/// positions on pathological lines rather than spending unbounded time in a pump tick.
+priv struct SourceMap { text: view str, lines: Vec<u64>, encoding: Encoding, crlf: bool }
+
+priv fn source_map(text: str, encoding: Encoding) -> SourceMap {
+    let lines: Vec<u64> = [0]
+    let i = 0u64
+    let crlf = false
+    while i < text.len() && lines.len() < 262144 {
+        let c = text.byte(i)
+        i += 1
+        if c == '\r' || c == '\n' {
+            let paired = c == '\r' && i < text.len() && text.byte(i) == '\n'
+            if lines.len() == 1 { crlf = paired }
+            if paired { i += 1 }
+            lines.push(i)
+        }
+    }
+    SourceMap { text, lines: move lines, encoding, crlf }
+}
+
+priv fn SourceMap.offset(m: SourceMap, p: Position) -> Option<u64> {
+    if p.line >= m.lines.len() || p.character > 16384 { return .None }
+    let start = m.lines[p.line]
+    let limit = if p.line + 1 == m.lines.len() { m.text.len() } else { m.lines[p.line + 1] }
+    // No encoding needs more than four UTF-8 bytes per unit. Don't slice a scalar.
+    let bounded = m.text.floor_char_boundary(std.num.min(limit, start + p.character * 4))
+    let offset = m.encoding.byte_offset(m.text[start..bounded], Position { line: 0, character: p.character }, false)?
+    .Some(start + offset)
+}
+
+priv fn source_span(m: SourceMap, r: Range) -> Option<ByteSpan> {
+    let start = m.offset(r.start)?
+    let end = m.offset(r.end)?
+    if end < start { return .None }
+    .Some(ByteSpan { start, end })
+}
+
+priv fn grapheme_edge(s: str, at: u64) -> bool {
+    if at > s.len() || !s.is_char_boundary(at) { return false }
+    at == 0 || at == s.len() || s.next_grapheme(s.prev_grapheme(at)) == at
+}
+
+priv fn controls(text: str, multiline: bool) -> bool {
+    let at = 0u64
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if (c.c < 32 || (c.c >= 127 && c.c <= 159)) &&
+            !(multiline && (c.c == 9 || c.c == 10 || c.c == 13)) { return true }
+    }
+    false
+}
+
+priv fn bad_reply() -> std.json.Bad { std.json.Bad { at: 0, expected: "supported LSP result", found: .Other } }
+
+pub struct Symbol {
+    name: str,
+    kind: u64,
+    detail: Option<str>,
+    /// Flat SymbolInformation may supply a scope name but cannot establish breadcrumbs.
+    container: Option<str>,
+    selection: ByteSpan,
+    body: Option<ByteSpan>,
+    children: Vec<Symbol>,
+}
+
+/// Enclosing names in display order. Ambiguous sibling scopes stop the trail rather
+/// than picking a different breadcrumb based on server response order.
+pub fn symbol_trail(items: [Symbol], offset: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    add_trail(items, offset, mut out)
+    out
+}
+
+priv fn add_trail(items: [Symbol], offset: u64, mut out: Vec<str>) {
+    let pick: Option<u64> = .None
+    for i in 0..items.len {
+        if items[i].body is .Some(body) && body.start <= offset && offset < body.end {
+            if pick.is_some() { return }
+            pick = .Some(i)
+        }
+    }
+    if pick is .Some(i) {
+        out.push(items[i].name.clone())
+        add_trail(items[i].children, offset, mut out)
+    }
+}
+
+priv fn symbols(value: std.json.Cursor, path: str, map: SourceMap) -> Vec<Symbol> fails { std.json.Bad } {
+    let budget = 2048u64
+    read_symbols(value, path, map, ByteSpan { start: 0, end: map.text.len() }, 0, mut budget)?
+}
+
+priv fn read_symbols(value: std.json.Cursor, path: str, map: SourceMap, parent: ByteSpan, depth: u64, mut budget: u64) -> Vec<Symbol>
+    fails { std.json.Bad } {
+    let entries: Vec<Symbol> = []
+    let cursor = value
+    if cursor.kind()? is .Null { return entries }
+    if !(cursor.kind()? is .Array) { fail bad_reply() }
+    while cursor.next_elem()? is .Some(item) {
+        if budget == 0 || depth >= 16 { fail bad_reply() }
+        budget -= 1
+        let .Some(name) = field_text(item, "name") else { continue }
+        if name.len() > 512 || name.trim().is_empty() || controls(name, false) { continue }
+        let .Some(kind) = field_count(item, "kind") else { continue }
+        let detail: Option<str> = if field_text(item, "detail") is .Some(s) && !controls(s, false) { .Some(clip(s, 512)) } else { .None }
+        if item.opt_field("location")? is .Some(location) {
+            if depth != 0 { continue }
+            let .Some(uri) = field_text(location, "uri") else { continue }
+            let .Some(file) = uri_path(uri) else { continue }
+            if std.path.normalize(file) != path { continue }
+            let .Some(selection) = local_span(location, "range", map) else { continue }
+            let container: Option<str> = if field_text(item, "containerName") is .Some(s) && !controls(s, false) { .Some(clip(s, 512)) } else { .None }
+            entries.push(Symbol { name: move name, kind, detail: move detail, container: move container, selection, body: .None, children: [] })
+        } else {
+            let .Some(body) = local_span(item, "range", map) else { continue }
+            let .Some(selection) = local_span(item, "selectionRange", map) else { continue }
+            if body.start < parent.start || body.end > parent.end || body.start >= body.end ||
+                selection.start < body.start || selection.end > body.end { continue }
+            let children = if item.opt_field("children")? is .Some(list) {
+                read_symbols(list, path, map, body, depth + 1, mut budget)?
+            } else { [] }
+            entries.push(Symbol { name: move name, kind, detail: move detail, container: .None, selection, body: .Some(body), children: move children })
+        }
+    }
+    entries
+}
+
+priv fn local_span(c: std.json.Cursor, key: str, map: SourceMap) -> Option<ByteSpan> {
+    source_span(map, range_from_json(field_cursor(c, key)?)?)
+}
+
+@derive(Copy, Eq)
+pub enum HighlightKind { Text, Read, Write }
+@derive(Copy)
+pub struct Highlight { span: ByteSpan, kind: HighlightKind }
+
+/// These are server document highlights, not an identifier/role-validated jump ring.
+priv fn highlights(value: std.json.Cursor, map: SourceMap) -> Vec<Highlight> fails { std.json.Bad } {
+    let hits: Vec<Highlight> = []
+    let cursor = value
+    if cursor.kind()? is .Null { return hits }
+    if !(cursor.kind()? is .Array) { fail bad_reply() }
+    let count = 0u64
+    while cursor.next_elem()? is .Some(item) {
+        count += 1
+        if count > 512 { fail bad_reply() }
+        let .Some(span) = local_span(item, "range", map) else { continue }
+        if span.start >= span.end { continue }
+        let kind: HighlightKind = match item.u64_or("kind", 1)? {
+            1 => .Text, 2 => .Read, 3 => .Write, _ => continue,
+        }
+        hits.push(Highlight { span, kind })
+    }
+    hits.sort_by(|a, b| span_order(a.span, b.span))
+    let unique: Vec<Highlight> = []
+    for hit in move hits {
+        if !unique.is_empty() {
+            let previous = unique[unique.len() - 1].span
+            if previous == hit.span { continue }
+            if previous.end > hit.span.start { fail bad_reply() }
+        }
+        unique.push(move hit)
+    }
+    unique
+}
+
+priv fn span_order(a: ByteSpan, b: ByteSpan) -> std.Ordering {
+    if a.start < b.start { .Less } else if a.start > b.start { .Greater }
+    else if a.end < b.end { .Less } else if a.end > b.end { .Greater } else { .Equal }
+}
+
+pub struct SignatureParameter { label: str, span: Option<ByteSpan>, documentation: Option<HoverPart> }
+pub struct Signature {
+    label: str,
+    documentation: Option<HoverPart>,
+    parameters: Vec<SignatureParameter>,
+    active_parameter: Option<u64>,
+}
+pub struct SignatureHelp { signatures: Vec<Signature>, active_signature: u64 }
+
+priv fn documentation(c: std.json.Cursor) -> Option<HoverPart> fails { std.json.Bad } {
+    let .Some(doc) = c.opt_field("documentation")? else { return .None }
+    if doc.kind()? is .Str { return .Some(.Plain(clip(doc.as_str()?, 16384))) }
+    hover_part(doc)?
+}
+
+priv fn signature_help(value: std.json.Cursor) -> Option<SignatureHelp> fails { std.json.Bad } {
+    if value.kind()? is .Null { return .None }
+    let entries = value.field("signatures")?
+    if !(entries.kind()? is .Array) { fail bad_reply() }
+    let signatures: Vec<Signature> = []
+    let active = value.u64_or("activeSignature", 0)?
+    let global_param: Option<u64> = if value.get_field("activeParameter")? is .Some(p) {
+        if p.kind()? is .Null { .None } else { .Some(p.as_u64()?) }
+    } else { .Some(0) }
+    while entries.next_elem()? is .Some(item) {
+        if signatures.len() >= 32 { fail bad_reply() }
+        let label = item.field("label")?.as_str()?
+        if label.is_empty() || label.len() > 8192 || controls(label, true) { fail bad_reply() }
+        let params: Vec<SignatureParameter> = []
+        if item.opt_field("parameters")? is .Some(parameters) {
+            let cursor = parameters
+            if !(cursor.kind()? is .Array) { fail bad_reply() }
+            while cursor.next_elem()? is .Some(p) {
+                if params.len() >= 128 { fail bad_reply() }
+                params.push(signature_parameter(p, label)?)
+            }
+        }
+        // Null explicitly means there is no active parameter. An omitted index falls
+        // back to the global index; an out-of-range index falls back to the first.
+        let index: Option<u64> = if item.get_field("activeParameter")? is .Some(p) {
+            if p.kind()? is .Null { .None } else { .Some(p.as_u64()?) }
+        } else { global_param }
+        let active_parameter: Option<u64> = if index is .Some(n) && !params.is_empty() {
+            .Some(if n < params.len() { n } else { 0 })
+        } else { .None }
+        signatures.push(Signature { label: move label, documentation: documentation(item)?, parameters: move params, active_parameter })
+    }
+    if signatures.is_empty() { return .None }
+    let active_signature = if active < signatures.len() { active } else { 0 }
+    .Some(SignatureHelp { signatures: move signatures, active_signature })
+}
+
+priv fn signature_parameter(p: std.json.Cursor, label: str) -> SignatureParameter fails { std.json.Bad } {
+    let value = p.field("label")?
+    let doc = documentation(p)?
+    if value.kind()? is .Str {
+        let name = value.as_str()?
+        if name.is_empty() || name.len() > 8192 || controls(name, true) { fail bad_reply() }
+        let span: Option<ByteSpan> = try {
+            let lo = label.find(name)?
+            let hi = lo + name.len()
+            // Some signatures repeat the textual parameter label. Don't guess its span.
+            if label[lo + std.text.decode_char(label, lo).len..label.len()].contains(name) { .None } else { .Some(ByteSpan { start: lo, end: hi }) }
+        } catch { std.NotFound { .. } => .None }
+        return SignatureParameter { label: move name, span, documentation: move doc }
+    }
+    let cursor = value
+    let .Some(start) = cursor.next_elem()? else { fail bad_reply() }
+    // Signature label offsets are always UTF-16, independent of document encoding.
+    let .Some(lo) = utf16_index(label, start.as_u64()?) else { fail bad_reply() }
+    let .Some(end) = cursor.next_elem()? else { fail bad_reply() }
+    let .Some(hi) = utf16_index(label, end.as_u64()?) else { fail bad_reply() }
+    if cursor.next_elem()?.is_some() { fail bad_reply() }
+    if lo >= hi { fail bad_reply() }
+    SignatureParameter { label: label[lo..hi].clone(), span: .Some(ByteSpan { start: lo, end: hi }), documentation: move doc }
+}
+
+priv fn utf16_index(s: str, units: u64) -> Option<u64> {
+    let at = 0u64
+    let left = units
+    while left > 0 && at < s.len() {
+        let c = std.text.decode_char(s, at)
+        let width = if c.c > 0xffff { 2u64 } else { 1u64 }
+        if width > left { return .None }
+        left -= width
+        at += c.len
+    }
+    if left == 0 { .Some(at) } else { .None }
+}

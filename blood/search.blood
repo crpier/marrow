@@ -1,0 +1,293 @@
+namespace den.search
+
+@derive(Copy, Eq)
+pub enum Direction { Forward, Backward }
+
+/// The exact match for painting and the grapheme-aligned Normal-mode caret.
+@derive(Copy, Eq)
+pub struct Target { pub span: Span, pub cursor: u64 }
+
+/// One-based index under the caret (rank in Fuzzy mode), and total visible hits.
+@derive(Copy, Eq)
+pub struct Position { pub current: Option<u64>, pub total: u64 }
+
+struct Accepted { query: Query, direction: Direction }
+
+/// Keep one per workspace. Only the accepted pattern travels between windows and buffers.
+pub struct RepeatSearch { priv accepted: Option<Accepted> = .None }
+
+pub fn RepeatSearch.new() -> RepeatSearch { RepeatSearch {} }
+
+pub fn RepeatSearch.query(repeat: RepeatSearch) -> Option<view Query> {
+    match repeat.accepted { .Some(saved) => .Some(saved.query), .None => .None }
+}
+
+@derive(Copy)
+struct Landing { rank: u64, target: Target }
+
+struct Matches {
+    query: Query,
+    revision: u64,
+    hits: Hits,
+    landing: Option<Landing> = .None,
+}
+
+struct Draft {
+    query: Query,
+    origin: u64,
+    direction: Direction,
+    count: u64,
+    ready: Option<Matches> = .None,
+}
+
+/// Keep one per window/buffer view. Pass the current buffer revision to every operation;
+/// create a new view on buffer change, even if the new buffer has the same revision number.
+/// The caller owns text, viewport, modal input, and jumplist. Save the viewport at begin().
+pub struct SearchView {
+    priv draft: Option<Draft> = .None,
+    priv accepted: Option<Matches> = .None,
+    priv highlighted: bool = false,
+    priv empty: [Span; 0] = [],
+}
+
+pub fn SearchView.new() -> SearchView { SearchView {} }
+
+/// Begin `/` (Forward) or `?` (Backward). The caller supplies the active prompt's Query.
+pub fn SearchView.begin(mut view_state: SearchView, cursor: u64, direction: Direction, count: u64) {
+    view_state.draft = .Some(Draft {
+        origin: cursor, direction, count, query: Query.typed(.Exact, "", .Default),
+    })
+}
+
+pub fn SearchView.origin(view_state: SearchView) -> Option<u64> {
+    match view_state.draft { .Some(draft) => .Some(draft.origin), .None => .None }
+}
+
+/// Update a draft from its original caret. No hit or an error means display the original
+/// caret/viewport; neither changes the accepted pattern. The draft stays editable on error.
+pub fn SearchView.preview(mut view_state: SearchView, text: str, revision: u64, move query: Query)
+    -> Option<Target> fails { SearchError } {
+    let taken = view_state.draft.take()
+    let .Some(draft) = move taken else { return .None }
+    draft.query = move query
+    draft.ready = .None
+    if draft.query.text.is_empty() {
+        view_state.draft = .Some(move draft)
+        return .None
+    }
+    let matches = try { scan_query(draft.query, text, revision)? } catch {
+        SearchError { message } => {
+            view_state.draft = .Some(move draft)
+            fail SearchError { message: move message }
+        },
+    }
+    let target = matches.jump(draft.origin, draft.direction, draft.count, false, { at => normal_search_cursor(text, at) })
+    draft.ready = .Some(move matches)
+    view_state.draft = .Some(move draft)
+    target
+}
+
+/// Enter. Empty input reuses the accepted query but takes the new prompt direction.
+/// A valid no-hit submission closes the prompt and remembers its query, as in Den Rust.
+/// On an error the prompt remains active; use origin() to restore the tentative caret.
+pub fn SearchView.accept(mut view_state: SearchView, text: str, revision: u64, mut repeat: RepeatSearch)
+    -> Option<Target> fails { SearchError } {
+    let .Some(draft) = view_state.draft else { return .None }
+    let direction = draft.direction
+    let count = draft.count
+    let origin = draft.origin
+    if draft.query.text.is_empty() {
+        let .Some(saved) = repeat.accepted else { fail SearchError { message: "No previous search" } }
+        let hit = view_state.navigate(saved.query, text, revision, origin, direction, count, true)?
+        let query = saved.query.clone()
+        repeat.accepted = .Some(Accepted { query: move query, direction })
+        view_state.draft = .None
+        return hit
+    }
+    let matches = if cache_is_current(draft.ready, draft.query, revision) {
+        // Take the checked preview without copying its potentially large hit set.
+        let closed = std.mem.replace(mut view_state.draft, .None)
+        let .Some(finished) = move closed else { return .None }
+        let .Some(ready) = move finished.ready else { return .None }
+        move ready
+    } else {
+        let rescanned = scan_query(draft.query, text, revision)?
+        view_state.draft = .None
+        move rescanned
+    }
+    let hit = matches.jump(origin, direction, count, false, { at => normal_search_cursor(text, at) })
+    repeat.accepted = .Some(Accepted { query: matches.query.clone(), direction })
+    view_state.accepted = .Some(move matches)
+    view_state.highlighted = true
+    hit
+}
+
+/// Escape from the prompt. Restore the returned caret and the frontend's saved viewport.
+pub fn SearchView.cancel(mut view_state: SearchView) -> Option<u64> {
+    let origin = view_state.origin()
+    view_state.draft = .None
+    origin
+}
+
+/// `n` / `N`: reverse only this jump, not the remembered direction.
+pub fn SearchView.repeat(mut view_state: SearchView, text: str, revision: u64, cursor: u64,
+    count: u64, reverse: bool, repeat: RepeatSearch) -> Option<Target> fails { SearchError } {
+    if view_state.draft.is_some() { return .None }
+    let .Some(saved) = repeat.accepted else { fail SearchError { message: "No previous search" } }
+    view_state.navigate(saved.query, text, revision, cursor, saved.direction_for(reverse), count, true)?
+}
+
+fn Accepted.direction_for(saved: Accepted, reverse: bool) -> Direction {
+    if !reverse { saved.direction } else if saved.direction == .Forward { .Backward } else { .Forward }
+}
+
+fn SearchView.repeat_in(mut view_state: SearchView, text: den.text_store.Text, revision: u64,
+    cursor: u64, count: u64, reverse: bool, repeat: RepeatSearch) -> Option<Target> fails { SearchError } {
+    if view_state.draft.is_some() { return .None }
+    let .Some(saved) = repeat.accepted else { fail SearchError { message: "No previous search" } }
+    if !cache_is_current(view_state.accepted, saved.query, revision) {
+        enforce_limits(text.len(), saved.query.text)?
+        view_state.accepted = .Some(scan_query(saved.query, text.slice(0, text.len()), revision)?)
+    }
+    view_state.jump(cursor, saved.direction_for(reverse), count, true, { offset =>
+        let at = text.caret(offset, false)
+        if text.at_line_end(at) && !text.at_line_start(at) { text.prev(at) } else { at }
+    })
+}
+
+/// `*` / `#`: case-sensitive literal keyword (or same-row punctuation fallback).
+pub fn SearchView.word(mut view_state: SearchView, text: str, revision: u64, cursor: u64,
+    direction: Direction, count: u64, mut repeat: RepeatSearch) -> Option<Target> fails { SearchError } {
+    if view_state.draft.is_some() { return .None }
+    enforce_limits(text.len(), "")?
+    let .Some(found) = word_at(text, cursor) else { fail SearchError { message: "No word on this line" } }
+    let (query, start) = move found
+    let target = view_state.navigate(query, text, revision, start, direction, count, false)?
+    repeat.accepted = .Some(Accepted { query: move query, direction })
+    target
+}
+
+/// Hide painted matches without forgetting the accepted search or last landing.
+pub fn SearchView.hide(mut view_state: SearchView) { view_state.highlighted = false }
+
+fn SearchView.needs_refresh(view_state: SearchView, revision: u64) -> bool {
+    view_state.highlighted && view_state.draft.is_none() &&
+        view_state.accepted is .Some(saved) && saved.revision != revision
+}
+
+/// Refresh stale accepted highlights after an edit, without moving the caret or enabling
+/// dismissed highlights. An open prompt should instead be previewed again with the same query.
+pub fn SearchView.refresh(mut view_state: SearchView, text: str, revision: u64) fails { SearchError } {
+    if view_state.needs_refresh(revision) && view_state.accepted is .Some(saved) {
+        view_state.accepted = .Some(scan_query(saved.query, text, revision)?)
+    }
+}
+
+pub fn SearchView.highlights(view_state: SearchView, revision: u64) -> [Span] from { view_state } {
+    if view_state.visible(revision) is .Some(matches) { return matches.hits.spans.view_of() }
+    view_state.empty
+}
+
+pub fn SearchView.position(view_state: SearchView, revision: u64, cursor: u64) -> Option<Position> {
+    let .Some(matches) = view_state.visible(revision) else { return .None }
+    let total = matches.hits.spans.len()
+    if total == 0 { return .None }
+    let current: Option<u64> = if matches.landing is .Some(last) && last.target.cursor == cursor {
+        .Some(last.rank + 1)
+    } else if matches.hits.rank_at(cursor) is .Some(rank) { .Some(rank + 1) }
+    else { .None }
+    .Some(Position { current, total })
+}
+
+/// Call after an unrelated motion if its caret ends up on the same clamped search destination.
+pub fn SearchView.forget_landing(mut view_state: SearchView) {
+    let taken = view_state.accepted.take()
+    if move taken is .Some(matches) {
+        matches.landing = .None
+        view_state.accepted = .Some(move matches)
+    }
+}
+
+fn SearchView.visible(view_state: SearchView, revision: u64) -> Option<view Matches> {
+    if view_state.draft is .Some(draft) {
+        if draft.ready is .Some(matches) && matches.revision == revision { return .Some(matches) }
+    } else if view_state.highlighted && view_state.accepted is .Some(matches) && matches.revision == revision {
+        return .Some(matches)
+    }
+    .None
+}
+
+fn scan_query(query: Query, text: str, revision: u64) -> Matches fails { SearchError } {
+    Matches { query: query.clone(), revision, hits: query.scan(text)? }
+}
+
+fn cache_is_current(cache: Option<Matches>, query: Query, revision: u64) -> bool {
+    cache is .Some(m) && m.revision == revision && m.query == query
+}
+
+fn SearchView.navigate(mut view_state: SearchView, query: Query, text: str, revision: u64, cursor: u64,
+    direction: Direction, count: u64, continue_hit: bool) -> Option<Target> fails { SearchError } {
+    if !cache_is_current(view_state.accepted, query, revision) {
+        view_state.accepted = .Some(scan_query(query, text, revision)?)
+    }
+    view_state.jump(cursor, direction, count, continue_hit, { at => normal_search_cursor(text, at) })
+}
+
+fn SearchView.jump(mut view_state: SearchView, cursor: u64, direction: Direction, count: u64,
+    continue_hit: bool, align: u64 -> u64) -> Option<Target> {
+    view_state.highlighted = true
+    let .Some(matches) = move view_state.accepted.take() else { return .None }
+    let target = matches.jump(cursor, direction, count, continue_hit, align)
+    view_state.accepted = .Some(move matches)
+    target
+}
+
+// Number of hits strictly before `at` (backward) or at/before it (forward).
+fn Hits.boundary(hits: Hits, at: u64, include_equal: bool) -> u64 {
+    let low = 0u64
+    let high = hits.spans.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let start = hits.spans[mid].start
+        if start < at || (include_equal && start == at) { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+fn Hits.rank_at(hits: Hits, at: u64) -> Option<u64> {
+    let boundary = hits.boundary(at, true)
+    if boundary == 0 { return .None }
+    let index = boundary - 1
+    let span = hits.spans[index]
+    if at != span.start && at >= span.end { return .None }
+    .Some(if hits.ranks.is_empty() { index } else { hits.ranks[index] })
+}
+
+fn Matches.jump(mut matches: Matches, cursor: u64, direction: Direction,
+    requested: u64, continue_hit: bool, align: u64 -> u64) -> Option<Target> {
+    let hits = matches.hits
+    let len = hits.spans.len()
+    if len == 0 { return .None }
+    let count = std.num.clamp(requested, 1, 10000)
+    let previous: Option<u64> = if !continue_hit { .None }
+        else if matches.landing is .Some(last) && last.target.cursor == cursor { .Some(last.rank) }
+        else if !hits.order.is_empty() { hits.rank_at(cursor) }
+        else { .None }
+    let backward = direction == .Backward
+    let rank = if !hits.order.is_empty() {
+        // A fresh Fuzzy search starts at the best hit in either direction.
+        let steps = (if previous.is_some() { count } else { count - 1 }) % len
+        let base = previous ?? 0u64
+        if backward { (base + len - steps) % len } else { (base + steps) % len }
+    } else if backward {
+        let base = previous ?? hits.boundary(cursor, false)
+        (base + len - count % len) % len
+    } else {
+        let base = if previous is .Some(prior) { prior + 1 } else { hits.boundary(cursor, true) }
+        (base + count - 1) % len
+    }
+    let span = hits.spans[if hits.order.is_empty() { rank } else { hits.order[rank] }]
+    let target = Target { span, cursor: align(span.start) }
+    matches.landing = .Some(Landing { rank, target })
+    .Some(target)
+}

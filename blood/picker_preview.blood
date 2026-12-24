@@ -1,0 +1,276 @@
+namespace den.picker;
+
+const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+const MAX_OPEN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_ROWS: u64 = 40;
+
+pub struct Preview {
+    pub lines: Vec<str>,
+    pub first: u64,
+    pub focus: Option<u64>,
+    pub modified: bool,
+}
+
+/// The supplied text must still contain the captured line at the original
+/// position. No heuristic relocation after an intervening edit.
+pub fn Location.offset(loc: Location, text: str) -> Option<u64> {
+    let .Some(start) = row_start(text, loc.line) else { return .None }
+    let end = row_end(text, start)
+    let line = text[start..end]
+    if (loc.complete && line != loc.expected) || loc.column > line.len() || !line.is_char_boundary(loc.column) { return .None }
+    .Some(start + loc.column)
+}
+
+fn Location.offset_in(loc: Location, text: den.text_store.Text) -> Option<u64> {
+    let line = text.line(loc.line)?
+    let span = den.text_store.Span { start: line.start, end: line.end }
+    if loc.column > line.end - line.start || !text.is_boundary(line.start + loc.column)
+        || (loc.complete && !text.range_equals(span, loc.expected)) { return .None }
+    .Some(line.start + loc.column)
+}
+
+/// Headless preview from a live buffer when present, otherwise a read-only
+/// bounded disk snapshot. It never adds an open buffer or changes a caret.
+pub fn Target.preview(target: Target, store: den.buffers.Store, ids: [den.buffers.Id], rows: u64) -> Preview
+    needs { std.sys.Fs } fails { Error } {
+    if target is .Pinned(hit) && hit.review { fail Error { message: "Pi review pins have no file preview" } }
+    if target is .Heading(heading) { return heading.preview_in(store, rows)? }
+    let snap = snapshot(target, store, ids, MAX_PREVIEW_BYTES)?
+    render_preview(target, snap, rows)?
+}
+
+/// The ticket is specific to one long-lived Picker instance. Worker replies
+/// are installable only while that same view and backing data are current.
+pub struct PreviewRequest { priv target: Target, priv generation: u64 }
+pub struct PreviewReply { pub preview: Preview, priv stamp: Landing, priv generation: u64 }
+
+pub fn Picker.preview_request(p: Picker) -> Option<PreviewRequest> {
+    let .Some(row) = p.selected() else { return .None }
+    if row.target is .Pinned(hit) && hit.review { return .None }
+    .Some(PreviewRequest { target: row.target.clone(), generation: p.generation })
+}
+
+pub fn PreviewRequest.read(req: PreviewRequest, store: den.buffers.Store, ids: [den.buffers.Id], rows: u64)
+    -> PreviewReply needs { std.sys.Fs } fails { Error } {
+    if req.target.location() is .Some(loc) && live_id(req.target, store, ids) is .Some(id) && store.get(id) is .Some(buffer) {
+        let preview = loc.preview_source(buffer.editor().source(), rows, buffer.dirty())?
+        let stamp = Landing { target: req.target.clone(), buffer: .Some(id), offset: .None,
+            revision: .Some(buffer.revision()), disk: .None }
+        return PreviewReply { preview: move preview, stamp: move stamp, generation: req.generation }
+    }
+    if req.target is .Heading(heading) {
+        let preview = heading.preview_in(store, rows)?
+        let stamp = Landing { target: req.target.clone(), buffer: .Some(heading.item), offset: .Some(heading.offset),
+            revision: .Some(heading.revision), disk: .None }
+        return PreviewReply { preview: move preview, stamp: move stamp, generation: req.generation }
+    }
+    let snap = snapshot(req.target, store, ids, MAX_PREVIEW_BYTES)?
+    let preview = render_preview(req.target, snap, rows)?
+    let stamp = Landing { target: req.target.clone(), buffer: snap.buffer, offset: .None, revision: snap.revision, disk: snap.disk }
+    PreviewReply { preview: move preview, stamp: move stamp, generation: req.generation }
+}
+
+pub fn Picker.preview_is_current(p: Picker, reply: PreviewReply, store: den.buffers.Store, ids: [den.buffers.Id])
+    -> bool needs { std.sys.Fs } {
+    p.active.is_some() && p.generation == reply.generation && reply.stamp.is_current(store, ids)
+}
+
+pub fn Location.preview_source(loc: Location, source: den.text_store.Text, rows: u64, modified: bool) -> Preview fails { Error } {
+    let _ = loc.offset_in(source) ?? fail Error { message: "Location changed; refresh the results" }
+    preview_source_row(source, loc.line, rows, modified, !loc.complete)?
+}
+
+priv fn HeadingTarget.preview_in(h: HeadingTarget, store: den.buffers.Store, rows: u64) -> Preview fails { Error } {
+    let .Some(buffer) = store.get(h.item) else { fail Error { message: "Markdown buffer closed" } }
+    let source = buffer.editor().source()
+    if buffer.revision() != h.revision || !source.is_boundary(h.offset) {
+        fail Error { message: "Markdown heading changed; reopen the outline" }
+    }
+    preview_source_row(source, source.line_of(h.offset), rows, buffer.dirty(), true)?
+}
+
+fn preview_source_row(source: den.text_store.Text, focus: u64, rows: u64, modified: bool,
+    clip: bool = false) -> Preview fails { Error } {
+    let count = std.num.min(rows, MAX_PREVIEW_ROWS)
+    let first = focus.saturating_sub(count / 2)
+    let limit = MAX_PREVIEW_BYTES
+    let lines = Vec.with_capacity<str>(count)
+    for i in first..first + count {
+        let .Some(line) = source.line(i) else { break }
+        let end = if clip { std.num.min(line.end, line.start + 8192) } else { line.end }
+        while !source.is_boundary(end) { end -= 1 }
+        let bytes = end - line.start
+        if bytes > limit { fail snapshot_limit() }
+        limit -= bytes
+        let text = ""
+        assert source.read_into(den.text_store.Span { start: line.start, end }, mut text)
+        if end < line.end { text.push("…") }
+        lines.push(move text)
+    }
+    Preview { lines: move lines, first, focus: .Some(focus), modified }
+}
+
+fn render_preview(target: Target, snapshot: Snapshot, rows: u64) -> Preview fails { Error } {
+    let focus = if target.location() is .Some(loc) {
+        let _ = checked_offset(loc, snapshot.text)?
+        Option<u64>.Some(loc.line)
+    } else { Option<u64>.None }
+    let count = std.num.min(rows, MAX_PREVIEW_ROWS)
+    let first = (focus ?? 0).saturating_sub(count / 2)
+    let lines = Vec.with_capacity<str>(count)
+    let start = row_start(snapshot.text, first) ?? snapshot.text.len()
+    for _ in 0..count {
+        let end = row_end(snapshot.text, start)
+        let line: str = snapshot.text[start..end].clone()
+        lines.push(move line)
+        let .Some(next) = following_row(snapshot.text, start) else { break }
+        start = next
+    }
+    Preview { lines: move lines, first, focus, modified: snapshot.modified }
+}
+
+/// Resolved read-only preflight for an open. An existing document takes
+/// precedence over disk bytes, including an unsaved location from project grep.
+pub struct Landing {
+    pub target: Target,
+    pub buffer: Option<den.buffers.Id>,
+    pub offset: Option<u64>,
+    priv revision: Option<u64>,
+    priv disk: Option<std.sys.Stat>,
+}
+
+/// Validate the entire batch before layout changes. Treat returned landings as
+/// transient: recheck the picker generation and the landing stamps at commit.
+pub fn OpenPlan.prepare(plan: OpenPlan, store: den.buffers.Store, ids: [den.buffers.Id]) -> Vec<Landing>
+    needs { std.sys.Fs } fails { Error } {
+    let ready = Vec.with_capacity<Landing>(plan.targets.len())
+    let budget = 32u64 * 1024 * 1024
+    for target in plan.targets {
+        if target is .Heading(_) { fail Error { message: "A Markdown heading is local to its window" } }
+        if target is .Pinned(hit) && hit.review { fail Error { message: "Pi review pins require a checked Quickfix visit" } }
+        let snap = snapshot(target, store, ids, std.num.min(budget, MAX_OPEN_BYTES))?
+        budget -= snap.text.len()
+        let offset = if target is .Location(loc) { Option<u64>.Some(checked_offset(loc, snap.text)?) }
+            else { Option<u64>.None }
+        ready.push(Landing { target: target.clone(), buffer: snap.buffer, offset,
+            revision: snap.revision, disk: snap.disk })
+    }
+    move ready
+}
+
+pub fn Landing.is_current(landing: Landing, store: den.buffers.Store, ids: [den.buffers.Id]) -> bool needs { std.sys.Fs } {
+    if landing.buffer is .Some(id) {
+        let .Some(buffer) = store.get(id) else { return false }
+        if landing.target is .Heading(heading) { return heading.item == id && heading.revision == buffer.revision() }
+        return landing.revision == .Some(buffer.revision()) && (exact_buffer_path(landing.target, buffer)
+            || (canonical_target(landing.target) is .Some(path) && path == buffer.path()))
+    }
+    if live_id(landing.target, store, ids).is_some() { return false }
+    let .Some(path) = target_path(landing.target) else { return false }
+    let meta = try { std.sys.Fs.stat_follow_os(path)? } catch { std.sys.IoError { .. } => return false }
+    landing.disk == .Some(meta)
+}
+
+fn checked_offset(loc: Location, text: str) -> u64 fails { Error } {
+    let .Some(offset) = loc.offset(text) else { fail Error { message: "Location changed; refresh the results" } }
+    offset
+}
+
+struct Snapshot {
+    text: str,
+    modified: bool = false,
+    buffer: Option<den.buffers.Id> = .None,
+    revision: Option<u64> = .None,
+    disk: Option<std.sys.Stat> = .None,
+}
+
+fn target_path(target: Target) -> Option<view std.path.OsPath> {
+    if target is .File(path) { return .Some(path) }
+    if target.location() is .Some(loc) { return .Some(loc.path) }
+    .None
+}
+
+fn live_id(target: Target, store: den.buffers.Store, ids: [den.buffers.Id]) -> Option<den.buffers.Id> needs { std.sys.Fs } {
+    if target is .Buffer(id) { return if store.get(id).is_some() { .Some(id) } else { .None } }
+    for id in ids {
+        if store.get(id) is .Some(buffer) && exact_buffer_path(target, buffer) { return .Some(id) }
+    }
+    if ids.len == 0 { return .None }
+    let .Some(resolved) = canonical_target(target) else { return .None }
+    for id in ids {
+        if store.get(id) is .Some(buffer) && buffer.path() == resolved { return .Some(id) }
+    }
+    .None
+}
+
+fn exact_buffer_path(target: Target, buffer: den.buffers.Buffer) -> bool {
+    if target is .Buffer(_) { return true }
+    let .Some(path) = target_path(target) else { return false }
+    path.eq_bytes(buffer.path())
+}
+
+fn canonical_target(target: Target) -> Option<str> needs { std.sys.Fs } {
+    let .Some(path) = target_path(target) else { return .None }
+    // A name without a UTF-8 canonical identity can still be read by raw path.
+    try { .Some(std.sys.Fs.resolve(path.to_str()?)?) } catch {
+        std.Malformed { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn snapshot(target: Target, store: den.buffers.Store, ids: [den.buffers.Id], limit: u64) -> Snapshot
+    needs { std.sys.Fs } fails { Error } {
+    if target_path(target) is .Some(path) && (!path.is_absolute() || path.has_nul()) {
+        fail Error { message: "Invalid picker target path" }
+    }
+    if live_id(target, store, ids) is .Some(id) && store.get(id) is .Some(buffer) {
+        let editor = buffer.editor()
+        if editor.source().len() > limit { fail snapshot_limit() }
+        return Snapshot { text: editor.text(), modified: buffer.dirty(), buffer: .Some(id), revision: .Some(buffer.revision()) }
+    }
+    let .Some(path) = target_path(target) else { fail Error { message: "Buffer is no longer open" } }
+    disk_snapshot(path, limit)?
+}
+
+fn disk_snapshot(path: std.path.OsPath, limit: u64) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    try {
+        let stat = std.sys.Fs.stat_follow_os(path)?
+        if stat.kind != .File { fail Error { message: "Picker target is not a regular file" } }
+        if stat.len > limit { fail snapshot_limit() }
+        // If a non-regular file appeared after stat, do not hang on a FIFO.
+        let file = std.sys.Fs.open_os(path, .ReadNonBlock)?
+        defer std.sys.close_quiet(move file)
+        if std.sys.Fs.stat_fd(file)? != stat { fail changed_file() }
+        let contents = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(file, mut contents)? > 0 {
+            if contents.len() > limit { fail snapshot_limit() }
+        }
+        if std.sys.Fs.stat_fd(file)? != stat || std.sys.Fs.stat_follow_os(path)? != stat { fail changed_file() }
+        let text = contents.to_str()?
+        if text.contains("\0") { fail Error { message: "Picker target is not a text file" } }
+        Snapshot { text: move text, disk: .Some(stat) }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "Picker file: ${kind.message()}" },
+        std.Malformed { .. } => fail Error { message: "Picker target is not UTF-8 text" },
+        _ => ?,
+    }
+}
+
+fn snapshot_limit() -> Error { Error { message: "Picker target exceeds the read limit" } }
+fn changed_file() -> Error { Error { message: "Picker target changed during read" } }
+
+fn row_start(text: str, row: u64) -> Option<u64> {
+    let start = 0u64
+    for _ in 0..row { start = following_row(text, start)? }
+    .Some(start)
+}
+
+fn following_row(text: str, start: u64) -> Option<u64> {
+    try { .Some(text.find_from("\n", start)? + 1) } catch { std.NotFound {} => .None }
+}
+
+fn row_end(text: str, start: u64) -> u64 {
+    let .Some(next) = following_row(text, start) else { return text.len() }
+    let end = next - 1
+    if end > start && text.byte(end - 1) == 13 { end - 1 } else { end }
+}

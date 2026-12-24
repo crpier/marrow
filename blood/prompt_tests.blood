@@ -1,0 +1,217 @@
+namespace den.prompt
+
+test "prompt Enter submits the visible draft without closing it; Escape leaves Insert first" {
+    let p = Prompt.new(.Command, "write")
+    assert p.mode() == .Insert
+    assert p.caret() == 5
+    assert p.handle(.Enter) is .Submit("write")
+    assert p.text() == "write"
+    assert p.handle(.Escape) is .None
+    assert p.mode() == .Normal
+    assert p.handle(.Escape) is .Dismiss
+    let search = Prompt.new(.Backward, "needle")
+    assert search.prefix() == "?"
+    assert search.handle(.Cancel) is .Dismiss
+}
+
+fn text_keys(mut p: Prompt, text: str) {
+    let at = 0u64
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        let key: view str = text[at..next]
+        let _ = p.handle(.Text(key.to_owned()))
+        at = next
+    }
+}
+
+test "command preview wraps, Escape restores the original caret, and Enter uses the visible row" {
+    let p = Prompt.new(.Command, "w")
+    let history = ["write one", "echo w", "w", "edit hidden"]
+    let names = ["write", "w", "wrap"]
+    p.refresh_suggestions(history, names)
+    assert p.suggestions().len == 4
+    assert p.suggestions()[0].source == .History && p.suggestions()[2].source == .BuiltIn
+    assert p.selected().is_none()
+    assert p.handle(.Left) is .None
+    assert p.handle(.Up) is .Changed
+    assert p.text() == "write" && p.caret() == 5
+    assert p.handle(.Down) is .Changed
+    assert p.text() == "write one"
+    assert p.handle(.Escape) is .Changed
+    assert p.text() == "w" && p.caret() == 0 && p.mode() == .Insert
+    assert p.handle(.Down) is .Changed
+    assert p.handle(.Enter) is .Submit("write one")
+    // Rejection belongs to Session, so the editable submission remains here.
+    assert p.text() == "write one"
+    assert p.handle(.Backspace) is .Changed
+    assert p.handle(.Enter) is .Submit("write on")
+}
+
+test "Tab commits a visible completion as an edit and never upgrades a complete quit" {
+    let p = Prompt.new(.Command, "wri")
+    p.refresh_suggestions([], ["write"])
+    assert p.tab_hint() is .Some(0)
+    assert p.handle(.Enter) is .Submit("wri")
+    p.set_suggestions_visible(false)
+    assert p.handle(.Tab) is .None && p.text() == "wri"
+    p.set_suggestions_visible(true)
+    assert p.handle(.Tab) is .Changed && p.text() == "write"
+    let _ = p.handle(.Escape)
+    text_keys(mut p, "u")
+    assert p.text() == "wri"
+    let _ = p.handle(.Redo)
+    assert p.text() == "write"
+    let quit = Prompt.new(.Command, "quit")
+    quit.refresh_suggestions([], ["quit", "quit!"])
+    assert quit.tab_hint().is_none()
+    assert quit.handle(.Tab) is .None
+    assert quit.handle(.Enter) is .Submit("quit")
+}
+
+test "search history highlights without changing the draft; picker nav leaves filtering to Session" {
+    let p = Prompt.new(.Forward, "it")
+    p.refresh_suggestions(["hit first", "miss", "hit last"], ["ignored built-in"])
+    assert p.suggestions().len == 2
+    assert p.handle(.Up) is .None && p.selected() is .Some(1)
+    assert p.handle(.Enter) is .Submit("it")
+    assert p.handle(.Tab) is .Changed
+    assert p.handle(.Enter) is .Submit("hit last")
+    let picker = Prompt.new(.Picker, "cat")
+    assert picker.handle(.Down) is .Next
+    assert picker.handle(.Up) is .Previous
+    assert picker.handle(.Tab) is .Mark
+    assert picker.handle(.Enter) is .Submit("cat")
+}
+
+test "prompt motions, text objects, dot and Visual use local edit history" {
+    let p = Prompt.new(.Command, "one two three")
+    let _ = p.handle(.Escape)
+    text_keys(mut p, "0dw.")
+    assert p.text() == "three"
+    text_keys(mut p, "uviw")
+    assert p.text() == "two three" && p.mode() == .Visual(.Characterwise)
+    assert p.selection().len() == 1
+    assert p.handle(.Escape) is .None && p.mode() == .Normal
+    text_keys(mut p, "A")
+    let _ = p.handle(.CtrlW)
+    let _ = p.handle(.CtrlA)
+    let _ = p.handle(.Text("new "))
+    let _ = p.handle(.CtrlE)
+    assert p.handle(.Enter) is .Submit("new two ")
+    let _ = p.handle(.CtrlU)
+    assert p.text().is_empty()
+}
+
+test "prompt returns completed registers and macros without moving document undo or dot" {
+    let doc = den.editing.Editor.new("home")
+    let _ = doc.handle(.Text("x"))
+    let bank = doc.swap_bank(den.editing.Bank.new())
+    let p = Prompt.new(.Command, "cat")
+    let placeholder = p.swap_bank(move bank)
+    let _ = p.handle(.Escape)
+    text_keys(mut p, "0\"ayiwqbi!")
+    let _ = p.handle(.Escape)
+    text_keys(mut p, "q")
+    assert p.text() == "!cat"
+    let bank = p.swap_bank(move placeholder)
+    let _ = doc.swap_bank(move bank)
+    assert doc.text() == "ome"
+    let _ = doc.handle(.Text("."))
+    assert doc.text() == "me"
+    for key in ["\"", "a", "P", "@", "b"] { let _ = doc.handle(.Text(key.clone())) }
+    assert doc.text() == "ca!tme"
+}
+
+test "refused direct, indirect, and over-count prompt edits cannot submit a stale quit" {
+    for key in ["a\nb", "a\rb", "a\0b", "\x1b"] {
+        let p = Prompt.new(.Command, "q!")
+        assert p.handle(.Text(key.clone())) is .Refused(_)
+        assert p.handle(.Enter) is .None
+        assert p.text() == "q!"
+        assert p.handle(.Escape) is .None && p.mode() == .Normal
+        assert p.handle(.Escape) is .Dismiss
+    }
+    let q = Prompt.new(.Command, "q!")
+    let _ = q.handle(.Escape)
+    text_keys(mut q, "10001i")
+    assert !q.ready() && q.handle(.Enter) is .None
+    assert q.handle(.Escape) is .None
+    assert q.handle(.Enter) is .Submit("q!")
+    assert q.handle(.Text("o")) is .Refused(_)
+    assert q.handle(.Enter) is .None && q.text() == "q!"
+    assert q.handle(.Cancel) is .Dismiss
+    let r = Prompt.new(.Command, "q!")
+    let _ = r.handle(.Escape)
+    let _ = r.handle(.Text("r"))
+    assert r.handle(.Enter) is .Refused(_) && r.text() == "q!"
+}
+
+test "prompt byte limits reject a whole paste without chopping a grapheme or submitting the old query" {
+    let p = Prompt.new(.Forward, std.text.repeat("a", QUERY_BYTES - 2))
+    let caret = p.caret()
+    assert p.handle(.Text("🧪")) is .Refused(_)
+    assert p.caret() == caret && p.text().len() == QUERY_BYTES - 2
+    assert p.handle(.Enter) is .None
+    assert p.handle(.Escape) is .None
+    let _ = p.handle(.Text("A"))
+    assert p.handle(.Text("é")) is .Changed
+    assert p.text().len() == QUERY_BYTES && p.text().ends_with("é")
+    let bad_seed = Prompt.new(.Command, "quit!\nnext")
+    assert bad_seed.text().is_empty() && bad_seed.handle(.Enter) is .None
+    assert bad_seed.handle(.Escape) is .None && bad_seed.handle(.Escape) is .Dismiss
+}
+
+test "a multiline register or document macro cannot sneak edits or Enter into a picker" {
+    let doc = den.editing.Editor.new("first")
+    for key in ["\"", "b", "y", "y", "q", "a", "o", "X"] { let _ = doc.handle(.Text(key.clone())) }
+    let _ = doc.handle(.Escape)
+    for key in ["k", "J", "x", "q"] { let _ = doc.handle(.Text(key.clone())) }
+    assert !doc.text().contains("\n")
+    let bank = doc.swap_bank(den.editing.Bank.new())
+    let p = Prompt.new(.Picker, "safe")
+    let original = p.swap_bank(move bank)
+    let _ = p.handle(.Escape)
+    text_keys(mut p, "\"b")
+    assert p.handle(.Text("p")) is .Refused(_)
+    assert p.handle(.Enter) is .None && p.text() == "safe"
+    let _ = p.handle(.Escape)
+    let _ = p.handle(.Text("@"))
+    assert p.handle(.Text("a")) is .Refused(_)
+    assert p.handle(.Enter) is .None && p.text() == "safe"
+    let bank = p.swap_bank(move original)
+    let _ = doc.swap_bank(move bank)
+    assert doc.register("\"").is_some()
+}
+
+test "local path completion uses the launch directory, keeps spaces and slashes, and drops stale reads" {
+    provide { std.sys.Host, std.os.Libc } {
+        let launch = std.r#test.TempDir.with_prefix("den-command-completion")?
+        defer std.r#test.TempDir.close_quiet(move launch)
+        std.sys.Fs.create_dir(launch.join("folder one")?)?
+        std.sys.write_text(launch.join("folder one/café note.txt")?, "unchanged")?
+        std.sys.write_text(launch.join("file.txt")?, "also unchanged")?
+        std.sys.write_text(launch.join("bad\nname")?, "ignored")?
+        let p = Prompt.new(.Command, "edit f")
+        let .Some(stale) = p.request_paths(launch.path(), 1) else { assert false; return }
+        let _ = p.handle(.Text("o"))
+        let .Some(current) = p.request_paths(launch.path(), 2) else { assert false; return }
+        assert !p.install_paths(stale.run())
+        assert p.install_paths(current.run())
+        p.refresh_suggestions(["edit folder previously"], ["edit"])
+        assert p.suggestions().len == 2 && p.suggestions()[1].text == "edit folder one/"
+        assert p.tab_hint().is_none()
+        let _ = p.handle(.Up)
+        assert p.handle(.Tab) is .Changed && p.text() == "edit folder one/"
+        let .Some(children) = p.request_paths(launch.path(), 3) else { assert false; return }
+        assert p.install_paths(children.run())
+        assert p.handle(.Tab) is .Changed
+        assert p.handle(.Enter) is .Submit("edit folder one/café note.txt")
+        assert std.sys.Fs.read_text(launch.join("folder one/café note.txt")?)? == "unchanged"
+        let dirs = Prompt.new(.Command, "project ")
+        let .Some(request) = dirs.request_paths(launch.path(), 4) else { assert false; return }
+        assert dirs.install_paths(request.run())
+        assert dirs.suggestions().len == 1 && dirs.suggestions()[0].text == "project folder one/"
+        let remote = Prompt.new(.Command, "edit https://example.test/a")
+        assert remote.request_paths(launch.path(), 5).is_none()
+    }
+}

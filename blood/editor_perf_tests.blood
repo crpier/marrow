@@ -1,0 +1,58 @@
+namespace den.editor_perf
+
+// Release microbenchmark (force fresh samples rather than replaying a cached verdict):
+// BLOOD_NO_VERDICT_CACHE=1 blood test --release --show-output -k 'editor perf'
+// Setup and correctness checks are untimed. No wall-clock assertions.
+test "editor perf: small and 1 MiB middle edit sessions" {
+    provide { std.sys.Host } {
+        let line = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\n"
+        std.sys.Stdio.eprintln("bytes,keys,insert_ns,seal_ns,undo_ns,normal_pairs_ns,insert_alloc_bytes")
+        for rows in [4u64, 16384u64] {
+            let text = std.text.repeat(line, rows)
+            for _ in 0..9 { measure(text, rows / 2 * line.len(), 512) }
+        }
+    }
+}
+
+priv fn measure(text: str, middle: u64, keys: u64) needs { std.sys.Stdio } {
+    let e = den.editing.Editor.new(text.clone())
+    e.jump_to(middle)
+    let bytes = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    assert e.handle(.Text("i"))
+    for _ in 0..keys { assert e.handle(.Text("~")) }
+    let typed = std.perf.now_ns()
+    let _ = e.handle(.Escape)
+    let sealed = std.perf.now_ns()
+    let alloc = std.perf.heap_bytes() - bytes
+    assert e.text().len() == text.len() + keys && e.cursor() == middle + keys - 1
+    let undo_start = std.perf.now_ns()
+    assert e.handle(.Text("u"))
+    let undone = std.perf.now_ns()
+    assert e.text() == text
+    let start_normal = std.perf.now_ns()
+    for _ in 0..keys {
+        assert e.handle(.Text("r"))
+        assert e.handle(.Text("~"))
+        assert e.handle(.Text("r"))
+        assert e.handle(.Text("0"))
+    }
+    let normal = std.perf.now_ns() - start_normal
+    assert e.text() == text
+    std.sys.Stdio.eprintln("${text.len()},$keys,${typed - start},${sealed - typed},${undone - undo_start},$normal,$alloc")
+}
+
+test "editor reuses text storage through a warmed 1 MiB middle Insert" {
+    let text = std.text.repeat("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\n", 16384)
+    let mid = text.len() / 2
+    let e = den.editing.Editor.new(text.clone())
+    e.jump_to(mid)
+    assert e.handle(.Text("i"))
+    assert e.handle(.Text("~")) && e.handle(.Text("~"))  // warm both buffers
+    let allocated = std.perf.heap_bytes()
+    for _ in 0..256 { assert e.handle(.Text("é")) }
+    assert std.perf.heap_bytes() - allocated < 128 * 1024  // recipe, not document-sized allocations
+    assert e.handle(.Escape) && e.history().len() == 2
+    assert e.text()[mid..mid + 514] == "~~${std.text.repeat("é", 256)}"
+    assert e.handle(.Text("u")) && e.text() == text
+}

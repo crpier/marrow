@@ -1,0 +1,138 @@
+/// Startup settings and executable lookup for embedded terminal buffers.
+namespace den.config;
+
+priv const MAX_BYTES: u64 = 64 * 1024
+
+pub struct Config {
+    priv configured_shell: Option<str>,
+}
+
+pub struct Error {
+    priv description: str,
+}
+
+pub fn Error.message(e: Error) -> str { e.description.clone() }
+
+/// Locate Den's configuration directory without touching the filesystem.
+/// Relative or unset XDG_CONFIG_HOME falls back to an absolute HOME.
+pub fn config_dir() -> Option<str> needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && std.path.is_abs_in(flavor, xdg) {
+        return .Some(std.path.join_in(flavor, xdg, "den"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && std.path.is_abs_in(flavor, home) {
+        return .Some(std.path.join_in(flavor, std.path.join_in(flavor, home, ".config"), "den"))
+    }
+    .None
+}
+
+priv fn config_problem(path: str, reason: str) -> Error {
+    Error { description: "config $path: $reason" }
+}
+
+/// Load once, before entering terminal mode. No directory or file is created.
+/// Only a missing config is optional; invalid or unreadable files are startup errors.
+pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let defaults = Config { configured_shell: .None }
+    let .Some(dir) = config_dir() else { return defaults }
+    let path = std.path.join_in(std.path.host_flavor(), dir, "config.toml")
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_BYTES)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return defaults,
+        std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => {
+            fail config_problem(path, "expected a regular file no larger than 64 KiB")
+        },
+        std.sys.IoError { kind, .. } => fail config_problem(path, kind.message()),
+    }
+    parse_config(bytes.view_of(), path)?
+}
+
+priv fn parse_config(bytes: [u8], path: str) -> Config fails { Error } {
+    let doc = try {
+        toml.parse_bytes(bytes)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail config_problem(path, "line $line, column $col: $msg"),
+    }
+    let .Table { entries } = doc else { fail config_problem(path, "expected a TOML table") }
+    let shell: Option<str> = .None
+    for entry in entries {
+        if entry.key != "shell" {
+            fail config_problem(path, "unknown setting ${std.json.encode<str>(entry.key)}")
+        }
+        let .Str { v } = entry.value else { fail config_problem(path, "shell must be a string") }
+        if !valid_shell(v) {
+            fail config_problem(path, "shell must be a nonempty executable name or path")
+        }
+        shell = .Some(v.clone())
+    }
+    Config { configured_shell: move shell }
+}
+
+priv fn valid_shell(name: str) -> bool {
+    if std.path.OsPath.from_str(name).has_nul() { return false }
+    for c: u32 in name.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) { return true }
+    }
+    false
+}
+
+priv fn executable(path: str, root: std.os.DirFd) -> bool needs { std.sys.Fs, std.os.Libc } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == std.sys.FileKind.File
+            && root.access_bytes(path, std.os.X_OK)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn on_path(name: str, dirs: [str], launch_dir: str, root: std.os.DirFd) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    for dir in dirs {
+        // Empty and relative entries are scoped to Den's launch cwd, not the child cwd.
+        let candidate = std.path.join(std.path.join(launch_dir, dir), name)
+        if executable(candidate, root) { return .Some(move candidate) }
+    }
+    .None
+}
+
+/// Resolve lazily when opening a terminal buffer, so starting Den needs no shell.
+/// Pass Den's absolute launch cwd, not the prospective terminal's working directory.
+/// The result is one executable path (not a command line); symlink names are preserved.
+pub fn Config.resolve_shell(c: Config, launch_dir: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Error } {
+    if std.os.target() is .Windows | .Wasm {
+        fail Error { description: "Terminal shell resolution requires a POSIX host" }
+    }
+    if !launch_dir.starts_with("/") || std.path.OsPath.from_str(launch_dir).has_nul() {
+        fail Error { description: "Terminal shell lookup needs an absolute Den launch directory" }
+    }
+
+    // Blood exposes the kernel's execute-permission check on directory descriptors.
+    // All probes use absolute paths; no lookup depends on the process's current cwd.
+    let root = try {
+        std.os.DirFd.open_dir("/")?
+    } catch {
+        e => fail Error { description: "Cannot check terminal shell permissions: ${e.message()}" },
+    }
+    defer std.os.DirFd.close_quiet(move root)
+
+    if c.configured_shell is .Some(name) && name.contains("/") {
+        let candidate = std.path.join(launch_dir, name)
+        if executable(candidate, root) { return candidate }
+        fail missing_configured_shell(name)
+    }
+
+    let dirs = if std.sys.Env.var("PATH") is .Some(path) { path.split(":") } else { [] }
+    if c.configured_shell is .Some(name) {
+        if on_path(name, dirs, launch_dir, root) is .Some(candidate) { return candidate }
+        fail missing_configured_shell(name)
+    }
+    if on_path("fish", dirs, launch_dir, root) is .Some(candidate) { return candidate }
+    if on_path("bash", dirs, launch_dir, root) is .Some(candidate) { return candidate }
+    fail Error { description: "No terminal shell found: install fish or bash, or set shell in Den's config.toml" }
+}
+
+priv fn missing_configured_shell(name: str) -> Error {
+    Error { description: "Configured shell ${std.json.encode<str>(name)} is not executable or was not found" }
+}

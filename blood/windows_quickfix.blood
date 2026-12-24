@@ -1,0 +1,43 @@
+namespace den.windows
+
+fn Workspace.quickfix(w: Workspace) -> view den.quickfix.State { w.tabs[w.active_index].quickfix }
+
+fn Workspace.editor_below(w: Workspace, caret: den.layout.Caret, body: den.layout.Area) -> bool {
+    let t = w.tabs[w.active_index]
+    t.layout.focus_direction(t.active, .Down, caret, 1, w.pane_body(body)) != t.active
+}
+
+fn Workspace.take_quickfix(mut w: Workspace) -> den.quickfix.State { std.mem.replace(mut w.tabs[w.active_index].quickfix, den.quickfix.State {}) }
+
+fn Workspace.put_quickfix(mut w: Workspace, move list: den.quickfix.State) {
+    w.tabs[w.active_index].quickfix = move list
+}
+
+/// The auxiliary bottom split shrinks the editor tree without becoming a
+/// document window in that tree. Its minimum is two rows plus a separator.
+fn Workspace.quickfix_height(w: Workspace, body: den.layout.Area, item_row: bool) -> u64 {
+    let t = w.tabs[w.active_index]
+    let (width, height) = t.layout.minimum_size()
+    let area = reserve_item_row(body, item_row)
+    if body.width < std.num.max(width, 3) || area.height < height + 3 { return 0 }
+    let available = area.height - 1
+    std.num.min(std.num.clamp(available / 3, 2u64, 10u64), available - height)
+}
+
+fn Workspace.quickfix_area(w: Workspace, body: den.layout.Area) -> Option<den.layout.Area> {
+    let q = w.quickfix()
+    if !q.visible { return .None }
+    let height = w.quickfix_height(body, w.show_item_row())
+    if height > 0 { .Some(den.layout.Area { y: body.y + body.height - height, height, ..body }) }
+    else if q.focused { .Some(body) } else { .None }
+}
+
+fn Workspace.editor_area(w: Workspace, body: den.layout.Area, item_row: bool) -> den.layout.Area {
+    let area = reserve_item_row(body, item_row)
+    if !w.quickfix().visible { return area }
+    let height = w.quickfix_height(body, item_row)
+    if height > 0 { den.layout.Area { height: area.height - height - 1, ..area } }
+    else if w.quickfix().focused || item_row && !w.show_item_row() && w.quickfix_height(body, false) > 0 {
+        den.layout.Area { height: 0, ..area }
+    } else { area }
+}

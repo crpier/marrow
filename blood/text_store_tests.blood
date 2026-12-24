@@ -1,0 +1,334 @@
+namespace den.text_store;
+
+test "text store: empty, EOF and invalid boundaries" {
+    let t = Text.new("")
+    let out = "untouched"
+    assert t.len() == 0 && t.line_count() == 1 && t.line_of(9) == 0
+    assert t.line_start(0) == .Some(0) && t.line_start(1).is_none()
+    assert !t.splice(Span { start: 0, end: 0 }, "")
+    assert !t.splice(Span { start: 1, end: 2 }, "a")
+    assert t.splice(Span { start: 0, end: 0 }, "é\r\n")
+    assert !t.splice(Span { start: 1, end: 2 }, "x")
+    assert !t.read_into(Span { start: 2, end: 1 }, mut out) && out == "untouched"
+    assert !t.read_into(Span { start: 0, end: 1 }, mut out) && out == "untouched"
+    assert t.view_range(Span { start: 1, end: 1 }).is_none()
+    assert t.pieces(Span { start: 1, end: 1 }).is_none()
+    assert !t.range_equals(Span { start: 1, end: 1 }, "")
+    assert t.range_equals(Span { start: 4, end: 4 }, "")
+    assert t.line_count() == 2 && t.line_start(1) == .Some(4)
+    assert t.rows(0, 0) == Span { start: 0, end: 0 }
+    assert t.rows(0, u64.MAX) == Span { start: 0, end: 4 }
+    assert t.rows(u64.MAX, u64.MAX) == Span { start: 4, end: 4 }
+    assert t.align(u64.MAX, true, mut out) == 4 && t.next_grapheme(4, mut out) == 4
+    assert t.prev_grapheme(u64.MAX, mut out) == 2
+    let .Some(line) = t.line(0) else { assert false; return }
+    assert line.start == 0 && line.end == 2 && line.next == 4
+    assert t.splice(Span { start: 0, end: 4 }, "")
+    assert t.len() == 0 && t.line_count() == 1 && t.root == 0
+    assert t.splice(Span { start: 0, end: 0 }, "back")
+    assert t.nodes.len() == 2
+}
+
+test "text store: CRLF and graphemes on opposite sides of piece edges" {
+    let checked = 0u64
+    for middle in ["\r\n", "é", "👩🏿‍🔬", "🇫🇷🇦🇺", "\u{0600}A", "क्‍ष", "각"] {
+        for cut in 1..middle.len() {
+            if middle.is_char_boundary(cut) {
+                check_grapheme_seam(middle, cut)
+                checked += 1
+            }
+        }
+    }
+    assert checked == 14
+}
+
+priv fn check_grapheme_seam(middle: str, cut: u64) needs { std.test.Asserts } {
+    let flat = std.text.repeat("x", TARGET - cut)
+    let start = flat.len()
+    flat.push(middle)
+    flat.push(std.text.repeat("y", TARGET))
+    let t = Text.new(flat.clone())
+    let scratch = ""
+    assert t.view_range(Span { start, end: start + middle.len() }).is_none()
+    for at in start..start + middle.len() + 1 {
+        let (floor, ceil, prev) = boundaries(flat, start - 1, at)
+        assert t.align(at, false, mut scratch) == floor
+        assert t.align(at, true, mut scratch) == ceil
+        assert t.prev_grapheme(at, mut scratch) == prev
+        assert t.next_grapheme(at, mut scratch) == flat.next_grapheme(floor)
+    }
+    if middle == "\r\n" {
+        let .Some(row) = t.line(0) else { assert false; return }
+        assert row.end == start && row.next == start + 2
+        assert t.line_of(start + 1) == 0 && t.line_of(start + 2) == 1
+    }
+    assert t.splice(Span { start: start + cut, end: start + middle.len() }, "")
+    assert t.splice(Span { start: start + cut, end: start + cut }, middle[cut..middle.len()])
+    assert t.range_equals(Span { start: 0, end: t.len() }, flat)
+}
+
+test "text store: a grapheme can span more than two leaves" {
+    let flat = "c"
+    flat.push(std.text.repeat("́", 12300))
+    let after = flat.len()
+    flat.push("!\n")
+    let t = Text.new(flat.clone())
+    let scratch = ""
+    assert t.next_from(0, mut scratch) == after
+    assert t.prev_grapheme(after, mut scratch) == 0
+    assert t.align(16385, false, mut scratch) == 0
+    assert t.align(16385, true, mut scratch) == after
+}
+
+test "text store: randomized edits, line maps, and reads against flat text" (seed: u64) {
+    let flat = std.text.repeat("foo\r\n👩‍🔬é 🇨🇦 xyz\r next\n", 1900)
+    let t = Text.new(flat.clone())
+    let sampled = ""
+    let scratch = ""
+    let state = seed + 101
+    for step in 0..1400 {
+        let start = scalar_floor(flat, draw(mut state, flat.len() + 1))
+        let spread = if step % 17 == 0 { 18000u64 } else { 41u64 }
+        let end = scalar_floor(flat, std.num.min(start + draw(mut state, spread), flat.len()))
+        let pat: view str = match draw(mut state, 7) {
+            0 => "\n", 1 => "é", 2 => "界", 3 => "", 4 => "🇺🇸", 5 => "a\r\nb\rfoo\n", _ => "👩‍🔬",
+        }
+        let count = if step % 13 == 0 { draw(mut state, 3000) } else { draw(mut state, 9) }
+        let add = std.text.repeat(pat, count)
+        assert t.splice(Span { start, end }, add) == (flat[start..end] != add)
+        let old = std.mem.take(mut flat)
+        flat.push(old[0..start]); flat.push(add); flat.push(old[end..old.len()])
+        assert t.len() == flat.len()
+        assert t.range_equals(Span { start: 0, end: flat.len() }, flat)
+        let _ = audit(t, t.root)
+        let check = scalar_floor(flat, draw(mut state, flat.len() + 1))
+        let limit = scalar_floor(flat, std.num.min(check + draw(mut state, 24100), flat.len()))
+        assert t.read_into(Span { start: check, end: limit }, mut sampled) && sampled == flat[check..limit]
+        verify_line(t, flat, check)
+        if step % 11 == 0 {
+            let row = t.line(t.line_of(check)) ?? Line { start: 0, end: 0, next: 0 }
+            let (floor, ceil, prev) = boundaries(flat, row.start, check)
+            assert t.align(check, false, mut scratch) == floor
+            assert t.align(check, true, mut scratch) == ceil
+            if row.start < check { assert t.prev_grapheme(check, mut scratch) == prev }
+        }
+    }
+}
+
+test "text store: thousands of distributed single-byte edits do not fragment into tiny pieces" {
+    let t = Text.new(std.text.repeat("x", 1024 * 1024))
+    let state = 17u64
+    for _ in 0..12000 {
+        let at = draw(mut state, t.len())
+        let byte = if t.byte_at(at) == .Some('x') { "y" } else { "x" }
+        assert t.splice(Span { start: at, end: at + 1 }, byte)
+    }
+    let (pieces, _) = audit(t, t.root)
+    assert pieces == 128 && t.nodes.len() == 129
+    assert t.splice(Span { start: 28, end: t.len() - 13 }, "")
+    assert t.len() == 41
+    let (remaining, _) = audit(t, t.root)
+    assert remaining == 1
+    let total = t.nodes.len()
+    assert t.splice(Span { start: 12, end: 33 }, std.text.repeat("a", 500000))
+    assert t.nodes.len() == total // arena slots reused after a large deletion
+    let _ = audit(t, t.root)
+}
+
+test "text store: every byte in mixed Unicode matches the contiguous grapheme walk" (seed: u64) {
+    let state = seed + 201
+    let flat = ""
+    for i in 0..3900 {
+        if i % 2 == 0 {
+            flat.push(match draw(mut state, 12) {
+                0 => "🇯🇵🇵", 1 => "क्\u{093c}ष", 2 => "👩🏿‍🔬", 3 => "\u{0600}ړ",
+                4 => "é", 5 => "각ᄂ", 6 => "\r\n", 7 => "\u{0301}\u{200d}\u{094d}",
+                8 => "\u{0000}", 9 => "\u{00ad}", 10 => "\r", _ => "界",
+            })
+        } else {
+            // Uniformly sample the scalar space, including supplementary
+            // planes and unassigned values (but never surrogate code points).
+            let cp = draw(mut state, 0x110000 - 0x800)
+            std.text.push_scalar(mut flat, (if cp >= 0xd800 { cp + 0x800 } else { cp }).to_u32())
+        }
+    }
+
+    let t = Text.new(flat.clone())
+    let scratch = ""
+    let floor = 0u64
+    let ceiling = flat.next_grapheme(0)
+    let prev = 0u64
+    for at in 0..flat.len() {
+        if at == ceiling {
+            prev = floor
+            floor = at
+            ceiling = flat.next_grapheme(at)
+        }
+        assert t.is_boundary(at) == flat.is_char_boundary(at)
+        assert t.align(at, false, mut scratch) == floor
+        assert t.align(at, true, mut scratch) == (if at == floor { floor } else { ceiling })
+        assert t.next_grapheme(at, mut scratch) == ceiling
+        assert t.prev_grapheme(at, mut scratch) == (if at == floor { prev } else { floor })
+    }
+    assert t.prev_grapheme(flat.len(), mut scratch) == floor
+}
+
+test "text store: regional-indicator parity does not reset at a piece edge" {
+    let flat = "界"
+    flat.push(std.text.repeat("🇷", 7001))
+    let t = Text.new(flat.clone())
+    let scratch = ""
+    for at in [8191u64, 8192, 8193, 16383, 16384, 16385, flat.len() - 3, flat.len()] {
+        let (floor, ceil, prev) = boundaries(flat, 0, at)
+        assert t.align(at, false, mut scratch) == floor
+        assert t.align(at, true, mut scratch) == ceil
+        assert t.prev_grapheme(at, mut scratch) == prev
+    }
+}
+
+test "text store: warmed cross-piece reads and undo preimages allocate nothing" {
+    let t = Text.new(std.text.repeat("z", 1024 * 1024))
+    let out = ""
+    let middle = t.len() / 2
+    let span = Span { start: middle - 800, end: middle + 800 }
+    assert t.view_range(span).is_none()
+    assert t.read_into(span, mut out)
+    let allocated = std.perf.heap_allocs()
+    let equal = true
+    for _ in 0..64 {
+        equal = equal && t.range_equals(span, out)
+        equal = equal && t.read_into(span, mut out)
+    }
+    assert std.perf.heap_allocs() == allocated
+    assert equal && out == std.text.repeat("z", 1600)
+}
+
+test "text store: repeated edits and backward steps in a long Unicode line stay local" {
+    let t = Text.new(std.text.repeat("界", 350000))
+    let scratch = ""
+    let middle = 175000 * 3u64
+    // Warm both splice buffers outside the allocation check.
+    assert t.splice(Span { start: middle, end: middle + 3 }, "é")
+    assert t.splice(Span { start: middle, end: middle + 3 }, "界")
+    let allocated = std.perf.heap_bytes()
+    let at = middle
+    for _ in 0..1800 {
+        let before = t.prev_grapheme(at, mut scratch)
+        assert before == at - 3
+        assert t.splice(Span { start: before, end: at }, "é")
+        assert t.align(before + 1, true, mut scratch) == at
+        assert t.prev_grapheme(at, mut scratch) == before
+        at = before
+    }
+    assert t.line_count() == 1 && scratch.len() <= 64
+    assert std.perf.heap_bytes() - allocated < 96 * 1024
+}
+
+test "text store: exact history patches replay after a grapheme merge and across CRLF" {
+    let source = std.text.repeat("a", 8191)
+    source.push("\r\n👩‍🔬\n")
+    source.push(std.text.repeat("z", 9000))
+    let t = Text.new(source.clone())
+    let scratch = ""
+    let removed = ""
+    let separator = Span { start: 8191, end: 8193 }
+    assert t.view_range(separator).is_none()
+    assert t.read_into(separator, mut removed) && removed == "\r\n"
+    assert t.splice(separator, "́")
+    // Normal caret floors to the prior base; Insert lands after the cluster.
+    assert t.align(8191, false, mut scratch) == 8190
+    assert t.align(8191, true, mut scratch) == 8193
+    assert t.line_count() == 2
+    // Undo checks the expected current preimage, then reverses only its patch.
+    // The start is deliberately *not* an interactive grapheme boundary anymore.
+    assert !t.range_equals(separator, removed)
+    assert t.range_equals(separator, "́")
+    assert t.splice(separator, removed)
+    assert t.line_count() == 3
+    assert t.range_equals(Span { start: 0, end: t.len() }, source)
+}
+
+test "text store: a long ASCII line does not become grapheme scratch at one Unicode island" {
+    let source = std.text.repeat("a", 8191)
+    source.push("é")
+    source.push(std.text.repeat("b", 1024 * 1024))
+    let t = Text.new(move source)
+    let scratch = ""
+    assert t.align(8192, false, mut scratch) == 8191
+    assert t.align(8192, true, mut scratch) == 8194
+    assert t.next_from(8191, mut scratch) == 8194
+    assert t.prev_grapheme(8194, mut scratch) == 8191
+    assert scratch.len() <= 68
+}
+
+priv fn verify_line(t: Text, flat: str, at: u64) needs { std.test.Asserts } {
+    let from = 0u64
+    let row = 0u64
+    let chosen = 0u64
+    let start = 0u64
+    let next = flat.len()
+    let body = flat.len()
+    loop {
+        let lf = std.bytes.find_byte(flat, from, flat.len(), '\n')
+        if from <= at {
+            chosen = row
+            start = from
+            next = if lf < flat.len() { lf + 1 } else { lf }
+            body = if lf < flat.len() && lf > from && flat.byte(lf - 1) == 13 { lf - 1 } else { lf }
+        }
+        if lf == flat.len() { break }
+        from = lf + 1
+        row += 1
+    }
+    assert t.line_count() == row + 1
+    assert t.line_of(at) == chosen
+    assert t.line_start(chosen) == .Some(start)
+    let .Some(line) = t.line(chosen) else { assert false; return }
+    assert line.start == start && line.end == body && line.next == next
+    assert t.rows(chosen, 1) == Span { start, end: next }
+}
+
+priv fn scalar_floor(text: str, byte: u64) -> u64 {
+    let at = byte
+    while !text.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+priv fn boundaries(text: str, from: u64, byte: u64) -> (u64, u64, u64) {
+    let start = from
+    let before = from
+    while start < byte {
+        let end = text.next_grapheme(start)
+        if end > byte { return (start, end, start) }
+        before = start
+        start = end
+    }
+    (start, start, before)
+}
+
+@overflow(wrap)
+priv fn draw(mut seed: u64, limit: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 17) % limit
+}
+
+priv fn audit(t: Text, n: u64) -> (u64, u64) needs { std.test.Asserts } {
+    if n == 0 { return (0, 0) }
+    let node = t.nodes[n]
+    if n == t.root { assert node.parent == 0 }
+    if node.left != 0 { assert t.nodes[node.left].parent == n }
+    if node.right != 0 { assert t.nodes[node.right].parent == n }
+    let (l, lh) = audit(t, node.left)
+    let (r, rh) = audit(t, node.right)
+    assert lh <= rh + 1 && rh <= lh + 1
+    assert node.height == 1 + std.num.max(lh, rh)
+    assert !node.text.is_empty() && node.text.len() <= HIGH
+    if n != t.root || node.left != 0 || node.right != 0 { assert node.text.len() >= LOW }
+    assert node.bytes == t.nodes[node.left].bytes + node.text.len() + t.nodes[node.right].bytes
+    let own = 0u64
+    let bytes: [u8] = node.text
+    for c in bytes { if c == '\n' { own += 1 } }
+    assert own == node.own_breaks
+    assert node.breaks == t.nodes[node.left].breaks + own + t.nodes[node.right].breaks
+    (l + r + 1, node.height)
+}

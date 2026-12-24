@@ -1,0 +1,465 @@
+namespace den.frontend
+
+const LSP_SYNC_IDLE_NS: u64 = 180_000_000
+const LSP_SYNC_DOCUMENTS: u64 = 24
+const LSP_SYNC_BYTES: u64 = den.lsp.MAX_SOURCE_BYTES
+
+struct LspUi {
+    enabled: bool = true,
+    prefix: bool = false,
+    generation: u64 = 0,
+    query: Option<LspQuery> = .None,
+    submitted: bool = false,
+    query_at: u64 = 0,
+    path: str = "",
+    epoch: u64 = 0,
+    opening: bool = false,
+    applying: bool = false,
+    workspace: Option<LspWorkspace> = .None,
+    retry: bool = false,
+    seen: Option<LspRevision> = .None,
+    loaded: u64 = 0,
+    sync_at: u64 = 0,
+    poll_at: u64 = 0,
+    choices: Vec<LspRow> = [],
+    files: Vec<Option<den.buffers.LspFile>> = [],
+    preview: Option<den.picker.Preview> = .None,
+    inspection: Option<Inspection> = .None,
+    diagnostics: Vec<DocumentFindings> = [],
+    finding_serial: u64 = 0,
+}
+
+fn Session.cancel_lsp_lookup(mut s: Session, generation: std.sync.Atomic<u64>) {
+    if s.lsp.query.is_none() { return }
+    s.lsp.query = .None
+    s.lsp.submitted = false
+    s.lsp.query_at = 0
+    s.lsp.generation += 1
+    generation.store(s.lsp.generation, .Release)
+}
+
+fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pending: str, now: u64) -> bool
+    needs { std.sys.Fs } {
+    if s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().discarding_clipboard_change() { return false }
+    if s.lsp.prefix {
+        if key_kind != terminal.KEY_PRESS { return true }
+        s.lsp.prefix = false
+        if !no_modifier(mods) { return true }
+        if code == 'n' || code == 'a' { s.start_refactor(code == 'n', now); return true }
+        let kind: den.lsp.Navigation = match code {
+            'r' => .References, 'i' => .Implementation, 's' => .Symbols,
+            _ => return true,
+        }
+        s.lookup_language(.Navigate(kind), now)
+        return true
+    }
+    if s.window_keys.pending() || s.item_prefix != 0 || s.picker.prefix != 0 { return false }
+    if no_modifier(mods) && pending.is_empty() && code == 'K' {
+        if key_kind == terminal.KEY_PRESS && s.lsp.query.is_none() { s.lookup_language(.Hover, now) }
+        return true
+    }
+    if no_modifier(mods) && pending == "g" && code == ';' {
+        if key_kind == terminal.KEY_PRESS {
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            s.open_diagnostics(now)
+        }
+        return true
+    }
+    if pending == "g" && no_modifier(mods) && (code == 'd' || code == 'r') {
+        if key_kind == terminal.KEY_PRESS {
+            let cursor = s.document_cursor()
+            let _ = s.buffers.jump_to(s.active.id, cursor)
+            if code == 'r' { s.lsp.prefix = true }
+            else { s.lookup_language(.Navigate(.Definition), now) }
+        }
+        return true
+    }
+    if pending.is_empty() && mods == terminal.MOD_CTRL && code == 't' {
+        if key_kind == terminal.KEY_PRESS { s.return_definition(now) }
+        return true
+    }
+    false
+}
+
+fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if !s.lsp.enabled || den.lsp.Language.for_path(buffer.path()).is_none() {
+        s.notify("No language server for this file", now)
+        return
+    }
+    if buffer.editor().source().len() > den.lsp.MAX_SOURCE_BYTES {
+        s.notify("Source exceeds language server sync limit", now)
+        return
+    }
+    s.lsp.generation += 1
+    s.lsp.query = .Some(LspQuery { command, generation: s.lsp.generation, origin: s.picker_origin() })
+    s.lsp.submitted = false
+    s.lsp.query_at = now
+    s.lsp.retry = !s.lsp.opening && s.lsp.workspace.is_none()
+    s.navigation.jumps.end_run(s.active.pane)
+    s.notify("Waiting for language server…", now)
+}
+
+fn Session.return_definition(mut s: Session, now: u64) needs { std.sys.Fs } {
+    s.navigation.jumps.end_run(s.active.pane)
+    let .Some(origin) = s.navigation.jumps.pop_definition(s.active.pane) else {
+        s.notify("No definition to return from", now)
+        return
+    }
+    let .Some(landing) = s.resolve_navigation(origin) else {
+        s.notify("Cannot return: definition origin is unavailable", now)
+        return
+    }
+    s.land_navigation(landing)
+    s.bind_navigation(landing.item)
+}
+
+fn Session.lsp_can_start(s: Session, t: TerminalUi) -> bool {
+    s.lsp.enabled && t.jobs.focused().is_none() && s.buffers.get(s.active.id) is .Some(buffer)
+        && den.lsp.Language.for_path(buffer.path()).is_some()
+}
+
+fn Session.lsp_focus(mut s: Session, terminal_focused: bool, work: std.sync.Channel<LspWork>) {
+    let buffer = s.buffers.get(s.active.id)
+    let wanted: view str = if !terminal_focused && buffer is .Some(b) && den.lsp.Language.for_path(b.path()).is_some() {
+        b.path()
+    } else { "" }
+    if wanted != s.lsp.path || s.lsp.retry {
+        let epoch = s.lsp.epoch + 1
+        if work.try_send(.Focus { epoch, path: wanted.to_owned() }).is_ok() {
+            s.lsp.path = wanted.to_owned()
+            s.lsp.epoch = epoch
+            s.lsp.workspace = .None
+            s.lsp.opening = !wanted.is_empty()
+            s.lsp.retry = false
+            s.lsp.applying = false
+            s.lsp.sync_at = 0
+        } else { s.lsp.retry = true }
+    }
+}
+
+fn Session.lsp_update(mut s: Session, now: u64, work: std.sync.Channel<LspWork>) {
+    let .Some(space) = s.lsp.workspace else { return }
+    let .Some(active) = s.buffers.get(s.active.id) else { return }
+    if space.epoch != s.lsp.epoch || active.path() != s.lsp.path { return }
+    let seen = LspRevision { id: s.active.id, revision: active.revision() }
+    if s.lsp.seen != .Some(seen) || s.lsp.loaded != s.navigation.loaded.len() {
+        s.lsp.seen = .Some(seen)
+        s.lsp.loaded = s.navigation.loaded.len()
+        if s.lsp.sync_at != now { s.lsp.sync_at = now + LSP_SYNC_IDLE_NS }
+    }
+    let query: Option<LspQuery> = if s.lsp.submitted || now < s.lsp.query_at { .None } else { s.lsp.query }
+    if s.lsp.applying || (query.is_none() && (s.lsp.sync_at == 0 || now < s.lsp.sync_at)) { return }
+    // Prioritize the focused file, then dirty companions, then clean files.
+    // Compare IDs and revisions before asking the piece tree for any text.
+    let stamps: Vec<LspStamp> = []
+    let snapshots: Vec<LspSnapshot> = []
+    let budget = LSP_SYNC_BYTES
+    for priority in 0..3 {
+        let count = if priority == 0 { 1u64 } else { s.navigation.loaded.len() }
+        for i in 0..count {
+            if stamps.len() == LSP_SYNC_DOCUMENTS { break }
+            let id = if priority == 0 { s.active.id } else { s.navigation.loaded[i].id }
+            if priority != 0 && id == s.active.id { continue }
+            let .Some(buffer) = s.buffers.get(id) else { continue }
+            if (priority == 1 && !buffer.dirty()) || (priority == 2 && buffer.dirty()) { continue }
+            let path = buffer.path()
+            let bytes = buffer.editor().source().len()
+            if bytes > budget || !space.language.can_sync(space.root, path) { continue }
+            budget -= bytes
+            let source = LspRevision { id, revision: buffer.revision() }
+            let stamp = LspStamp { path: path.to_owned(), source }
+            if !space.sent.any(|old| old.source == source && old.path == path) {
+                snapshots.push(LspSnapshot { stamp: stamp.clone(), text: buffer.editor().text(),
+                    clean: !buffer.dirty() && s.navigation.saved(id) })
+            }
+            stamps.push(move stamp)
+        }
+    }
+    let close = [old.path.clone() for old in space.sent if
+        !stamps.any(|next| old.source.id == next.source.id && old.path == next.path)]
+    if query.is_none() && close.is_empty() && snapshots.is_empty() { s.lsp.sync_at = 0; return }
+    if work.try_send(.Update(LspUpdate { epoch: space.epoch, close: move close, snapshots: move snapshots, query,
+        rename: if query is .Some(q) && q.command == .Rename { s.refactor.name.clone() } else { "" } })).is_ok() {
+        let .Some(current) = s.lsp.workspace.take() else { return }
+        current.sent = move stamps
+        s.lsp.workspace = .Some(move current)
+        s.lsp.applying = true
+        s.lsp.submitted = query.is_some()
+        s.lsp.sync_at = 0
+    } else { s.lsp.sync_at = now + LSP_POLL_NS }
+}
+
+fn Session.pump_lsp(mut s: Session, t: TerminalUi, now: u64, idle: bool, work: std.sync.Channel<LspWork>,
+    replies: std.sync.Channel<LspReply>, generation: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } {
+    if !s.lsp.enabled { return false }
+    let changed = false
+    generation.store(s.lsp.generation, .Release)
+    let shell = t.jobs.focused().is_some()
+    s.lsp_focus(shell, work)
+    if s.expire_completion_server() { changed = true }
+    // Install a navigation result only after a read found no queued keys and
+    // the decoder holds no partial sequence. Typing never races a committed jump.
+    if idle {
+        while move replies.try_recv() is .Ok(reply) {
+            match move reply {
+                .Ready(space) if space.epoch == s.lsp.epoch => {
+                    s.lsp.workspace = .Some(move space)
+                    s.lsp.opening = false
+                    s.lsp.seen = .None
+                    s.lsp.sync_at = now
+                },
+                .Applied(epoch) if epoch == s.lsp.epoch => s.lsp.applying = false,
+                .Failed(epoch, problem) if epoch == s.lsp.epoch => {
+                    let refactoring = s.refactor.phase is .Some(.Waiting | .Checking { .. } | .Preview(_))
+                    if refactoring { s.cancel_refactor(); changed = true }
+                    s.lsp.workspace = .None
+                    s.lsp.opening = false
+                    s.lsp.applying = false
+                    let requested = refactoring || s.lsp.query.is_some()
+                    let completing = s.lsp.query is .Some(query) && query.command is .Complete { .. } | .Choose { .. }
+                    s.lsp.query = .None
+                    s.lsp.submitted = false
+                    if s.expire_completion_server() { changed = true }
+                    if move s.completion.menu.take() is .Some(menu) {
+                        menu.waiting = false
+                        s.completion.menu = .Some(move menu)
+                    }
+                    if !completing && (requested || !problem.is_empty()) {
+                        s.notify(if problem.is_empty() { "No language workspace for this file" } else { move problem }, now)
+                        changed = true
+                    }
+                },
+                .Result { query, rows, files, problem } => {
+                    if query.command is .Rename | .Actions {
+                        if s.waiting_for_refactor(query) {
+                            let current = s.finish_inspection(query, shell)
+                            s.cancel_refactor()
+                            s.notify(if current { move problem } else { "Refactor canceled: focus or buffer changed" }, now)
+                            changed = true
+                        }
+                    } else if s.finish_inspection(query, shell) {
+                        if query.command is .Navigate(kind) { s.install_lsp_rows(kind, move rows, move files, problem, now) }
+                        else { s.notify(problem, now) }
+                        changed = true
+                    }
+                },
+                .Help { query, text } => {
+                    if s.finish_inspection(query, shell) {
+                        s.notice = ""
+                        s.notice_until = 0
+                        if text.is_empty() { s.notify("No symbol help at the caret", now) }
+                        else { s.lsp.inspection = .Some(Inspection { origin: query.origin,
+                            content: .Symbol(move text) }) }
+                        changed = true
+                    }
+                },
+                .Suggestions { query, epoch, rows, incomplete } => {
+                    if s.finish_completion_query(query, epoch, shell) && move s.completion.menu.take() is .Some(menu) {
+                        menu.waiting = false
+                        if !menu.dismissed {
+                            // Preserve a previously installed plain list through
+                            // a temporarily empty refresh while it still filters.
+                            if !rows.is_empty() || menu.server.is_none() {
+                                menu.server = .Some(ServerMenu { origin: query.origin, batch: query.generation,
+                                    epoch, prefix: menu.prefix.text.clone(), rows: move rows, incomplete })
+                            }
+                            menu.rank(epoch)
+                        }
+                        s.completion.menu = .Some(move menu)
+                        changed = true
+                    }
+                },
+                .Accepted { query, epoch, edit, signature } => {
+                    if s.finish_completion_query(query, epoch, shell) {
+                        if move edit is .Some(plan) {
+                            s.completion.menu = .None
+                            let _ = s.apply_completion(query.origin, move plan, move signature, now)
+                        } else {
+                            if move s.completion.menu.take() is .Some(menu) {
+                                menu.waiting = false
+                                s.completion.menu = .Some(move menu)
+                            }
+                            s.notify("Language server completion could not be applied", now)
+                        }
+                        changed = true
+                    }
+                },
+                .EditReview { query, epoch, proposals } => {
+                    if s.install_edit_review(query, epoch, move proposals, shell, now) { changed = true }
+                },
+                .CheckedEdits { query, epoch, result } => {
+                    if s.finish_edit_check(query, epoch, move result, shell, now) { changed = true }
+                },
+                .Findings { source, items, workspace } => {
+                    if workspace.all(|stamp| s.buffers.get(stamp.id) is .Some(buffer) && buffer.revision() == stamp.revision)
+                        && s.install_diagnostics(source, move items) { changed = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !shell {
+        if changed { s.lsp_focus(false, work) }
+        s.send_edit_check(work, now)
+        if !(s.refactor.phase is .Some(.Preview(_) | .Checking { .. })) { s.lsp_update(now, work) }
+    }
+    s.lsp.poll_at = if s.lsp.opening || s.lsp.applying || s.lsp.retry || s.refactor.phase is .Some(.Checking { .. }) { now + LSP_POLL_NS }
+        else if s.lsp.query.is_some() {
+            if !s.lsp.submitted && s.lsp.query_at > now { next_deadline(s.lsp.sync_at, s.lsp.query_at) }
+            else { now + LSP_POLL_NS }
+        } else if s.lsp.workspace.is_some() {
+            // Push diagnostics may arrive long after didOpen/change drained.
+            if s.refactor.phase is .Some(.Preview(_)) { now + 75_000_000 }
+            else { next_deadline(s.lsp.sync_at, now + 75_000_000) }
+        } else { 0 }
+    changed
+}
+
+fn Session.finish_completion_query(mut s: Session, query: LspQuery, epoch: u64, shell: bool) -> bool {
+    if !(s.lsp.query is .Some(current) && current.generation == query.generation) { return false }
+    s.lsp.query = .None
+    s.lsp.submitted = false
+    s.lsp.workspace is .Some(space) && space.epoch == epoch && s.lsp.epoch == epoch &&
+        s.completion_owner(shell) && s.picker_origin() == query.origin &&
+        s.buffers.get(s.active.id) is .Some(buffer) && buffer.path() == s.lsp.path
+}
+
+fn Session.expire_completion_server(mut s: Session) -> bool {
+    if s.completion.menu is .Some(menu) && menu.server is .Some(server) &&
+        (server.epoch != s.lsp.epoch || s.lsp.workspace.is_none()) {
+        let .Some(current) = s.completion.menu.take() else { return false }
+        current.server = .None
+        current.rank(s.lsp.epoch)
+        s.completion.menu = .Some(move current)
+        return true
+    }
+    false
+}
+
+fn Session.finish_inspection(mut s: Session, query: LspQuery, shell: bool) -> bool {
+    if !(s.lsp.query is .Some(current) && current.generation == query.generation) { return false }
+    s.lsp.query = .None
+    s.lsp.submitted = false
+    !shell && s.command.is_none() && s.search.prompt.is_none() && s.review.is_none()
+        && !s.picker.active() && !s.picker.draining && s.navigation.list.is_none()
+        && !s.workspace.quickfix().focused && s.quickfix.visit.is_none() && !s.quickfix.draining
+        && s.document_mode() == .Normal && s.picker_origin() == query.origin
+}
+
+fn Session.install_lsp_rows(mut s: Session, kind: den.lsp.Navigation, move rows: Vec<LspRow>,
+    move files: Vec<den.buffers.LspFile>, problem: str, now: u64) needs { std.sys.Fs } {
+    if !problem.is_empty() { s.notify(problem.clone(), now); return }
+    if rows.is_empty() { s.notify("No usable language server results", now); return }
+    s.notice = ""
+    s.notice_until = 0
+    s.lsp.files.clear()
+    for file in move files { s.lsp.files.push(.Some(move file)) }
+    if kind == .Definition && rows.len() == 1 {
+        let origin = s.here()
+        try {
+            let (target, cursor) = s.lsp_destination(rows[0])?
+            let id = s.adopt_lsp_destination(target)?
+            s.land_navigation(den.windows.Visit { item: id, position: den.windows.Position { cursor } })
+            s.bind_navigation(id)
+            s.record_jump(origin)
+            if origin != s.here() { s.navigation.jumps.push_definition(s.active.pane, origin.clone()) }
+        } catch { e => s.notify(e.message, now) }
+        s.lsp.files.clear()
+        return
+    }
+    s.begin_picker_input(now)
+    let picker_rows = [den.picker.Candidate { target: .Location(row.location.clone()),
+        label: row.label.clone(), detail: lsp_row_detail(row, kind) } for row in rows]
+    let work = s.picker.control.begin(.LanguageLocations(kind), s.picker_origin())
+    s.lsp.choices = move rows
+    assert s.picker.control.install(work.ticket, move picker_rows)
+}
+
+fn lsp_row_detail(row: LspRow, kind: den.lsp.Navigation) -> str {
+    let ellipsis = if row.location.complete { "" } else { "…" }
+    if kind == .Symbols { return "${row.location.expected}$ellipsis" }
+    let path = den.project.path_label(row.location.path)
+    "$path · ${row.location.expected}$ellipsis"
+}
+
+@derive(Copy, Eq)
+enum LspDestination { Live(den.buffers.Id), Disk(u64) }
+
+fn LspUi.disk_index(ui: LspUi, path: std.path.OsPath) -> Option<u64> {
+    for i in 0..ui.files.len() {
+        if ui.files[i] is .Some(prepared) && path.eq_bytes(prepared.file.path()) { return .Some(i) }
+    }
+    .None
+}
+
+fn Session.lsp_destination(s: Session, row: LspRow) -> (LspDestination, u64)
+    needs { std.sys.Fs } fails { den.picker.Error } {
+    let path = try { row.location.path.to_str()? } catch { _ => fail picker_open_error("Invalid language server destination") }
+    for entry in s.navigation.loaded {
+        if s.buffers.get(entry.id) is .Some(buffer) && buffer.path() == path {
+            let current = if row.source is .Some(stamp) { stamp.id == entry.id && stamp.revision == buffer.revision() }
+                else { !buffer.dirty() && row.disk.is_some() && regular_entry(path) == row.disk }
+            if current && row.location.offset_in(buffer.editor().source()) is .Some(at) { return (.Live(entry.id), at) }
+            fail picker_open_error("Language server destination changed")
+        }
+    }
+    if s.lsp.disk_index(row.location.path) is .Some(i) && s.lsp.files[i] is .Some(prepared)
+        && row.disk == .Some(prepared.disk) && regular_entry(path) == row.disk
+        && row.location.offset_in(prepared.editor.source()) is .Some(at) {
+        return (.Disk(i), at)
+    }
+    fail picker_open_error("Language server destination changed")
+}
+
+fn Session.adopt_lsp_destination(mut s: Session, destination: LspDestination) -> den.buffers.Id fails { den.picker.Error } {
+    match destination {
+        .Live(id) => id,
+        .Disk(index) => {
+            let .Some(file) = s.lsp.files[index].take() else { fail picker_open_error("Language server destination is no longer available") }
+            s.buffers.adopt_lsp_file(move file)
+        },
+    }
+}
+
+fn Session.open_lsp_pick(mut s: Session, kind: den.lsp.Navigation, plan: den.picker.OpenPlan, body: den.layout.Area)
+    needs { std.sys.Fs } fails { den.picker.Error } {
+    let selected: Vec<LspDestination> = []
+    let first: Option<u64> = .None
+    // Marks are in displayed rank order. Check every position, even when
+    // two marks resolve to the same buffer, and stage that buffer only once.
+    for target in plan.targets() {
+        let .Location(location) = target else { fail picker_open_error("Invalid language server destination") }
+        let .Some(row) = lsp_choice(s.lsp.choices.view_of(), location) else {
+            fail picker_open_error("Language server location is no longer available")
+        }
+        let (destination, cursor) = s.lsp_destination(row)?
+        if first.is_none() { first = .Some(cursor) }
+        if !selected.contains(destination) { selected.push(destination) }
+    }
+    let .Some(cursor) = first else { fail picker_open_error("No language server locations selected") }
+    let axis: Option<den.layout.Axis> = match plan.mode { .Below => .Some(.Rows), .Right => .Some(.Columns), _ => .None }
+    let adds = selected.any(|target| !(target is .Live(id) && s.workspace.has_item(id)))
+    if !s.workspace.fits_picker_batch(axis, adds, body) { fail picker_open_error("Not enough room for the pane layout") }
+
+    let origin = s.here()
+    let old_warning = s.buffers.take_history_warning()
+    let staged = Vec.with_capacity<den.buffers.Id>(selected.len())
+    try {
+        for target in selected { staged.push(s.adopt_lsp_destination(target)?) }
+        s.publish_picker_batch(staged.view_of(), .Some(cursor), axis, adds, body)?
+    } catch { e => {
+        for id in staged {
+            if s.navigation.index(id).is_none() { assert s.buffers.close(id, false) == .Closed }
+        }
+        s.buffers.restore_picker_history_warning(move old_warning)
+        fail e
+    } }
+    s.buffers.keep_picker_history_warning(move old_warning)
+    if kind == .Definition && origin != s.here() { s.navigation.jumps.push_definition(s.active.pane, origin.clone()) }
+}
+
+fn lsp_choice(choices: [LspRow], location: den.picker.Location) -> Option<view LspRow> from choices {
+    for row in choices { if row.location == location { return .Some(row) } }
+    .None
+}

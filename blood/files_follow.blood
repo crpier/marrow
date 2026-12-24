@@ -1,0 +1,136 @@
+namespace den.files
+
+const FOLLOW_READ_BYTES: u64 = 32 * 1024 * 1024
+
+/// Filesystem evidence for this request, not permission to create a buffer.
+/// Keep the spelling as well as the resolved path: an alias must not silently
+/// retarget, and launch fallback is allowed only while the first path is missing.
+struct FollowTarget {
+    requested: str,
+    canonical: str,
+    entry: std.sys.Stat,
+    observed: std.sys.Stat,
+    absent: str = "",
+    literal: bool = false,
+    review: Option<ReviewPath> = .None,
+}
+
+priv fn missing_path(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let current = path.clone()
+    loop {
+        let parent = std.path.parent_in(flavor, current) ?? { return }
+        if parent.len() >= current.len() { return }
+        if stat_entry(parent)? is .Some(st) {
+            if st.kind == .Dir { return }
+            // A dangling parent link isn't an unused path. In particular it
+            // must not turn a rejected open into a launch-directory visit.
+            if st.kind == .Symlink && std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))?.kind == .Dir { return }
+            fail problem(parent, "Not a directory")
+        }
+        current = move parent
+    }
+}
+
+fn safe_local_path(path: str) -> bool {
+    path.len() <= 4096 && std.path.is_abs(path) && !path.contains("\0")
+}
+
+priv fn probe(path: str, literal: bool = false) -> Option<FollowTarget> needs { std.sys.Fs } fails { Error } {
+    if !safe_local_path(path) || (!literal && !den.follow.safe_path(path)) { fail problem("", "Unsafe file reference path") }
+    try {
+        let .Some(entry) = stat_entry(path)? else { missing_path(path)?; return .None }
+        let expected = if entry.kind == .Symlink { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } else { entry }
+        if expected.kind != .File || expected.file_id().is_none() { fail problem(path, "Not an identifiable regular file") }
+        let canonical = std.sys.Fs.resolve(path)?
+        if !safe_local_path(canonical) || (!literal && !den.follow.safe_path(canonical)) {
+            fail problem("", "Unsafe resolved file reference path")
+        }
+        if stat_entry(canonical)? != .Some(expected) || stat_entry(path)? != .Some(entry) {
+            fail problem(path, "File reference changed during resolution")
+        }
+        .Some(FollowTarget { requested: path.clone(), canonical: move canonical, entry, observed: expected, literal })
+    } catch { std.sys.IoError { kind, .. } => fail io_problem(path, kind), _ => ? }
+}
+
+fn follow_target(primary: str, fallback: str) -> FollowTarget needs { std.sys.Fs } fails { Error } {
+    if move probe(primary)? is .Some(target) { return move target }
+    if !fallback.is_empty() && fallback != primary && move probe(fallback)? is .Some(target) {
+        target.absent = primary.clone()
+        return move target
+    }
+    fail problem(primary, "File reference not found")
+}
+
+/// A picker supplies a literal local path, not a parsed reference; characters
+/// such as colons are data. The same descriptor and identity guards apply.
+fn local_target(path: str) -> FollowTarget needs { std.sys.Fs } fails { Error } {
+    if move probe(path, true)? is .Some(target) { return move target }
+    fail problem(path, "File reference not found")
+}
+
+fn FollowTarget.check(target: FollowTarget) needs { std.sys.Fs } fails { Error } {
+    let .Some(now) = probe(target.requested, target.literal)? else { fail problem(target.requested, "File reference disappeared") }
+    if now.canonical != target.canonical || now.entry != target.entry || now.observed != target.observed ||
+        (!target.absent.is_empty() && probe(target.absent)?.is_some()) {
+        fail problem(target.requested, "File reference changed during open")
+    }
+}
+
+// Linux O_PATH pins the inode without invoking a device's data-open method
+// or connecting to a FIFO, even if the leaf changes immediately after lstat.
+// Reopen that exact descriptor from genuine procfs only after fstat establishes
+// it is the observed regular file. There is no portable equivalent in Blood
+// 0.0.21, so unloaded targets fail closed on other systems.
+const LINUX_O_PATH: i32 = 0x200000
+priv const PROC_SUPER_MAGIC: u64 = 0x9fa0
+
+fn FollowTarget.read(target: FollowTarget, limit: u64) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if !std.os.linux() { fail problem(target.requested, "Safe local file follow requires Linux procfs") }
+    if target.observed.len > limit { fail problem(target.requested, "File reference exceeds ${limit / 1024} KiB") }
+    if target.review.is_none() { target.check()? }
+    let contents = try {
+        let pinned = if target.review is .Some(review) { review.pin()? }
+            else { std.os.open(target.canonical, LINUX_O_PATH | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)? }
+        defer std.os.close_quiet(move pinned)
+        read_pinned_file(pinned, target.requested, target.observed, limit)?
+    } catch { std.os.Errno { code } => fail io_problem(target.requested, std.sys.io_of(code, target.requested).kind), _ => ? }
+    target.check_landing()?
+    move contents
+}
+
+/// The caller owns an O_PATH descriptor obtained without invoking the leaf's
+/// read-open method. The expected stat must describe an observed regular file.
+fn read_pinned_file(pinned: std.os.Fd, path: str, expected: std.sys.Stat, limit: u64) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { Error }
+{
+    if expected.kind != .File || expected.len > limit { fail problem(path, "Unsafe or oversized file reference") }
+    let contents = try {
+        if std.sys.Fs.stat_fd(pinned)? != expected { fail problem(path, "File reference changed before read") }
+        let p = std.os.DirFd.open_dir("/proc/self/fd")?
+        defer std.os.DirFd.close_quiet(move p)
+        if p.linux_fs_magic()? != PROC_SUPER_MAGIC { fail problem(path, "Cannot pin a file reference without procfs") }
+        let name = "${pinned.borrow().raw_fd()}"
+        let fd = p.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0u32)?
+        defer std.os.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != expected { fail problem(path, "File reference changed before read") }
+        let bytes = std.bytes.Bytes.with_capacity(expected.len)
+        while bytes.len() < expected.len {
+            if std.sys.Fs.read_some_max(fd, mut bytes, expected.len - bytes.len())? == 0 {
+                fail problem(path, "File reference shortened during read")
+            }
+        }
+        let extra = std.bytes.Bytes.with_capacity(1)
+        if std.sys.Fs.read_some_max(fd, mut extra, 1)? != 0 || std.sys.Fs.stat_fd(fd)? != expected {
+            fail problem(path, "File reference changed during read")
+        }
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        std.os.Errno { code } => fail io_problem(path, std.sys.io_of(code, path).kind),
+        std.Malformed { .. } => fail problem(path, "File reference is not valid UTF-8"),
+        _ => ?,
+    }
+    if contents.contains("\0") { fail problem(path, "File reference contains binary data") }
+    move contents
+}

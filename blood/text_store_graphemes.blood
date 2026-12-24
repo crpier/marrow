@@ -1,0 +1,122 @@
+namespace den.text_store;
+
+/// Round an arbitrary byte offset to a grapheme boundary. `right` selects
+/// the end only if the byte is inside a cluster; an exact boundary stays put.
+/// Scratch is used only when an unresolved forward cluster spans pieces.
+pub fn Text.align(t: Text, byte: u64, right: bool, mut scratch: str) -> u64 {
+    let at = std.num.min(byte, t.len())
+    if at == 0 || at == t.len() { return at }
+    let p = locate(t, at)
+    let bytes: [u8] = t.nodes[p.node].text
+    let i = at - p.start
+    let after = bytes[i]
+    if after < 128 {
+        let before = if i > 0 { bytes[i - 1] } else { t.byte_at(at - 1) ?? 0 }
+        if before < 128 {
+            if before == 13 && after == 10 { return if right { at + 1 } else { at - 1 } }
+            return at
+        }
+    }
+
+    let start = break_before(t, p, scalar_start(bytes, i))
+    while start < at {
+        let end = t.next_from(start, mut scratch)
+        if end > at { return if right { end } else { start } }
+        start = end
+    }
+    start
+}
+
+/// Next boundary after an arbitrary byte (the end of its cluster if interior).
+pub fn Text.next_grapheme(t: Text, at: u64, mut scratch: str) -> u64 {
+    let start = t.align(at, false, mut scratch)
+    t.next_from(start, mut scratch)
+}
+
+/// Advance from a known grapheme boundary; use this for sequential forward
+/// walks. EOF is a fixed point. Do not start a walk at an arbitrary piece edge.
+pub fn Text.next_from(t: Text, at: u64, mut scratch: str) -> u64 {
+    if at >= t.len() { return t.len() }
+    let p = locate(t, at)
+    let text: view str = t.nodes[p.node].text
+    let i = at - p.start
+    assert text.is_char_boundary(i)
+    let end = text.next_grapheme(i)
+    if end < text.len() || p.start + end == t.len() { return p.start + end }
+    let edge = p.start + end
+    if t.byte_at(edge) is .Some(next) && next < 128 && text.byte(end - 1) < 128 {
+        return if next == 10 && text.byte(end - 1) == 13 { edge + 1 } else { edge }
+    }
+
+    // Only the forward cluster remains unresolved. Grow geometrically for
+    // unusually large clusters instead of copying the surrounding line.
+    let want = std.num.max(64u64, 2 * (edge - at))
+    let max = t.len() - at
+    loop {
+        let stop = at + std.num.min(max, want)
+        while !t.is_boundary(stop) { stop += 1 }
+        let ok = t.read_into(Span { start: at, end: stop }, mut scratch)
+        assert ok
+        let found = at + scratch.next_grapheme(0)
+        if found < stop || stop == t.len() { return found }
+        want = if want > max / 2 { max } else { want * 2 }
+    }
+}
+
+/// Previous boundary strictly before the clamped byte, or zero. Looking at
+/// the preceding byte also handles interior UTF-8 bytes and CRLF.
+pub fn Text.prev_grapheme(t: Text, byte: u64, mut scratch: str) -> u64 {
+    let at = std.num.min(byte, t.len())
+    if at == 0 { return 0 }
+    t.align(at - 1, false, mut scratch)
+}
+
+priv fn scalar_start(bytes: [u8], byte: u64) -> u64 {
+    let at = byte
+    while (bytes[at] & 0xc0) == 0x80 { at -= 1 }
+    at
+}
+
+/// Find a left restart without looking for the start or end of the line.
+/// Ordinary non-ASCII bases are restart points too. A chain with genuinely
+/// unbounded context (e.g. regional indicators) can still require a long walk.
+priv fn break_before(t: Text, p: Location, at: u64) -> u64 {
+    let here = p
+    let i = at
+    loop {
+        let bytes: [u8] = t.nodes[here.node].text
+        while i > 0 {
+            let from = scalar_start(bytes, i - 1)
+            let end = i + std.text.scalar_len(bytes[i])
+            if definite_break(bytes[from..i], bytes[i..end]) { return here.start + i }
+            i = from
+        }
+        if here.start == 0 { return 0 }
+
+        let left = locate(t, here.start - 1)
+        let prev: [u8] = t.nodes[left.node].text
+        let from = scalar_start(prev, prev.len - 1)
+        if definite_break(prev[from..prev.len], bytes[0..std.text.scalar_len(bytes[0])]) { return here.start }
+        here = left
+        i = from
+    }
+}
+
+// Use std's Unicode data, not a local table. If the two scalars join in
+// isolation, they are not a safe restart (notably for RI parity). Otherwise
+// only GB9c (Indic) and GB11 (emoji) can still remove the break by looking
+// further left. Both require the left scalar to carry state from before it:
+// an Extend or ZWJ that would join an ordinary ASCII base. Linkers that are
+// not Extend do not require preceding state in Blood 0.0.20's std walker:
+// a pair starting at such a linker already includes its linking effect.
+priv fn definite_break(left: [u8], right: [u8]) -> bool {
+    if left[0] < 128 && right[0] < 128 { return left[0] != 13 || right[0] != 10 }
+    let pair: [u8; 8] = [0; 8]
+    for i in 0..left.len { pair[i] = left[i] }
+    for i in 0..right.len { pair[left.len + i] = right[i] }
+    if std.text.next_grapheme_bytes(pair[0..left.len + right.len], 0) != left.len { return false }
+    if left[0] < 128 { return true }
+    let probe: [u8; 5] = ['a', 0, 0, 0, 0]
+    for i in 0..left.len { probe[i + 1] = left[i] }
+    std.text.next_grapheme_bytes(probe[0..left.len + 1], 0) == 1
+}

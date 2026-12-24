@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
+# ///
+"""Opt-in Linux smoke test. From the repo root, with the PTY deps already available:
+
+    python3 -B blood/rename-typescript-pty.py
+
+Uses the existing blood/.blood/den-rename-release, /usr/bin/bwrap with namespaces,
+and the installed /usr/bin/{node,tsc,typescript-language-server}. The fixture uses
+/usr/lib/node_modules/typescript. No builds, installs, Git, or network; the
+sandbox gets a fresh project, HOME and XDG directories under a temporary root.
+"""
+
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import termios
+from unittest.mock import patch
+
+
+HERE = Path(__file__).resolve().parent
+BWRAP = "/usr/bin/bwrap"
+TOOLS = ("node", "tsc", "typescript-language-server")
+HOST_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+PREVIEW = "Rename preview · 3 edits"
+REVIEW = "Rename review · 2 buffers"
+ORIGINAL = (
+    b'export function originalName() { return "originalName"; }\n',
+    b'import { originalName } from "./source";\nexport const result = originalName();\n',
+)
+RENAMED = (
+    b'export function renamedSymbol() { return "originalName"; }\n',
+    b'import { renamedSymbol } from "./source";\nexport const result = renamedSymbol();\n',
+)
+
+
+def sandbox(root, binary):
+    args = [
+        "--unshare-all", "--unshare-user", "--die-with-parent", "--clearenv",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib", "/lib64", "--symlink", "usr/bin", "/bin",
+        "--tmpfs", "/tmp", "--dev", "/dev", "--proc", "/proc",
+        "--bind", str(root), "/smoke", "--ro-bind", str(binary), "/den",
+        "--chdir", "/smoke/project",
+    ]
+    # The env shebangs need node; Den needs the real server. Do not expose Git
+    # or npm on PATH. The tool links point only into the read-only system mount.
+    for tool in TOOLS:
+        args += ["--symlink", f"/usr/bin/{tool}", f"/tools/{tool}"]
+    env = {"PATH": "/tools", "LANG": "C.UTF-8", "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+    for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"),
+                      ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
+                      ("XDG_RUNTIME_DIR", "runtime"), ("TMPDIR", "tmp")):
+        (root / name).mkdir(mode=0o700)
+        env[key] = f"/smoke/{name}"
+    for key, value in env.items():
+        args += ["--setenv", key, value]
+    return [*args, "--"]
+
+
+def run_tool(root, args, tool, *options):
+    result = subprocess.run([BWRAP, *args, f"/usr/bin/{tool}", *options], cwd=root,
+                            env=HOST_ENV, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError(f"{tool} {' '.join(options)} in bwrap exited {result.returncode}:\n"
+                           f"{result.stdout}{result.stderr}")
+    return result.stdout.strip()
+
+
+def check_bytes(paths, expected):
+    for path, want in zip(paths, expected):
+        actual = path.read_bytes()
+        assert actual == want, f"{path.name}: expected {want!r}, got {actual!r}"
+
+
+def preview(den, new_name, source):
+    den.send(b"0wwgrn")  # First symbol in `export function originalName`.
+    den.see("Rename: originalName")
+    den.send(b"\x15" + new_name.encode("ascii") + b"\r")
+    den.see(PREVIEW)
+    for location in ("source.ts:1", "use.ts:1", "use.ts:2"):
+        den.see(f"{location}   − originalName   + {new_name}")
+    den.status("NORMAL", dirty=False, buffer=source.name)
+
+
+def smoke(Pty, root, args, paths):
+    source, usage = paths
+    # bwrap inherits the harness's controlling PTY. Do not use --new-session.
+    with patch.dict(os.environ, HOST_ENV, clear=True), \
+            Pty(BWRAP, root, *args, "/den", usage.name, columns=112, rows=18) as den:
+        den.status("NORMAL", dirty=False, buffer=usage.name)
+        assert not termios.tcgetattr(den.slave)[3] & termios.ICANON, "PTY did not enter raw mode"
+        # Keep the consumer loaded so this checks the two-open-buffer workflow.
+        den.send(b":e source.ts\r")
+        den.status("NORMAL", dirty=False, buffer=source.name)
+
+        preview(den, "canceledName", source)
+        check_bytes(paths, ORIGINAL)
+        den.send(b"\x1b")
+        den.see("Refactor canceled")
+        den.wait(lambda: all(PREVIEW not in row for row in den.screen.display), "rename preview dismissed")
+        den.send(b":wa\r")
+        den.see("Wrote 0 buffer(s)")
+        check_bytes(paths, ORIGINAL)
+        print("Canceled the three-edit server preview without changing buffers or disk.", flush=True)
+
+        preview(den, "renamedSymbol", source)
+        check_bytes(paths, ORIGINAL)
+        den.send(b"\r")
+        den.see(REVIEW)
+        den.see(f"Unsaved rename · {source.name}")
+        den.see(f"Unsaved rename · {usage.name}")
+        check_bytes(paths, ORIGINAL)
+        den.send(b"s")
+        den.see("Saved rename (2 written)")
+        check_bytes(paths, RENAMED)
+        run_tool(root, args, "tsc", "--project", "tsconfig.json")
+        print("Applied the server rename in memory; explicit group save wrote two compiling files.", flush=True)
+
+        den.send(b":renamereview\r")
+        den.see(REVIEW)
+        den.send(b"u")
+        den.see("Undid rename in buffers; disk unchanged")
+        check_bytes(paths, RENAMED)
+        den.send(b":wa\r")
+        den.see("Wrote 2 buffer(s)")
+        check_bytes(paths, ORIGINAL)
+        den.send(b":qa\r")
+        den.finish()  # Includes cooked termios and terminal-mode reset checks.
+        check_bytes(paths, ORIGINAL)
+        print("Group undo plus :wa restored both original byte strings; terminal restored.")
+
+
+def main():
+    if sys.platform != "linux":
+        raise SystemExit("This smoke test requires Linux and bubblewrap namespaces.")
+    binary = (HERE / ".blood/den-rename-release").resolve(strict=True)
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("den_pty", HERE / "interactive-pty.py")
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+
+    with tempfile.TemporaryDirectory(prefix="den-rename-typescript-", dir=Path.home() / ".cache") as temporary:
+        root = Path(temporary).resolve()
+        project = root / "project"
+        project.mkdir(mode=0o700)
+        modules = project / "node_modules"
+        modules.mkdir()
+        (modules / "typescript").symlink_to("/usr/lib/node_modules/typescript")
+        paths = (project / "source.ts", project / "use.ts")
+        for path, content in zip(paths, ORIGINAL):
+            path.write_bytes(content)
+        (project / "tsconfig.json").write_text(
+            '{"compilerOptions":{"strict":true,"noEmit":true,"types":[]},'
+            '"typeAcquisition":{"enable":false},"files":["source.ts","use.ts"]}\n', encoding="utf-8"
+        )
+        args = sandbox(root, binary)
+        for tool in ("typescript-language-server", "tsc"):
+            print(f"/usr/bin/{tool}: {run_tool(root, args, tool, '--version')}", flush=True)
+        run_tool(root, args, "tsc", "--project", "tsconfig.json")
+        smoke(harness.Pty, root, args, paths)
+
+
+if __name__ == "__main__":
+    main()

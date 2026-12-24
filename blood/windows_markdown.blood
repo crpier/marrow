@@ -1,0 +1,138 @@
+namespace den.windows
+
+@derive(Copy)
+struct MarkdownViews { source: den.buffers.Id, reader: den.buffers.Id, preferred: den.buffers.Id }
+
+@derive(Copy)
+struct MarkdownVisit { pane: den.layout.PaneId, visit: Visit }
+
+/// Enroll the two views of a directly opened reader without displaying its
+/// source in this pane or spending the pane's alternate slot on that source.
+fn Workspace.enroll_reader(mut w: Workspace, source: Visit, reader: den.buffers.Id) {
+    let t = w.active_index
+    if w.tabs[t].markdown_pair(source.item).is_none() {
+        w.tabs[t].markdown.push(MarkdownViews { source: source.item, reader, preferred: reader })
+    }
+    w.retain_item(source)
+}
+
+fn MarkdownViews.includes(pair: MarkdownViews, item: den.buffers.Id) -> bool {
+    item == pair.source || item == pair.reader
+}
+
+fn Tab.markdown_pair(tab: Tab, item: den.buffers.Id) -> Option<MarkdownViews> {
+    for pair in tab.markdown { if pair.includes(item) { return .Some(pair) } }
+    .None
+}
+
+fn Tab.markdown_position(tab: Tab, pane: den.layout.PaneId, item: den.buffers.Id) -> Option<Position> {
+    for entry in tab.markdown_memory {
+        if entry.pane == pane && entry.visit.item == item { return .Some(entry.visit.position) }
+    }
+    .None
+}
+
+fn Tab.park_markdown(mut tab: Tab, pane: den.layout.PaneId, visit: Visit) {
+    for entry in mut tab.markdown_memory {
+        if entry.pane == pane && entry.visit.item == visit.item { entry.visit = visit; return }
+    }
+    tab.markdown_memory.push(MarkdownVisit { pane, visit })
+}
+
+fn Tab.inherit_markdown(mut tab: Tab, from: den.layout.PaneId, pane: den.layout.PaneId, item: den.buffers.Id) {
+    let .Some(pair) = tab.markdown_pair(item) else { return }
+    let other = if pair.source == item { pair.reader } else { pair.source }
+    if tab.markdown_position(from, other) is .Some(position) {
+        tab.park_markdown(pane, Visit { item: other, position })
+    }
+}
+
+fn Tab.prefer_markdown(mut tab: Tab, item: den.buffers.Id) {
+    for pair in mut tab.markdown {
+        if pair.includes(item) { pair.preferred = item; return }
+    }
+}
+
+fn Tab.forget_markdown(mut tab: Tab, item: den.buffers.Id) {
+    for i in 0..tab.markdown.len() {
+        if tab.markdown[i].includes(item) { let _ = tab.markdown.try_remove(i); break }
+    }
+    let i = tab.markdown_memory.len()
+    while i > 0 {
+        i -= 1
+        if tab.markdown_memory[i].visit.item == item { let _ = tab.markdown_memory.try_remove(i) }
+    }
+}
+
+fn Tab.prune_markdown_panes(mut tab: Tab) {
+    let i = tab.markdown_memory.len()
+    while i > 0 {
+        i -= 1
+        let pane = tab.markdown_memory[i].pane
+        if !(for window in tab.windows { if window.id == pane { break true } } else { false }) {
+            let _ = tab.markdown_memory.try_remove(i)
+        }
+    }
+}
+
+fn Workspace.reposition_snapshot(mut w: Workspace, id: den.buffers.Id, shift: Option<den.markdown.ReaderShift>,
+    before: den.text_store.Text, after: den.text_store.Text)
+{
+    for tab in mut w.tabs {
+        for entry in mut tab.items {
+            if entry.item == id { entry.position = translated_reader(entry.position, shift, before, after) }
+        }
+        for entry in mut tab.markdown_memory {
+            if entry.visit.item == id { entry.visit.position = translated_reader(entry.visit.position, shift, before, after) }
+        }
+        for window in mut tab.windows {
+            if window.current.item == id { window.current.position = translated_reader(window.current.position, shift, before, after) }
+            if window.alternate is .Some(visit) && visit.item == id {
+                window.alternate = .Some(Visit { position: translated_reader(visit.position, shift, before, after), ..visit })
+            }
+            if window.before_review is .Some(visit) && visit.item == id {
+                window.before_review = .Some(Visit { position: translated_reader(visit.position, shift, before, after), ..visit })
+            }
+        }
+    }
+}
+
+priv fn translated_reader(pos: Position, shift: Option<den.markdown.ReaderShift>, before: den.text_store.Text,
+    after: den.text_store.Text) -> Position
+{
+    let viewport = pos.viewport
+    let cursor = if shift is .Some(change) {
+        let top = before.line_start(viewport.top_line()) ?? before.len()
+        viewport.set_top_line(after.line_of(std.num.min(change.map(top), after.len())))
+        std.num.min(change.map(pos.cursor), after.len())
+    } else {
+        // A web refetch is a new snapshot, not an edit to the old one.
+        // Keep the reading window's row and in-line position where possible.
+        let last = after.line_count() - 1
+        viewport.set_top_line(std.num.min(viewport.top_line(), last))
+        let row = before.line_of(pos.cursor)
+        let column = pos.cursor.saturating_sub(before.line_start(row) ?? 0)
+        let .Some(line) = after.line(std.num.min(row, last)) else { return Position { viewport } }
+        line.start + std.num.min(column, line.end - line.start)
+    }
+    let at = after.caret(cursor, false)
+    Position { cursor: if after.at_line_end(at) && !after.at_line_start(at) { after.prev(at) } else { at }, viewport }
+}
+
+// Both remain members for lifetime/dirty guards. Only the displayed view is
+// listed; if both are displayed the source and reader each get a label.
+fn Tab.listed_visits(tab: Tab) -> Vec<Visit> {
+    if tab.markdown.is_empty() { return tab.items.clone() }
+    let listed: Vec<Visit> = []
+    for visit in tab.items {
+        let .Some(pair) = tab.markdown_pair(visit.item) else { listed.push(visit); continue }
+        if visit.item != pair.source { continue }
+        let source = for window in tab.windows { if window.current.item == pair.source { break true } } else { false }
+        let reader = for window in tab.windows { if window.current.item == pair.reader { break true } } else { false }
+        if source || (!reader && pair.preferred == pair.source) { listed.push(visit) }
+        if reader || (!source && pair.preferred == pair.reader) {
+            for entry in tab.items { if entry.item == pair.reader { listed.push(entry); break } }
+        }
+    }
+    move listed
+}

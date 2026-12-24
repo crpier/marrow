@@ -1,0 +1,61 @@
+namespace den.editing
+
+fn insert_completion_span(start: u64, end: u64, text: str) -> RangeEdit {
+    RangeEdit { span: SelectedSpan { start, end }, text: text.clone() }
+}
+
+test "Insert completion: arguments and distant same-file edits share one undo" {
+    let original = "header\r\none\r\nfooter\r\n"
+    let e = Editor.new(original.clone())
+    e.jump_to(8)
+    assert e.handle(.Text("A"))
+    assert e.handle(.Text(" ma"))
+    let generation = e.text_revision()
+    assert e.complete_insert(InsertCompletion {
+        primary: insert_completion_span(12, 14, "map(界, value)"),
+        additional: [insert_completion_span(0, 0, "use x\r\n"), insert_completion_span(16, 22, "tail")],
+        stops: [SelectedSpan { start: 28, end: 33 }, SelectedSpan { start: 23, end: 26 }], exit: 34,
+    })
+    assert e.text() == "use x\r\nheader\r\none map(界, value)\r\ntail\r\n"
+    assert e.key_splices(generation) is .Some(edits) && edits.len == 3
+    assert e.call_selection() is .Some(span) && span.start == 28 && span.end == 33
+    assert e.handle(.Text("X"))
+    assert e.handle(.Tab)
+    assert e.call_selection() is .Some(span) && span.start == 23 && span.end == 26
+    assert e.handle(.Text("é"))
+    assert e.handle(.Tab)
+    assert !e.call_active()
+    assert e.handle(.Text("!"))
+    assert e.handle(.Escape)
+    assert e.text() == "use x\r\nheader\r\none map(é, X)!\r\ntail\r\n"
+    assert e.handle(.Text("u"))
+    assert e.text() == original
+    assert e.handle(.Redo)
+    assert e.text() == "use x\r\nheader\r\none map(é, X)!\r\ntail\r\n"
+}
+
+test "Insert completion: macros and dot replay only the caret edit" {
+    let e = Editor.new("head\nsecond\nthird\n")
+    for key in ["q", "a", "A", " pr"] { assert e.handle(.Text(key.clone())) }
+    assert e.complete_insert(InsertCompletion {
+        primary: insert_completion_span(5, 7, "print"),
+        additional: [insert_completion_span(0, 0, "import x\n")], exit: 19,
+    })
+    assert e.handle(.Escape)
+    for key in ["q", "j", "@", "a", "j", "."] { assert e.handle(.Text(key.clone())) }
+    assert e.text() == "import x\nhead print\nsecond print\nthird print\n"
+}
+
+test "Insert completion: refuse overlapping edits, split graphemes and terminal controls" {
+    let e = Editor.new("e\u{301} stem")
+    assert e.handle(.Text("A"))
+    let generation = e.text_revision()
+    assert !e.complete_insert(InsertCompletion { primary: insert_completion_span(1, 8, "cut"), exit: 4 })
+    assert !e.complete_insert(InsertCompletion { primary: insert_completion_span(4, 8, "word"), exit: 8,
+        additional: [insert_completion_span(0, 5, "also")] })
+    assert !e.complete_insert(InsertCompletion { primary: insert_completion_span(4, 8, "\x1b]52;x"), exit: 10 })
+    assert !e.complete_insert(InsertCompletion { primary: insert_completion_span(4, 8, "é"), exit: 5 })
+    assert e.text_revision() == generation && e.text() == "e\u{301} stem" && e.cursor() == 8
+    assert e.handle(.Tab)
+    assert e.text() == "e\u{301} stem  "
+}

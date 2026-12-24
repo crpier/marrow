@@ -1,0 +1,141 @@
+namespace den.view
+
+@derive(Copy, Eq)
+pub enum DiagnosticLevel { Error, Warning, Info, Hint }
+
+pub fn DiagnosticLevel.from_lsp(value: u64) -> DiagnosticLevel {
+    match value { 2 => .Warning, 3 => .Info, 4 => .Hint, _ => .Error }
+}
+
+pub fn DiagnosticLevel.rank(level: DiagnosticLevel) -> u64 {
+    match level { .Error => 1, .Warning => 2, .Info => 3, .Hint => 4 }
+}
+
+pub fn DiagnosticLevel.label(level: DiagnosticLevel) -> str {
+    match level { .Error => "Error", .Warning => "Warning", .Info => "Info", .Hint => "Hint" }
+}
+
+fn DiagnosticLevel.foreground(level: DiagnosticLevel, palette: den.theme.VirtualTextTheme) -> den.theme.ThemeColor {
+    match level { .Error => palette.error_foreground, .Warning => palette.warn_foreground,
+        .Info => palette.info_foreground, .Hint => palette.hint_foreground }
+}
+
+fn DiagnosticLevel.background(level: DiagnosticLevel, palette: den.theme.VirtualTextTheme) -> den.theme.ThemeColor {
+    match level { .Error => palette.error_background, .Warning => palette.warn_background,
+        .Info => palette.info_background, .Hint => palette.hint_background }
+}
+
+pub struct DiagnosticLine { anchor: u64, marks: Vec<DiagnosticLevel>, label: str }
+
+@derive(Copy)
+pub struct DiagnosticPaint {
+    lines: [DiagnosticLine],
+    errors: [den.search.Span],
+    colors: den.theme.VirtualTextTheme,
+}
+
+pub fn diagnostic_floor(lines: [DiagnosticLine], at: u64) -> u64 {
+    let first = 0u64
+    let end = lines.len
+    while first < end {
+        let mid = first + (end - first) / 2
+        if lines[mid].anchor < at { first = mid + 1 } else { end = mid }
+    }
+    first
+}
+
+fn paint_diagnostic_line(mut g: terminal.Grid, paint: DiagnosticPaint, row: Row, fragment: RowFragment,
+    finish: u64, right: u64)
+{
+    let first = diagnostic_floor(paint.lines, fragment.row_start)
+    let end = std.num.max(fragment.next, fragment.origin + fragment.to + 1)
+    if first == paint.lines.len || paint.lines[first].anchor >= end { return }
+    // Reserve the first EOL cell for the caret, then two cells of separation.
+    let col = std.num.max(finish, row.left) + 3
+    for i in first..paint.lines.len {
+        let line = paint.lines[i]
+        if line.anchor >= end || col >= right { break }
+        let first_mark = if line.marks.len() > 63 { line.marks.len() - 63 } else { 0 }
+        for j in first_mark..line.marks.len() {
+            if col >= right { break }
+            let level = line.marks[j]
+            let ink = style(level.foreground(paint.colors), level.background(paint.colors))
+            // Measure and clip through the grid (ambiguous-width terminals can
+            // use two cells for a square). A partial wide glyph becomes a blank.
+            let x = row.x + col - row.left
+            let width = ui.tokens.str_width_with("■", g.width_method)
+            if width <= right - col { let _ = terminal.put_str(mut g, x, row.y, "■", ink) }
+            else { terminal.clear_rect(mut g, terminal.rect(x, row.y, right - col, 1), ink) }
+            col += width
+        }
+        if col >= right { break }
+        let level = line.marks[line.marks.len() - 1]
+        let ink = style(level.foreground(paint.colors), level.background(paint.colors))
+        let x = row.x + col - row.left
+        // Allow one clipped cell so the grid shades a cut wide glyph, but
+        // don't walk an offscreen label just to measure its full width.
+        let next = terminal.put_str_range(mut g, x + 1, row.y, right - col, line.label, 0, line.label.len(), ink)
+        terminal.put_char(mut g, x, row.y, std.text.Char(' '), ink)
+        col += next - x + 2
+    }
+}
+
+pub struct InspectionText { text: str, level: Option<DiagnosticLevel> = .None }
+
+@derive(Copy)
+pub struct InspectionRow { section: u64, start: u64, end: u64, width: u64 }
+
+pub fn inspection_rows(g: terminal.Grid, text: str, width: u64, section: u64, mut out: Vec<InspectionRow>) {
+    let at = 0u64
+    loop {
+        let end = try { text.find_from("\n", at)? } catch { std.NotFound {} => text.len() }
+        if at == end { out.push(InspectionRow { section, start: at, end, width: 0 }) }
+        else {
+            while at < end {
+                let part = ui.tokens.wrap_break_with(text, at, end, width, g.width_method)
+                out.push(InspectionRow { section, start: at, end: part.end, width: part.cols })
+                // The caller supplies room for wide cells, but never trust
+                // wrapping to advance across a pathological grapheme.
+                at = if part.next > at { part.next } else { text.next_grapheme(at) }
+            }
+        }
+        if end == text.len() { break }
+        at = end + 1
+    }
+}
+
+/// Pick one side of the source row and stay within the focused pane, never
+/// covering a split border or using the status row as spare space.
+pub fn inspection_box(pane: den.layout.Area, at: ScreenCaret, desired: u64) -> Option<den.layout.Area> {
+    if pane.width < 12 || at.y < pane.y || at.y - pane.y >= pane.height { return .None }
+    let above = at.y - pane.y
+    let below = pane.height - above - 1
+    let down = below >= desired || (above < desired && below >= above)
+    let height = std.num.min(desired, if down { below } else { above })
+    if height < 3 { return .None }
+    let width = std.num.min(72, pane.width)
+    let x = std.num.clamp(at.x, pane.x, pane.x + pane.width - width)
+    .Some(den.layout.Area { x, y: if down { at.y + 1 } else { at.y - height }, width, height })
+}
+
+pub fn inspection_border(mut g: terminal.Grid, area: den.layout.Area, title: str, level: Option<DiagnosticLevel>,
+    clipped: bool, theme: den.theme.Theme)
+{
+    let color = if level is .Some(tint) { tint.foreground(theme.virtual_text) } else { theme.overlay_border }
+    let ink = style(color, theme.overlay_background)
+    let rect = terminal.rect(area.x, area.y, area.width, area.height)
+    terminal.clear_rect(mut g, rect, style(theme.overlay_foreground, theme.overlay_background))
+    terminal.draw_box(mut g, rect, .Single, ink)
+    let _ = terminal.put_str_clipped(mut g, area.x + 2, area.y, area.width - 3, " $title ", ink)
+    if clipped {
+        let _ = terminal.put_str_clipped(mut g, area.x + 2, area.y + area.height - 1, area.width - 3, " j/k · Ctrl-u/d ", ink)
+    }
+}
+
+pub fn inspection_row(mut g: terminal.Grid, area: den.layout.Area, y: u64, text: str, row: InspectionRow,
+    level: Option<DiagnosticLevel>, theme: den.theme.Theme)
+{
+    let fg = if level is .Some(tint) { tint.foreground(theme.virtual_text) } else { theme.overlay_foreground }
+    let _ = terminal.put_str_range(mut g, area.x + 1, y, area.width - 2, text, row.start, row.end,
+        style(fg, theme.overlay_background))
+}

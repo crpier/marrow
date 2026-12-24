@@ -1,0 +1,130 @@
+namespace den.frontend
+
+struct EditProposal {
+    title: str = "",
+    plan: den.lsp.EditPlan,
+    sources: Vec<Option<LspRevision>>,
+    rows: Vec<str> = [],
+}
+
+struct EditCheck {
+    epoch: u64,
+    query: LspQuery,
+    origin_path: str,
+    proposal: EditProposal,
+    baselines: Vec<Option<str>>,
+}
+
+enum CheckedTarget { Live(LspRevision), Unopened(den.buffers.LspFile) }
+struct CheckedEdit {
+    path: str,
+    observed: std.sys.Stat,
+    target: CheckedTarget,
+    ranges: Vec<den.editing.RangeEdit>,
+}
+
+fn refactor_reply(server: Server, query: LspQuery, ticket: den.lsp.Ticket, move result: den.lsp.LookupResult) -> LspReply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let proposals: Vec<EditProposal> = []
+    match move result {
+        .RenameDraft(draft) => try {
+            if move den.lsp.RenameDraft.resolve(draft, server.session, ticket)? is .Some(plan) {
+                let rows = rename_rows(server.session, plan)
+                let sources = edit_sources(server, plan)
+                proposals.push(EditProposal { plan: move plan, sources: move sources, rows: move rows })
+            }
+        } catch { e => return .Result { query, rows: [], problem: lsp_problem(e) } },
+        .Rename(.None) => (),
+        .CodeActions(actions) => for action in actions {
+            let sources = edit_sources(server, action.plan)
+            proposals.push(EditProposal { title: terminal.sanitize_visible(action.title), plan: action.plan.clone(), sources: move sources })
+        },
+        .TimedOut => return .Result { query, rows: [], problem: "Language server refactor timed out" },
+        .ServerError(_) => return .Result { query, rows: [], problem: "Language server refused the refactor" },
+        _ => return .Result { query, rows: [], problem: "Unsupported refactor reply" },
+    }
+    .EditReview { query, epoch: server.used, proposals: move proposals }
+}
+
+fn edit_sources(server: Server, plan: den.lsp.EditPlan) -> Vec<Option<LspRevision>> {
+    [lsp_stamp(server, file.path) for file in plan.files]
+}
+
+fn refactor_display(text: str, max: u64) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), max))
+    let safe = terminal.sanitize_visible(text[0..end])
+    if end == text.len() { move safe } else { "$safe…" }
+}
+
+fn edit_path_label(path: str, root: str) -> view str from { path } {
+    let start = if root == "/" { 1u64 } else { root.len() + 1 }
+    if start < path.len() && path.starts_with(root) && path.byte(start - 1) == '/' { path[start..path.len()] } else { path }
+}
+
+fn rename_rows(server: den.lsp.Session, plan: den.lsp.EditPlan) -> Vec<str> {
+    let rows: Vec<str> = []
+    for file in plan.files {
+        let source: view str = if file.disk is .Some(text) { text } else { server.synced_text(file.path) ?? "" }
+        let label = refactor_display(edit_path_label(file.path, server.root()), 512)
+        let line = 1u64
+        let prior = 0u64
+        for edit in file.edits {
+            line += std.bytes.count_byte(source[prior..edit.span.start], 10)
+            prior = edit.span.start
+            let before = refactor_display(source[edit.span.start..edit.span.end], 72)
+            let after = refactor_display(edit.text, 72)
+            rows.push("${label}:$line   − $before   + $after")
+        }
+    }
+    rows
+}
+
+fn LspWorker.check_edits(w: LspWorker, move work: EditCheck, replies: std.sync.Channel<LspReply>,
+    generation: std.sync.Atomic<u64>, state: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if work.query.generation != generation.load(.Acquire) { return }
+    let query = work.query
+    let epoch = work.epoch
+    let result: Result<Vec<CheckedEdit>, str> = if epoch == w.epoch && w.active() is .Some(i) {
+        try { .Ok(preflight_edits(w.servers[i], move work, state, generation)?) } catch {
+            e => .Err(lsp_problem(e)),
+        }
+    } else { .Err("Language server session changed") }
+    if query.generation == generation.load(.Acquire) {
+        let _ = replies.send(.CheckedEdits { query, epoch, result: move result })
+    }
+}
+
+fn preflight_edits(server: Server, move check: EditCheck, state: Option<str>, generation: std.sync.Atomic<u64>) -> Vec<CheckedEdit>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let EditCheck { query, origin_path, proposal, baselines, .. } = move check
+    if !proposal.plan.is_current(server.session) { fail std.sys.io(.Invalid, "refactor versions changed") }
+    let paths = [file.path.clone() for file in proposal.plan.files]
+    server.session.check_edit_workspace(origin_path, paths.view_of())?
+    let result: Vec<CheckedEdit> = []
+    let undo_budget = LSP_UNDO_BYTES
+    for file in move proposal.plan.files {
+        if query.generation != generation.load(.Acquire) { return [] }
+        let i = result.len()
+        let disk: view str = if file.disk is .Some(text) { text } else {
+            let .Some(text) = baselines[i] else { fail std.sys.io(.Invalid, "edit target has no saved baseline") }
+            text
+        }
+        if lsp_stamp(server, file.path) != proposal.sources[i] { fail std.sys.io(.Invalid, "refactor buffer identity changed") }
+        let observed = try { den.files.verify_baseline(file.path, disk)? } catch {
+            e => fail std.sys.io(.Invalid, e.message()),
+        }
+        let target: CheckedTarget = if proposal.sources[i] is .Some(source) { .Live(source) } else {
+            let .Some(text) = file.disk.take() else { fail std.sys.io(.Invalid, "missing edit target snapshot") }
+            let undo_bytes = den.history.lsp_undo_size(state, file.path)
+            if undo_bytes > undo_budget { fail std.sys.io(.Invalid, "refactor undo history exceeds read limit") }
+            undo_budget -= undo_bytes
+            .Unopened(den.buffers.prepare_lsp_file(file.path, move text, observed, state))
+        }
+        let ranges: Vec<den.editing.RangeEdit> = []
+        for edit in move file.edits {
+            ranges.push(den.editing.RangeEdit { span: den.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }, text: move edit.text })
+        }
+        result.push(CheckedEdit { path: move file.path, observed, target: move target, ranges: move ranges })
+    }
+    result
+}

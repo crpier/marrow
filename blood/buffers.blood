@@ -1,0 +1,723 @@
+namespace den.buffers;
+
+/// Stable for the lifetime of a Store; closing a buffer never reuses its ID.
+@derive(Copy, Eq)
+pub struct Id { priv serial: u64 }
+
+@derive(Copy)
+enum SnapshotKind { Git, Markdown, Web, Pi, PiQueue, Explorer }
+
+struct WebInfo { url: std.url.Url, fetched: std.time.Timestamp }
+
+pub struct Buffer {
+    priv id: Id,
+    priv file: den.files.File,
+    priv edit: den.editing.Editor,
+    priv revision_base: u64 = 0,
+    priv snapshot_label: str = "",
+    priv snapshot_kind: Option<SnapshotKind> = .None,
+    priv web: Option<WebInfo> = .None,
+    priv pi_prompt: bool = false,
+    priv explorer_pending: bool = false,
+}
+
+/// Text snapshot generation within this open buffer (pair with its ID).
+/// Cursor/mode/pending input are not text revisions. A reload is a new snapshot.
+pub fn Buffer.revision(b: Buffer) -> u64 { b.revision_base + b.edit.text_revision() }
+pub fn Buffer.path(b: Buffer) -> view str { b.file.path() }
+fn Buffer.backing_identity(b: Buffer) -> Option<std.sys.FileId> { b.file.identity }
+pub fn Buffer.editor(b: Buffer) -> view den.editing.Editor { b.edit }
+fn Buffer.snapshot_label(b: Buffer) -> view str { b.snapshot_label }
+fn Buffer.read_only(b: Buffer) -> bool { b.snapshot_kind.is_some() }
+fn Buffer.explorer(b: Buffer) -> bool { b.snapshot_kind is .Some(.Explorer) }
+fn Buffer.staged_comparison(b: Buffer) -> bool { b.snapshot_kind is .Some(.Git) }
+fn Buffer.markdown_reader(b: Buffer) -> bool { b.snapshot_kind is .Some(.Markdown) }
+fn markdown_path(path: str) -> bool { (std.path.extension_view(path) ?? "") is "md" | "markdown" }
+fn Buffer.web_info(b: Buffer) -> Option<view WebInfo> { if b.web is .Some(web) { .Some(web) } else { .None } }
+fn Buffer.syntax_path(b: Buffer) -> view str {
+    if !b.markdown_reader() && b.web is .Some(web) { web.url.path } else { b.path() }
+}
+fn Buffer.pi_private(b: Buffer) -> bool { b.pi_prompt || b.snapshot_kind is .Some(.Pi | .PiQueue) }
+fn Buffer.pi_transcript(b: Buffer) -> bool { b.snapshot_kind is .Some(.Pi) }
+fn Buffer.markdown_source(b: Buffer) -> bool { markdown_path(b.syntax_path()) }
+fn Buffer.read_only_message(b: Buffer) -> str {
+    if b.explorer() { "Explorer has no backing text file · :w reviews the plan" }
+    else if b.markdown_reader() { "Rendered Markdown is read-only · gm returns to source" }
+    else if b.pi_transcript() { "Pi transcript is read-only" }
+    else if b.snapshot_kind is .Some(.PiQueue) { "Pi queue is read-only" }
+    else if b.web.is_some() { "Web documents are read-only" }
+    else { "HEAD → Index is read-only" }
+}
+
+fn Buffer.wrap_by_default(b: Buffer) -> bool {
+    let name = std.path.file_name_view(b.path()) ?? ""
+    b.pi_private() || b.markdown_source() || b.markdown_reader() ||
+        (name is "COMMIT_EDITMSG" | "MERGE_MSG" | "TAG_EDITMSG" | "NOTES_EDITMSG" | "EDIT_DESCRIPTION")
+}
+pub fn Buffer.dirty(b: Buffer) -> bool {
+    if b.explorer() { b.explorer_pending } else { !b.pi_private() && b.edit.is_dirty() }
+}
+fn Buffer.saved_baseline(b: Buffer) -> Option<view str> {
+    if b.file.has_baseline() { .Some(b.file.text()) } else { .None }
+}
+
+
+/// Owns open document buffers, independently of any window or viewport.
+pub struct Store {
+    priv entries: Vec<Buffer> = [],
+    priv next: u64 = 0,
+    priv state_root: Option<str> = .None,
+    priv history_warning: Option<HistoryWarning> = .None,
+    // While an editor owns the bank, leave it installed across keys so a
+    // multi-key command or macro recording can finish in that editor.
+    priv bank_owner: Option<Id> = .None,
+    priv parked_bank: den.editing.Bank = den.editing.Bank.new(),
+}
+
+pub enum Error { Gone, Dirty, Unnamed, File(den.files.Error), Path(str) }
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Gone => "Buffer is no longer open",
+        .Dirty => "Unsaved changes",
+        .Unnamed => "No file name",
+        .File(file) => file.message(),
+        .Path(message) => message.clone(),
+    }
+}
+
+pub enum Write { Saved(str), Exported(str) }
+
+@derive(Copy, Eq)
+pub enum Close { Closed, Dirty, Gone }
+
+pub fn Store.new() -> Store { Store {} }
+
+/// Opt in to persistent undo at an absolute state base. This does no I/O,
+/// does not consult the environment, and affects only future opens and saves.
+pub fn Store.set_state_root(mut s: Store, move state: Option<str>) {
+    s.state_root = move state
+}
+
+@derive(Copy)
+pub enum HistoryOperation { Restore, Persist }
+
+pub enum HistoryIssue { History(den.history.Error), Io(std.sys.IoError) }
+
+/// History is best-effort: a warning does not invalidate opening or writing
+/// the document. Its path is the document's resolved backing path.
+pub struct HistoryWarning {
+    operation: HistoryOperation,
+    path: str,
+    issue: HistoryIssue,
+}
+
+pub fn HistoryWarning.message(w: HistoryWarning) -> str {
+    let action = if w.operation is .Restore { "ignored" } else { "not written" }
+    let reason = match w.issue {
+        .History(error) => error.message(),
+        .Io(error) => {
+            let kind = error.kind.message()
+            if error.path.is_empty() { kind } else { "$kind: ${error.path}" }
+        },
+    }
+    "Undo history $action for ${w.path}: $reason"
+}
+
+/// Take the latest warning, if any. Consumers writing multiple buffers can
+/// take it after each operation to collect all warnings.
+pub fn Store.take_history_warning(mut s: Store) -> Option<HistoryWarning> {
+    std.mem.replace(mut s.history_warning, .None)
+}
+
+priv fn Store.index(s: Store, id: Id) -> Option<u64> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Store.get(s: Store, id: Id) -> Option<view Buffer> {
+    s.entries.get_view(s.index(id)?)
+}
+
+fn Store.by_path(s: Store, path: str) -> Option<Id> {
+    if path.is_empty() { return .None }
+    for entry in s.entries {
+        if entry.path() == path { return .Some(entry.id) }
+    }
+    .None
+}
+
+/// Stable open order, wrapping around. A one-buffer store returns `id`.
+pub fn Store.adjacent(s: Store, id: Id, forward: bool) -> Option<Id> {
+    let i = s.index(id)?
+    let n = s.entries.len()
+    let next = if forward { (i + 1) % n } else if i == 0 { n - 1 } else { i - 1 }
+    .Some(s.entries[next].id)
+}
+
+fn Store.open_ids(s: Store) -> Vec<Id> { [entry.id for entry in s.entries] }
+
+pub fn Store.dirty_ids(s: Store) -> Vec<Id> {
+    let ids: Vec<Id> = []
+    for entry in s.entries {
+        if entry.dirty() { ids.push(entry.id) }
+    }
+    ids
+}
+
+priv fn bad_path(path: str, reason: str) -> Error { .Path("$reason: $path") }
+
+// Resolve the parent separately so publishing a new file never follows the
+// last component. Match den.files' distinction between an unused name and a link.
+priv fn entry_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    if path.is_empty() || std.path.OsPath.from_str(path).has_nul()
+        || std.path.is_sep_in(flavor, path.byte(path.len() - 1)) {
+        fail bad_path(path, "Not a file path")
+    }
+    let leaf = try { std.path.file_name_in(flavor, path)? } catch {
+        std.NotFound {} => fail bad_path(path, "Not a file path"),
+    }
+    let parent = std.path.parent_in(flavor, path) ?? "."
+    let dir = if parent.is_empty() { "." } else { parent.clone() }
+    try {
+        if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.kind != .Dir {
+            fail bad_path(path, "Not a directory")
+        }
+        std.path.join_in(flavor, std.sys.Fs.resolve(dir)?, leaf)
+    } catch { std.sys.IoError { kind, .. } => fail bad_path(path, kind.message()), _ => ? }
+}
+
+// A save alias is for identifying open buffers only. Publication of a new
+// file still uses the original anchored entry and must not follow the link.
+priv fn save_alias(entry: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let meta = try { std.sys.Fs.stat(entry)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail bad_path(entry, kind.message()),
+    }
+    if meta.kind == .File { return .None }
+    if meta.kind != .Symlink { fail bad_path(entry, "Not a regular file") }
+    try {
+        let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry))?
+        if target.kind != .File { fail bad_path(entry, "Not a regular file") }
+        .Some(std.sys.Fs.resolve(entry)?)
+    } catch { std.sys.IoError { kind, .. } => fail bad_path(entry, kind.message()), _ => ? }
+}
+
+priv fn load_file(path: str) -> den.files.File needs { std.sys.Fs } fails { Error } {
+    try { den.files.open(path)? } catch { e => fail .File(move e) }
+}
+
+priv fn restore_history(state: view str, document: view str, text: str, digest: [u8; 32],
+    mut warning: Option<HistoryWarning>) -> Option<den.history.History> needs { std.sys.Fs } {
+    let issue = try {
+        return den.history.restore_with_digest(state, document, text, .Some(digest))?
+    } catch {
+        std.sys.IoError { kind, path } => HistoryIssue.Io(std.sys.IoError { kind, path: path.clone() }),
+        error => HistoryIssue.History(error),
+    }
+    warning = .Some(HistoryWarning { operation: .Restore, path: document.to_owned(), issue: move issue })
+    .None
+}
+
+priv enum OpenTarget {
+    Existing(Id),
+    Read { file: den.files.File, observed: Option<std.sys.Stat> },
+}
+
+priv fn Store.read_open(s: Store, path: str) -> OpenTarget needs { std.sys.Fs } fails { Error } {
+    let source = try { den.files.resolve_source(path)? } catch { e => fail .File(move e) }
+    let target = source.path()
+    if !target.is_empty() && s.by_path(target) is .Some(id) { return .Existing(id) }
+    let observed = source.observed()
+    let file = try { den.files.Source.read(move source)? } catch { e => fail .File(move e) }
+    .Read { file: move file, observed }
+}
+
+priv fn Store.insert_open(mut s: Store, move file: den.files.File, move storage: den.text_store.Text,
+    digest: [u8; 32], observed: Option<std.sys.Stat>) -> Id needs { std.sys.Fs } {
+    let restored: Option<den.history.History> = if s.state_root is .Some(state) && observed is .Some(before) {
+        // Missing files, including one removed while opening, must not inherit
+        // a former empty file's undo history. This does not retry the open.
+        let stable = try { std.sys.Fs.stat(file.path())? == before } catch { std.sys.IoError { .. } => false }
+        if stable { restore_history(state, file.path(), file.text(), digest, mut s.history_warning) } else { .None }
+    } else { .None }
+    let history = restored ?? den.history.History.from_root_digest(digest)
+    let edit = den.editing.Editor.from_disk_snapshot(file.text(), move storage, move history)
+    edit.set_file_path(file.path())
+    let id = Id { serial: s.next }
+    s.next += 1
+    s.entries.push(Buffer { id, file: move file, edit: move edit })
+    id
+}
+
+/// Return an existing buffer for the resolved path, or open a new one. An
+/// empty path always creates a new scratch buffer.
+pub fn Store.open(mut s: Store, path: str) -> Id needs { std.sys.Fs } fails { Error } {
+    let opened = s.read_open(path)?
+    match move opened {
+        .Existing(id) => id,
+        .Read { file, observed } => {
+            let digest = std.crypto.sha256(file.text())
+            let storage = den.text_store.Text.copy_open_text(file.text())
+            s.insert_open(move file, move storage, digest, observed)
+        },
+    }
+}
+
+// Generated buffers have no backing path or undo persistence.
+fn Store.open_snapshot(mut s: Store, move label: str, move edit: den.editing.Editor,
+    kind: SnapshotKind = .Git) -> Id
+    needs { std.sys.Fs } fails { Error }
+{
+    let file = load_file("")?
+    s.insert_snapshot(move file, move label, move edit, kind)
+}
+
+priv fn Store.insert_snapshot(mut s: Store, move file: den.files.File, move label: str,
+    move edit: den.editing.Editor, kind: SnapshotKind) -> Id
+{
+    let id = Id { serial: s.next }
+    s.next += 1
+    s.entries.push(Buffer { id, file: move file, edit: move edit, snapshot_label: move label, snapshot_kind: .Some(kind) })
+    id
+}
+
+fn Store.insert_explorer(mut s: Store, move label: str, move edit: den.editing.Editor) -> Id {
+    s.insert_snapshot(den.files.unnamed(), move label, move edit, .Explorer)
+}
+
+fn Store.by_web(s: Store, url: str) -> Option<Id> {
+    for b in s.entries {
+        if b.snapshot_kind is .Some(.Web) && b.web is .Some(meta) && meta.url.text == url { return .Some(b.id) }
+    }
+    .None
+}
+
+fn Store.stamp_web(mut s: Store, id: Id, url: std.url.Url, fetched: std.time.Timestamp) {
+    let .Some(i) = s.index(id) else { return }
+    let label = den.web.label(url, fetched)
+    s.entries[i].snapshot_label = if s.entries[i].markdown_reader() { "$label [Rendered] [-]" } else { move label }
+    s.entries[i].web = .Some(WebInfo { url: url.clone(), fetched })
+}
+
+fn Store.insert_web(mut s: Store, url: std.url.Url, fetched: std.time.Timestamp, move editor: den.editing.Editor) -> Id {
+    let id = s.insert_snapshot(den.files.unnamed(), "", move editor, .Web)
+    s.stamp_web(id, url, fetched)
+    id
+}
+
+fn Store.insert_pi_transcript(mut s: Store) -> Id {
+    s.insert_snapshot(den.files.unnamed(), "Pi transcript", den.editing.Editor.reader("", []), .Pi)
+}
+
+fn Store.insert_pi_queue(mut s: Store) -> Id {
+    s.insert_snapshot(den.files.unnamed(), "Pi queue", den.editing.Editor.reader("", []), .PiQueue)
+}
+
+fn Store.insert_pi_prompt(mut s: Store) -> Id {
+    let id = Id { serial: s.next }
+    s.next += 1
+    s.entries.push(Buffer { id, file: den.files.unnamed(), edit: den.editing.Editor.draft("", [], den.roam.MAX_DRAFT_BYTES),
+        snapshot_label: "Pi prompt", pi_prompt: true })
+    id
+}
+
+fn Store.replace_pi_prompt(mut s: Store, id: Id, move text: str, notes: [den.annotation.Note]) {
+    let _ = s.swap_pi_prompt(id, den.editing.Editor.draft(move text, notes, den.roam.MAX_DRAFT_BYTES))
+}
+
+fn Store.replace_quotes(mut s: Store, id: Id, revision: u64, start: u64, end: u64,
+    content: den.annotation.Content, caret: u64) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    if !s.entries[i].pi_prompt || s.entries[i].revision() != revision { return false }
+    s.entries[i].edit.replace_quotes(start, end, content, caret)
+}
+
+fn Store.swap_pi_prompt(mut s: Store, id: Id, move editor: den.editing.Editor) -> Option<den.editing.Editor> {
+    let .Some(i) = s.index(id) else { return .None }
+    assert s.entries[i].pi_prompt
+    if s.bank_owner == .Some(id) { s.park_bank() }
+    // The parked editor may have had a larger local revision. The buffer
+    // revision must still advance whenever this fixed prompt slot is swapped.
+    s.entries[i].revision_base = s.entries[i].revision() + 1
+    .Some(std.mem.replace(mut s.entries[i].edit, move editor))
+}
+
+fn Store.replace_pi_reader(mut s: Store, id: Id, move editor: den.editing.Editor, reset: bool) {
+    let .Some(i) = s.index(id) else { return }
+    assert s.entries[i].snapshot_kind is .Some(.Pi | .PiQueue)
+    if !reset {
+        let bank = s.entries[i].edit.swap_bank(den.editing.Bank.new())
+        let _ = editor.swap_bank(move bank)
+    }
+    s.replace_snapshot(id, move editor)
+}
+
+// Pi keeps its own completed macros and clipboard requests. Only local text
+// registers are shared; no pending clipboard operation follows a register.
+fn Store.pi_clipboard_command(mut s: Store, id: Id, command: str) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    if !s.entries[i].pi_private() { return false }
+    let old = s.lend_registers(i)
+    let handled = s.entries[i].edit.clipboard_command(command)
+    s.reclaim_registers(i, move old)
+    handled
+}
+
+fn Store.take_pi_clipboard(mut s: Store, id: Id) -> Option<ClipboardEvents> {
+    let .Some(i) = s.index(id) else { return .None }
+    if !s.entries[i].pi_private() { return .None }
+    .Some(ClipboardEvents { request: s.entries[i].edit.take_clipboard_request(),
+        notice: s.entries[i].edit.take_clipboard_message() })
+}
+
+fn Store.finish_pi_clipboard(mut s: Store, id: Id, request: u64,
+    completion: den.clipboard.Completion, current: bool) -> Option<str> {
+    let .Some(i) = s.index(id) else { return .None }
+    if !s.entries[i].pi_private() { return .None }
+    if !current { s.entries[i].edit.cancel_clipboard_paste() }
+    if !s.entries[i].edit.finish_clipboard(request, completion) { return .None }
+    s.entries[i].edit.take_clipboard_message()
+}
+
+fn Store.refresh_reader(mut s: Store, id: Id, move editor: den.editing.Editor) {
+    s.replace_snapshot(id, move editor)
+}
+
+fn Store.replace_snapshot(mut s: Store, id: Id, move editor: den.editing.Editor) {
+    let .Some(i) = s.index(id) else { return }
+    assert s.entries[i].read_only()
+    if s.bank_owner == .Some(id) { s.park_bank() }
+    s.entries[i].revision_base = s.entries[i].revision() + 1
+    s.entries[i].edit = move editor
+}
+
+// A reviewed target must still be the same regular file. Unlike :e, this
+// never accepts a disappeared leaf or a symlink alias as a new document.
+fn Store.open_review(mut s: Store, path: str, expected: std.sys.Stat) -> Id needs { std.sys.Fs } fails { Error } {
+    let source = review_source(path, expected)?
+    if s.by_path(path) is .Some(id) { return id }
+    s.insert_review(read_review(move source, expected)?)
+}
+
+struct ReviewRead { file: den.files.File, storage: den.text_store.Text, digest: [u8; 32], observed: std.sys.Stat }
+
+fn review_source(path: str, expected: std.sys.Stat) -> den.files.Source needs { std.sys.Fs } fails { Error } {
+    let source = try { den.files.resolve_source(path)? } catch { e => fail .File(move e) }
+    if source.path() != path || source.observed() != .Some(expected) { fail bad_path(path, "Git review target changed") }
+    move source
+}
+
+fn read_review(move source: den.files.Source, observed: std.sys.Stat) -> ReviewRead needs { std.sys.Fs } fails { Error } {
+    let file = try { den.files.Source.read(move source)? } catch { e => fail .File(move e) }
+    let digest = std.crypto.sha256(file.text())
+    let storage = den.text_store.Text.copy_open_text(file.text())
+    ReviewRead { file: move file, storage: move storage, digest, observed }
+}
+
+fn Store.insert_review(mut s: Store, move read: ReviewRead) -> Id needs { std.sys.Fs } {
+    let ReviewRead { file, storage, digest, observed } = move read
+    s.insert_open(move file, move storage, digest, .Some(observed))
+}
+
+// Only the interactive startup path has a task service here. Keep normal
+// files on the same path as an ordinary open, without scheduling a task.
+priv const PARALLEL_OPEN_MIN: u64 = 8 * 1024 * 1024
+
+fn Store.open_startup(mut s: Store, path: str) -> Id needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let opened = s.read_open(path)?
+    match move opened {
+        .Existing(id) => id,
+        .Read { file, observed } => {
+            let source = file.text()
+            let (storage, digest) = if source.len() >= PARALLEL_OPEN_MIN {
+                // Hash the stable disk bytes concurrently with building the
+                // editor's pieces. Join before checking/restoring undo.
+                scope(max_concurrency = 1) {
+                    let digest = fork { std.crypto.sha256(source) }
+                    let storage = den.text_store.Text.copy_open_text(source)
+                    (move storage, digest.join_ok())
+                }
+            } else {
+                (den.text_store.Text.copy_open_text(source), std.crypto.sha256(source))
+            }
+            s.insert_open(move file, move storage, digest, observed)
+        },
+    }
+}
+
+priv fn Store.park_bank(mut s: Store) {
+    let .Some(owner) = s.bank_owner else { return }
+    let .Some(old) = s.index(owner) else { assert false; return }
+    s.parked_bank = s.entries[old].edit.swap_bank(den.editing.Bank.new())
+    s.bank_owner = .None
+}
+
+/// Borrow a register value only for bounded previews and read-only checks.
+fn Store.registers(s: Store) -> view den.editing.Registers {
+    if s.bank_owner is .Some(owner) && s.index(owner) is .Some(i) {
+        s.entries[i].edit.registers()
+    } else { s.parked_bank.registers() }
+}
+
+priv fn Store.swap_registers(mut s: Store, move regs: den.editing.Registers) -> den.editing.Registers {
+    if s.bank_owner is .Some(owner) && s.index(owner) is .Some(i) {
+        s.entries[i].edit.swap_registers(move regs)
+    } else { s.parked_bank.swap_registers(move regs) }
+}
+
+priv fn Store.lend_registers(mut s: Store, index: u64) -> den.editing.Registers {
+    let shared = s.swap_registers(den.editing.Registers.new())
+    s.entries[index].edit.swap_registers(move shared)
+}
+
+priv fn Store.reclaim_registers(mut s: Store, index: u64, move old: den.editing.Registers) {
+    let shared = s.entries[index].edit.swap_registers(move old)
+    let _ = s.swap_registers(move shared)
+}
+
+fn Store.clear_register(mut s: Store, slot: u8, stamp: u64) -> bool {
+    if s.registers().stamp != stamp { return false }
+    let regs = s.swap_registers(den.editing.Registers.new())
+    let cleared = regs.clear(slot)
+    let _ = s.swap_registers(move regs)
+    cleared
+}
+
+fn Store.put_register(mut s: Store, id: Id, revision: u64, slot: u8, stamp: u64) -> den.editing.RegisterPut {
+    let .Some(i) = s.index(id) else { return .Unavailable }
+    if s.entries[i].read_only() || s.entries[i].revision() != revision || s.registers().stamp != stamp {
+        return .Unavailable
+    }
+    if s.bank_owner == .Some(id) { return s.entries[i].edit.put_register(slot) }
+    let old = s.lend_registers(i)
+    let result = s.entries[i].edit.put_register(slot)
+    s.reclaim_registers(i, move old)
+    result
+}
+
+@derive(Copy, Eq)
+enum Stash { Stored(u8), Full, Empty, Unavailable }
+
+fn Store.stash_pi_draft(mut s: Store, id: Id, revision: u64) -> Stash {
+    let .Some(i) = s.index(id) else { return .Unavailable }
+    if !s.entries[i].pi_prompt || s.entries[i].revision() != revision { return .Unavailable }
+    if s.entries[i].edit.draft_len() == 0 { return .Empty }
+    let .Some(slot) = s.registers().first_free_named() else { return .Full }
+    let .Some(value) = move s.entries[i].edit.take_stashed_draft() else { return .Unavailable }
+    let regs = s.swap_registers(den.editing.Registers.new())
+    regs.stash(slot, move value)
+    let _ = s.swap_registers(move regs)
+    .Stored(slot)
+}
+
+/// Apply one editor key. A stale ID is a no-op, not an edit to another buffer.
+pub fn Store.handle(mut s: Store, id: Id, key: den.editing.Key, rows: Option<den.editing.DisplayInput> = .None) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    if s.entries[i].pi_private() {
+        let old = s.lend_registers(i)
+        let handled = s.handle_key(i, key, rows)
+        s.reclaim_registers(i, move old)
+        return handled
+    }
+    if s.bank_owner != .Some(id) {
+        s.park_bank()
+        let bank = std.mem.replace(mut s.parked_bank, den.editing.Bank.new())
+        let _ = s.entries[i].edit.swap_bank(move bank)
+        s.bank_owner = .Some(id)
+    }
+    s.handle_key(i, key, rows)
+}
+
+priv fn Store.handle_key(mut s: Store, i: u64, key: den.editing.Key, rows: Option<den.editing.DisplayInput>) -> bool {
+    if rows is .Some(input) { s.entries[i].edit.handle_in_display_rows(key, input) }
+    else { s.entries[i].edit.handle(key) }
+}
+
+/// Only the text registers are shared with an auxiliary read-only reader.
+fn Store.handle_generated(mut s: Store, mut reader: den.editing.Editor, key: den.editing.Key) -> bool {
+    let shared = s.swap_registers(den.editing.Registers.new())
+    let old = reader.swap_registers(move shared)
+    let handled = reader.handle(key)
+    let updates = reader.swap_registers(move old)
+    let _ = s.swap_registers(move updates)
+    handled
+}
+
+fn Store.cancel_pending(mut s: Store, id: Id) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.cancel_pending() }
+}
+
+fn Store.display_jump(mut s: Store, id: Id, at: u64) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.display_jump(at) }
+}
+
+fn Store.display_page(mut s: Store, id: Id, rows: den.editing.DisplayInput, down: bool, count: u64) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.display_page(rows, down, count) }
+}
+
+/// Resolve an inner line object from a revision-matched frontend provider.
+fn Store.resolve_line_object(mut s: Store, id: Id, revision: u64, span: Option<den.editing.SelectedSpan>) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    // The operator/Visual prefix already installed this editor's shared bank.
+    if s.entries[i].revision() != revision ||
+        (!s.entries[i].pi_private() && s.bank_owner != .Some(id)) { return false }
+    if s.entries[i].pi_private() {
+        let old = s.lend_registers(i)
+        let handled = s.entries[i].edit.resolve_line_object(span)
+        s.reclaim_registers(i, move old)
+        return handled
+    }
+    s.entries[i].edit.resolve_line_object(span)
+}
+
+/// Move within the named open buffer without invalidating a text snapshot.
+pub fn Store.jump_to(mut s: Store, id: Id, at: u64) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    s.entries[i].edit.jump_to(at)
+    true
+}
+
+/// Apply one Normal-mode transaction only to the named, unchanged snapshot.
+pub fn Store.replace_range(mut s: Store, id: Id, revision: u64, start: u64, end: u64,
+    text: str, caret: u64) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    !s.entries[i].explorer() && s.entries[i].revision() == revision && s.entries[i].edit.replace_range(start, end, text, caret)
+}
+
+/// Apply an external plan only to the same buffer and active snapshot.
+pub fn Store.replace_ranges(mut s: Store, id: Id, revision: u64,
+    move edits: Vec<den.editing.RangeEdit>, caret: u64) -> bool
+{
+    let .Some(i) = s.index(id) else { return false }
+    if s.entries[i].explorer() || s.entries[i].revision() != revision { return false }
+    let generation = s.entries[i].edit.text_revision()
+    s.entries[i].edit.replace_ranges(generation, move edits, caret)
+}
+
+/// Apply only to the same live Insert snapshot and publish ordinary splice deltas.
+pub fn Store.complete_insert(mut s: Store, id: Id, revision: u64, move completion: den.editing.InsertCompletion) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    !s.entries[i].explorer() && s.entries[i].revision() == revision && s.entries[i].edit.complete_insert(move completion)
+}
+
+fn Store.visit_revision(mut s: Store, id: Id, revision: u64) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    !s.entries[i].read_only() && s.entries[i].edit.visit_revision(revision)
+}
+
+pub fn Store.cancel_call(mut s: Store, id: Id) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.cancel_call() }
+}
+
+/// Reload only an existing regular file at the backing path. Errors leave the
+/// previous snapshot, text, caret and undo untouched, even with `discard`.
+pub fn Store.reload(mut s: Store, id: Id, discard: bool) needs { std.sys.Fs } fails { Error } {
+    if s.get(id) is .Some(b) && b.pi_private() { fail .Path("Pi buffers have no backing file") }
+    let .Some(i) = s.index(id) else { fail .Gone }
+    if s.entries[i].read_only() { fail .Path(s.entries[i].read_only_message()) }
+    if s.entries[i].dirty() && !discard { fail .Dirty }
+    let path = s.entries[i].path()
+    if path.is_empty() { fail .Unnamed }
+    let file = try {
+        let before = std.sys.Fs.stat(path)?
+        if before.kind != .File { fail bad_path(path, "Not a regular file") }
+        let opened = load_file(path)?
+        if opened.path() != path || std.sys.Fs.stat(path)? != before {
+            fail bad_path(path, "File changed during reload")
+        }
+        opened
+    } catch {
+        std.sys.IoError { kind, .. } => fail bad_path(path, kind.message()),
+        _ => ?,
+    }
+    if s.bank_owner == .Some(id) { s.park_bank() }
+    // Explicit reload is a reset even if disk bytes match the latest sidecar.
+    s.entries[i].revision_base = s.entries[i].revision() + 1
+    let root = den.history.History.from_root_digest(std.crypto.sha256(file.text()))
+    let source = file.text()
+    let storage = den.text_store.Text.copy_open_text(source)
+    let edit = den.editing.Editor.from_disk_snapshot(source, move storage, move root)
+    edit.set_file_path(file.path())
+    s.entries[i].edit = move edit
+    s.entries[i].file = move file
+}
+
+priv fn persist_history(b: Buffer, state: str) -> Option<HistoryWarning> needs { std.sys.Fs } {
+    let path = b.file.path()
+    let issue = try {
+        b.edit.history().persist(state, path, b.file.text())?
+        return .None
+    } catch {
+        std.sys.IoError { kind, path } => HistoryIssue.Io(std.sys.IoError { kind, path: path.clone() }),
+        error => HistoryIssue.History(error),
+    }
+    .Some(HistoryWarning { operation: .Persist, path: path.to_owned(), issue: move issue })
+}
+
+/// Empty `path` writes the backing file. First write names the same scratch
+/// buffer. Exporting a named buffer never changes its identity or baseline.
+pub fn Store.save(mut s: Store, id: Id, path: str) -> Write needs { std.sys.Fs } fails { Error } {
+    if s.get(id) is .Some(b) && b.pi_private() { fail .Path("Pi buffers stay in memory; use Ctrl-s to keep the draft") }
+    let .Some(i) = s.index(id) else { fail .Gone }
+    if s.entries[i].read_only() { fail .Path(s.entries[i].read_only_message()) }
+    let source = s.entries[i].path()
+    let first_write = source.is_empty()
+    if path.is_empty() && first_write { fail .Unnamed }
+    let entry = if path.is_empty() { source.to_owned() } else { entry_path(path)? }
+    let target = if path.is_empty() { entry.clone() } else { save_alias(entry)? ?? entry.clone() }
+    if s.by_path(target) is .Some(other) && other != id {
+        fail bad_path(path, "Destination is another open buffer")
+    }
+    let is_export = !first_write && target != source
+    // Use the canonical backing path for its aliases. For exports and the
+    // first write, publish only at the anchored entry, never at a symlink target.
+    let destination: view str = if target == source { "" } else { entry }
+    try {
+        s.entries[i].file.save(destination, s.entries[i].edit.text())?
+    } catch { e => fail .File(move e) }
+    if is_export { return .Exported(move entry) }
+    let saved_path = s.entries[i].path().to_owned()
+    if first_write { s.entries[i].edit.set_file_path(saved_path) }
+    // The backing write has succeeded. Sealing the current Insert group does
+    // not change its bytes, but gives subsequent keys their own undo step.
+    let committed = s.entries[i].edit.commit_save_boundary()
+    let marked = s.entries[i].edit.mark_saved(committed)
+    assert marked
+    if s.state_root is .Some(state) && move persist_history(s.entries[i], state) is .Some(warning) {
+        s.history_warning = .Some(move warning)
+    }
+    .Saved(move saved_path)
+}
+
+pub fn Store.close(mut s: Store, id: Id, discard: bool) -> Close {
+    let .Some(i) = s.index(id) else { return .Gone }
+    if s.entries[i].dirty() && !discard { return .Dirty }
+    if s.bank_owner == .Some(id) { s.park_bank() }
+    let _ = s.entries.try_remove(i)
+    .Closed
+}
+
+fn Store.mark_explorer_pending(mut store: Store, id: Id, pending: bool) {
+    if store.index(id) is .Some(i) { store.entries[i].explorer_pending = pending }
+}
+
+fn Store.explorer_mark_trash(mut store: Store, id: Id, row: u64) -> bool {
+    if store.index(id) is .Some(i) { store.entries[i].edit.explorer_trash(row) } else { false }
+}
+
+// Includes hidden buffers and buffers in inactive tabs. File saves and
+// reloads are synchronous in this frontend; Explorer holds exclusive input
+// ownership throughout its asynchronous publication.
+fn Store.explorer_blockers(store: Store) -> Vec<den.explorer.Blocker> {
+    let blockers: Vec<den.explorer.Blocker> = []
+    for b in store.entries {
+        if !b.path().is_empty() && b.dirty() {
+            blockers.push(den.explorer.Blocker { path: b.path().to_owned(), identity: b.backing_identity() })
+        }
+    }
+    move blockers
+}

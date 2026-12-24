@@ -1,0 +1,259 @@
+namespace den.lsp
+
+priv const LOCATION_LIMIT: u64 = 256
+priv const HOVER_PART_LIMIT: u64 = 32
+priv const DIAGNOSTIC_LIMIT: u64 = 512
+
+@derive(Copy, Eq)
+pub enum Lookup {
+    Definition, References, Implementation, Hover, Symbols, Completion, CompletionResolve,
+    Signature, Highlights, Rename, CodeActions,
+}
+
+priv fn lookup_method(kind: Lookup) -> str {
+    match kind {
+        .Definition => "textDocument/definition",
+        .References => "textDocument/references",
+        .Implementation => "textDocument/implementation",
+        .Hover => "textDocument/hover",
+        .Symbols => "textDocument/documentSymbol",
+        .Completion => "textDocument/completion",
+        .CompletionResolve => "completionItem/resolve",
+        .Signature => "textDocument/signatureHelp",
+        .Highlights => "textDocument/documentHighlight",
+        .Rename => "textDocument/rename",
+        .CodeActions => "textDocument/codeAction",
+    }
+}
+
+/// The exact source snapshot of a request. Also check the editor's window, caret and
+/// input generation before acting on an asynchronous result. IDs are local to the session.
+pub struct Ticket {
+    id: u64,
+    path: str,
+    revision: u64,
+    version: u64,
+    kind: Lookup,
+    encoding: Encoding,
+    priv connection: (u32, u64),
+    priv generation: u64,
+}
+
+pub fn Ticket.matches(ticket: Ticket, path: str, revision: u64) -> bool {
+    ticket.path == path && ticket.revision == revision
+}
+
+pub struct Location { path: str, range: Range }
+
+/// Use an open buffer's snapshot in preference to disk when resolving a destination.
+pub fn Location.byte_offset(location: Location, encoding: Encoding, text: str) -> Option<u64> {
+    encoding.byte_offset(text, location.range.start, true)
+}
+
+/// For destinations not already open, read bounded regular UTF-8 files only, without
+/// following a final symlink or waiting on a pipe. Call off a latency-sensitive UI loop.
+pub fn Location.read_offset(location: Location, encoding: Encoding) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(location.path, MAX_SOURCE_BYTES)?
+    let text = bytes.to_str()?
+    location.byte_offset(encoding, text)
+}
+
+pub enum HoverPart { Markdown(str), Plain(str), Code { language: str, value: str } }
+pub struct Hover { parts: Vec<HoverPart>, range: Option<Range> }
+
+pub enum LookupResult {
+    Locations(Vec<Location>),
+    Hover(Option<Hover>),
+    Symbols(Vec<Symbol>),
+    Completions(CompletionList),
+    ResolvedCompletion(Option<CompletionItem>),
+    Signature(Option<SignatureHelp>),
+    Highlights(Vec<Highlight>),
+    Rename(Option<EditPlan>),
+    RenameDraft(RenameDraft),
+    CodeActions(Vec<CodeAction>),
+    ServerError(str),
+    InvalidReply,
+    TimedOut,
+}
+
+pub struct Diagnostic {
+    range: Range,
+    severity: Option<u64>,
+    source: Option<str>,
+    message: str,
+    priv context: str,
+    /// Validated once against the publication's immutable synchronized text.
+    pub span: ByteSpan,
+}
+
+/// Resolve a diagnostic against the revision matched by its publication. Don't clamp invalid
+/// columns or split scalars; it is safer to omit a sign than attach it to the wrong text.
+pub fn Diagnostic.byte_range(d: Diagnostic, encoding: Encoding, text: str) -> Option<(u64, u64)> {
+    let start = encoding.byte_offset(text, d.range.start, false)?
+    let end = encoding.byte_offset(text, d.range.end, false)?
+    if end < start { return .None }
+    .Some((start, end))
+}
+
+pub struct Diagnostics {
+    path: str,
+    revision: u64,
+    version: u64,
+    encoding: Encoding,
+    entries: Vec<Diagnostic>,
+    unversioned: bool,
+    pub checked_workspace: bool = false,
+    priv connection: (u32, u64),
+    priv generation: u64,
+}
+
+pub fn Diagnostics.into_entries(move batch: Diagnostics) -> Vec<Diagnostic> {
+    let Diagnostics { entries, .. } = move batch
+    move entries
+}
+
+pub fn Diagnostics.is_current(batch: Diagnostics, s: Session) -> bool {
+    batch.connection == s.connection && s.is_current(batch.path, batch.revision, batch.version) &&
+        (!batch.checked_workspace || batch.generation == s.generation) &&
+        !(batch.unversioned && s.changed_component && batch.path.ends_with(".html"))
+}
+
+pub enum Event {
+    Ready,
+    Reply { ticket: Ticket, result: LookupResult },
+    Diagnostics(Diagnostics),
+    ServerStatus { quiescent: bool },
+    Stopped(std.sys.Exit),
+}
+
+priv fn field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn field_text(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn field_count(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn field_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn position_from_json(c: std.json.Cursor) -> Option<Position> {
+    let line = field_count(c, "line")?
+    let character = field_count(c, "character")?
+    if line > 2147483647 || character > 2147483647 { return .None }
+    .Some(Position { line, character })
+}
+
+priv fn range_from_json(c: std.json.Cursor) -> Option<Range> {
+    let start = position_from_json(field_cursor(c, "start")?)?
+    let end = position_from_json(field_cursor(c, "end")?)?
+    if start.line > end.line || (start.line == end.line && start.character > end.character) { return .None }
+    .Some(Range { start, end })
+}
+
+priv fn clip(text: str, bytes: u64) -> str {
+    if text.len() <= bytes { text.clone() } else { text[0..text.floor_char_boundary(bytes)].clone() }
+}
+
+priv fn add_location(mut items: Vec<Location>, c: std.json.Cursor) fails { std.json.Bad } {
+    let linked = c.get_field("targetUri")?.is_some()
+    let uri = c.field(if linked { "targetUri" } else { "uri" })?.as_str()?
+    let range = range_from_json(c.field(if linked { "targetSelectionRange" } else { "range" })?)
+    let .Some(span) = range else { return }
+    let .Some(path) = uri_path(uri) else { return }
+    let clean = std.path.normalize(path)
+    for old in items {
+        if old.path == clean && old.range.start == span.start { return }
+    }
+    items.push(Location { path: move clean, range: span })
+}
+
+priv fn locations(c: std.json.Cursor) -> LookupResult fails { std.json.Bad } {
+    let items = Vec.new<Location>()
+    match c.kind()? {
+        .Null => (),
+        .Array => {
+            let cursor = c
+            let count = 0u64
+            while cursor.next_elem()? is .Some(entry) {
+                count += 1
+                if count > LOCATION_LIMIT { return .InvalidReply }
+                add_location(mut items, entry)?
+            }
+        },
+        .Object => add_location(mut items, c)?,
+        _ => return .InvalidReply,
+    }
+    .Locations(move items)
+}
+
+priv fn hover_part(c: std.json.Cursor) -> Option<HoverPart> fails { std.json.Bad } {
+    if c.kind()? is .Str { return .Some(.Markdown(clip(c.as_str()?, 65536))) }
+    if !(c.kind()? is .Object) { return .None }
+    let value = clip(c.field("value")?.as_str()?, 65536)
+    if c.opt_str("language")? is .Some(language) {
+        return .Some(.Code { language: clip(language, 64), value: move value })
+    }
+    match c.str_or("kind", "")? {
+        "markdown" => .Some(.Markdown(move value)),
+        "plaintext" => .Some(.Plain(move value)),
+        _ => .None,
+    }
+}
+
+priv fn hover_result(c: std.json.Cursor) -> LookupResult fails { std.json.Bad } {
+    if c.kind()? is .Null { return .Hover(.None) }
+    let content = c.field("contents")?
+    let parts = Vec.new<HoverPart>()
+    if content.kind()? is .Array {
+        let cursor = content
+        for _ in 0..HOVER_PART_LIMIT {
+            let .Some(entry) = cursor.next_elem()? else { break }
+            if hover_part(entry)? is .Some(part) { parts.push(move part) }
+        }
+    } else if hover_part(content)? is .Some(part) { parts.push(move part) }
+    if parts.is_empty() { return .Hover(.None) }
+    let range: Option<Range> = if c.get_field("range")? is .Some(value) { range_from_json(value) } else { .None }
+    .Hover(.Some(Hover { parts: move parts, range }))
+}
+
+priv fn diagnostics_from_json(params: std.json.Cursor, text: str, encoding: Encoding) -> Vec<Diagnostic> fails { std.json.Bad } {
+    let cursor = params.field("diagnostics")?
+    if !(cursor.kind()? is .Array) { fail bad_reply() }
+    let probe = cursor
+    if probe.next_elem()?.is_none() { return [] }
+    let map = source_map(text, encoding)
+    let items: Vec<Diagnostic> = []
+    let budget = 65536u64
+    let message_budget = 65536u64
+    for _ in 0..DIAGNOSTIC_LIMIT {
+        let .Some(c) = cursor.next_elem()? else { break }
+        let .Some(range) = range_from_json(field_cursor(c, "range") ?? c) else { continue }
+        let .Some(span) = source_span(map, range) else { continue }
+        let .Some(label) = field_text(c, "message") else { continue }
+        if message_budget < 4 { break }
+        let message = clip(label, std.num.min(4096, message_budget))
+        if message.trim().is_empty() { continue }
+        message_budget -= message.len()
+        let source: Option<str> = if field_text(c, "source") is .Some(name) { .Some(clip(name, 128)) } else { .None }
+        let severity = try { c.opt_u64("severity")? } catch { std.json.Bad { .. } => continue }
+        if severity is .Some(level) && (level < 1 || level > 4) { continue }
+        let raw = c.raw()?
+        let context = ""
+        if raw.len <= budget {
+            context = try { std.text.from_utf8(raw.to_vec())? } catch { std.Malformed { .. } => fail bad_reply() }
+            budget -= raw.len
+        }
+        items.push(Diagnostic { range, severity, source: move source, message: move message, context: move context, span })
+    }
+    // A nonempty array of malformed findings is not a trusted empty clear.
+    if items.is_empty() { fail bad_reply() }
+    items
+}

@@ -1,0 +1,129 @@
+namespace den.roam
+
+pub const MAX_DRAFT_BYTES: u64 = 64 * 1024
+pub const MAX_SEND_BYTES: u64 = 8 * 1024
+priv const MAX_INACTIVE_DRAFTS: u64 = 64
+priv const MAX_RECOVERY: u64 = 16
+priv const MAX_JS_ID: u64 = 9_007_199_254_740_991
+
+/// Exact text delivered to Roam. Notes are local provenance and never travel
+/// on the wire. An uncertain submission retains both under the same ID.
+pub struct Draft {
+    pub revision: u64 = 0,
+    pub text: str = "",
+    notes: Vec<den.annotation.Note> = [],
+    pub home: Option<Identity> = .None,
+    pub attempt: Option<Attempt> = .None,
+}
+
+@derive(Copy)
+pub enum Intent { Send, Steer }
+
+@derive(Copy)
+pub enum Unconfirmed { ReportedError, Unknown }
+
+/// The latest unconfirmed attempt still represented by this exact draft text.
+/// Its revision belongs to the submission, not a later reattachment.
+@derive(Copy)
+pub struct Attempt {
+    pub id: u64,
+    pub revision: u64,
+    pub intent: Intent,
+    pub status: Unconfirmed,
+}
+
+pub enum DeliveryOutcome {
+    Accepted,
+    Unconfirmed { reason: str },
+    Unknown,
+}
+
+pub struct Receipt {
+    pub id: u64,
+    pub revision: u64,
+    pub outcome: DeliveryOutcome,
+    pub cleared: bool,
+}
+
+pub struct Recovery {
+    pub attempt: Attempt,
+    pub draft: Draft,
+}
+
+priv struct Submission {
+    id: u64,
+    intent: Intent,
+    draft: Draft,
+    deadline: u64,
+}
+
+priv struct Drafts {
+    current: Draft = Draft {},
+    inactive: Vec<Draft> = [],
+    recovery: Vec<Recovery> = [],
+}
+
+// Reserve room before an irreversible in-bridge handoff: a currently empty
+// outgoing draft can become nonempty while the user waits for the response.
+fn check_draft_handoff(d: Drafts, incoming: Option<Identity>) fails { Error } {
+    if d.inactive.len() < MAX_INACTIVE_DRAFTS { return }
+    if incoming is .Some(target) {
+        for draft in d.inactive { if draft.home is .Some(home) && home == target { return } }
+    }
+    fail Error { message: "Pi draft storage full; return to a conversation with a retained draft first" }
+}
+
+priv fn move_draft_home(mut d: Drafts, identity: Identity) fails { Error } {
+    let next = d.current.revision + 1
+    if d.current.home is .Some(home) && home != identity {
+        let at: Option<u64> = for i in 0..d.inactive.len() {
+            if d.inactive[i].home is .Some(candidate) && candidate == identity { break .Some(i) }
+        } else { .None }
+        // A verified destination with a retained draft frees a slot. Even
+        // at capacity users can return to it without discarding other text.
+        if at.is_none() && !d.current.text.is_empty() && d.inactive.len() >= MAX_INACTIVE_DRAFTS {
+            fail Error { message: "Pi draft storage full; reattach a session with a retained draft first" }
+        }
+        let incoming = if at is .Some(i) { (try d.inactive.remove(i)).ok() ?? Draft {} } else { Draft {} }
+        let outgoing = std.mem.replace(mut d.current, move incoming)
+        if !outgoing.text.is_empty() { d.inactive.push(move outgoing) }
+    }
+    d.current.revision = next
+    d.current.home = .Some(identity.clone())
+}
+
+fn replace_draft_text(mut d: Drafts, move text: str, move notes: Vec<den.annotation.Note> = []) {
+    if d.current.attempt is .Some(attempt) && (d.current.text != text || d.current.notes != notes) {
+        let saved = std.mem.replace(mut d.current.text, move text)
+        let old_notes = std.mem.replace(mut d.current.notes, move notes)
+        d.recovery.push(Recovery { attempt, draft: Draft { revision: attempt.revision,
+            home: d.current.home.clone(), text: move saved, notes: move old_notes } })
+        d.current.attempt = .None
+    } else { d.current.text = move text; d.current.notes = move notes }
+    d.current.revision += 1
+}
+
+fn uncertain_count(d: Drafts) -> u64 {
+    let count = d.recovery.len() + (if d.current.attempt.is_some() { 1u64 } else { 0u64 })
+    for draft in d.inactive { if draft.attempt.is_some() { count += 1 } }
+    count
+}
+
+priv fn finish_submission(mut d: Drafts, move sent: Submission, move outcome: DeliveryOutcome) -> Receipt {
+    let id = sent.id
+    let revision = sent.draft.revision
+    let same = d.current.revision == revision && d.current.home == sent.draft.home
+    let accepted = outcome is .Accepted
+    if same && accepted {
+        d.current.text = ""
+        d.current.notes.clear()
+        d.current.attempt = .None
+        d.current.revision += 1
+    } else if !accepted {
+        let attempt = Attempt { id, revision, intent: sent.intent,
+            status: if outcome is .Unknown { .Unknown } else { .ReportedError } }
+        if same { d.current.attempt = .Some(attempt) }
+        else { d.recovery.push(Recovery { attempt, draft: move sent.draft }) }
+    }
+    Receipt { id, revision, outcome: move outcome, cleared: same && accepted }
+}

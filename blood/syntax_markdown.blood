@@ -1,0 +1,146 @@
+namespace den.syntax;
+
+@derive(Copy, Eq)
+priv struct Fence {
+    mark: u8,
+    width: u64,
+    indent: u64,
+    language: Language,
+}
+
+/// Top-level backtick and tilde fences. A closer needs the same marker, at least
+/// the opening width, and no info string. Resets code state even after unfinished code.
+priv fn markdown_line(line: str, base: u64, mut fence: Option<Fence>, mut lexer: CodeState, mut in_comment: bool,
+    mut scratch: Vec<syntax.Span>, mut out: Vec<Span>) {
+    let indent: u64 = 0
+    while indent < 4 && indent < line.len() && line.byte(indent) == ' ' { indent += 1 }
+    let mark = if indent < line.len() { line.byte(indent) } else { 0u8 }
+    let possible = indent < 4 && (mark is '`' | '~') && !in_comment
+    let marker_end = if possible { byte_run(line, indent, mark) } else { indent }
+    let width = marker_end - indent
+    if fence is .Some(open) {
+        if possible && mark == open.mark && width >= open.width && space_end(line, marker_end) == line.len() {
+            emit(mut out, base + indent, base + marker_end, .Punctuation)
+            fence = .None
+            lexer = code_state(.Markdown)
+        } else if open.language is .Plain {
+            emit(mut out, base, base + line.len(), .String)
+        } else {
+            let removed = if indent < open.indent { indent } else { open.indent }
+            code_line(mut lexer, line[removed..], base + removed, mut scratch, mut out)
+        }
+        return
+    }
+    if width >= 3 && (mark == '~' || find_from(line, marker_end, "`") == line.len()) {
+        let start = space_end(line, marker_end)
+        let end = nonspace_end(line, start)
+        let language = Language.for_fence(line[start..end])
+        fence = .Some(Fence { mark, width, indent, language })
+        lexer = code_state(language)
+        emit(mut out, base + indent, base + marker_end, .Punctuation)
+        emit(mut out, base + start, base + end, .Attribute)
+        return
+    }
+    if indent < 4 && mark == '#' && !in_comment {
+        let end = byte_run(line, indent, '#')
+        if end - indent <= 6 && (end == line.len() || ascii_space(line.byte(end))) {
+            emit(mut out, base + indent, base + end, .Punctuation)
+            emit(mut out, base + space_end(line, end), base + line.len(), .Function)
+            return
+        }
+    }
+    markdown_inline(line, base, mut in_comment, mut out)
+}
+
+priv fn markdown_inline(line: str, base: u64, mut in_comment: bool, mut out: Vec<Span>) {
+    let at: u64 = 0
+    // Failed delimiter probes share a line-sized work budget. Many unmatched delimiters
+    // must not turn a bounded snapshot into quadratic UI-thread work.
+    let budget = line.len() * 2
+    while at < line.len() && out.len() <= MAX_SPANS {
+        if in_comment || at_text(line, at, "<!--") {
+            let begin = if in_comment { at } else { at + 4 }
+            let close = find_from(line, begin, "-->")
+            in_comment = close == line.len()
+            let end = if in_comment { close } else { close + 3 }
+            comment(line, base, at, end, mut out)
+            at = end
+            continue
+        }
+        let mark = line.byte(at)
+        if mark == '\\' && at + 1 < line.len() {
+            at = next_scalar(line, at + 1)
+            continue
+        }
+        if mark is '`' | '*' | '_' {
+            let end = byte_run(line, at, mark)
+            let width = end - at
+            if end < line.len() && (mark == '`' || (width <= 2 && !ascii_space(line.byte(end))))
+                && !(mark == '_' && at > 0 && name_byte(line.byte(at - 1))) {
+                if inline_closer(line, end, mark, width, mut budget) is .Some(close) {
+                    if mark == '`' {
+                        emit(mut out, base + at, base + close + width, .String)
+                    } else {
+                        let role = if width == 1 { Role.Emphasis } else { Role.Strong }
+                        emit(mut out, base + at, base + end, .Punctuation)
+                        emit(mut out, base + end, base + close, role)
+                        emit(mut out, base + close, base + close + width, .Punctuation)
+                    }
+                    at = close + width
+                    continue
+                }
+            }
+            at = end
+            continue
+        }
+        if mark == '[' && link(line, base, mut at, mut budget, mut out) { continue }
+        at = next_scalar(line, at)
+    }
+}
+
+priv fn inline_closer(line: str, start: u64, mark: u8, width: u64, mut budget: u64) -> Option<u64> {
+    let pos = start
+    while pos < line.len() && budget > 0 {
+        let b = line.byte(pos)
+        if b == mark {
+            // Charge the whole candidate run, including failed widths.
+            let end = pos + 1
+            while end < line.len() && end - pos < budget && line.byte(end) == mark { end += 1 }
+            let full = end == line.len() || line.byte(end) != mark
+            budget -= end - pos
+            if full && end - pos == width && pos > start
+                && (mark == '`' || !ascii_space(line.byte(pos - 1)))
+                && !(mark == '_' && end < line.len() && name_byte(line.byte(end))) { return .Some(pos) }
+            pos = end
+        } else {
+            let step = if mark != '`' && b == '\\' && pos + 1 < line.len() && budget >= 2 { 2u64 } else { 1u64 }
+            budget -= step
+            pos += step
+        }
+    }
+    .None
+}
+
+/// Basic inline links; complex balanced destinations and reference labels are plain here.
+priv fn link(line: str, base: u64, mut at: u64, mut budget: u64, mut out: Vec<Span>) -> bool {
+    let close = at + 1
+    while close < line.len() && budget > 0 && !(line.byte(close) is '[' | ']' | '\\') {
+        budget -= 1
+        close += 1
+    }
+    if close + 1 >= line.len() || !at_text(line, close, "](") { return false }
+    let dest = close + 2
+    let end = dest
+    while end < line.len() && budget > 0 && !(line.byte(end) is '(' | ')' | '\\') && !ascii_space(line.byte(end)) {
+        budget -= 1
+        end += 1
+    }
+    if end >= line.len() || line.byte(end) != ')' { return false }
+    emit(mut out, base + at, base + at + 1, .Punctuation)
+    emit(mut out, base + at + 1, base + close, .Property)
+    emit(mut out, base + close, base + dest, .Punctuation)
+    emit(mut out, base + dest, base + end, .Property)
+    emit(mut out, base + end, base + end + 1, .Punctuation)
+    at = end + 1
+    true
+}

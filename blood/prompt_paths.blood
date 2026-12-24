@@ -1,0 +1,156 @@
+namespace den.prompt
+
+const PATH_CONTEXT_BYTES: u64 = 4096
+const PATH_SCAN_ENTRIES: u64 = 4096
+const PATH_SCAN_NS: u64 = 75_000_000
+const PATH_LIMIT: u64 = 64
+
+@derive(Copy, Eq)
+pub enum PathSpelling { Bare, Quoted(u8), Command(bool) }
+
+pub struct PathMatch { name: str, folder: bool }
+pub struct PathPrefix { directory: str, query: str, start: u64, spelling: PathSpelling }
+
+fn path_boundary(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c is '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '`' | '\'' | '"'
+}
+
+fn PathSpelling.accepts(spelling: PathSpelling, path: str) -> bool {
+    if !single_line(path) || path.contains("\t") || terminal.has_term_hazard(path) { return false }
+    match spelling {
+        .Command(_) => path.trim_view() == path,
+        .Quoted(mark) => !path.contains("\\") && !path.contains(if mark == 34 { "\"" } else { "'" }),
+        .Bare => {
+            if path.contains("\\") { return false }
+            let at = 0u64
+            while at < path.len() {
+                let c = std.text.decode_char(path, at)
+                if path_boundary(c.c) { return false }
+                at += c.len
+            }
+            true
+        },
+    }
+}
+
+// Track both token and whitespace-delimited field boundaries. Punctuation
+// delimits local paths, but must not make a URL's query look like a local path.
+@derive(Copy)
+struct PathField { token: u64 = 0, field: u64 = 0, quote: u8 = 0 }
+
+fn path_field(before: str) -> PathField {
+    let state = PathField {}
+    let at = 0u64
+    let escaped = false
+    let in_word = false
+    while at < before.len() {
+        let c = std.text.decode_char(before, at)
+        let after = at + c.len
+        if state.quote != 0 {
+            if !escaped && c.c == std.text.Char(state.quote.to_u32()) {
+                state.quote = 0
+                state.token = after
+            }
+        } else {
+            if std.text.is_whitespace(c.c) { state.field = after }
+            // An apostrophe inside a plain word is not an opening quote.
+            if !escaped && (c.c == '"' || c.c == '\'' && !in_word) {
+                state.quote = before.byte(at)
+                state.token = after
+            } else if path_boundary(c.c) { state.token = after }
+        }
+        escaped = !escaped && c.c == '\\'
+        in_word = std.text.is_alphanumeric(c.c) || c.c == '_'
+        at = after
+    }
+    state
+}
+
+pub fn path_absolute(path: str) -> bool { path.starts_with("/") && !path.contains("\0") }
+
+/// One line prefix (usually a view of one piece of the text store), not a
+/// document snapshot. Nothing after the caret is replaced.
+pub fn editor_path_prefix(before: str, after: Option<std.text.Char>, offset: u64) -> Option<PathPrefix> {
+    if before.len() > PATH_CONTEXT_BYTES || !before.contains("/") { return .None }
+    let state = path_field(before)
+    let spelling = if state.quote != 0 { PathSpelling.Quoted(state.quote) } else { PathSpelling.Bare }
+    if after is .Some(c) {
+        if state.quote != 0 {
+            if c != std.text.Char(state.quote.to_u32()) { return .None }
+        } else if !path_boundary(c) || c is '(' | '[' | '{' | '<' { return .None }
+    }
+    let field: view str = before[state.field..before.len()]
+    let path: view str = before[state.token..before.len()]
+    if field.contains("://") || field.starts_with("//") || path.starts_with("//") ||
+        !(path.starts_with("/") || path.starts_with("./") || path.starts_with("../")) || !spelling.accepts(path) {
+        return .None
+    }
+    let last = last_path_separator(path)
+    let parent: view str = path[0..last]
+    let query: view str = path[last..path.len()]
+    .Some(PathPrefix { directory: parent.to_owned(), query: query.to_owned(),
+        start: offset + state.token + last, spelling })
+}
+
+fn last_path_separator(path: str) -> u64 {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    at
+}
+
+/// Use a relative spelling only for a lexical descendant of the verified
+/// base. A similarly named file in a different checkout stays absolute.
+pub fn inserted_path(path: str, base: str, before: str) -> Option<str> {
+    if !path_absolute(path) || path.len() > PATH_CONTEXT_BYTES || !path_absolute(base) || before.len() > PATH_CONTEXT_BYTES { return .None }
+    let root_end = base.len() - (if base.ends_with("/") { 1 } else { 0 })
+    let operand = if path.len() > root_end + 1 && path.starts_with(base[0..root_end]) && path.byte(root_end) == '/' {
+        "./${path[root_end + 1..path.len()]}"
+    } else { path.clone() }
+    let mark = path_field(before).quote
+    if mark != 0 {
+        if PathSpelling.Quoted(mark).accepts(operand) { return .Some(move operand) }
+        return .None
+    }
+    if PathSpelling.Bare.accepts(operand) { return .Some(move operand) }
+    if PathSpelling.Quoted(34).accepts(operand) { return .Some("\"$operand\"") }
+    if PathSpelling.Quoted(39).accepts(operand) { return .Some("'$operand'") }
+    .None
+}
+
+/// Bounded POSIX directory streaming on the input worker. `Fs.list` would
+/// materialize the entire directory even when we need only a few matches.
+pub fn scan_paths(directory: str, query: str, spelling: PathSpelling) -> Vec<PathMatch>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock }
+{
+    let matches: Vec<PathMatch> = []
+    let now = std.sys.Clock.now()
+    let dir = try { std.os.DirFd.open_dir(directory)? } catch { std.os.Errno { .. } => return move matches }
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.with_capacity(8192)
+    let prefix: [u8] = query
+    for _ in 0..PATH_SCAN_ENTRIES {
+        if matches.len() == PATH_LIMIT || std.sys.Clock.now().saturating_sub(now) >= PATH_SCAN_NS { break }
+        let entry = try { cursor.next(dir, mut buffer, 8192)? } catch { std.os.Errno { .. } => break }
+        let .Some(raw) = entry else { break }
+        if raw.name_len < prefix.len || raw.name_len > 255 { continue }
+        let bytes = buffer.view_range(raw.name_off, raw.name_off + raw.name_len)
+        if bytes[0..prefix.len] != prefix || (bytes[0] == '.' && !query.starts_with(".")) { continue }
+        let name = try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => continue }
+        if !spelling.accepts(name) { continue }
+        let kind: std.sys.FileKind = match raw.dtype {
+            4 => .Dir,
+            8 => .File,
+            0 | 10 => try {
+                std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(directory, name)))?.kind
+            } catch { std.sys.IoError { .. } => continue },
+            _ => continue,
+        }
+        let folder = kind is .Dir
+        if folder { name.push("/") }
+        else if !(kind is .File) || spelling is .Command(true) { continue }
+        if name != query { matches.push(PathMatch { name: move name, folder }) }
+    }
+    matches.sort_by(|a, b| std.text.cmp(a.name, b.name))
+    move matches
+}

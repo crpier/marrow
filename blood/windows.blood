@@ -1,0 +1,592 @@
+namespace den.windows
+
+/// Layout and open-item ownership only. The frontend owns the buffer Store,
+/// file effects, modal input ownership, and approval of destructive actions.
+@derive(Copy)
+pub struct Position {
+    pub cursor: u64 = 0,
+    pub viewport: den.view.Viewport = den.view.Viewport.new(),
+}
+
+@derive(Copy)
+pub struct Visit { pub item: den.buffers.Id, pub position: Position = Position {} }
+
+pub struct Window {
+    pub id: den.layout.PaneId,
+    pub current: Visit,
+    pub alternate: Option<Visit> = .None,
+    wrap: Option<bool> = .None,
+    half_page: HalfPage = HalfPage {},
+    priv before_review: Option<Visit> = .None,
+    priv owned_review: bool = false,
+}
+
+@derive(Copy, Eq)
+pub struct TabId { priv serial: u64 }
+
+struct Tab {
+    explorer_sidebar: Option<den.layout.PaneId> = .None,
+    id: TabId,
+    layout: den.layout.Layout,
+    active: den.layout.PaneId,
+    previous: Option<den.layout.PaneId> = .None,
+    windows: Vec<Window>,
+    // Stable tab-local open order; last positions seed a visit without an alternate.
+    items: Vec<Visit>,
+    recent: Vec<den.buffers.Id>,
+    markdown: Vec<MarkdownViews> = [],
+    markdown_memory: Vec<MarkdownVisit> = [],
+    quickfix: den.quickfix.State = den.quickfix.State {},
+}
+
+pub struct Workspace {
+    priv tabs: Vec<Tab>,
+    priv active_index: u64 = 0,
+    priv pane_ids: den.layout.PaneIds,
+    priv next_tab: u64 = 1,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    Layout(den.layout.LayoutError), TabLimit, NoSuchTab, LastTab,
+    NoAlternate, NotOpen, NeedReplacement, CountLimit, UnknownWindowKey,
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Layout(.NoRoom) => "Not enough room for the pane layout",
+        .Layout(.LastPane) => "Cannot close the last pane; use :q",
+        .Layout(.LimitReached) => "No more panes can be opened",
+        .Layout(_) => "Invalid pane layout",
+        .TabLimit => "No more tabs can be opened",
+        .NoSuchTab => "No such tab",
+        .LastTab => "Cannot close the last tab; use :q",
+        .NoAlternate => "No alternate buffer",
+        .NotOpen => "Buffer is not open in this tab",
+        .NeedReplacement => "Closing this buffer needs a scratch replacement",
+        .CountLimit => "Count exceeds 10000",
+        .UnknownWindowKey => "Unknown Ctrl-w command",
+    }
+}
+
+priv fn Tab.single(id: TabId, pane: den.layout.PaneId, visit: Visit) -> Tab {
+    Tab { id, layout: den.layout.Layout.new(pane), active: pane,
+        windows: [Window { id: pane, current: visit }], items: [visit], recent: [visit.item] }
+}
+
+pub fn Workspace.new(first: Visit) -> Workspace {
+    let id = den.layout.PaneId { value: 0 }
+    Workspace { tabs: [Tab.single(TabId { serial: 0 }, id, first)], pane_ids: den.layout.PaneIds.starting_at(1) }
+}
+
+priv fn Workspace.tab_index(w: Workspace, id: TabId) -> Option<u64> {
+    for i in 0..w.tabs.len() { if w.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Tab.window_index(t: Tab, id: den.layout.PaneId) -> Option<u64> {
+    for i in 0..t.windows.len() { if t.windows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Tab.active_window(t: Tab) -> Window {
+    t.windows[t.active_window_index()].clone()
+}
+
+priv fn Tab.active_window_index(t: Tab) -> u64 {
+    // Only layout operations can remove a window; they also update active.
+    // Let the bounds check guard this invariant rather than choose another pane.
+    t.window_index(t.active) ?? t.windows.len()
+}
+
+priv fn Tab.item_index(t: Tab, id: den.buffers.Id) -> Option<u64> {
+    for i in 0..t.items.len() { if t.items[i].item == id { return .Some(i) } }
+    .None
+}
+
+priv fn Tab.touch(mut t: Tab, visit: Visit) {
+    if t.item_index(visit.item) is .Some(i) { t.items[i] = visit }
+    else { t.items.push(visit) }
+    for i in 0..t.recent.len() {
+        if t.recent[i] == visit.item { let _ = t.recent.try_remove(i); break }
+    }
+    t.recent.push(visit.item)
+}
+
+pub fn Workspace.active(w: Workspace) -> Window { w.tabs[w.active_index].active_window() }
+fn Workspace.wrap_setting(w: Workspace) -> Option<bool> {
+    let t = w.tabs[w.active_index]
+    t.windows[t.active_window_index()].wrap
+}
+
+fn Workspace.set_wrap(mut w: Workspace, enabled: bool) {
+    let t = w.active_index
+    let i = w.tabs[t].active_window_index()
+    w.tabs[t].windows[i].wrap = .Some(enabled)
+}
+
+@derive(Copy)
+struct HalfPage { height: u64 = 0, count: u64 = 0 }
+
+fn Workspace.wrap_half_page(mut w: Workspace, height: u64, count: Option<u64>) -> u64 {
+    let t = w.active_index
+    let i = w.tabs[t].active_window_index()
+    let old = w.tabs[t].windows[i].half_page
+    let distance = std.num.clamp(count ?? if old.height == height { old.count } else { height / 2 }, 1, height)
+    w.tabs[t].windows[i].half_page = HalfPage { height, count: distance }
+    distance
+}
+
+pub fn Workspace.active_tab(w: Workspace) -> TabId { w.tabs[w.active_index].id }
+pub fn Workspace.pane_count(w: Workspace) -> u64 { w.tabs[w.active_index].layout.count() }
+pub fn Workspace.tab_count(w: Workspace) -> u64 { w.tabs.len() }
+
+/// All panes in layout order, including ones hidden by a cramped terminal.
+pub fn Workspace.window_ids(w: Workspace) -> Vec<den.layout.PaneId> { w.tabs[w.active_index].layout.ids() }
+
+pub fn Workspace.window(w: Workspace, id: den.layout.PaneId) -> Option<Window> {
+    for t in w.tabs { if t.window_index(id) is .Some(i) { return .Some(t.windows[i].clone()) } }
+    .None
+}
+
+pub fn Workspace.set_position(mut w: Workspace, id: den.layout.PaneId, position: Position) -> bool {
+    for t in mut w.tabs {
+        if t.window_index(id) is .Some(i) {
+            t.windows[i].current.position = position
+            return true
+        }
+    }
+    false
+}
+
+pub fn Workspace.tab_ids(w: Workspace) -> Vec<TabId> {
+    let ids: Vec<TabId> = []
+    for t in w.tabs { ids.push(t.id) }
+    ids
+}
+
+pub fn Workspace.tab_window(w: Workspace, id: TabId) -> Option<Window> {
+    .Some(w.tabs[w.tab_index(id)?].active_window())
+}
+
+/// Listed items are in first-open order; a Markdown pair uses the source slot.
+/// Returns an empty list for a stale tab ID.
+pub fn Workspace.open_items(w: Workspace, id: TabId) -> Vec<den.buffers.Id> {
+    let ids: Vec<den.buffers.Id> = []
+    if w.tab_index(id) is .Some(i) { for entry in w.tabs[i].listed_visits() { ids.push(entry.item) } }
+    ids
+}
+
+pub fn Workspace.has_item(w: Workspace, id: den.buffers.Id) -> bool {
+    w.tabs[w.active_index].item_index(id) is .Some(_)
+}
+
+pub fn Workspace.is_displayed(w: Workspace, id: den.buffers.Id) -> bool {
+    for window in w.tabs[w.active_index].windows { if window.current.item == id { return true } }
+    false
+}
+
+pub fn Workspace.open_elsewhere(w: Workspace, id: den.buffers.Id) -> bool {
+    for i in 0..w.tabs.len() {
+        if i != w.active_index && w.tabs[i].item_index(id) is .Some(_) { return true }
+    }
+    false
+}
+
+pub fn Workspace.show_item_row(w: Workspace) -> bool {
+    let tab = w.tabs[w.active_index]
+    if w.tabs.len() > 1 { return true }
+    if tab.items.len() != 2 || tab.markdown.is_empty() { return tab.items.len() > 1 }
+    let pair = tab.markdown[0]
+    w.is_displayed(pair.source) && w.is_displayed(pair.reader)
+}
+
+priv fn reserve_item_row(body: den.layout.Area, show: bool) -> den.layout.Area {
+    if !show || body.height <= 1 { return body }
+    den.layout.Area { y: body.y + 1, height: body.height - 1, ..body }
+}
+
+/// Pass the bounded frame body with status removed, but BEFORE reserving the item row.
+pub fn Workspace.pane_body(w: Workspace, body: den.layout.Area) -> den.layout.Area {
+    w.editor_area(body, w.show_item_row())
+}
+
+pub fn Workspace.geometry(w: Workspace, body: den.layout.Area) -> den.layout.Geometry {
+    let t = w.tabs[w.active_index]
+    t.layout.geometry(w.pane_body(body), t.active)
+}
+
+priv fn Tab.focus(mut t: Tab, id: den.layout.PaneId) -> bool {
+    let .Some(i) = t.window_index(id) else { return false }
+    if t.active != id {
+        let old = t.active_window().current
+        let next = t.windows[i].current
+        t.previous = .Some(t.active)
+        t.active = id
+        t.touch(old)
+        t.touch(next)
+    }
+    true
+}
+
+/// Focus only within the active tab. A stale/parked ID cannot change tabs.
+pub fn Workspace.focus(mut w: Workspace, id: den.layout.PaneId) -> bool {
+    w.tabs[w.active_index].focus(id)
+}
+
+pub fn Workspace.focus_direction(mut w: Workspace, direction: den.layout.Direction, caret: den.layout.Caret,
+    count: u64, body: den.layout.Area) -> bool
+{
+    let t = w.tabs[w.active_index]
+    let id = t.layout.focus_direction(t.active, direction, caret, count, w.pane_body(body))
+    w.focus(id)
+}
+
+pub fn Workspace.focus_previous(mut w: Workspace) -> bool {
+    let .Some(id) = w.tabs[w.active_index].previous else { return false }
+    w.focus(id)
+}
+
+pub fn Workspace.focus_edge(mut w: Workspace, last: bool) {
+    let ids = w.window_ids()
+    let _ = w.focus(ids[if last { ids.len() - 1 } else { 0 }])
+}
+
+pub fn Workspace.cycle_window(mut w: Workspace, backward: bool, number: Option<u64>) {
+    let ids = w.window_ids()
+    let n = ids.len()
+    if number is .Some(one_based) {
+        let _ = w.focus(ids[if one_based <= 1 { 0 } else { std.num.min(one_based - 1, n - 1) }])
+        return
+    }
+    let current = w.active().id
+    for i in 0..n {
+        if ids[i] == current {
+            let _ = w.focus(ids[if backward { (i + n - 1) % n } else { (i + 1) % n }])
+            return
+        }
+    }
+}
+
+priv fn Tab.known_visit(t: Tab, remembered: Visit) -> Visit {
+    // Windows are appended in pane-ID order. Prefer the earliest live view
+    // to the last saved position; a window's own alternate wins over both.
+    for window in t.windows { if window.current.item == remembered.item { return window.current } }
+    remembered
+}
+
+fn Tab.landing(t: Tab, window: Window, proposed: Visit) -> Visit {
+    if window.current.item == proposed.item { return window.current }
+    if window.alternate is .Some(visit) && visit.item == proposed.item { return visit }
+    if t.markdown_position(window.id, proposed.item) is .Some(position) { return Visit { item: proposed.item, position } }
+    if t.item_index(proposed.item) is .Some(i) { return t.known_visit(t.items[i]) }
+    proposed
+}
+
+/// Keep a newly affected buffer in this tab without moving focus or a caret.
+fn Workspace.retain_item(mut w: Workspace, visit: Visit) {
+    if !w.has_item(visit.item) { w.tabs[w.active_index].touch(visit) }
+}
+
+/// Show an already loaded buffer (or enroll it in this tab). The supplied
+/// position is a first-visit fallback; window-local alternate takes precedence.
+priv fn Tab.owns_review(t: Tab, id: den.buffers.Id) -> bool {
+    for win in t.windows { if win.owned_review && win.current.item == id { return true } }
+    false
+}
+
+fn Workspace.reusable(w: Workspace, id: den.buffers.Id) -> bool { !w.tabs[w.active_index].owns_review(id) }
+
+pub fn Workspace.select(mut w: Workspace, visit: Visit) {
+    if !w.reusable(visit.item) { return }
+    let t = w.tabs[w.active_index]
+    let old = t.active_window()
+    if old.current.item == visit.item { return }
+    let next = t.landing(old, visit)
+    let i = t.active_window_index()
+    let alternate = if old.owned_review { old.before_review ?? old.alternate ?? next } else { old.current }
+    w.tabs[w.active_index].windows[i] = Window { id: old.id, current: next,
+        alternate: if alternate.item != next.item { .Some(alternate) } else { .None }, wrap: old.wrap }
+    w.tabs[w.active_index].touch(old.current)
+    w.tabs[w.active_index].touch(next)
+    w.tabs[w.active_index].prefer_markdown(next.item)
+}
+
+fn Workspace.parked_markdown(w: Workspace, id: den.buffers.Id) -> Option<Position> {
+    let tab = w.tabs[w.active_index]
+    tab.markdown_position(tab.active, id)
+}
+
+/// Remember a view without using the window's unrelated alternate slot.
+fn Workspace.park_markdown(mut w: Workspace) {
+    let t = w.active_index
+    let old = w.tabs[t].active_window()
+    if w.tabs[t].markdown_pair(old.current.item).is_some() {
+        w.tabs[t].park_markdown(old.id, old.current)
+    }
+}
+
+fn Workspace.switch_markdown(mut w: Workspace, source: den.buffers.Id, reader: den.buffers.Id, visit: Visit) {
+    let t = w.active_index
+    let i = w.tabs[t].active_window_index()
+    let old = w.tabs[t].windows[i].clone()
+    let next = if w.tabs[t].markdown_position(old.id, visit.item) is .Some(position) { Visit { position, ..visit } } else { visit }
+    if w.tabs[t].markdown_pair(source).is_none() {
+        w.tabs[t].markdown.push(MarkdownViews { source, reader, preferred: next.item })
+    }
+    w.tabs[t].park_markdown(old.id, old.current)
+    w.tabs[t].touch(old.current)
+    w.tabs[t].touch(next)
+    w.tabs[t].prefer_markdown(next.item)
+    w.tabs[t].windows[i].current = next
+    if old.alternate is .Some(alt) && (alt.item == source || alt.item == reader) {
+        w.tabs[t].windows[i].alternate = .None
+    }
+}
+
+fn Workspace.prune_markdown_panes(mut w: Workspace) {
+    w.tabs[w.active_index].prune_markdown_panes()
+}
+
+fn Workspace.hidden_markdown(w: Workspace, id: den.buffers.Id) -> bool {
+    // The Buffers picker can traverse tabs; a view hidden in one tab may be
+    // independently listed in another.
+    let paired = false
+    for tab in w.tabs {
+        if tab.item_index(id).is_none() { continue }
+        if tab.markdown_pair(id).is_none() { return false }
+        paired = true
+        for visit in tab.listed_visits() { if visit.item == id { return false } }
+    }
+    paired
+}
+
+// Opening a comparison in place does not replace the ordinary alternate.
+fn Workspace.review_visit(mut w: Workspace, visit: Visit, remember: bool) {
+    let t = w.tabs[w.active_index]
+    let old = t.active_window()
+    let i = t.active_window_index()
+    let before_review: Option<Visit> = if remember { .Some(old.current) } else { old.before_review }
+    w.tabs[w.active_index].windows[i] = Window { current: visit, before_review, ..old }
+    w.tabs[w.active_index].touch(visit)
+}
+
+fn Workspace.own_review(mut w: Workspace) {
+    let i = w.tabs[w.active_index].active_window_index()
+    w.tabs[w.active_index].windows[i].owned_review = true
+}
+
+// Called after the owner has gone, including after a file jump or :only.
+fn Workspace.forget_review_item(mut w: Workspace, id: den.buffers.Id) {
+    for tab in mut w.tabs {
+        if tab.item_index(id) is .Some(i) { let _ = tab.items.try_remove(i) }
+        for i in 0..tab.recent.len() { if tab.recent[i] == id { let _ = tab.recent.try_remove(i); break } }
+    }
+}
+
+fn Workspace.end_review(mut w: Workspace) -> bool {
+    let t = w.tabs[w.active_index]
+    let i = t.active_window_index()
+    let .Some(visit) = w.tabs[w.active_index].windows[i].before_review.take() else { return false }
+    w.tabs[w.active_index].windows[i].current = visit
+    w.tabs[w.active_index].windows[i].owned_review = false
+    w.tabs[w.active_index].touch(visit)
+    true
+}
+
+pub fn Workspace.alternate(mut w: Workspace) -> Result<(), Error> {
+    let .Some(visit) = w.active().alternate else { return .Err(.NoAlternate) }
+    w.select(visit)
+    .Ok(())
+}
+
+pub fn Workspace.cycle_item(mut w: Workspace, backward: bool, count: u64) {
+    let t = w.tabs[w.active_index]
+    let ids = [visit for visit in t.listed_visits() if !t.owns_review(visit.item)]
+    let current = t.active_window().current.item
+    let at = for i in 0..ids.len() { if ids[i].item == current { break i } } else { return }
+    let n = ids.len()
+    let steps = count % n
+    let visit = ids[if backward { (at + n - steps) % n } else { (at + steps) % n }]
+    w.select(visit)
+}
+
+/// Preflight a split before performing any file/scratch allocation. Set
+/// `adds_item` only when the target is not a member of this tab.
+pub fn Workspace.can_split(w: Workspace, axis: den.layout.Axis, adds_item: bool, body: den.layout.Area) -> bool {
+    let t = w.tabs[w.active_index]
+    t.layout.can_split(t.active, axis, w.editor_area(body, w.show_item_row() || adds_item))
+}
+
+/// Split on the requested side; None shows the current buffer at the same
+/// position with a fresh pane ID and an independent copy of the position.
+pub fn Workspace.split(mut w: Workspace, axis: den.layout.Axis, side: den.layout.Side,
+    target: Option<Visit>, body: den.layout.Area) -> Result<den.layout.PaneId, Error>
+{
+    let t = w.tabs[w.active_index]
+    let old = t.active_window()
+    let proposed = target ?? old.current
+    if t.owns_review(proposed.item) { return .Err(.NotOpen) }
+    let next = t.landing(old, proposed)
+    let expands = t.item_index(next.item) is .None
+    let area = w.editor_area(body, w.show_item_row() || expands)
+    let .Some(id) = w.pane_ids.allocate() else { return .Err(.Layout(.LimitReached)) }
+    let alternate: Option<Visit> = if old.owned_review { old.before_review }
+        else if next.item == old.current.item { old.alternate } else { .Some(old.current) }
+    if w.tabs[w.active_index].layout.split(old.id, id, axis, side, area) is .Err(e) { return .Err(.Layout(e)) }
+    w.tabs[w.active_index].windows.push(Window { id, current: next, alternate, wrap: old.wrap })
+    w.tabs[w.active_index].inherit_markdown(old.id, id, next.item)
+    w.tabs[w.active_index].prefer_markdown(next.item)
+    let _ = w.focus(id)
+    w.tabs[w.active_index].layout.equalize(area)
+    .Ok(id)
+}
+
+pub fn Workspace.resize_by(mut w: Workspace, axis: den.layout.Axis, delta: i64, body: den.layout.Area) -> bool {
+    let area = w.pane_body(body)
+    let active = w.active().id
+    w.tabs[w.active_index].layout.resize_by(active, axis, area, delta)
+}
+
+pub fn Workspace.resize_to(mut w: Workspace, axis: den.layout.Axis, size: u64, body: den.layout.Area) -> bool {
+    let area = w.pane_body(body)
+    let active = w.active().id
+    w.tabs[w.active_index].layout.resize_to(active, axis, area, size)
+}
+
+pub fn Workspace.equalize(mut w: Workspace, body: den.layout.Area) {
+    let area = w.pane_body(body)
+    w.tabs[w.active_index].layout.equalize(area)
+}
+
+pub fn Workspace.move_to_edge(mut w: Workspace, direction: den.layout.Direction,
+    body: den.layout.Area) -> Result<(), Error>
+{
+    if w.pane_count() == 1 { return .Ok(()) }
+    let area = w.pane_body(body)
+    let active = w.active().id
+    if w.tabs[w.active_index].layout.move_to_edge(active, direction, area) is .Err(e) { return .Err(.Layout(e)) }
+    .Ok(())
+}
+
+/// Close a split, retaining all open items. Last-window policy is handled by
+/// `apply` (or by the caller when invoking this primitive directly).
+pub fn Workspace.close_pane(mut w: Workspace, body: den.layout.Area) -> Result<(), Error> {
+    let old = w.active()
+    let i = w.tabs[w.active_index].active_window_index()
+    let next = match w.tabs[w.active_index].layout.close(old.id) {
+        .Ok(id) => id,
+        .Err(e) => return .Err(.Layout(e)),
+    }
+    let _ = w.focus(next)
+    let _ = w.tabs[w.active_index].windows.try_remove(i)
+    w.tabs[w.active_index].previous = .None
+    w.equalize(body)
+    .Ok(())
+}
+
+/// Retain the focused window and all tab membership, even hidden dirty items.
+pub fn Workspace.only(mut w: Workspace) {
+    let old = w.active()
+    let at = w.active_index
+    if w.tabs[at].layout.keep_only(old.id) {
+        for i in 0..w.tabs[at].windows.len() {
+            let window = w.tabs[at].windows[i]
+            if window.id != old.id && window.current.item != old.current.item {
+                if w.tabs[at].item_index(window.current.item) is .Some(slot) {
+                    w.tabs[at].items[slot] = window.current
+                }
+            }
+        }
+        w.tabs[at].windows = [move old]
+        w.tabs[at].previous = .None
+    }
+}
+
+pub fn Workspace.can_add_tab(w: Workspace) -> bool { w.tabs.len() < 64 && w.next_tab < std.u64.MAX }
+
+pub fn Workspace.new_tab(mut w: Workspace, visit: Visit) -> Result<TabId, Error> {
+    if !w.can_add_tab() { return .Err(.TabLimit) }
+    let .Some(pane) = w.pane_ids.allocate() else { return .Err(.Layout(.LimitReached)) }
+    let id = TabId { serial: w.next_tab }
+    w.next_tab += 1
+    w.active_index = w.tabs.len()
+    w.tabs.push(Tab.single(id, pane, visit))
+    .Ok(id)
+}
+
+pub fn Workspace.focus_tab(mut w: Workspace, id: TabId) -> bool {
+    let .Some(at) = w.tab_index(id) else { return false }
+    w.active_index = at
+    true
+}
+
+/// Forward with a count selects a one-based tab. Backward counts are relative.
+pub fn Workspace.cycle_tab(mut w: Workspace, backward: bool, number: Option<u64>) -> Result<(), Error> {
+    let n = w.tabs.len()
+    let at = w.active_index
+    if backward { w.active_index = (at + n - (number ?? 1) % n) % n }
+    else if number is .Some(index) {
+        if index == 0 || index > n { return .Err(.NoSuchTab) }
+        w.active_index = index - 1
+    } else { w.active_index = (at + 1) % n }
+    .Ok(())
+}
+
+/// Last-access candidates for close review, focused first (including hidden items).
+pub fn Workspace.exclusive_items(w: Workspace) -> Vec<den.buffers.Id> {
+    let ids: Vec<den.buffers.Id> = []
+    let first = w.active().current.item
+    if !w.open_elsewhere(first) { ids.push(first) }
+    for entry in w.tabs[w.active_index].items {
+        if entry.item != first && !w.open_elsewhere(entry.item) { ids.push(entry.item) }
+    }
+    ids
+}
+
+/// Commit an approved close. The caller may release the returned buffers in
+/// its Store; shared members are not returned. Focus the successor, else predecessor.
+pub fn Workspace.close_tab(mut w: Workspace) -> Result<Vec<den.buffers.Id>, Error> {
+    if w.tabs.len() == 1 { return .Err(.LastTab) }
+    let released = w.exclusive_items()
+    let _ = w.tabs.try_remove(w.active_index)
+    w.active_index = std.num.min(w.active_index, w.tabs.len() - 1)
+    .Ok(move released)
+}
+
+/// Commit the removal of one tab membership. Every window showing it first
+/// tries its own alternate, then the tab's most recently used remaining item.
+/// For the last item supply a fresh scratch Visit; None refuses without mutation.
+/// True means the Store may release the buffer (it is not open in another tab).
+pub fn Workspace.close_item(mut w: Workspace, id: den.buffers.Id, fallback: Option<Visit>) -> Result<bool, Error> {
+    let at = w.active_index
+    let .Some(slot) = w.tabs[at].item_index(id) else { return .Err(.NotOpen) }
+    let recent_index = w.tabs[at].recent.len()
+    let next: Option<Visit> = .None
+    for i in 0..w.tabs[at].recent.len() {
+        let candidate = w.tabs[at].recent[i]
+        if candidate == id { recent_index = i }
+        else if !w.tabs[at].owns_review(candidate) && w.tabs[at].item_index(candidate) is .Some(i) {
+            next = .Some(w.tabs[at].items[i])
+        }
+    }
+    let .Some(remembered) = (if next is .Some(_) { next } else { fallback }) else { return .Err(.NeedReplacement) }
+    if remembered.item == id { return .Err(.NeedReplacement) }
+    let replacement = w.tabs[at].known_visit(remembered)
+    if next is .None { w.tabs[at].touch(replacement) }
+    let _ = w.tabs[at].items.try_remove(slot)
+    let _ = w.tabs[at].recent.try_remove(recent_index)
+    for window in mut w.tabs[at].windows {
+        if window.before_review is .Some(visit) && visit.item == id { window.before_review = .None }
+        if window.current.item == id {
+            window.current = window.alternate ?? replacement
+            window.alternate = .None
+        } else if window.alternate is .Some(visit) && visit.item == id {
+            window.alternate = .None
+        }
+    }
+    let active = w.active().current
+    w.tabs[at].touch(active)
+    w.tabs[at].forget_markdown(id)
+    .Ok(!w.open_elsewhere(id))
+}

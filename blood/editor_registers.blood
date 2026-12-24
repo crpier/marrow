@@ -1,0 +1,151 @@
+namespace den.editing
+
+const UNNAMED: u8 = 34
+const BLACK_HOLE: u8 = 95
+
+pub struct Register {
+    priv text: str,
+    priv kind: SelectionKind,
+    priv notes: Vec<den.annotation.Note> = [],
+}
+
+pub fn Register.text(r: Register) -> view str { r.text }
+pub fn Register.kind(r: Register) -> SelectionKind { r.kind }
+
+/// The bounded slot map moves between editors without cloning register text.
+struct Registers {
+    priv slots: Map<u8, Register> = Map.new(),
+    stamp: u64 = 0,
+}
+
+fn Registers.new() -> Registers { Registers {} }
+
+fn Registers.lookup(r: Registers, slot: u8) -> Option<Register> { r.slots.lookup(slot) }
+fn Registers.peek(r: Registers, slot: u8) -> Option<view Register> { r.slots.get_view(slot) }
+fn Registers.clear(mut r: Registers, slot: u8) -> bool {
+    if r.slots.remove(slot).is_none() { return false }
+    r.stamp += 1
+    true
+}
+
+fn Registers.first_free_named(r: Registers) -> Option<u8> {
+    for slot in 97u64..123 { if r.peek(slot.to_u8()).is_none() { return .Some(slot.to_u8()) } }
+    .None
+}
+
+fn Registers.stash(mut r: Registers, slot: u8, move value: Register) {
+    assert slot >= 97 && slot <= 122 && r.peek(slot).is_none()
+    r.slots.insert(slot, move value)
+    r.stamp += 1
+}
+
+fn Editor.registers(e: Editor) -> view Registers { e.registers }
+fn Bank.registers(b: Bank) -> view Registers { b.registers }
+fn Editor.swap_registers(mut e: Editor, move regs: Registers) -> Registers {
+    std.mem.replace(mut e.registers, move regs)
+}
+fn Bank.swap_registers(mut b: Bank, move regs: Registers) -> Registers {
+    std.mem.replace(mut b.registers, move regs)
+}
+
+@derive(Copy, Eq)
+enum RegisterPut { Applied, Refused, Rich, Unavailable }
+
+/// A picker uses the same Normal put (including its repeat recipe), without
+/// synthesizing editor keystrokes or invoking any system clipboard action.
+fn Editor.put_register(mut e: Editor, slot: u8) -> RegisterPut {
+    if e.read_only || e.mode != .Normal || !e.command.echo.is_empty() || e.discarding_insert_body() {
+        return .Unavailable
+    }
+    let .Some(value) = e.registers.peek(slot) else { return .Unavailable }
+    if !e.quote_capable && !value.notes.is_empty() { return .Rich }
+    e.begin_changes()
+    let before = e.text_revision
+    let _ = e.run_edit(.Put { placement: PutPlacement { before: false }, register: slot }, 0)
+    if e.text_revision != before { .Applied } else { .Refused }
+}
+
+/// Capture the entire editable draft, then clear it as one undoable edit.
+fn Editor.take_stashed_draft(mut e: Editor) -> Option<Register> {
+    if !e.quote_capable || e.mode != .Normal || e.storage.len() == 0 { return .None }
+    let end = e.storage.len()
+    let value = e.capture_span(0, end, .Characterwise)
+    if e.replace_range(0, end, "", 0) { .Some(move value) } else { .None }
+}
+
+/// Snapshot of a local register. Names are a-z, A-Z, 0-9, double quote, dash,
+/// and underscore (the black hole always reads empty).
+pub fn Editor.register(e: Editor, name: str) -> Option<Register> {
+    let .Some(slot) = register_name(name) else { return .None }
+    e.registers.lookup(lower_slot(slot))
+}
+
+fn register_name(name: str) -> Option<u8> {
+    if name.len() != 1 { return .None }
+    let c = name.byte(0)
+    if letter(c) || (c >= 48 && c <= 57) || c == UNNAMED || c == BLACK_HOLE || c == 45 {
+        .Some(c)
+    } else { .None }
+}
+
+fn letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn lower_slot(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn capture_register(move text: str, kind: SelectionKind) -> Register {
+    if text.contains("\r\n") { text = text.replace("\r\n", "\n") }
+    if kind is .Linewise && !text.ends_with("\n") { text.push("\n") }
+    Register { text: move text, kind }
+}
+
+fn Editor.store_register(mut e: Editor, slot: u8, move value: Register, yank: bool) {
+    if slot == BLACK_HOLE || value.text.is_empty() { return }
+    e.registers.stamp += 1
+    if slot == UNNAMED {
+        if yank { e.registers.slots.insert(48, value.clone()) }
+        else if value.kind != .Characterwise || value.text.contains("\n") {
+            for i in 0..8 {
+                let to = 57 - i.to_u8()
+                if move e.registers.slots.remove(to - 1) is .Some(previous) {
+                    e.registers.slots.insert(to, move previous)
+                } else { let _ = e.registers.slots.remove(to) }
+            }
+            e.registers.slots.insert(49, value.clone())
+        } else { e.registers.slots.insert(45, value.clone()) }
+    } else {
+        let key = lower_slot(slot)
+        if key != slot {
+            if move e.registers.slots.remove(key) is .Some(old) {
+                let joined = move old.text
+                let prior = move old.notes
+                let ends_quote = !prior.is_empty() && prior[prior.len() - 1].end == joined.len()
+                let begins_quote = !value.notes.is_empty() && value.notes[0].start == 0
+                if !joined.ends_with("\n") && (value.kind is .Blockwise || begins_quote ||
+                    (ends_quote && !fold_tail(value.text, 0))) { joined.push("\n") }
+                for mark in value.notes { prior.push(mark.shift(joined.len())) }
+                joined.push(value.text)
+                value.text = move joined
+                value.notes = move prior
+            }
+        }
+        e.registers.slots.insert(key, value.clone())
+    }
+    e.registers.slots.insert(UNNAMED, move value)
+}
+
+/// Rectangles also cap row count: one splice per short row can use far more
+/// memory than the payload alone. Borrow the row bytes until the put commits.
+fn Register.rows(r: Register) -> Option<Vec<SelectedSpan>> {
+    let source: view str = if r.kind is .Linewise && r.text.ends_with("\n") {
+        r.text[0..r.text.len() - 1]
+    } else { r.text }
+    let rows: Vec<SelectedSpan> = []
+    let start: u64 = 0
+    loop {
+        if rows.len() == MAX_COUNT { return .None }
+        let end = next_lf(source, start)
+        rows.push(SelectedSpan { start, end })
+        if end == source.len() { break }
+        start = end + 1
+    }
+    .Some(move rows)
+}

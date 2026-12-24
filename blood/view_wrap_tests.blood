@@ -1,0 +1,39 @@
+namespace den.view
+
+test "wrapped paint keeps source offsets for styles and leaves continuations and EOF unnumbered" {
+    let body = "# abcdefghijklmnopq\n"
+    let syntax = den.syntax.Syntax.new()
+    let ready = syntax.refresh(0, .Markdown, body, true)
+    assert ready
+    let editor = den.editing.Editor.new(move body)
+    let matches = [den.search.Span { start: 11, end: 13 }]
+    let search = SearchPaint { spans: matches[0..1] }
+    let grid = terminal.new_grid(12, 6)
+    let viewport = Viewport.new()
+    let result = draw_editor_with_syntax(mut grid, den.layout.Area { width: 12, height: 6 },
+        mut viewport, editor, den.theme.Theme.macchiato(), .Some(search),
+        SourcePaint { spans: syntax.spans(), wrap: true })
+    assert result.cell is .Some(cell) && cell.x == 2 && cell.y == 0
+    assert terminal.cell_text(grid, 0, 0) == "1"
+    assert terminal.cell_text(grid, 0, 1) == " " && terminal.cell_text(grid, 1, 1) == " "
+    assert terminal.cell_text(grid, 2, 1) == "i"
+    assert terminal.cell_style(grid, 2, 1).fg == terminal.rgb(138, 173, 244)
+    assert terminal.cell_style(grid, 3, 1).bg == terminal.rgb(69, 92, 109)
+    assert terminal.cell_text(grid, 0, 3) == " "
+    assert terminal.verify_invariants(grid)
+}
+
+test "one-cell wrapped pane keeps a caret and paints wide and hazardous text safely" {
+    let editor = den.editing.Editor.new("界e\u{301}\x1bX")
+    let grid = terminal.new_grid(1, 5)
+    let viewport = Viewport.new()
+    let empty: [den.syntax.Span; 0] = []
+    let result = draw_editor_with_syntax(mut grid, den.layout.Area { width: 1, height: 5 },
+        mut viewport, editor, den.theme.Theme.macchiato(), .None, SourcePaint { spans: empty[..], wrap: true })
+    assert result.cell is .Some(cell) && cell.x == 0 && cell.y == 0 && cell.span == 1
+    assert terminal.cell_text(grid, 0, 0) == "�"
+    assert terminal.cell_text(grid, 0, 1) == "e\u{301}"
+    assert terminal.cell_text(grid, 0, 2) == "�"
+    assert terminal.cell_text(grid, 0, 3) == "X"
+    assert terminal.verify_invariants(grid)
+}

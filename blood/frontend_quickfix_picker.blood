@@ -1,0 +1,92 @@
+namespace den.frontend
+
+fn Session.quickfix_rows(s: Session) -> Vec<den.picker.Candidate> {
+    let .Some(list) = s.workspace.quickfix().list else { return [] }
+    let tab = s.workspace.active_tab()
+    let rows = Vec.with_capacity<den.picker.Candidate>(list.entries.len())
+    for i in 0..list.entries.len() {
+        let entry = list.entries[i]
+        let complete = entry.captured is .Some(full) && full.len() <= den.quickfix.MAX_LINE_BYTES
+        let expected = if complete && entry.captured is .Some(full) { full.clone() } else { "" }
+        let location = den.picker.Location { path: std.path.OsPath.from_str(entry.path), line: entry.line,
+            column: entry.column, expected: move expected, complete }
+        let key = den.quickfix.Key { tab, list: list.identity, entry: list.ids[i] }
+        let detail = if !entry.excerpt.is_empty() { entry.excerpt.clone() }
+            else if entry.captured is .Some(full) { quickfix_excerpt(full, entry.column) }
+            else { "" }
+        rows.push(den.picker.Candidate { target: .Pinned(den.picker.PinnedTarget { key, location: move location, review: entry.review.is_some() }),
+            label: den.project.path_label(std.path.OsPath.from_str(entry.path)), detail: move detail })
+    }
+    move rows
+}
+
+priv fn quickfix_excerpt(full: str, column: u64) -> str {
+    let start = full.floor_char_boundary(std.num.min(full.len(), column.saturating_sub(80)))
+    let end = full.floor_char_boundary(std.num.min(full.len(), start + den.quickfix.MAX_LINE_BYTES))
+    let out = if start > 0 { "…" } else { "" }
+    out.push(full[start..end])
+    if end < full.len() { out.push("…") }
+    move out
+}
+
+fn Session.quickfix_row(s: Session, key: den.quickfix.Key) -> Option<u64> {
+    if key.tab != s.workspace.active_tab() { return .None }
+    let list = s.workspace.quickfix().list?
+    list.find(key)
+}
+
+fn Session.remove_picked_quickfix(mut s: Session, key: den.quickfix.Key, rows: u64) fails { den.picker.Error } {
+    let row = s.quickfix_row(key) ?? fail picker_open_error("Quickfix entry changed; reopen the picker")
+    if !s.picker.control.remove_quickfix_row(key, rows) { fail picker_open_error("Quickfix selection changed") }
+    s.quickfix_delete(row)
+    s.clear_picker_preview()
+}
+
+namespace den.picker_ui
+
+fn Controller.keep_open(mut c: Controller, h: Handoff) -> bool {
+    if c.pending != .Some(h.serial) { return false }
+    c.pending = .None
+    true
+}
+
+fn Controller.remove_quickfix_row(mut c: Controller, key: den.quickfix.Key, rows: u64) -> bool {
+    if !c.core.remove_selected_pin(key) { return false }
+    c.total -= 1
+    c.fit(rows)
+    true
+}
+
+namespace den.picker
+
+fn Picker.remove_selected_pin(mut p: Picker, key: den.quickfix.Key) -> bool {
+    let .Some(id) = row_id(p, p.cursor) else { return false }
+    if !(p.rows[id].target is .Pinned(hit) && hit.key == key) { return false }
+    let cursor = if p.review { p.filtered_cursor } else { p.cursor }
+    let first = if p.review { p.filtered_first } else { p.first }
+    let review = p.review
+    let review_at = p.cursor
+    let review_first = p.first
+    p.search_bytes -= p.rows[id].label.len() + p.rows[id].detail.len()
+    let _ = p.rows.try_remove(id)
+    p.marks = [if marked > id { marked - 1 } else { marked } for marked in p.marks if marked != id]
+    p.members = Set.new()
+    for marked in p.marks { let _ = p.members.insert(marked) }
+    p.review = false
+    p.generation += 1
+    p.confirm_anchor()
+    let removed = try p.matches.index_of(id)
+    p.matches = [if matched > id { matched - 1 } else { matched } for matched in p.matches if matched != id]
+    p.ranks = [FuzzyRank { id: if rank.id > id { rank.id - 1 } else { rank.id }, ..rank }
+        for rank in p.ranks if rank.id != id]
+    p.cursor = std.num.min(if removed is .Ok(at) && at < cursor { cursor - 1 } else { cursor }, p.count().saturating_sub(1))
+    p.first = std.num.min(if removed is .Ok(at) && at < first { first - 1 } else { first }, p.cursor)
+    if review && !p.marks.is_empty() {
+        p.filtered_cursor = p.cursor
+        p.filtered_first = p.first
+        p.review = true
+        p.cursor = std.num.min(review_at, p.count() - 1)
+        p.first = std.num.min(review_first, p.cursor)
+    }
+    true
+}

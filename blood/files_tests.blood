@@ -1,0 +1,517 @@
+namespace den.files;
+
+priv fn fixture(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn save_message(mut f: File, path: str, text: str) -> str needs { std.sys.Fs } {
+    try {
+        f.save(path, text)?
+        ""
+    } catch { e => e.message() }
+}
+
+priv fn open_message(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = open(path)?
+        ""
+    } catch { e => e.message() }
+}
+
+test "scratch save names the buffer only after a successful new write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-scratch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("some notes.md")?
+        let f = open("")?
+        assert f.path() == "" && f.text() == ""
+        assert save_message(mut f, "", "draft") == "No file name"
+        fixture(path, "already here")?
+        assert save_message(mut f, path, "draft").contains("already exists")
+        assert std.sys.Fs.read_text(path)? == "already here"
+        assert f.path() == "" && f.text() == ""
+        std.sys.Fs.remove(path)?
+        f.save(path, "draft\r\nα")?
+        assert f.path() == path && f.text() == "draft\r\nα"
+        f.save(path, "short")?
+        assert f.text() == "short"
+        assert std.sys.Fs.read_text(path)? == "short"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "open and save preserve Unicode, mixed line endings, and final-newline bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-bytes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("é 👩‍💻.txt")?
+        for original in ["", "abc", "abc\n", "abc\r\n", "é👩‍💻\r\nb\nc"] {
+            fixture(path, original)?
+            let f = open(path)?
+            assert f.text() == original
+            f.save("", original)?
+            assert std.sys.Fs.read_text(path)? == original
+            assert f.text() == original
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+priv layer ShortReads: std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_some_max(fd, mut into, std.num.min(max_bytes, 4093u64))?
+    }
+    ..
+}
+
+test "short reads preserve exact power-of-two bytes without growing at EOF" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-exact-size")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let size = 1024u64 * 1024u64
+        let input = std.bytes.Bytes.zeroed(size - 5)
+        // Split a UTF-8 scalar across two of the layer's short reads.
+        input.set(4092, 0xceu8)
+        input.set(4093, 0xb1u8)
+        input.push_str("α\r\n!")
+        fixture(path, input)?
+        provide { ShortReads } {
+            let .Some((fd, meta)) = open_disk(path)? else { assert false; return }
+            {
+                defer std.sys.close_quiet(move fd)
+                let contents = read_contents(fd, path, meta)?
+                assert contents.cap() == size
+                assert std.bytes.eq(contents, input)
+            }
+            let f = open(path)?
+            assert std.bytes.eq(f.text(), input)
+            f.save("", "edited\r\nα")?
+            assert std.sys.Fs.read_text(path)? == "edited\r\nα"
+        }
+    }
+}
+
+test "ordinary large files keep their exact size hint and huge hints stay bounded" {
+    assert initial_capacity(0) == 0
+    assert initial_capacity(251) == 251
+    let odd_large = 64u64 * 1024u64 * 1024u64 + 8193u64
+    assert initial_capacity(odd_large) == odd_large
+    assert initial_capacity(EAGER_READ_CAP) == EAGER_READ_CAP
+    assert initial_capacity(2 * EAGER_READ_CAP) == EAGER_READ_CAP
+    let odd = EAGER_READ_CAP + 1
+    let cap = initial_capacity(odd)
+    assert cap <= EAGER_READ_CAP && cap * 2 == odd + 1
+    assert initial_capacity(18446744073709551615u64) <= EAGER_READ_CAP
+}
+
+// Model a regular virtual file whose stable stat size is a poor hint, while
+// exercising real descriptors and EOF behavior.
+priv layer ReadSizeHint(size: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let meta = std.sys.Fs.stat(path)?
+        if meta.kind == .File { meta.len = size }
+        meta
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let meta = std.sys.Fs.stat_fd(fd)?
+        meta.len = size
+        meta
+    }
+    ..
+}
+
+test "stable size hints never truncate text or stand in for observed EOF" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-size-hint")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let text = "α\r\nβ!"
+        for hint in [0u64, 1u64, 64u64, 18446744073709551615u64] {
+            fixture(path, text)?
+            provide { ReadSizeHint(hint) } {
+                let f = open(path)?
+                assert f.text() == text
+                f.save("", "different")?
+                assert f.text() == "different"
+            }
+            assert std.sys.Fs.read_text(path)? == "different"
+        }
+    }
+}
+
+priv layer GrowAtEofProbe(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 1 { fixture(path, "before and after")? }
+        std.sys.Fs.read_some_max(fd, mut into, max_bytes)?
+    }
+    ..
+}
+
+test "a concurrent append is refused rather than growing the open snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-growing-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        fixture(path, "before")?
+        let message = provide { GrowAtEofProbe(move path.clone()) } { open_message(path) }
+        assert message.contains("File changed during read")
+        assert std.sys.Fs.read_text(path)? == "before and after"
+    }
+}
+
+test "a prepared open refuses a replacement or a newly created file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-prepared-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let other = dir.join("replacement")?
+        let missing = dir.join("missing")?
+        fixture(path, "same bytes")?
+        fixture(other, "same bytes")?
+        let source = resolve_source(path)?
+        let absent = resolve_source(missing)?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(other), std.path.OsPath.from_str(path))?
+        fixture(missing, "")?
+        let sources = [move source, move absent]
+        for prepared in move sources {
+            let message = try {
+                let _ = den.files.Source.read(move prepared)?
+                ""
+            } catch { e => e.message() }
+            assert message.contains("File changed during open")
+        }
+        assert open(path)?.text() == "same bytes"
+    }
+}
+
+test "a prepared open refuses a newly aliased parent even for the same inode" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-prepared-parent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = dir.join("original")?
+        let moved = dir.join("moved")?
+        let path = dir.join("original/note")?
+        std.sys.Fs.create_dir_mode(original, 0o700u32)?
+        fixture(path, "same inode")?
+        let source = resolve_source(path)?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(original), std.path.OsPath.from_str(moved))?
+        std.sys.Fs.symlink("moved", original)?
+        let message = try {
+            let _ = den.files.Source.read(move source)?
+            ""
+        } catch { e => e.message() }
+        assert message.contains("File directory changed during open")
+        assert open(path)?.text() == "same inode"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn remember_without_allocation(mut baseline: str, text: str) { remember_baseline(mut baseline, text) }
+
+test "saved bytes reuse the baseline allocation for ordinary edits" {
+    let body = "text\r\nα🧪\n".repeat(8192)
+    let before = "A".concat(body)
+    let after = "B".concat(body)
+    let baseline = move before
+    remember_without_allocation(mut baseline, after)
+    assert baseline == after
+    remember_without_allocation(mut baseline, after)
+    remember_baseline(mut baseline, "short\r\n")
+    assert baseline == "short\r\n"
+}
+
+test "after growing the baseline only the last saved bytes authorize the next write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-growing-baseline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let old = "α\r\n".repeat(4096)
+        let grown = old.concat("tail\n🧪".repeat(4096))
+        fixture(path, old)?
+        let f = open(path)?
+        f.save("", grown)?
+        assert f.text() == grown
+        fixture(path, old)?
+        assert save_message(mut f, "", "draft").contains("Disk changed")
+        assert f.text() == grown && std.sys.Fs.read_text(path)? == old
+        fixture(path, grown)?
+        f.save("", "short")?
+        assert f.text() == "short" && std.sys.Fs.read_text(path)? == "short"
+    }
+}
+
+priv layer ReservedCompareWindow: std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        assert into.len() == 0 && max_bytes <= COMPARE_WINDOW && into.cap() == COMPARE_WINDOW
+        // The reservation sets an upper bound, not a required read length.
+        std.sys.Fs.read_some_max(fd, mut into, std.num.min(max_bytes, 8191u64))?
+    }
+    ..
+}
+
+test "both save baseline checks reserve and reuse a bounded window even on short reads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-compare-spare")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let bytes = std.bytes.Bytes.zeroed(COMPARE_WINDOW * 2)
+        bytes.push_str("end")
+        fixture(path, bytes)?
+        let f = open(path)?
+        let edited = f.text().concat("!")
+        provide { ReservedCompareWindow } { f.save("", edited)? }
+        assert f.text() == edited && std.sys.Fs.read_text(path)? == edited
+    }
+}
+
+test "baseline comparison rejects a matching prefix and a difference in a late window" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-compare-windows")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let bytes = std.bytes.Bytes.zeroed(COMPARE_WINDOW * 2)
+        bytes.push_str("end")
+        fixture(path, bytes)?
+        let f = open(path)?
+        fixture(path, bytes.view_range(0, bytes.len() - 1))?
+        assert save_message(mut f, "", "draft").contains("Disk changed")
+        assert std.sys.Fs.stat(path)?.len == bytes.len() - 1
+        bytes.push_byte(0x21u8)
+        fixture(path, bytes)?
+        assert save_message(mut f, "", "draft").contains("Disk changed")
+        assert std.sys.Fs.stat(path)?.len == bytes.len()
+        bytes.truncate(bytes.len() - 1)
+        bytes.set(bytes.len() - 1, 0x21u8)
+        fixture(path, bytes)?
+        assert save_message(mut f, "", "draft").contains("Disk changed")
+        let on_disk = std.sys.Fs.read(path)?
+        assert std.bytes.eq(on_disk, bytes)
+        assert f.text().ends_with("end")
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "missing leaf stays absent until save and differs from an existing empty file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("new")?
+        let f = open(path)?
+        assert f.path() == path && f.text().is_empty()
+        assert !std.sys.Fs.exists(path)?
+        fixture(path, "")?
+        assert save_message(mut f, "", "draft").contains("already exists")
+        assert std.sys.Fs.read_text(path)? == ""
+        std.sys.Fs.remove(path)?
+        f.save("", "")?
+        assert std.sys.Fs.exists(path)?
+        std.sys.Fs.remove(path)?
+        assert save_message(mut f, "", "draft").contains("removed")
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "named save as exports only and leaves the backing snapshot unchanged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-export")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let copy = dir.join("copy")?
+        fixture(path, "before")?
+        let f = open(path)?
+        fixture(path, "external")?
+        f.save(copy, "draft")?
+        assert f.path() == path && f.text() == "before"
+        assert std.sys.Fs.read_text(path)? == "external"
+        assert std.sys.Fs.read_text(copy)? == "draft"
+        assert save_message(mut f, copy, "another draft").contains("already exists")
+        assert std.sys.Fs.read_text(copy)? == "draft"
+        assert save_message(mut f, "", "draft").contains("Disk changed")
+    }
+}
+
+test "invalid UTF-8, directories and invalid path operands never become writable empty files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-invalid")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("bad")?
+        assert open_message(dir.path()).contains("Not a regular file")
+        assert !open_message(dir.join("no-parent/child")?).is_empty()
+        let parent = dir.path()
+        assert !open_message("$parent/no-parent/../child").is_empty()
+        assert !open_message(dir.join("absent/")?).is_empty()
+        assert !open_message(dir.join("absent/.")?).is_empty()
+        assert !open_message("${path}\0suffix").is_empty()
+        fixture(path, "valid")?
+        let f = open(path)?
+        let invalid: Vec<u8> = [0xffu8, 0xfeu8]
+        std.sys.Fs.write(path, invalid)?
+        assert open_message(path).contains("not valid UTF-8")
+        assert save_message(mut f, "", "draft").contains("Disk changed")
+        let actual = std.sys.Fs.read(path)?
+        assert actual == invalid
+        assert f.text() == "valid"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "an atomic replacement preserves mode bits without modifying the old inode" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let alias = dir.join("hardlink")?
+        let p = std.path.OsPath.from_str(path)
+        {
+            let fd = std.sys.Fs.open_mode_os(p, .CreateNew, 0o600u32)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, "before")?
+            std.sys.set_file_mode(fd, 0o760u32)?
+        }
+        let initial_mode = std.sys.Fs.stat(path)?.mode
+        assert (initial_mode & 0o7777u16) == 0o760u16
+        std.sys.Fs.link_os(p, std.path.OsPath.from_str(alias))?
+        let f = open(path)?
+        f.save("", "after")?
+        assert std.sys.Fs.stat(path)?.mode == initial_mode
+        assert std.sys.Fs.read_text(path)? == "after"
+        assert std.sys.Fs.read_text(alias)? == "before"
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "open follows a live symlink but save never overwrites or retargets a link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-links")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = dir.join("original")?
+        let other = dir.join("other")?
+        let link = dir.join("link")?
+        let dangling = dir.join("dangling")?
+        let missing = dir.join("missing")?
+        fixture(original, "before")?
+        fixture(other, "other bytes")?
+        std.sys.Fs.symlink("original", link)?
+        let f = open(link)?
+        assert f.path() == original && f.text() == "before"
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("other", link)?
+        f.save("", "after")?
+        assert std.sys.Fs.read_link(link)? == "other"
+        assert std.sys.Fs.read_text(original)? == "after"
+        assert std.sys.Fs.read_text(other)? == "other bytes"
+        std.sys.Fs.symlink("missing", dangling)?
+        assert !open_message(dangling).is_empty()
+        assert save_message(mut f, dangling, "draft").contains("already exists")
+        assert std.sys.Fs.read_link(dangling)? == "missing"
+        assert !std.sys.Fs.exists(missing)?
+        std.sys.Fs.remove(original)?
+        std.sys.Fs.symlink("other", original)?
+        assert save_message(mut f, "", "draft").contains("Not a regular file")
+        assert std.sys.Fs.read_text(other)? == "other bytes"
+    }
+}
+
+// Inject changes at the two publishing seams, while all I/O still uses real files.
+priv layer ExternalWriteAfterStaging(move target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        fixture(target, "external edit while staging")?
+    }
+    ..
+}
+
+priv layer ExternalReplaceAfterStaging(move target: str, move replacement: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(replacement), std.path.OsPath.from_str(target))?
+    }
+    ..
+}
+
+priv layer FailStageFlush: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "fixture flush failure")
+    }
+    ..
+}
+
+priv layer ExternalCreateBeforeLink: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.write_os(to, std.bytes.of_str("another writer won"))?
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+
+test "a write during staging is caught by the final baseline check" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-drift")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        fixture(path, "before")?
+        let f = open(path)?
+        let message = provide { ExternalWriteAfterStaging(move path.clone()) } {
+            save_message(mut f, "", "draft")
+        }
+        assert message.contains("Disk changed")
+        assert f.text() == "before"
+        assert std.sys.Fs.read_text(path)? == "external edit while staging"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a same-bytes replacement during staging still invalidates the save" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-drift-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let replacement = dir.join("replacement")?
+        fixture(path, "before")?
+        fixture(replacement, "before")?
+        let replacement_id = std.sys.Fs.stat(replacement)?.file_id()
+        let f = open(path)?
+        let message = provide { ExternalReplaceAfterStaging(move path.clone(), move replacement) } {
+            save_message(mut f, "", "draft")
+        }
+        assert message.contains("File changed during save")
+        assert f.text() == "before"
+        assert std.sys.Fs.read_text(path)? == "before"
+        assert std.sys.Fs.stat(path)?.file_id() == replacement_id
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a staging I/O error keeps the original bytes and removes the temp file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-flush")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        fixture(path, "before")?
+        let f = open(path)?
+        let message = provide { FailStageFlush } { save_message(mut f, "", "draft") }
+        assert message.contains("Permission denied")
+        assert f.text() == "before"
+        assert std.sys.Fs.read_text(path)? == "before"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a destination created immediately before exclusive publish is never clobbered" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("new")?
+        let f = open("")?
+        let message = provide { ExternalCreateBeforeLink } {
+            save_message(mut f, path, "draft")
+        }
+        assert message.contains("already exists")
+        assert f.path().is_empty() && f.text().is_empty()
+        assert std.sys.Fs.read_text(path)? == "another writer won"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}

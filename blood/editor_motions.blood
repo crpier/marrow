@@ -1,0 +1,349 @@
+namespace den.editing
+
+@derive(Copy)
+enum WordStep { Forward, Backward, End, PreviousEnd }
+
+@derive(Copy)
+struct FindKind { backward: bool, till: bool }
+
+struct Find {
+    kind: FindKind,
+    needle: str,
+    skip_adjacent: bool = false,
+}
+
+enum Motion {
+    Left, Right, Up, Down, Start, FirstNonblank, End, LastNonblank,
+    FirstLine, LastLine, Lines, NextNonblank, PreviousNonblank, Match,
+    Word { step: WordStep, big: bool },
+    Paragraph { backward: bool },
+    Object(TextObject),
+    Find(Find),
+}
+
+@derive(Copy)
+struct Span {
+    start: u64,
+    end: u64,
+    linewise: bool = false,
+}
+
+fn between(a: u64, b: u64) -> Span {
+    Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+}
+
+fn count_or_one(count: u64) -> u64 { std.num.max(count, 1) }
+
+fn destination_line(text: den.text_store.Text, start: u64, motion: Motion, count: u64) -> Option<u64> {
+    let steps = count_or_one(count)
+    match motion {
+        .FirstLine => .Some(text.step_lines(0, true, steps - 1)),
+        .LastLine => .Some(if count == 0 { text.row_start(text.len()) } else {
+            text.step_lines(0, true, count - 1)
+        }),
+        .Lines => .Some(text.step_lines(start, true, steps - 1)),
+        .Down | .NextNonblank | .Up | .PreviousNonblank => {
+            let target = text.step_lines(start, motion is .Down | .NextNonblank, steps)
+            if target == start { .None } else { .Some(target) }
+        },
+        _ => .None,
+    }
+}
+
+fn Editor.navigate(mut e: Editor, motion: Motion, count: u64) {
+    let steps = count_or_one(count)
+    if motion is .Up | .Down {
+        e.move_vertical(motion is .Down, steps)
+        return
+    }
+    let text = e.storage
+    let at = e.cursor()
+    let start = text.row_start(at)
+    let target: u64 = match motion {
+        .FirstLine | .LastLine => destination_line(text, start, motion, count) ?? at,
+        .Lines | .NextNonblank | .PreviousNonblank => {
+            let .Some(line) = destination_line(text, start, motion, count) else { return }
+            text.nonblank(line, text.row_end(line))
+        },
+        .Word { step, big } => word_target(text, at, step, big, steps),
+        .Match => {
+            let .Some(found) = percent_target(text, at, count) else { e.fail_macro(.Refused); return }
+            found
+        },
+        .Paragraph { backward } => {
+            let .Some(line) = paragraph_line(text, start, backward, steps) else { return }
+            if !backward && text.row_after(line) == text.len() { text.row_end(line) } else { line }
+        },
+        .Find(find) => {
+            let .Some(found) = find_target(text, at, find, steps) else { e.fail_macro(.Refused); return }
+            found
+        },
+        .Object(_) | .Up | .Down => return,
+        _ => simple_target(text, at, start, motion, steps),
+    }
+    e.move_to(target)
+}
+
+fn simple_target(text: den.text_store.Text, at: u64, start: u64, motion: Motion, steps: u64) -> u64 {
+    match motion {
+        .Left | .Right => text.horizontal(at, motion is .Right, steps),
+        .Start => start,
+        .FirstNonblank => text.nonblank(start, text.row_end(at)),
+        .End => text.row_end(text.step_lines(start, true, steps - 1)),
+        .LastNonblank => {
+            let line = text.step_lines(start, true, steps - 1)
+            let end = text.row_end(line)
+            let i = end
+            while i > line {
+                let prev = text.prev(i)
+                let g = text.slice(prev, i)
+                if g != " " && g != "\t" { return prev }
+                i = prev
+            }
+            line
+        },
+        _ => at,
+    }
+}
+
+fn operator_span(text: den.text_store.Text, at: u64, operator: Operator, motion: Motion, count: u64) -> Option<Span> {
+    let start = text.row_start(at)
+    let steps = count_or_one(count)
+    match motion {
+        .Down | .Up | .NextNonblank | .PreviousNonblank | .FirstLine | .LastLine | .Lines => {
+            let .Some(line) = destination_line(text, start, motion, count) else { return .None }
+            .Some(Span {
+                start: std.num.min(start, line), end: text.row_after(std.num.max(start, line)), linewise: true
+            })
+        },
+        .Object(object) => object.span(text, at, steps),
+        .Match => {
+            let .Some(found) = percent_target(text, at, count) else { return .None }
+            let span = between(at, found)
+            if count > 0 {
+                span.start = text.row_start(span.start)
+                span.end = text.row_after(span.end)
+                span.linewise = true
+            } else if span.end < text.len() { span.end = text.next(span.end) }
+            .Some(span)
+        },
+        .Paragraph { backward } => paragraph_span(text, at, start, backward, steps),
+        .Find(find) => {
+            let .Some(found) = find_target(text, at, find, steps) else { return .None }
+            .Some(between(at, if find.kind.backward { found } else { text.next(found) }))
+        },
+        .Word { step: .Forward, big } => {
+            let end = if operator is .Change { change_word(text, at, big, steps) }
+                else { forward_words(text, at, big, steps, true) }
+            .Some(between(at, end))
+        },
+        .Word { step, big } => {
+            let target = word_target(text, at, step, big, steps)
+            if step is .PreviousEnd && target == at { return .None }
+            let span = between(at, target)
+            if step is .End && span.end < text.len() { span.end = text.next(span.end) }
+            if step is .PreviousEnd && !text.at_line_end(span.end) { span.end = text.next(span.end) }
+            .Some(span)
+        },
+        .LastNonblank => {
+            let span = between(at, simple_target(text, at, start, motion, steps))
+            if !text.at_line_end(span.end) { span.end = text.next(span.end) }
+            .Some(span)
+        },
+        _ => .Some(between(at, simple_target(text, at, start, motion, steps))),
+    }
+}
+
+fn percent_target(text: den.text_store.Text, at: u64, count: u64) -> Option<u64> {
+    if count == 0 { return match_bracket(text, at) }
+    if count > 100 { return .None }
+    let rows = text.line_count()
+    let row = text.step_lines(0, true, (rows * count + 99) / 100 - 1)
+    .Some(text.nonblank(row, text.row_end(row)))
+}
+
+fn match_bracket(text: den.text_store.Text, start: u64) -> Option<u64> {
+    let at = start
+    let end = text.row_end(at)
+    while at < end {
+        let c = text.byte(at)
+        let pair: u8 = match c { 40 => 41, 41 => 40, 91 => 93, 93 => 91, 123 => 125, 125 => 123, _ => 0 }
+        if pair != 0 && text.next(at) == at + 1 {
+            let forward = c == 40 || c == 91 || c == 123
+            let depth: u64 = 1
+            while if forward { at < text.len() } else { at > 0 } {
+                at = if forward { text.next(at) } else { text.prev(at) }
+                if at == text.len() { break }
+                let other = text.byte(at)
+                if other != c && other != pair { continue }
+                if text.next(at) != at + 1 { continue }
+                if other == c { depth += 1 }
+                else { depth -= 1; if depth == 0 { return .Some(at) } }
+            }
+            return .None
+        }
+        at = text.next(at)
+    }
+    .None
+}
+
+fn empty_line(text: den.text_store.Text, at: u64) -> bool {
+    text.at_line_start(at) && text.at_line_end(at)
+}
+
+fn word_class(text: den.text_store.Text, at: u64, big: bool) -> u8 {
+    if at == text.len() { return 0 }
+    let c = text.decode(at).c
+    if std.text.is_whitespace(c) { 0 }
+    else if big || c == 95 || std.text.is_alphanumeric(c) { 1 }
+    else { 2 }
+}
+
+priv fn forward_words(text: den.text_store.Text, start: u64, big: bool, steps: u64, operator: bool) -> u64 {
+    let at = start
+    for step in 0..steps {
+        let before = at
+        let limit = if operator && step + 1 == steps {
+            if text.at_line_end(at) { text.row_after(at) } else { text.row_end(at) }
+        } else { text.len() }
+        let kind = word_class(text, at, big)
+        if kind == 0 && at < limit {
+            at = text.next(at)
+        } else if kind != 0 {
+            while at < limit && word_class(text, at, big) == kind { at = text.next(at) }
+        }
+        while at < limit && word_class(text, at, big) == 0 && !empty_line(text, at) {
+            at = text.next(at)
+        }
+        if at == before { break }
+    }
+    at
+}
+
+fn word_target(text: den.text_store.Text, start: u64, step: WordStep, big: bool, steps: u64) -> u64 {
+    if step is .Forward { return forward_words(text, start, big, steps, false) }
+    let at = start
+    for _ in 0..steps {
+        let before = at
+        match step {
+            .Backward => {
+                let kind: u8 = 0
+                while at > 0 {
+                    let prev = text.prev(at)
+                    let next_kind = word_class(text, prev, big)
+                    if kind != 0 && kind != next_kind { break }
+                    at = prev
+                    kind = next_kind
+                    if kind == 0 && empty_line(text, at) { break }
+                }
+            },
+            .End => {
+                if at < text.len() {
+                    let next = text.next(at)
+                    if next < text.len() { at = next }
+                }
+                while at < text.len() && word_class(text, at, big) == 0 { at = text.next(at) }
+                at = word_last(text, at, big)
+            },
+            .PreviousEnd => {
+                if at == 0 { break }
+                let kind = word_class(text, at, big)
+                at = text.prev(at)
+                while at > 0 && kind != 0 && word_class(text, at, big) == kind {
+                    at = text.prev(at)
+                }
+                while at > 0 && word_class(text, at, big) == 0 && !empty_line(text, at) {
+                    at = text.prev(at)
+                }
+            },
+            .Forward => {},
+        }
+        if at == before { break }
+    }
+    at
+}
+
+fn word_last(text: den.text_store.Text, start: u64, big: bool) -> u64 {
+    let at = start
+    let kind = word_class(text, at, big)
+    while at < text.len() {
+        let next = text.next(at)
+        if next == text.len() || word_class(text, next, big) != kind { break }
+        at = next
+    }
+    at
+}
+
+fn change_word(text: den.text_store.Text, at: u64, big: bool, steps: u64) -> u64 {
+    if word_class(text, at, big) == 0 {
+        if steps == 1 && empty_line(text, at) { return at }
+        return forward_words(text, at, big, steps, false)
+    }
+    // Unlike `e`, a one-grapheme remainder still belongs to the current word.
+    let last = word_target(text, word_last(text, at, big), .End, big, steps - 1)
+    if last < text.len() { text.next(last) } else { last }
+}
+
+fn paragraph_line(text: den.text_store.Text, row: u64, backward: bool, steps: u64) -> Option<u64> {
+    let at = row
+    for step in 0..steps {
+        let crossed = !empty_line(text, at)
+        while true {
+            let next = text.step_lines(at, !backward, 1)
+            if next == at {
+                if step + 1 < steps { return .None }
+                break
+            }
+            at = next
+            if empty_line(text, at) {
+                if crossed { break }
+            } else { crossed = true }
+        }
+    }
+    .Some(at)
+}
+
+fn paragraph_span(text: den.text_store.Text, at: u64, row: u64, backward: bool, steps: u64) -> Option<Span> {
+    let .Some(line) = paragraph_line(text, row, backward, steps) else { return .None }
+    if !backward && text.row_after(line) == text.len() && !empty_line(text, line) {
+        return .Some(between(at, text.row_end(line)))
+    }
+    let span = between(at, line)
+    if text.at_line_start(span.end) {
+        let first = text.row_start(span.start)
+        if first < span.end {
+            if span.start <= text.nonblank(first, text.row_end(first)) {
+                span.start = first
+                span.linewise = true
+            } else { span.end = text.row_end(span.end - 1) }
+        }
+    }
+    .Some(span)
+}
+
+fn find_target(text: den.text_store.Text, origin: u64, find: Find, steps: u64) -> Option<u64> {
+    let at = origin
+    let seen: u64 = 0
+    while true {
+        if find.kind.backward {
+            if text.at_line_start(at) { return .None }
+            at = text.prev(at)
+        } else {
+            if text.at_line_end(at) { return .None }
+            at = text.next(at)
+            if text.at_line_end(at) { return .None }
+        }
+        let next = text.next(at)
+        let g = text.slice(at, next)
+        if g.starts_with(find.needle) {
+            if find.skip_adjacent && (if find.kind.backward { next == origin } else { text.prev(at) == origin }) {
+                continue
+            }
+            seen += 1
+            if seen == steps {
+                return .Some(if !find.kind.till { at } else if find.kind.backward { next } else { text.prev(at) })
+            }
+        }
+    }
+    .None
+}

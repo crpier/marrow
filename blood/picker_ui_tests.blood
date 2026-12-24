@@ -1,0 +1,263 @@
+namespace den.picker_ui;
+
+priv fn fixture_git(directory: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = directory.clone()
+    cmd.args = ["init", "--template=", "-q"]
+    let out = std.sys.run_bytes(cmd, 4096)?
+    assert out.status is .Code { code: 0 }
+}
+
+priv fn fixture_origin(store: den.buffers.Store, id: den.buffers.Id) -> Origin {
+    if store.get(id) is .Some(buffer) {
+        return Origin { pane: den.layout.PaneId { value: 7 }, item: .Some(id),
+            revision: buffer.revision(), cursor: buffer.editor().cursor() }
+    }
+    Origin { pane: den.layout.PaneId { value: 7 } }
+}
+
+priv fn candidate(name: str) -> den.picker.Candidate {
+    den.picker.Candidate { target: .File(std.path.OsPath.from_str("/$name")), label: name.clone() }
+}
+
+test "picker UI discovers Git once per source and preserves marked intent through failure, cancel and resume" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-ui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        fixture_git(root)?
+        let other = std.path.join(root, "other")
+        std.sys.Fs.make_dir_all(other)?
+        fixture_git(other)?
+        let a = std.path.join(root, "a-set.txt")
+        let b = std.path.join(root, "b-set.txt")
+        std.sys.write_text(a, "alpha\n")?
+        std.sys.write_text(b, "beta\n")?
+        std.sys.write_text(std.path.join(root, ".gitignore"), "ignored.txt\nother/\n")?
+        std.sys.write_text(std.path.join(root, "ignored.txt"), "not found\n")?
+        let store = den.buffers.Store.new()
+        let id = store.open("")?
+        assert store.handle(id, .Text("i")) && store.handle(id, .Text("unsaved")) && store.handle(id, .Escape)
+        let origin = fixture_origin(store, id)
+        let c = Controller.new()
+        assert command("files ") == .Some(.Files) && command("buffers") == .Some(.Buffers)
+        assert command("files arg").is_none() && shortcut('f') == .Some(.Files)
+        assert shortcut(' ') == .Some(.Buffers) && shortcut('r') == .Some(.Resume)
+        let .Discover(work) = c.launch(.Files, den.project.Facts { launch: root.clone() }, origin, store) else { assert false; return }
+        assert c.handle(.Paste("set"), 4, origin) is .Stay
+        assert c.handle(.Edit(.Enter), 4, origin) is .Stay
+        assert c.install(work.ticket, work.run(store, [id])?)
+        assert c.total() == 3 && c.picker().count() == 2
+        assert c.handle(.Edit(.Tab), 0, origin) is .Stay && c.picker().mark_count() == 0
+        assert c.handle(.Control('k'), 4, origin) is .Stay && c.picker().selection() == .Some(1u64)
+        assert c.handle(.Edit(.Tab), 4, origin) is .Stay
+        assert c.handle(.Edit(.Tab), 4, origin) is .Stay && c.picker().mark_count() == 2
+        assert c.handle(.Paste("missing"), 4, origin) is .Stay && c.picker().count() == 0
+        assert c.handle(.Control('g'), 4, origin) is .Stay && c.picker().reviewing()
+        let .Some(preview) = c.preview(4, 4, store, [id]) else { assert false; return }
+        assert preview.lines[0] == "alpha"
+        assert c.handle(.Control('g'), 4, origin) is .Stay && c.picker().count() == 0
+        let .Commit(right) = c.handle(.Control('v'), 4, origin) else { assert false; return }
+        assert right.intent is .Open(plan) && plan.mode == .Right && plan.targets().len == 2
+        assert c.handle(.Paste("ddQ"), 4, origin) is .Stay && c.editor().text() == "setmissing"
+        let prepared = right.prepare_open(store, [id])?
+        assert prepared.count() == 2
+        assert prepared.landing(0) is .Some(land) && land.target is .File(path) && path.eq_bytes(a)
+        assert prepared.landing(1) is .Some(land) && land.target is .File(path) && path.eq_bytes(b)
+        assert c.can_commit_open(right, prepared, origin, 4, store, [id])
+        assert !c.can_commit_open(right, prepared, origin, 0, store, [id])
+        let shifted = Origin { cursor: origin.cursor + 1, ..origin }
+        assert !c.can_commit_open(right, prepared, shifted, 4, store, [id])
+        std.sys.Fs.remove(b)?
+        assert !c.can_commit_open(right, prepared, origin, 4, store, [id])
+        assert (try right.prepare_open(store, [id])).is_err()
+        assert c.finish(right, .Some("File disappeared")) && c.picker().mark_count() == 2
+        assert c.problem() == "File disappeared"
+        let .Commit(below) = c.handle(.Control('s'), 4, origin) else { assert false; return }
+        assert below.intent is .Open(plan) && plan.mode == .Below
+        assert c.handle(.Edit(.Escape), 4, origin) is .Stay && c.picker().mark_count() == 2
+        assert !c.finish(below, .None)
+        assert c.handle(.Control('c'), 4, origin) is .Closed
+        let .Discover(resume) = c.launch(.Resume, den.project.Facts { launch: other.clone(), pin: other.clone() }, origin, store)
+            else { assert false; return }
+        assert resume.source is .Files(scope) && scope.directory() == root
+        assert !c.install(work.ticket, []) && c.install(resume.ticket, resume.run(store, [id])?)
+        assert c.editor().text() == "setmissing" && c.picker().mark_count() == 1
+        assert c.problem().contains("Results changed")
+        assert store.get(id) is .Some(buffer) && buffer.editor().text() == "unsaved" && buffer.editor().cursor() == origin.cursor
+        assert den.picker.buffer_ids(store, id).len() == 1
+    }
+}
+
+test "picker UI offers filesystem fallback without implicitly walking outside Git" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-fallback-ui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text(tmp.join("one.txt")?, "outside Git\n")?
+        let store = den.buffers.Store.new()
+        let origin = Origin { pane: den.layout.PaneId { value: 1 } }
+        let c = Controller.new()
+        let .Discover(git) = c.launch(.Files, den.project.Facts { launch: root.clone() }, origin, store)
+            else { assert false; return }
+        let error = try { let _ = git.run(store, [])?; "" } catch { den.picker.Error { message } => message.clone() }
+        assert error.contains("No Git worktree") && c.reject(git.ticket, error)
+        assert c.handle(.Paste("one"), 4, origin) is .Stay && c.picker().count() == 0
+        let .Discover(files) = c.handle(.Control('f'), 4, origin) else { assert false; return }
+        assert files.source is .Filesystem(_) && !c.install(git.ticket, [])
+        assert c.install(files.ticket, files.run(store, [])?)
+        assert c.picker().count() == 1 && c.editor().text() == "one" && c.picker().query() == "one"
+    }
+}
+
+test "picker UI uses the modal editor with independent drafts, regex rejection and escaped input containment" {
+    let c = Controller.new()
+    let origin = Origin { pane: den.layout.PaneId { value: 3 } }
+    let w = c.begin(.Recent, origin)
+    assert c.install(w.ticket, [candidate("alpha.txt"), candidate("beta.txt")])
+    assert c.handle(key(terminal.KEY_DOWN, 0).unwrap_or(.Edit(.Up)), 4, origin) is .Stay
+    assert c.picker().selection() == .Some(1u64)
+    assert c.handle(.Paste("ALPHA"), 4, origin) is .Stay && c.picker().count() == 0
+    assert c.handle(.Edit(.Escape), 4, origin) is .Stay && c.editor().mode() is .Normal
+    assert c.handle(.Edit(.Text("g")), 4, origin) is .Stay
+    assert c.handle(.Edit(.Text("g")), 4, origin) is .Stay && c.editor().cursor() == 0
+    assert c.handle(.Edit(.Text("r")), 4, origin) is .Stay
+    assert c.handle(.Edit(.Text("a")), 4, origin) is .Stay && c.editor().text() == "aLPHA"
+    assert c.handle(.Edit(.Text("u")), 4, origin) is .Stay && c.editor().text() == "ALPHA"
+    assert c.handle(.Control('r'), 4, origin) is .Stay && c.editor().text() == "aLPHA"
+    assert c.handle(.Control('t'), 4, origin) is .Stay && c.picker().mode() == .Regex && c.editor().text() == ""
+    assert c.handle(.Paste("["), 4, origin) is .Stay && c.problem().contains("Invalid filter")
+    assert c.handle(.Edit(.Enter), 4, origin) is .Stay
+    assert c.handle(.Control('r'), 4, origin) is .Stay && c.picker().mode() == .Exact && c.editor().text() == ""
+    assert c.handle(.Paste("beta"), 4, origin) is .Stay && c.picker().count() == 1
+    assert c.handle(.Paste("\nQ"), 4, origin) is .Stay && c.problem().contains("single-line")
+    assert c.handle(.Edit(.Enter), 4, origin) is .Stay && c.problem().contains("Esc")
+    assert c.handle(.Edit(.Escape), 4, origin) is .Stay && c.editor().text() == "beta"
+    assert c.handle(.Control('t'), 4, origin) is .Stay && c.picker().mode() == .Fuzzy && c.editor().text() == "aLPHA"
+    assert c.handle(.Edit(.Text("o")), 4, origin) is .Stay && c.problem().contains("single-line")
+    assert c.handle(.Edit(.Text("Q")), 4, origin) is .Stay && c.active()
+    assert c.handle(.Edit(.Escape), 4, origin) is .Stay
+    assert c.handle(.Edit(.Escape), 4, origin) is .Closed
+}
+
+test "picker UI maps buffer focus separately from split and never edits the live buffer during preview" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-buffer-ui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("working.txt")?
+        std.sys.write_text(path, "disk\n")?
+        let store = den.buffers.Store.new()
+        let first = store.open("")?
+        let second = store.open(path)?
+        assert store.replace_range(second, 0, 0, 4, "live", 2)
+        let origin = fixture_origin(store, first)
+        let c = Controller.new()
+        let .Discover(bufs) = c.launch(.Buffers, den.project.Facts { launch: "" }, origin, store) else { assert false; return }
+        assert c.install(bufs.ticket, bufs.run(store, [first, second])?)
+        let .Some(req) = c.preview_request(4) else { assert false; return }
+        let old = req.read(store, [first, second], 4)?
+        assert c.handle(.Control('j'), 4, origin) is .Stay
+        assert !c.preview_is_current(old, store, [first, second])
+        let .Some(preview) = c.preview(4, 4, store, [first, second]) else { assert false; return }
+        assert preview.modified && preview.lines[0] == "live"
+        let .Commit(focus) = c.handle(.Control('o'), 4, origin) else { assert false; return }
+        assert focus.intent is .Open(plan) && plan.mode == .Existing
+        let ready = focus.prepare_open(store, [first, second])?
+        assert ready.landing(0) is .Some(land) && land.buffer == .Some(second) && land.offset.is_none()
+        assert c.finish(focus, .Some("Not visible in another window")) && c.active()
+        assert c.handle(.Edit(.Escape), 4, origin) is .Stay
+        assert c.handle(.Control('v'), 4, origin) is .Stay && c.editor().mode() is .Visual(.Blockwise)
+        assert c.handle(.Control('c'), 4, origin) is .Closed
+        assert std.sys.Fs.read_text(path)? == "disk\n"
+        assert store.get(second) is .Some(buffer) && buffer.editor().text() == "live\n" && buffer.editor().cursor() == 2
+        let w = c.begin(.Recent, origin)
+        assert c.install(w.ticket, [candidate("name α.txt")])
+        let .Commit(path_request) = c.handle(.Control('y'), 4, origin) else { assert false; return }
+        assert path_request.intent is .InsertPath(p) && p.eq_bytes("/name α.txt")
+        assert c.can_commit(path_request, origin, 4) && !c.can_commit(path_request, origin, 0)
+        assert c.finish(path_request, .None) && !c.active()
+    }
+}
+
+test "picker UI preflights every marked location but opens a file once and keeps the first destination" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-batch-locations")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("same.txt")?
+        std.sys.write_text(path, "first\nsecond\n")?
+        let store = den.buffers.Store.new()
+        let id = store.open("")?
+        let origin = fixture_origin(store, id)
+        let c = Controller.new()
+        let work = c.begin(.Locations, origin)
+        let target = std.path.OsPath.from_str(path)
+        let first = den.picker.Location { path: target.clone(), line: 0, column: 1, expected: "first" }
+        let second = den.picker.Location { path: target.clone(), line: 1, column: 2, expected: "second" }
+        assert c.install(work.ticket, [den.picker.Candidate { target: .Location(move first), label: "same.txt" },
+            den.picker.Candidate { target: .Location(move second), label: "same.txt" }])
+        assert c.handle(.Edit(.Tab), 4, origin) is .Stay && c.handle(.Edit(.Tab), 4, origin) is .Stay
+        let .Commit(open) = c.handle(.Edit(.Enter), 4, origin) else { assert false; return }
+        assert open.intent is .Open(plan) && plan.mode == .Current && plan.targets().len == 2
+        let prepared = open.prepare_open(store, [id])?
+        assert prepared.count() == 1 && prepared.landing(1).is_none()
+        assert prepared.landing(0) is .Some(land) && land.offset == .Some(1u64)
+        std.sys.write_text(path, "first\nstale\n")?
+        assert (try open.prepare_open(store, [id])).is_err()
+        assert c.handle(.Control('c'), 4, origin) is .Stay && c.picker().mark_count() == 2
+        // A transient language-location chooser cannot snapshot an unchecked
+        // destination. Project grep exercises the actual pin handoff below.
+        assert c.handle(.Control('q'), 4, origin) is .Stay && c.picker().mark_count() == 2
+        assert c.problem().contains("does not pin local files")
+    }
+}
+
+test "picker UI submits project grep, preserves filter drafts across options and refuses stale live hits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("den-picker-grep-ui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        fixture_git(root)?
+        let path = tmp.join("match.rs")?
+        std.sys.write_text(path, "let disk = NeedLE;\n")?
+        let store = den.buffers.Store.new()
+        let origin_id = store.open("")?
+        let hidden = store.open(path)?
+        assert store.replace_range(hidden, 0, 0, 18, "let live = Needle;", 0)
+        let origin = fixture_origin(store, origin_id)
+        let c = Controller.new()
+        assert c.launch(.Grep(.Literal), den.project.Facts { launch: root.clone() }, origin, store) is .Stay
+        assert c.grep_prompt().is_some() && c.editor().mode() is .Insert
+        assert c.handle(.Paste("Needle"), 0, origin) is .Stay
+        let .Discover(grep) = c.handle(.Edit(.Enter), 0, origin) else { assert false; return }
+        assert c.install(grep.ticket, grep.run(store, [origin_id, hidden])?)
+        assert c.picker().count() == 1 && c.picker().selected() is .Some(row) && row.status == "modified"
+        assert c.handle(.Paste("match.rs"), 5, origin) is .Stay
+        assert c.handle(.Edit(.Tab), 5, origin) is .Stay
+        assert c.handle(.Control('y'), 5, origin) is .Stay && c.problem().contains("clear marks")
+        assert c.handle(.Control('z'), 5, origin) is .Stay
+        let .Discover(cased) = c.handle(.Control('y'), 5, origin) else { assert false; return }
+        assert cased.source is .Grep(req) && req.casing == .Insensitive && !req.disk_only
+        assert c.install(cased.ticket, cased.run(store, [origin_id, hidden])?)
+        assert c.picker().query() == "match.rs" && c.picker().count() == 1
+        let .Commit(open) = c.handle(.Edit(.Enter), 5, origin) else { assert false; return }
+        let prepared = open.prepare_open(store, [origin_id, hidden])?
+        assert prepared.landing(0) is .Some(land) && land.buffer == .Some(hidden) && land.offset == .Some(11u64)
+        assert store.get(hidden) is .Some(buf) && store.replace_range(hidden, buf.revision(), 11, 17, "edited", 0)
+        assert !c.can_commit_open(open, prepared, origin, 5, store, [origin_id, hidden])
+        assert (try open.prepare_open(store, [origin_id, hidden])).is_err()
+        assert c.finish(open, .Some("Location changed")) && c.picker().query() == "match.rs"
+        assert c.handle(.Control('o'), 5, origin) is .Stay && c.grep_prompt().is_some() && c.editor().text() == "Needle"
+        assert c.handle(.Edit(.Escape), 0, origin) is .Stay && c.grep_prompt().is_some()
+        assert c.handle(.Edit(.Escape), 0, origin) is .Stay && c.grep_prompt().is_none() && c.editor().text() == "match.rs"
+        let .Discover(disk) = c.handle(.Control('d'), 5, origin) else { assert false; return }
+        assert disk.source is .Grep(req) && req.disk_only
+        assert c.install(disk.ticket, disk.run(store, [origin_id, hidden])?)
+        assert c.picker().selected() is .Some(row) && row.detail == "let disk = NeedLE;"
+        assert std.sys.Fs.read_text(path)? == "let disk = NeedLE;\n"
+        assert c.handle(.Control('q'), 0, origin) is .Stay
+        let .Commit(pin) = c.handle(.Control('q'), 5, origin) else { assert false; return }
+        assert pin.intent is .Pin(plan) && plan.count == 1
+        assert c.can_commit(pin, origin, 5) && !c.can_commit(pin, origin, 0)
+        assert c.finish(pin, .None) && !c.active()
+    }
+}

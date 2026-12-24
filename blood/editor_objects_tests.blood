@@ -1,0 +1,137 @@
+namespace den.editing
+
+test "objects seek through logical line ten, but not eleven" {
+    for distance in [10u64, 11] {
+        let gap = std.text.repeat(" \r\n", distance)
+        for (keys, target, suffix) in [
+            ("daw", "word", "  "), ("diW", "word!", "  "), ("da(", "(pair)", "  "),
+            ("di\"", "\"quote\"", "  \"\""), ("dap", "paragraph", ""),
+        ] {
+            let original = "${gap}  ${target}"
+            let e = Editor.new(original.clone())
+            e.visual_keys(keys)
+            if distance == 10 { assert e.text() == "${gap}${suffix}" }
+            else {
+                assert e.text() == original
+                assert e.cursor() == 0
+            }
+        }
+    }
+}
+
+test "balanced objects prefer enclosing depth then the earliest complete pair ahead" {
+    for (source, keys, expected) in [
+        ("(x (nested))", "ldi(", "()"),
+        ("(x (nested))", "5l2di(", "()"),
+        ("(x (nested))", "5l2d2i(", "(x (nested))"),
+        ("lead (x (nested)) (later)", "da(", "lead  (later)"),
+        ("lead (unclosed (ok)", "da(", "lead (unclosed "),
+        ("lead (x\nbody\n) end", "di(", "lead () end"),
+        ("lead (ahead) (other)", "2da(", "lead (ahead) (other)"),
+        ("{[<x>]}", "3ldi>", "{[<>]}"),
+        ("{[<x>]}", "3ldaB", ""),
+    ] {
+        let e = Editor.new(source.clone())
+        e.visual_keys(keys)
+        assert e.text() == expected
+    }
+}
+
+test "pair lookahead limits the opener, not the closing delimiter or enclosing distance" {
+    let gap = std.text.repeat("text\r\n", 24)
+    let e = Editor.new("lead (\r\n${gap}) tail")
+    e.visual_keys("di(")
+    assert e.text() == "lead () tail"
+    let enclosing = Editor.new("(\r\n${gap}at\r\n${gap})")
+    enclosing.visual_keys("26Gdi(")
+    assert enclosing.text() == "()"
+}
+
+test "quote seeking is line local and counts and escape parity do not corrupt selection" {
+    let source = "\"earlier\" x \\\"ignored\n  \"a\\\"👩‍💻\" keep"
+    let e = Editor.new(source)
+    e.visual_keys("fxxvi\"d")
+    assert e.text() == "\"earlier\"  \\\"ignored\n  \"\" keep"
+    let even = Editor.new("lead \"a\\\\\" tail \"b\"")
+    even.visual_keys("di\"")
+    assert even.text() == "lead \"\" tail \"b\""
+    let local = Editor.new("'open\nnot closed'\n'found'")
+    local.visual_keys("2di'vi'd")
+    assert local.text() == "'open\nnot closed'\n''"
+}
+
+test "failed object lookup leaves live selection and cursor where they were" {
+    let e = Editor.new("first second")
+    e.visual_keys("vli\"")
+    assert_span(e, "fi")
+    assert e.cursor() == 1
+    e.visual_keys("d")
+    assert e.text() == "rst second"
+    let empty = Editor.new("() word")
+    empty.visual_keys("wyiw0yi(")
+    assert_register(empty, "\"", "word", .Characterwise)
+    empty.visual_keys("ci(X\x1b")
+    assert empty.text() == "(X) word"
+}
+
+test "counted word and paragraph targets seek without selecting the gap" {
+    let words = Editor.new("  \n    one two three")
+    words.visual_keys("2diw")
+    assert words.text() == "  \n     three"
+    let paragraphs = Editor.new("\r\n  one\r\nmore\r\n \r\nnext\r\n\r\nlast")
+    paragraphs.visual_keys("v2ip")
+    assert paragraphs.mode() == .Visual(.Linewise)
+    assert_span(paragraphs, "  one\r\nmore\r\n \r\nnext\r\n")
+    paragraphs.visual_keys("y")
+    assert_register(paragraphs, "\"", "  one\nmore\n \nnext\n", .Linewise)
+    paragraphs.visual_keys("2dip")
+    assert paragraphs.text() == "\r\n\r\nlast"
+    paragraphs.visual_keys("u")
+    assert paragraphs.text() == "\r\n  one\r\nmore\r\n \r\nnext\r\n\r\nlast"
+}
+
+test "line and identifier parts select indentation, acronym, numeric and underscore segments" {
+    let e = Editor.new("  ÉlanHTTP2__needle_tail\r\nnext")
+    e.visual_keys("di_")
+    assert e.text() == "  \r\nnext"
+    e.visual_keys("uda_")
+    assert e.text() == "\r\nnext"
+    e.visual_keys("u0wvis")
+    assert e.mode() == .Visual(.Characterwise)
+    assert_span(e, "Élan")
+    e.visual_keys("\x1b0fH2dis")
+    assert e.text() == "  Élan__needle_tail\r\nnext"
+    e.visual_keys("0f_dis")
+    assert e.text() == "  Élan___tail\r\nnext"
+    e.visual_keys("0ftdas")
+    assert e.text() == "  Élan\r\nnext"
+}
+
+test "near-end and rest-of-paragraph shorthands remain operator and Visual targets" {
+    let e = Editor.new("prefix 👩‍💻. \r\nrow two\r\n\r\nthird\r\nlast")
+    e.visual_keys("w2dn")
+    assert e.text() == "prefix 👩‍💻. \r\nrow two\r\n\r\nthird\r\nlast"
+    e.visual_keys("0wvn")
+    assert_span(e, "👩‍💻")
+    e.visual_keys("\x1b2dr")
+    assert e.text().is_empty()
+    e.visual_keys("u0vr")
+    assert e.mode() == .Visual(.Linewise)
+    assert_span(e, "prefix 👩‍💻. \r\nrow two\r\n")
+}
+
+test "change object dot resolves the current target and preserves history on misses" {
+    let e = Editor.new("(first)  (second)  (third)")
+    e.visual_keys("ci(X\x1b")
+    assert e.text() == "(X)  (second)  (third)"
+    e.visual_keys("0f).")
+    assert e.text() == "(X)  (second)  (third)"
+    e.visual_keys("f(.")
+    assert e.text() == "(X)  (X)  (third)"
+    e.visual_keys("u")
+    assert e.text() == "(X)  (second)  (third)"
+    e.visual_keys("di[\x12")
+    assert e.text() == "(X)  (X)  (third)"
+    e.visual_keys("f(.")
+    assert e.text() == "(X)  (X)  (X)"
+}

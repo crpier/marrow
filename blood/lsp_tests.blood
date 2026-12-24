@@ -1,0 +1,278 @@
+namespace den.lsp
+
+priv const OLD_TEXT: str = "😀界 e\u{301} old\r\n𝄞"
+priv const NEW_TEXT: str = "😀界 e\u{301} new(\"x\\y\")\r\n"
+priv const FIXTURE_NS: u64 = 4_000_000_000
+
+priv fn start_peer(root: str, mode: str) -> Session
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    let fixture = std.path.resolve("lsp-fixture.py")?
+    cmd.args = ["-I", "-u", move fixture, mode.clone()]
+    Session.start_command(.Rust, root, cmd)?
+}
+
+priv fn require(condition: bool, label: str) fails { std.sys.IoError } {
+    if !condition { fail std.sys.io(.Invalid, label) }
+}
+
+priv fn wait_ready(mut s: Session) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + FIXTURE_NS
+    while s.phase() != .Ready {
+        let _ = s.pump()?
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "fixture initialize") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn wait_marker(mut s: Session, root: str, name: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + FIXTURE_NS
+    let marker = std.path.join(root, name)
+    while !std.sys.Fs.exists(marker)? {
+        let _ = s.pump()?
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "fixture marker: $name") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn event_is_fresh(s: Session, event: Event) -> bool {
+    if event is .Diagnostics(batch) {
+        return s.is_current(batch.path, batch.revision, batch.version) && batch.entries.len() == 1 &&
+            batch.entries[0].message == "fresh 界" && batch.entries[0].byte_range(batch.encoding, NEW_TEXT) == .Some((0u64, 4u64))
+    }
+    true
+}
+
+priv fn wait_reply(mut s: Session, id: u64, revision: u64, path: str) -> LookupResult
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + FIXTURE_NS
+    loop {
+        let events = s.pump()?
+        for event in events { require(event_is_fresh(s, event), "stale diagnostic publication")? }
+        for event in move events {
+            if event is .Reply { ticket, result } {
+                require(ticket.id == id && ticket.matches(path, revision), "stale or unexpected lookup reply")?
+                require(s.is_current(ticket.path, ticket.revision, ticket.version), "lookup snapshot is not current")?
+                return move result
+            }
+        }
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "fixture lookup") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn wait_diagnostic(mut s: Session, version: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + FIXTURE_NS
+    loop {
+        let events = s.pump()?
+        let found = false
+        for event in events {
+            require(event_is_fresh(s, event), "stale diagnostic after reopen")?
+            if event is .Diagnostics(batch) && batch.version == version { found = true }
+        }
+        if found { return }
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "fixture reopened diagnostics") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn stop_peer(mut s: Session) needs { std.sys.Clock } fails { std.sys.IoError } {
+    s.begin_shutdown()?
+    loop {
+        let events = s.pump()?
+        for event in events {
+            if event is .Stopped(status) {
+                require(status is .Code(0), "fixture did not exit cleanly")?
+                return
+            }
+            require(!(event is .Diagnostics(_)), "closed document produced diagnostics")?
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn exercise_peer(mode: str, encoding: Encoding)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("den-lsp- Ω#")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    // Canonicalize TMPDIR's symlink on macOS, where Python gets the physical cwd.
+    let root = std.path.resolve(dir.path())?
+    let path = std.path.join(root, "src Ω#%.rs")
+    let target = std.path.join(root, "lib 界?%.rs")
+    std.sys.write_text(path, "disk text")?
+    std.sys.write_text(target, "\r\n🥽élément")?
+    let s = start_peer(root, mode)?
+    defer Session.abort(move s)
+    wait_ready(mut s)?
+    require(s.encoding() == encoding && s.supports(.Definition) && s.supports(.References) && !s.supports(.Implementation), "negotiated capabilities")?
+    let _ = s.request(.Definition, path, OLD_TEXT, 1, 12, FIXTURE_NS)?
+    wait_marker(mut s, root, "holding")?
+    let def = s.request(.Definition, path, NEW_TEXT, 2, 12, FIXTURE_NS)?
+    let result = wait_reply(mut s, def, 2, path)?
+    let .Locations(items) = result else { fail invalid_lsp("expected definition locations") }
+    require(items.len() == 1, "deduplicate links/locations and reject non-file URIs")?
+    require(items[0].path == target && items[0].read_offset(encoding)? == .Some(6), "Unicode destination byte offset")?
+    let refs = s.request(.References, path, NEW_TEXT, 2, 12, FIXTURE_NS)?
+    let references = wait_reply(mut s, refs, 2, path)?
+    require(references is .Locations(locs) && locs.len() == 1, "reference locations")?
+    let query = s.request(.Hover, path, NEW_TEXT, 2, 12, FIXTURE_NS)?
+    let answer = wait_reply(mut s, query, 2, path)?
+    let .Hover(.Some(hover)) = answer else { fail invalid_lsp("expected hover contents") }
+    require(hover.parts.len() == 2, "hover parts")?
+    require(hover.parts[0] is .Code { language, value } && language == "rust" && value == "fn 界()", "marked string code hover")?
+    let version = s.sync(path, NEW_TEXT, 2)?
+    s.close_document(path)?
+    require(!s.is_current(path, 2, version), "close invalidates revision stamp")?
+    let reopened = s.sync(path, NEW_TEXT, 1)?
+    require(reopened > version, "didOpen after close uses a higher wire version")?
+    wait_diagnostic(mut s, reopened)?
+    s.close_document(path)?
+    stop_peer(mut s)?
+    require(std.sys.Fs.exists(std.path.join(root, "orderly"))?, "server received exit after shutdown")?
+    require(std.sys.Fs.read_text(path)? == "disk text", "LSP sync did not write the buffer")?
+}
+
+test "LSP stdio UTF-16 incremental sync, stale replies, definitions, references, hover and shutdown" {
+    provide { std.sys.Host } { exercise_peer("utf16", .Utf16)? }
+}
+
+test "LSP stdio UTF-8 negotiated positions and full sync" {
+    provide { std.sys.Host } { exercise_peer("utf8", .Utf8)? }
+}
+
+priv fn pump_until_failure(mut s: Session) -> std.sys.IoKind needs { std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + FIXTURE_NS
+    loop {
+        try { let _ = s.pump()? } catch { std.sys.IoError { kind, path: _ } => return kind }
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "expected fixture failure") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "LSP stdio refuses duplicate headers, truncated bodies and trailing JSON" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("den-lsp-message")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = std.path.resolve(root.path())?
+        for mode in ["bad-header", "truncated", "invalid-json"] {
+            let session = start_peer(dir, mode)?
+            defer Session.abort(move session)
+            let rejected = pump_until_failure(mut session)?
+            assert session.phase() == .Failed
+            if mode == "truncated" { assert rejected is .UnexpectedEof } else { assert rejected is .Invalid }
+            assert session.pump()?.is_empty()
+        }
+    }
+}
+
+test "LSP stdio shutdown times out without waiting on a silent child" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("den-lsp-shutdown")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let session = start_peer(std.path.resolve(root.path())?, "stall-shutdown")?
+        defer Session.abort(move session)
+        wait_ready(mut session)?
+        session.begin_shutdown()?
+        assert pump_until_failure(mut session)? is .TimedOut
+        assert session.phase() == .Failed
+        assert !std.sys.Fs.exists(std.path.join(root.path(), "orderly"))?
+    }
+}
+
+test "LSP stdio timed-out lookup cancels and leaves connection usable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-lsp-lookup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        let path = std.path.join(root, "src Ω#%.rs")
+        let session = start_peer(root, "timeout")?
+        defer Session.abort(move session)
+        wait_ready(mut session)?
+        let lookup = session.request(.Definition, path, OLD_TEXT, 1, 12, 100_000_000)?
+        assert wait_reply(mut session, lookup, 1, path)? is .TimedOut
+        let hover = session.request(.Hover, path, OLD_TEXT, 1, 12, FIXTURE_NS)?
+        assert wait_reply(mut session, hover, 1, path)? is .Hover(.Some(_))
+        session.close_document(path)?
+        stop_peer(mut session)?
+    }
+}
+
+test "LSP stdio ticks never wait for a server to drain its input pipe" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-lsp-backpressure")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        let session = start_peer(root, "backpressure")?
+        defer Session.abort(move session)
+        wait_ready(mut session)?
+        wait_marker(mut session, root, "not-reading")?
+        let source = "a\n".repeat(1024 * 1024)
+        let _ = session.sync(std.path.join(root, "large.rs"), source, 1)?
+        let started = std.sys.Clock.now()
+        for _ in 0..32 { let _ = session.pump()? }
+        assert std.sys.Clock.now() - started < FIXTURE_NS
+        assert session.phase() == .Ready
+    }
+}
+
+test "LSP positions reject split scalars and CRLF midpoints and clamp at line ends only" {
+    let text = "é😀\r\n界\rx\n"
+    assert Encoding.Utf8.position(text, 6) == .Some(Position { line: 0, character: 6 })
+    assert Encoding.Utf16.position(text, 6) == .Some(Position { line: 0, character: 3 })
+    assert Encoding.Utf32.position(text, 6) == .Some(Position { line: 0, character: 2 })
+    assert Encoding.Utf16.position(text, 7).is_none()
+    assert Encoding.Utf16.position(text, 4).is_none()
+    assert Encoding.Utf16.byte_offset(text, Position { line: 0, character: 2 }, true).is_none()
+    assert Encoding.Utf8.byte_offset(text, Position { line: 0, character: 4 }, true).is_none()
+    assert Encoding.Utf16.byte_offset(text, Position { line: 0, character: 4 }, false).is_none()
+    assert Encoding.Utf16.byte_offset(text, Position { line: 0, character: 4 }, true) == .Some(6)
+    assert Encoding.Utf16.byte_offset(text, Position { line: 1, character: 1 }, false) == .Some(11)
+    assert Encoding.Utf16.byte_offset(text, Position { line: 2, character: 0 }, false) == .Some(12)
+    assert Encoding.Utf16.byte_offset(text, Position { line: 3, character: 0 }, false) == .Some(text.len())
+    assert Encoding.Utf16.byte_offset(text, Position { line: 4, character: 0 }, true).is_none()
+}
+
+test "LSP file URIs encode UTF-8 and admit only local authorities and valid paths" {
+    let raw = "/space here/界%#?.rs"
+    let encoded = "file:///space%20here/%E7%95%8C%25%23%3F.rs"
+    assert file_uri(raw) == .Some(encoded.clone())
+    assert uri_path(encoded) == .Some(raw.clone())
+    assert uri_path("file://localhost/space%20here/%e7%95%8c%25%23%3f.rs") == .Some(raw)
+    assert file_uri("relative.rs").is_none()
+    for invalid in ["file://other/etc", "file://localhostfoo/a", "file:///bad%2", "file:///bad%xz", "file:///bad%00", "file:///%ff", "file:///bad#section", "file:///bad?q", "https:///tmp/file"] {
+        assert uri_path(invalid).is_none()
+    }
+}
+
+test "LSP workspace roots follow Python, Node, Deno and Angular markers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-lsp-roots")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "child/src"))?
+        std.sys.write_text(std.path.join(dir.path(), "pyproject.toml"), "")?
+        std.sys.write_text(std.path.join(dir.path(), "package-lock.json"), "{}")?
+        std.sys.write_text(std.path.join(dir.path(), "child/tsconfig.json"), "{}")?
+        std.sys.write_text(std.path.join(dir.path(), "deno.lock"), "{}")?
+        let ts = std.path.join(dir.path(), "child/src/app.tsx")
+        assert Language.for_path(ts) == .Some(.JsTs)
+        assert Language.for_path("/tmp/.rs").is_none()
+        assert Language.JsTs.workspace_root(ts)? == .Some(dir.path().clone())
+        assert Language.Python.workspace_root(std.path.join(dir.path(), "child/src/mod.pyi"))? == .Some(dir.path().clone())
+        std.sys.write_text(std.path.join(dir.path(), "child/deno.jsonc"), "{}")?
+        assert Language.JsTs.workspace_root(ts)?.is_none()
+        let html = std.path.join(dir.path(), "child/src/app.html")
+        assert Language.Angular.workspace_root(html)?.is_none()
+        std.sys.write_text(std.path.join(dir.path(), "child/angular.json"), "{}")?
+        assert Language.Angular.workspace_root(html)? == .Some(std.path.join(dir.path(), "child"))
+    }
+}
+
+test "LSP transport bounds lengths and headers before allocating a body" {
+    for bad in ["Content-Length: 67108865", "Content-Length: 0", "Content-Length: -1", "Content-Type: json", "Content-Length: NaN", "Content-Length: 5\nX: hi"] {
+        let bytes: [u8] = bad
+        assert (try header_length(bytes)).is_err()
+    }
+    let wire = Wire {}
+    wire.rx.push_str("a".repeat(HEADER_LIMIT))
+    assert (try next_frame(mut wire)).is_err()
+}

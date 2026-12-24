@@ -1,0 +1,274 @@
+namespace den.frontend
+
+struct StagedProjection { editor: den.editing.Editor, rows: StagedRows }
+struct StagedRows { kinds: Vec<u8>, hunks: Vec<u64>, replacement: bool }
+
+fn staged_projection(move patch: den.git.StagedPatch) -> StagedProjection {
+    let den.git.StagedPatch { text, kinds, hunks, replacement } = move patch
+    StagedProjection { editor: den.editing.Editor.snapshot(move text), rows: StagedRows { kinds, hunks, replacement } }
+}
+
+struct StagedScan { stamp: den.git.StagedStamp, paths: Vec<den.git.ReviewPath>, patch: Option<StagedProjection> }
+
+fn scan_staged(start: str, root: str, current: str) -> StagedScan
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { den.git.Error }
+{
+    let den.git.StagedPaths { stamp, paths, patch } = den.git.staged_paths(start, root, current)?
+    StagedScan { stamp: move stamp, paths: move paths,
+        patch: if move patch is .Some(p) { .Some(staged_projection(move p)) } else { .None } }
+}
+
+fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Result<StagedScan, den.git.Error>, now: u64)
+    needs { std.sys.Fs }
+{
+    if !s.diff.pending || request.epoch != s.diff.epoch { return }
+    s.diff.pending = false
+    if request.origin != s.picker_origin() { return }
+    let scan = match move result {
+        .Ok(scan) => move scan,
+        .Err(err) => { s.staged_error(err, now); return },
+    }
+    try { scan.stamp.validate()? } catch { err => { s.staged_error(err, now); return } }
+    let path = ""
+    let list = DiffList { paths: move scan.paths, visible: request.options.show_list, staged: .Some(move scan.stamp) }
+    if request.refresh {
+        let .Some(i) = s.active_diff() else { return }
+        path = s.diff.views[i].path.clone()
+        if move s.diff.views[i].list.take() is .Some(old) {
+            let selected = if old.selected < old.paths.len() { old.paths[old.selected].path.clone() } else { path.clone() }
+            list.selected = old.selected
+            list.select_path(selected)
+            list.top = old.top
+            list.focused = old.focused
+            list.visible = old.visible
+        }
+        if move scan.patch is .Some(patch) {
+            s.publish_staged(move path, request.options, move list, move patch, true, true, now)
+            s.notify("Refreshed Staged changes", now)
+        } else {
+            s.diff.views[i].list = .Some(move list)
+            s.diff.views[i].staged_outdated = !path.is_empty()
+            s.notify(if path.is_empty() { "Refreshed Staged changes" } else { "Current file is no longer in Staged changes · snapshot" }, now)
+        }
+    } else if list.paths.is_empty() {
+        s.publish_staged("", request.options, move list, staged_projection(den.git.StagedPatch { text: "", kinds: [], hunks: [] }),
+            false, false, now)
+        s.notify("No staged text changes", now)
+    } else {
+        if s.active_diff() is .Some(i) { list.select_path(s.diff.views[i].path) }
+        else if s.buffers.get(s.active.id) is .Some(b) { list.select_path(b.path()) }
+        path = list.paths[list.selected].path.clone()
+        if move scan.patch is .Some(patch) {
+            s.publish_staged(move path, request.options, move list, move patch, false, false, now)
+        } else {
+            let .Some(stamp) = list.staged else { return }
+            let watch = stamp.clone()
+            s.queue_staged_open(move path, request.options, move watch, .Some(move list), false, now)
+        }
+    }
+}
+
+@derive(Copy)
+struct StagedRequest { origin: den.picker_ui.Origin, epoch: u64, options: DiffOptions, switching: bool }
+
+fn Session.queue_staged_open(mut s: Session, move path: str, options: DiffOptions, move stamp: den.git.StagedStamp,
+    move initial: Option<DiffList>, switching: bool, now: u64)
+{
+    s.begin_diff_load()
+    let request = StagedRequest { origin: s.picker_origin(), epoch: s.diff.epoch, options, switching }
+    s.diff.queued = .Some(.OpenStaged { request, path, stamp })
+    // Switching keeps the currently shown list intact until validation.
+    s.diff.initial = move initial
+    s.notify("Opening staged Git diff…", now)
+}
+
+fn Session.finish_staged_open(mut s: Session, request: StagedRequest, move path: str, stamp: den.git.StagedStamp,
+    move result: Result<StagedProjection, den.git.Error>, now: u64) needs { std.sys.Fs }
+{
+    if !s.diff.pending || request.epoch != s.diff.epoch { return }
+    s.diff.pending = false
+    let initial = s.diff.initial.take()
+    if request.origin != s.picker_origin() { return }
+    let patch = match move result {
+        .Ok(p) => move p,
+        .Err(err) => { s.staged_error(err, now); return },
+    }
+    try { stamp.validate()? } catch { err => { s.staged_error(err, now); return } }
+    let list = if request.switching && s.active_diff() is .Some(i) { s.diff.views[i].list.take() } else { move initial }
+    let .Some(rows) = move list else { return }
+    rows.select_path(path)
+    rows.focused = false
+    s.publish_staged(move path, request.options, move rows, move patch, request.switching, false, now)
+}
+
+fn Session.publish_staged(mut s: Session, move path: str, options: DiffOptions, move list: DiffList,
+    move patch: StagedProjection, switching: bool, retain_position: bool, now: u64) needs { std.sys.Fs }
+{
+    let .Some(stamp) = list.staged else { return }
+    let root = stamp.root.clone()
+    let current = s.active_diff()
+    if switching && current.is_none() { return }
+    let prefix = repo_prefix(root)
+    let name = if path.starts_with(prefix) { safe_inspection_text(path[prefix.len()..path.len()], false) }
+        else { "Staged changes" }
+    let label = "Git diff · $name [-]"
+    let position = den.windows.Position {}
+    if retain_position && s.buffers.get(s.active.id) is .Some(b) {
+        let source = b.editor().source()
+        let cursor = b.editor().cursor()
+        let row = source.line_of(cursor)
+        let dst = patch.editor.source()
+        if dst.line(std.num.min(row, dst.line_count() - 1)) is .Some(line) {
+            position = den.windows.Position { cursor: std.num.min(line.end, line.start + cursor - source.row_start(cursor)),
+                viewport: s.active.viewport }
+        }
+    }
+    s.prepare_workspace()
+    let StagedProjection { editor, rows } = move patch
+    let id = try { s.buffers.open_snapshot(move label, move editor)? } catch {
+        err => { s.notify(err.message(), now); return },
+    }
+    let visit = den.windows.Visit { item: id, position }
+    if switching && current is .Some(i) {
+        let old = s.diff.views[i].id
+        s.workspace.review_visit(visit, false)
+        s.workspace.forget_review_item(old)
+        s.release_buffer(old, false)
+        s.diff.views[i].id = id
+        s.diff.views[i].path = move path
+        s.diff.views[i].list = .Some(move list)
+        s.diff.views[i].staged_rows = .Some(move rows)
+        s.diff.views[i].staged_outdated = false
+    } else {
+        let return_tab: Option<den.windows.TabId> = if options.here {
+            s.workspace.review_visit(visit, true)
+            .None
+        } else {
+            let previous = s.workspace.active_tab()
+            if s.workspace.new_tab(visit) is .Err(err) {
+                s.release_buffer(id, false)
+                s.notify(err.message(), now)
+                return
+            }
+            .Some(previous)
+        }
+        s.diff.views.push(DiffView { pane: s.workspace.active().id, id, path: move path, root: move root,
+            layout: options.layout, return_tab, list: .Some(move list), staged_rows: .Some(move rows) })
+    }
+    s.workspace.own_review()
+    s.activate_document()
+    s.notify("", now)
+}
+
+fn Session.staged_error(mut s: Session, error: den.git.Error, now: u64) {
+    s.notify("Staged diff: ${safe_inspection_text(error.message, false)}", now)
+}
+
+fn Session.staged_active(s: Session) -> bool {
+    s.buffers.get(s.active.id) is .Some(b) && b.staged_comparison()
+}
+
+fn Session.staged_working_file(mut s: Session, now: u64) {
+    let .Some(i) = s.active_diff() else { return }
+    let v = s.diff.views[i]
+    if v.path.is_empty() { s.notify("No working file for this comparison", now); return }
+    if !s.workspace.can_add_tab() { s.notify("No more tabs can be opened", now); return }
+    let .Some(list) = v.list else { return }
+    let .Some(stamp) = list.staged else { return }
+    let marker = stamp.marker
+    let path = v.path.clone()
+    let root = v.root.clone()
+    let existing = s.buffers.by_path(path)
+    s.begin_diff_load()
+    s.diff.queued = .Some(.StagedWorking(WorkingTarget { origin: s.picker_origin(), epoch: s.diff.epoch,
+        root: move root, path: move path, marker, existing }))
+    s.notify("Opening working file…", now)
+}
+
+struct WorkingTarget {
+    origin: den.picker_ui.Origin, epoch: u64, root: str, path: str, marker: std.sys.Stat, existing: Option<den.buffers.Id>,
+}
+struct WorkingRead { observed: std.sys.Stat, prepared: Option<den.buffers.ReviewRead> }
+
+fn WorkingTarget.read(target: WorkingTarget) -> WorkingRead needs { std.sys.Fs } fails { den.git.Error } {
+    let observed = den.git.staged_working_stamp(target.root, target.path, target.marker)?
+    let prepared: Option<den.buffers.ReviewRead> = if target.existing.is_some() { .None } else {
+        try {
+            .Some(den.buffers.read_review(den.buffers.review_source(target.path, observed)?, observed)?)
+        } catch { err => fail den.git.Error { message: err.message() } }
+    }
+    WorkingRead { observed, prepared }
+}
+
+fn Session.finish_staged_working(mut s: Session, target: WorkingTarget, move result: Result<WorkingRead, den.git.Error>, now: u64)
+    needs { std.sys.Fs }
+{
+    if !s.diff.pending || target.epoch != s.diff.epoch { return }
+    s.diff.pending = false
+    if target.origin != s.picker_origin() { return }
+    let read = match move result {
+        .Ok(read) => move read,
+        .Err(_) => { s.notify("No safe existing working file", now); return },
+    }
+    try {
+        if den.git.staged_working_stamp(target.root, target.path, target.marker)? != read.observed ||
+            s.buffers.by_path(target.path) != target.existing { fail den.git.Error { message: "Working file changed" } }
+    } catch { den.git.Error { .. } => { s.notify("No safe existing working file", now); return } }
+    let id = if target.existing is .Some(id) { id }
+        else if move read.prepared is .Some(prepared) { s.buffers.insert_review(move prepared) }
+        else { return }
+    try {
+        if den.git.staged_working_stamp(target.root, target.path, target.marker)? != read.observed {
+            fail den.git.Error { message: "Working file changed" }
+        }
+    } catch { den.git.Error { .. } => {
+        if target.existing.is_none() { s.release_buffer(id, false) }
+        s.notify("Working file changed", now)
+        return
+    } }
+    s.prepare_workspace()
+    if s.workspace.new_tab(s.resumed_visit(id)) is .Err(err) {
+        if target.existing.is_none() { s.release_buffer(id, false) }
+        s.notify(err.message(), now)
+        return
+    }
+    if target.existing.is_none() { s.bind_navigation(id) }
+    s.activate_document()
+    s.notify("", now)
+}
+
+fn Session.jump_staged_hunk(mut s: Session, back: bool, count: u64, now: u64) -> bool {
+    let .Some(i) = s.active_diff() else { return false }
+    let .Some(rows) = s.diff.views[i].staged_rows else { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return true }
+    let source = buffer.editor().source()
+    let row = source.line_of(buffer.editor().cursor())
+    let lo = 0u64
+    let hi = rows.hunks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let before = if back { rows.hunks[mid] < row } else { rows.hunks[mid] <= row }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    if (back && lo == 0) || (!back && lo == rows.hunks.len()) { s.notify("No further staged hunk", now); return true }
+    let at = if back { lo.saturating_sub(count) } else { std.num.min(lo.saturating_add(count.saturating_sub(1)), rows.hunks.len() - 1) }
+    if source.line(rows.hunks[at]) is .Some(line) {
+        let _ = s.buffers.jump_to(s.active.id, line.start)
+        s.search.view_state.forget_landing()
+        s.park_document()
+    }
+    true
+}
+
+fn paint_staged_header(mut grid: terminal.Grid, area: den.layout.Area, split: bool, outdated: bool, theme: den.theme.Theme) {
+    if area.height == 0 || area.width == 0 { return }
+    let ink = den.view.style(theme.status_foreground, theme.status_background)
+    terminal.clear_rect(mut grid, terminal.rect(area.x, area.y, area.width, 1), ink)
+    let title = if outdated { " HEAD → Index (read-only) · snapshot" } else { " HEAD → Index (read-only)" }
+    let label_split = split && area.width >= 54
+    let width = if label_split { area.width / 2 } else { area.width }
+    let _ = terminal.put_str_clipped(mut grid, area.x, area.y, width, title, ink)
+    if label_split {
+        let _ = terminal.put_str_clipped(mut grid, area.x + width, area.y, area.width - width, "│ Index", ink)
+    }
+}

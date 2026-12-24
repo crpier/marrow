@@ -1,0 +1,158 @@
+namespace den.frontend
+
+@derive(Copy)
+struct NavigationSplice {
+    start: u64,
+    removed: u64,
+    inserted: u64 = 0,
+    removed_lines: u64 = 0,
+    inserted_lines: u64 = 0,
+}
+
+fn command_body(pending: str) -> view str {
+    let at = 0u64
+    while at < pending.len() {
+        let c = pending.byte(at)
+        if c >= '0' && c <= '9' { at += 1 }
+        else if c == '"' && at + 1 < pending.len() { at += 2 }
+        else { break }
+    }
+    pending[at..pending.len()]
+}
+
+fn movement_key(key: den.editing.Key) -> u32 {
+    match key {
+        .Left => 'h', .Right => 'l', .Down => 'j', .Up => 'k', .Home => '0', .End => '$',
+        .Text(part) if part.len() == 1 => part.byte(0).to_u32(),
+        _ => 0,
+    }
+}
+
+fn routine_key(key: den.editing.Key, command: str) -> Option<u64> {
+    let code = movement_key(key)
+    if command.is_empty() {
+        if code != 0 && "hjklwbeWBE0^$+-_{};,".contains(std.text.from_scalar(code)) { return .Some(code.to_u64()) }
+    } else if command == "g" && (code == 'e' || code == 'E' || code == '_') {
+        let lead: u64 = 'g'
+        return .Some((lead << 32) | code.to_u64())
+    } else if command == "f" || command == "F" || command == "t" || command == "T" {
+        if key is .Text(needle) && !needle.is_empty() {
+            let scalar = 0u64
+            for b in 0..needle.len() { scalar = (scalar << 8) | needle.byte(b).to_u64() }
+            return .Some((command.byte(0).to_u64() << 32) | scalar)
+        }
+    }
+    .None
+}
+
+fn Session.navigation_splice(mut s: Session, id: den.buffers.Id, patch: NavigationSplice, continuing: bool) {
+    if patch.removed == 0 && patch.inserted == 0 { return }
+    s.navigation.jumps.splice(id, patch.start, patch.removed, patch.inserted)
+    s.navigation.marks.splice(id, patch.start, patch.removed, patch.inserted, continuing)
+    if s.navigation.index(id) is .Some(i) {
+        s.navigation.loaded[i].moved_marks = true
+        s.navigation.loaded[i].remap_mark_rows(patch)
+    }
+}
+
+fn Session.remap_navigation_edit(mut s: Session, generation: u64, continuing: bool) -> bool {
+    s.remap_buffer_edit(s.active.id, generation, continuing)
+}
+
+fn Session.remap_buffer_edit(mut s: Session, id: den.buffers.Id, generation: u64, continuing: bool) -> bool {
+    let .Some(buffer) = s.buffers.get(id) else { return false }
+    let editor = buffer.editor()
+    s.track_buffer_diagnostics(id, generation)
+    let .Some(edits) = editor.key_splices(generation) else { return false }
+    if edits.len == 0 { return false }
+    if id != s.active.id || s.workspace.has_parked_position(id, s.active.pane) {
+        s.workspace.remap_live(id, editor.source(), edits, s.active.pane)
+    }
+    for i in 0..edits.len {
+        let patch = edits[i]
+        if id == s.active.id { s.active.viewport.wrap_splice(patch.start) }
+        s.navigation_splice(id, NavigationSplice { start: patch.start, removed: patch.removed, inserted: patch.inserted,
+            removed_lines: patch.removed_lines, inserted_lines: patch.inserted_lines }, continuing || i != 0)
+    }
+    true
+}
+
+fn Session.document_input(mut s: Session, key: den.editing.Key, now: u64,
+    display: Option<den.editing.DisplayInput> = .None)
+{
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    if s.explorer.index(id) is .Some(i) { s.edit_explorer(i, key, now, display); return }
+    if buffer.pi_private() {
+        if buffer.pi_prompt && s.pi.identity.is_none() {
+            s.notify("Wait for a verified Pi recipient before composing", now)
+            return
+        }
+        let cursor = buffer.editor().cursor()
+        let handled = s.buffers.handle(id, key, display)
+        if s.buffers.get(id) is .Some(after) {
+            if !handled && after.read_only() { s.notify(after.read_only_message(), now) }
+            if after.pi_transcript() {
+                if key is .Text("G") && after.editor().mode() is .Normal { s.pi.follow_tail = true }
+                else if cursor != after.editor().cursor() { s.pi.follow_tail = false }
+            }
+        }
+        s.search.view_state.forget_landing()
+        s.park_document()
+        return
+    }
+    if buffer.read_only() {
+        let handled = s.buffers.handle(id, key, display)
+        if !handled && s.buffers.get(id) is .Some(snapshot) { s.notify(snapshot.read_only_message(), now) }
+        s.search.view_state.forget_landing()
+        s.park_document()
+        return
+    }
+    let editor = buffer.editor()
+    let mode = editor.mode()
+    let pending = editor.pending()
+    let command = command_body(pending)
+    let cursor = editor.cursor()
+    let generation = editor.text_revision()
+    let code = movement_key(key)
+    let visual: Option<den.editing.SelectedSpan> = if mode is .Visual(_) { editor.visual_endpoints() } else { .None }
+    let _ = s.buffers.handle(id, key, display)
+    let .Some(after) = s.buffers.get(id) else { return }
+    let landed = after.editor().cursor()
+    let next = after.editor().mode()
+    // An Insert boundary can commit a revision without changing live bytes.
+    // Refused commands and stale undo/redo requests must not remap anything.
+    let edited = after.editor().text_revision() != generation
+    let continuing = mode == .Insert && s.navigation.insert_changed
+    if mode is .Visual(_) && !(next is .Visual(_)) && visual is .Some(span) {
+        s.navigation.marks.visual(id, span.start, span.end)
+        if code == 'y' || code == 'Y' { s.navigation.marks.yanked(id, span.start, span.end) }
+    }
+    let changed = edited && s.remap_navigation_edit(generation, continuing)
+    if !edited && mode == .Insert && next != .Insert { s.track_diagnostics(generation) }
+    if next == .Insert {
+        if mode != .Insert {
+            s.navigation.insert_changed = changed
+            if changed && (code == 'o' || code == 'O') {
+                let .Some(after) = s.buffers.get(id) else { return }
+                s.navigation.marks.open_line(id, after.editor().source().row_start(landed))
+            }
+        } else if changed { s.navigation.insert_changed = true }
+        else if cursor != landed { s.navigation.insert_changed = false }
+    } else if mode == .Insert {
+        s.navigation.marks.insert_exit(id, if changed { landed } else { cursor }, continuing || changed)
+        s.navigation.insert_changed = false
+    }
+    if mode == .Normal && next == .Normal && cursor != landed && !changed {
+        if (command.is_empty() && code == 'G') || (command == "g" && code == 'g') {
+            s.record_jump(.Loaded { buffer: id, offset: cursor })
+        } else if routine_key(key, command) is .Some(motion) {
+            s.navigation.jumps.movement(s.active.pane, id, motion, modal_count(pending) ?? 1, cursor, landed, now)
+        } else { s.navigation.jumps.end_run(s.active.pane) }
+    } else if changed || mode != .Normal || key is .Escape | .Cancel ||
+        (routine_key(key, command).is_none() && !(code >= '0' && code <= '9')) {
+        s.navigation.jumps.end_run(s.active.pane)
+    }
+    s.search.view_state.forget_landing()
+    s.queue_search_refresh(now)
+}

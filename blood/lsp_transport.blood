@@ -1,0 +1,182 @@
+namespace den.lsp
+
+priv const HEADER_LIMIT: u64 = 8 * 1024
+priv const FRAME_LIMIT: u64 = 64 * 1024 * 1024
+priv const QUEUE_LIMIT: u64 = FRAME_LIMIT + HEADER_LIMIT
+priv const WRITE_BUDGET: u64 = 64 * 1024
+priv const IO_STALL_NS: u64 = 5_000_000_000
+
+priv struct Wire {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    start: u64 = 0,
+    length: Option<u64> = .None,
+    read_progress: u64 = 0,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    write_progress: u64 = 0,
+}
+
+priv fn invalid_lsp(reason: str) -> std.sys.IoError { std.sys.io(.Invalid, reason) }
+
+priv fn enqueue_frame(mut wire: Wire, body: [u8]) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if body.len == 0 || body.len > FRAME_LIMIT { fail invalid_lsp("invalid LSP message size") }
+    let header = "Content-Length: ${body.len}\r\n\r\n"
+    let size = header.len() + body.len
+    if wire.tx.len() == wire.sent {
+        wire.tx.clear()
+        wire.sent = 0
+        wire.write_progress = std.sys.Clock.now()
+    } else if size > QUEUE_LIMIT - wire.tx.len() && wire.sent >= wire.tx.len() / 2 {
+        wire.tx = remaining_bytes(wire.tx, wire.sent)
+        wire.sent = 0
+    }
+    if size > QUEUE_LIMIT - wire.tx.len() { fail std.sys.io(.WouldBlock, "LSP output queue is full") }
+    wire.tx.push_str(header)
+    wire.tx.push_bytes(body)
+}
+
+priv fn remaining_bytes(bytes: std.bytes.Bytes, from: u64) -> std.bytes.Bytes {
+    let rest = std.bytes.Bytes.with_capacity(bytes.len() - from)
+    rest.push_bytes(bytes.view_of()[from..bytes.len()])
+    rest
+}
+
+priv fn flush_wire(mut wire: Wire, mut child: std.sys.IoChild) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let limit = std.num.min(wire.tx.len(), wire.sent + WRITE_BUDGET)
+    // Bound syscall count as well as payload bytes for a rapidly draining peer.
+    for _ in 0..8 {
+        if wire.sent == limit { break }
+        let n = try { child.write_some(wire.tx.view_of()[wire.sent..limit])? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock { 0u64 } else { fail std.sys.io(kind, path) }
+            },
+        }
+        if n == 0 { break }
+        wire.sent += n
+        wire.write_progress = std.sys.Clock.now()
+    }
+    if wire.sent == wire.tx.len() {
+        wire.tx.clear()
+        wire.sent = 0
+    } else if std.sys.Clock.now().saturating_sub(wire.write_progress) >= IO_STALL_NS {
+        fail std.sys.io(.TimedOut, "language server stopped reading its input")
+    }
+}
+
+@derive(Copy)
+priv enum ReadStep { Pending, Data, Eof }
+
+priv fn read_wire(mut wire: Wire, mut child: std.sys.IoChild) -> ReadStep needs { std.sys.Clock } fails { std.sys.IoError } {
+    if wire.start == wire.rx.len() {
+        wire.rx.clear()
+        wire.start = 0
+    } else if wire.start > 0 {
+        wire.rx = remaining_bytes(wire.rx, wire.start)
+        wire.start = 0
+    }
+    try {
+        if child.read_stdout_within(mut wire.rx, 0)? == 0 { .Eof } else {
+            wire.read_progress = std.sys.Clock.now()
+            .Data
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .TimedOut || kind is .WouldBlock) { fail std.sys.io(kind, path) }
+            if (!wire.rx.is_empty() || wire.length.is_some()) &&
+                std.sys.Clock.now().saturating_sub(wire.read_progress) >= IO_STALL_NS {
+                fail std.sys.io(.TimedOut, "language server stalled inside an LSP frame")
+            }
+            .Pending
+        },
+    }
+}
+
+priv fn next_frame(mut wire: Wire) -> Option<str> fails { std.sys.IoError } {
+    if wire.length.is_none() {
+        let bytes = wire.rx.view_of()
+        let stop = std.num.min(bytes.len, wire.start + HEADER_LIMIT)
+        let at = wire.start
+        while at + 4 <= stop {
+            if bytes[at] == '\r' && bytes[at + 1] == '\n' && bytes[at + 2] == '\r' && bytes[at + 3] == '\n' {
+                wire.length = .Some(header_length(bytes[wire.start..at])?)
+                wire.start = at + 4
+                break
+            }
+            at += 1
+        }
+        if wire.length.is_none() {
+            if stop - wire.start >= HEADER_LIMIT { fail invalid_lsp("oversized LSP header") }
+            return .None
+        }
+    }
+    let length = wire.length ?? 0
+    if wire.rx.len() - wire.start < length { return .None }
+    let end = wire.start + length
+    let body = try { std.text.from_utf8_slice(wire.rx.view_of()[wire.start..end])? } catch {
+        _ => fail invalid_lsp("invalid UTF-8 in LSP message"),
+    }
+    wire.start = end
+    wire.length = .None
+    .Some(move body)
+}
+
+priv fn header_length(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+    for b in bytes {
+        if b >= 127u8 || (b < ' ' && b != '\r' && b != '\n' && b != '\t') {
+            fail invalid_lsp("non-ASCII LSP header")
+        }
+    }
+    let header = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail invalid_lsp("invalid LSP header") }
+    let length: Option<u64> = .None
+    for line in header.split("\r\n") {
+        if line.contains("\r") || line.contains("\n") { fail invalid_lsp("invalid LSP header line") }
+        let colon = try { line.find(":")? } catch { _ => fail invalid_lsp("missing LSP header delimiter") }
+        if colon == 0 { fail invalid_lsp("empty LSP header name") }
+        if std.text.ascii_lower_str(line[0..colon].clone()) != "content-length" { continue }
+        if length.is_some() { fail invalid_lsp("duplicate LSP Content-Length") }
+        let value = line[colon + 1..line.len()].trim()
+        if value.is_empty() { fail invalid_lsp("empty LSP Content-Length") }
+        let n = 0u64
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if b < '0' || b > '9' { fail invalid_lsp("invalid LSP Content-Length") }
+            n = n * 10 + (b - '0').to_u64()
+            if n > FRAME_LIMIT { fail invalid_lsp("oversized LSP message") }
+        }
+        if n == 0 { fail invalid_lsp("empty LSP message") }
+        length = .Some(n)
+    }
+    let .Some(n) = length else { fail invalid_lsp("missing LSP Content-Length") }
+    n
+}
+
+priv fn push_json_string(mut bytes: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut bytes, text, std.json.PutStrOptions {})
+}
+
+priv fn message(method: str, id: Option<u64>) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    push_json_string(mut bytes, method)
+    if id is .Some(value) {
+        bytes.push_str(",\"id\":")
+        bytes.push_u64(value)
+    }
+    bytes.push_str(",\"params\":")
+    bytes
+}
+
+priv fn push_position(mut bytes: std.bytes.Bytes, p: Position) {
+    bytes.push_str("{\"line\":")
+    bytes.push_u64(p.line)
+    bytes.push_str(",\"character\":")
+    bytes.push_u64(p.character)
+    bytes.push_byte('}')
+}
+
+priv fn send_params(mut wire: Wire, method: str, id: Option<u64>, params: str) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let body = message(method, id)
+    body.push_str(params)
+    body.push_byte('}')
+    enqueue_frame(mut wire, body.view_of())?
+}

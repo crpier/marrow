@@ -1,0 +1,127 @@
+namespace den.navigation
+
+priv fn loaded(buffer: den.buffers.Id, offset: u64) -> Location { .Loaded { buffer, offset } }
+
+priv fn planned(move trip: Option<Travel>, target: Location) -> bool {
+    trip is .Some(plan) && plan.target == target
+}
+
+test "navigation jumps cross buffers, follow edits and retain a forward return point" {
+    provide { std.sys.Host } {
+        let buffers = den.buffers.Store.new()
+        let a = buffers.open("")?
+        let b = buffers.open("")?
+        assert a != b
+        let p = den.layout.PaneId { value: 0 }
+        let j = Jumps.new()
+        j.record(p, loaded(a, 9), 1)
+        let .Some(back) = j.plan(p, .Some(loaded(b, 5)), .Back, 1, 2) else { assert false; return }
+        assert back.target == loaded(a, 9)
+        assert j.finish(move back, .Some(loaded(b, 5)))
+        assert j.previous(p) == .Some(loaded(b, 5))
+        j.splice(a, 6, 0, 1)
+        let .Some(forward) = j.plan(p, .Some(loaded(a, 10)), .Forward, 1, 3) else { assert false; return }
+        assert forward.target == loaded(b, 5)
+        assert j.finish(move forward, .Some(loaded(a, 10)))
+        assert planned(j.plan(p, .Some(loaded(b, 5)), .Back, 1, 4), loaded(a, 10))
+        j.unload(a, "/a", "aaa\n  λambda")
+        let entry = SavedPosition { path: "/a", line: 1, column: 6, timestamp: 1 }
+        assert planned(j.plan(p, .Some(loaded(b, 5)), .Back, 1, 5), entry.location())
+        let outgoing = j.outgoing(.Some(loaded(b, 5)), 6, |_, _| .None)
+        assert outgoing.len() == 1 && outgoing[0] == entry
+    }
+}
+
+test "navigation splits copy trails and counted travel while definitions and nearby stay independent" {
+    provide { std.sys.Host } {
+        let buffers = den.buffers.Store.new()
+        let doc = buffers.open("")?
+        let p = den.layout.PaneId { value: 0 }
+        let split = den.layout.PaneId { value: 1 }
+        let j = Jumps.new()
+        j.record(p, loaded(doc, 0), 1)
+        j.record(p, loaded(doc, 3), 2)
+        j.push_definition(p, loaded(doc, 3))
+        j.movement(p, doc, 0, 1, 7, 8, 0)
+        j.movement(p, doc, 0, 1, 8, 9, 400000000)
+        j.movement(p, doc, 1, 1, 9, 10, 401000000)
+        j.split(p, split)
+        assert j.nearby_back(split, doc, 10).is_none()
+        assert j.nearby_back(p, doc, 10) == .Some(9)
+        assert j.nearby_back(p, doc, 9) == .Some(7)
+        assert j.nearby_back(p, doc, 7).is_none()
+        j.movement(p, doc, 0, 1, 7, 8, 600000000)
+        j.end_run(p)
+        j.movement(p, doc, 0, 1, 8, 9, 600000100)
+        assert j.nearby_back(p, doc, 9) == .Some(8)
+        assert j.nearby_back(p, doc, 8) == .Some(7)
+        assert j.pop_definition(split) == .Some(loaded(doc, 3))
+        assert j.pop_definition(split).is_none()
+        assert j.pop_definition(p) == .Some(loaded(doc, 3))
+        j.record(split, loaded(doc, 7), 3)
+        let .Some(back) = j.plan(split, .Some(loaded(doc, 17)), .Back, 2, 4) else { assert false; return }
+        assert back.target == loaded(doc, 3)
+        assert j.finish(move back, .Some(loaded(doc, 17)))
+        assert planned(j.plan(split, .Some(loaded(doc, 3)), .Forward, 1, 5), loaded(doc, 7))
+        assert planned(j.plan(p, .Some(loaded(doc, 7)), .Back, 1, 5), loaded(doc, 3))
+        j.record(split, loaded(doc, 3), 6) // Do not truncate newer stops.
+        assert planned(j.plan(split, .Some(loaded(doc, 25)), .Back, 2, 7), loaded(doc, 17))
+        j.remove(split)
+        assert j.plan(split, .None, .Back, 1, 8).is_none()
+        assert planned(j.plan(p, .Some(loaded(doc, 7)), .Back, 1, 8), loaded(doc, 3))
+    }
+}
+
+test "navigation restores saved origins and forgets missing targets without moving" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-nav-jumps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = temp.join("a")?
+        let b = temp.join("missing")?
+        let c = temp.join("c")?
+        let state = temp.join("state")?
+        std.sys.write_text(a, "one\n  é👩‍💻!")?
+        std.sys.write_text(c, "third")?
+        let a_at = SavedPosition { path: a.clone(), line: 1, column: 7, timestamp: 1 }
+        let b_at = SavedPosition { path: b.clone(), line: 0, column: 0, timestamp: 2 }
+        let c_at = SavedPosition { path: c.clone(), line: 0, column: 0, timestamp: 3 }
+        merge(state, State { jumps: [a_at.clone(), b_at.clone(), c_at] })?
+        let saved = load(state)?
+        let buffers = den.buffers.Store.new()
+        let active = buffers.open(c)?
+        let current = loaded(active, 0)
+        let pane = den.layout.PaneId { value: 0 }
+        let j = Jumps.new()
+        j.seed(pane, saved.jumps.view_of())
+        j.bind(active, c, "third")
+        let .Some(miss) = j.plan(pane, .Some(current.clone()), .Back, 1, 4) else { assert false; return }
+        assert miss.target == b_at.location() && open_existing(b).is_none()
+        assert j.forget(miss) && j.previous(pane).is_none()
+        let .Some(trip) = j.plan(pane, .Some(current.clone()), .Back, 1, 5) else { assert false; return }
+        assert trip.target == a_at.location()
+        let .Some(file) = open_existing(a) else { assert false; return }
+        assert a_at.offset(file.text()) == "one\n  é".len()
+        assert j.finish(move trip, .Some(current.clone()))
+        assert planned(j.plan(pane, .None, .Forward, 1, 6), current)
+        assert !std.sys.Fs.exists(b)?
+        assert j.outgoing(.None, 7, |_, _| .None).is_empty()
+    }
+}
+
+test "navigation bounds pane origins without dropping the extra return point" {
+    provide { std.sys.Host } {
+        let buffers = den.buffers.Store.new()
+        let doc = buffers.open("")?
+        let p = den.layout.PaneId { value: 0 }
+        let j = Jumps.new()
+        for i in 0..105 { j.record(p, loaded(doc, i), i) }
+        let .Some(back) = j.plan(p, .Some(loaded(doc, 105)), .Back, std.u64.MAX, 106) else { assert false; return }
+        assert back.target == loaded(doc, 5)
+        assert j.finish(move back, .Some(loaded(doc, 105)))
+        assert planned(j.plan(p, .None, .Forward, std.u64.MAX, 107), loaded(doc, 105))
+        let .Some(stale) = j.plan(p, .None, .Forward, 1, 108) else { assert false; return }
+        j.unload(doc, "", "")
+        assert !j.finish(move stale, .None)
+        assert j.previous(p).is_none() && j.plan(p, .None, .Back, 1, 109).is_none()
+    }
+}

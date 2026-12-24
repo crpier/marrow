@@ -1,0 +1,185 @@
+namespace den.frontend
+
+@derive(Copy)
+enum RegisterAction { Put(u8), Clear(u8) }
+
+@derive(Copy)
+enum RegisterInput { Unpainted, Painted, Ready, Pending(RegisterAction) }
+
+@derive(Copy)
+struct RegisterPicker {
+    origin: den.picker_ui.Origin,
+    stamp: u64,
+    epoch: Option<u64>,
+    input: RegisterInput = .Unpainted,
+}
+
+fn Session.ready_register_destination(s: Session) -> bool {
+    if !s.completion.focused { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    if buffer.read_only() || buffer.editor().mode() != .Normal || !buffer.editor().pending().is_empty() {
+        return false
+    }
+    !buffer.pi_private() || (s.pi_tab() && s.pi.identity.is_some() && !s.pi.attaching() && !s.pi.pending)
+}
+
+// Keep Pi's `s` family separate: no ordinary picker opens a file over the draft.
+const PI_PICKER_PREFIX: u8 = 34
+const PI_CHANGED_PREFIX: u8 = 35
+
+fn Session.pi_file_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending: str,
+    launch: str, roam: den.roam.Client, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    if s.picker.prefix is PI_PICKER_PREFIX | PI_CHANGED_PREFIX {
+        if kind == terminal.KEY_PRESS {
+            let prefix = std.mem.replace(mut s.picker.prefix, 0)
+            if !no_modifier(mods) { return true }
+            if prefix == PI_CHANGED_PREFIX {
+                if code == 'c' { s.pi_file_picker(.Changed, launch, roam, now) }
+            } else {
+                match code {
+                    '"' => s.open_registers(now),
+                    'f' => s.pi_file_picker(.Git, launch, roam, now),
+                    'F' => s.pi_file_picker(.Filesystem, launch, roam, now),
+                    'o' => s.pi_recent_paths(launch, roam, now),
+                    'g' => { s.picker.prefix = PI_CHANGED_PREFIX },
+                    _ => {},
+                }
+            }
+        }
+        return true
+    }
+    if s.window_keys.pending() || s.item_prefix != 0 || !pending.is_empty() || code != 's' || mods != 0 { return false }
+    if kind == terminal.KEY_PRESS { s.picker.prefix = PI_PICKER_PREFIX }
+    true
+}
+
+fn Session.open_registers(mut s: Session, now: u64) {
+    if !s.ready_register_destination() {
+        s.notify("Registers need a focused editable buffer with no pending handoff or receipt", now)
+        return
+    }
+    s.begin_picker_input(now)
+    let origin = s.picker_origin()
+    let list = s.picker.control.begin(.Registers, origin)
+    let regs = s.buffers.registers()
+    let _ = s.picker.control.install(list.ticket, den.picker.register_rows(regs))
+    s.picker.registers = .Some(RegisterPicker { origin, stamp: regs.stamp, epoch: s.pi.epoch })
+}
+
+fn Session.close_registers(mut s: Session, now: u64) {
+    s.picker.registers = .None
+    s.picker.register_fresh = .None
+    s.picker.guard_register_repeats = true
+    s.picker.control.close()
+    s.picker_action(.Closed, now)
+}
+
+fn Session.invalidate_registers(mut s: Session) {
+    let .Some(picker) = s.picker.registers else { return }
+    picker.input = .Unpainted
+    s.picker.registers = .Some(picker)
+    s.picker.feedback = ""
+}
+
+fn register_picker_rows(body: den.layout.Area) -> u64 {
+    let list = den.picker_view.geometry(body, false).list
+    if list.width >= 5 { list.height } else { 0 }
+}
+
+fn Session.register_input(mut s: Session, input: den.picker_ui.Input, rows: u64, now: u64) {
+    let .Some(regs) = s.picker.registers else { return }
+    if input is .Edit(.Escape | .Cancel) | .Control('c') {
+        s.close_registers(now)
+        return
+    }
+    let next = regs
+    next.input = .Unpainted
+    if input is .Edit(.Enter) | .Control('d') {
+        if regs.input is .Ready && s.picker.control.register_choice(rows, s.picker_origin()) is .Some(slot) {
+            next.input = .Pending(if input is .Control('d') { .Clear(slot) } else { .Put(slot) })
+            s.picker.draining = true
+        } else if !(regs.input is .Ready) { s.picker.feedback = "Wait for the register selection to be visible" }
+    } else {
+        let action = s.picker.control.handle(input, rows, s.picker_origin())
+        if action is .Closed { s.close_registers(now); return }
+        assert action is .Stay
+    }
+    s.picker.registers = .Some(next)
+}
+
+fn Session.finish_registers(mut s: Session, t: TerminalUi, now: u64) -> bool {
+    let .Some(regs) = s.picker.registers else { return false }
+    let current = s.ready_register_destination() && t.jobs.focused().is_none() &&
+        regs.origin == s.picker_origin() && regs.stamp == s.buffers.registers().stamp &&
+        (!s.pi_tab() || regs.epoch == s.pi.epoch)
+    if !current {
+        s.close_registers(now)
+        s.notify("Register destination changed; reopen :registers", now)
+        return true
+    }
+    if !(regs.input is .Painted | .Pending(_)) { return false }
+    let next = regs
+    next.input = .Ready
+    s.picker.registers = .Some(next)
+    let .Pending(action) = regs.input else { return false }
+    let slot = match action { .Put(name) | .Clear(name) => name }
+    let rows = register_picker_rows(document_body(t))
+    if s.picker.control.register_choice(rows, regs.origin) != .Some(slot) {
+        s.picker.feedback = "Selection no longer visible; choose a register again"
+        return true
+    }
+    if action is .Clear(_) {
+        if s.buffers.clear_register(slot, regs.stamp) {
+            s.picker.control.forget_register(slot, rows)
+            next.stamp = s.buffers.registers().stamp
+            // The replacement selection must have its own visible frame.
+            next.input = .Unpainted
+            s.picker.registers = .Some(next)
+        }
+        return true
+    }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    let generation = buffer.editor().text_revision()
+    match s.buffers.put_register(s.active.id, regs.origin.revision, slot, regs.stamp) {
+        .Applied => { s.finish_external_edit(generation, now); s.park_document(); s.close_registers(now) },
+        .Rich => s.picker.feedback = "This buffer cannot hold source annotations",
+        .Refused => s.picker.feedback = "Put refused: destination or size limit",
+        .Unavailable => { s.close_registers(now); s.notify("Register destination changed; reopen :registers", now) },
+    }
+    true
+}
+
+fn Session.pi_stash(mut s: Session, t: TerminalUi, roam: den.roam.Client, now: u64) {
+    if !(s.pi_tab() && s.pi.tab is .Some(tab) && s.active.id == tab.prompt) {
+        s.notify("Focus the Pi draft before stashing", now)
+        return
+    }
+    s.pi_fence()
+    s.picker.register_fresh = .None
+    s.picker.guard_register_repeats = true
+    if s.pi.attaching() || roam.delivery_pending() || roam.stop_pending() {
+        s.notify("Wait for the pending Pi request; draft kept", now)
+        return
+    }
+    if !s.ready_register_destination() { s.notify("Return to the focused Normal-mode draft to stash", now); return }
+    let layout = s.workspace.geometry(document_body(t))
+    if !(pane_area(layout, s.active.pane) is .Some(area) && area.height > 0 && area.width >= 5) {
+        s.notify("Resize to show the Pi draft before stashing", now)
+        return
+    }
+    let origin = s.picker_origin()
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let generation = buffer.editor().text_revision()
+    match s.buffers.stash_pi_draft(s.active.id, origin.revision) {
+        .Stored(slot) => {
+            s.finish_external_edit(generation, now)
+            s.park_document()
+            let name = std.text.from_scalar(slot.to_u32())
+            s.notify("Stashed Pi draft in [$name] · s\" to recover", now)
+        },
+        .Full => s.notify("All named registers are occupied; clear one in :registers", now),
+        .Empty => s.notify("Pi draft is empty", now),
+        .Unavailable => s.notify("Could not stash this Pi draft; draft kept", now),
+    }
+}

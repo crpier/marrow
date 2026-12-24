@@ -1,0 +1,74 @@
+namespace den.frontend
+
+fn tracked_key(mut s: Session, key: den.editing.Key) { s.document_input(key, 0) }
+
+fn assert_anchors(s: Session, first: u64, second: u64) {
+    assert s.lsp.diagnostics[0].lines[0].anchor == first
+    assert s.lsp.diagnostics[0].lines[1].anchor == second
+}
+
+test "LSP diagnostic line anchors survive right-gravity splices, collapsed rows and undo/redo" {
+    provide { std.sys.Host } {
+        let buffers = den.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        assert s.buffers.replace_range(id, 0, 0, 0, "aaa\nbbb\nccc\n", 0)
+        let .Some(buffer) = s.buffers.get(id) else { assert false; return }
+        let editor = buffer.editor()
+        let node = editor.current_revision()
+        let live = editor.text_revision()
+        let source = LspRevision { id, revision: buffer.revision() }
+        let batch = DocumentFindings { source, live, node, staged: false, entries: [], errors: [], lines: [
+            den.view.DiagnosticLine { anchor: 0, marks: [.Error], label: "a" },
+            den.view.DiagnosticLine { anchor: 4, marks: [.Warning], label: "b" },
+        ] }
+        batch.checkpoint()
+        s.lsp.diagnostics.push(move batch)
+        tracked_key(mut s, .Text("O"))
+        tracked_key(mut s, .Text("x"))
+        tracked_key(mut s, .Escape)
+        assert_anchors(s, 2, 6)
+        tracked_key(mut s, .Text("u"))
+        assert_anchors(s, 0, 4)
+        tracked_key(mut s, .Text("d"))
+        tracked_key(mut s, .Text("d"))
+        assert_anchors(s, 0, 0)
+        tracked_key(mut s, .Text("u"))
+        assert_anchors(s, 0, 4)
+        tracked_key(mut s, .Redo)
+        assert_anchors(s, 0, 0)
+        tracked_key(mut s, .Text("u"))
+        tracked_key(mut s, .Text("J"))
+        assert s.lsp.diagnostics[0].lines[0].anchor == 0
+        let .Some(joined) = s.buffers.get(id) else { assert false; return }
+        assert joined.editor().source().line_of(s.lsp.diagnostics[0].lines[1].anchor) == 0
+        tracked_key(mut s, .Text("u"))
+        assert_anchors(s, 0, 4)
+    }
+}
+
+test "LSP diagnostic ranges merge only errors, and inline severity and source are stable" {
+    let rows = den.text_store.Text.new("more\ntext")
+    let entries: Vec<Finding> = [
+        Finding { span: den.lsp.ByteSpan { start: 0, end: 3 }, level: .Warning, source: "one", message: "warn" },
+        Finding { span: den.lsp.ByteSpan { start: 1, end: 3 }, level: .Error, source: "two", message: "err\nline" },
+        Finding { span: den.lsp.ByteSpan { start: 2, end: 6 }, level: .Error, source: "one", message: "second" },
+    ]
+    let spans = finding_errors(entries.view_of())
+    assert spans.len() == 1 && spans[0].start == 1 && spans[0].end == 6
+    let brief = finding_lines(entries.view_of(), rows)
+    assert brief.len() == 1 && brief[0].label == "two: err  line"
+    assert brief[0].marks.len() == 3 && brief[0].marks[0] == .Warning && brief[0].marks[2] == .Error
+}
+
+test "LSP help bounds every reply before sanitizing markdown, code and escape sequences" {
+    let hover = den.lsp.Hover { range: .None, parts: [
+        den.lsp.HoverPart.Markdown("```rust\nfn demo()\n```\n"),
+        .Code { language: "rust", value: "\x1b]52;c;payload\x07\x1b[31mfoo\x1b[0m\u{202e}" },
+        .Plain("\tx\r\ny"),
+    ] }
+    assert hover_text(move hover) == "fn demo()\n\nfoo\n\nx\ny"
+    let long = "a".repeat(9000)
+    let huge = den.lsp.Hover { range: .None, parts: [.Plain(move long), .Plain("tail")] }
+    assert hover_text(move huge).len() == 8192
+}

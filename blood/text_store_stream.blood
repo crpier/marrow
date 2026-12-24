@@ -1,0 +1,85 @@
+namespace den.text_store;
+
+priv const READ_BATCH: u64 = 65536
+priv const WRITE_BATCH: u64 = 256 * 1024
+
+@derive(Copy)
+pub struct ReadLimit { pub max_bytes: u64 }
+
+/// Build from the descriptor's current position until EOF. Errors publish no
+/// partial Text. The limit, if set, permits one additional byte only to test
+/// for EOF. Malformed offsets are relative to the beginning of this read.
+/// Caller owns the descriptor and file-open/identity policy.
+pub fn Text.read(fd: std.os.Fd, max_bytes: u64 = u64.MAX) -> Text
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ReadLimit }
+{
+    let t = Text.new("")
+    let buf = std.bytes.Bytes.with_capacity(READ_BATCH + TARGET)
+    let consumed = 0u64
+    loop {
+        let left = max_bytes - consumed - buf.len()
+        let request = if left < READ_BATCH { left + 1 } else { READ_BATCH }
+        let got = std.sys.Fs.read_some_max(fd, mut buf, request)?
+        if got > left { fail ReadLimit { max_bytes } }
+        let at = 0u64
+        while buf.len() - at > TARGET || (got == 0 && at < buf.len()) {
+            let cut = at + std.num.min(buf.len() - at, TARGET)
+            let end = cut
+            if cut < buf.len() {
+                let bytes = buf.view_of()
+                while (bytes[end] & 0xc0) == 0x80 {
+                    if cut - end == 3 {
+                        // This run cannot be part of a valid scalar. Validate
+                        // the original prefix to report the actual bad byte.
+                        end = cut
+                        break
+                    }
+                    end -= 1
+                }
+            }
+            let piece = try { buf.to_str_range(at, end)? } catch {
+                std.Malformed { at: offset } => fail std.Malformed { at: consumed + at + offset },
+            }
+            append_piece(mut t, move piece)
+            at = end
+        }
+        if got == 0 { return move t }
+        consumed += at
+        buf.consume(at)
+    }
+}
+
+/// Stream exactly the live bytes. This deliberately does not own save policy:
+/// the caller chooses and manages a staged descriptor and any sync/rename.
+pub fn Text.write(t: Text, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(parts) = move t.pieces(Span { start: 0, end: t.len() }) else { assert false; return }
+    if t.len() <= WRITE_BATCH {
+        loop {
+            let .Some(block) = parts.next() else { break }
+            std.sys.Fs.write_all(fd, block)?
+        }
+        return
+    }
+    let buffer = std.bytes.Bytes.with_capacity(WRITE_BATCH)
+    loop {
+        let .Some(block) = parts.next() else { break }
+        if block.len() > WRITE_BATCH - buffer.len() {
+            std.sys.Fs.write_all(fd, buffer.view_of())?
+            buffer.clear()
+        }
+        buffer.push_str(block)
+    }
+    if !buffer.is_empty() { std.sys.Fs.write_all(fd, buffer.view_of())? }
+}
+
+/// Same digest as a contiguous snapshot, without one. A digest is not a
+/// replacement for the save path's exact on-disk conflict checks.
+pub fn Text.sha256(t: Text) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    let .Some(parts) = move t.pieces(Span { start: 0, end: t.len() }) else { assert false; return [0; 32] }
+    loop {
+        let .Some(block) = parts.next() else { break }
+        hash.update(block)
+    }
+    hash.finish()
+}

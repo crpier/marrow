@@ -1,0 +1,249 @@
+namespace den.explorer
+
+const APPLY_NS: u64 = 8_000_000_000
+const GIO_NS: u64 = 2_000_000_000
+
+@derive(Copy, Eq)
+enum Operation { Create(Creation), Rename, Trash }
+
+struct Change {
+    // Stable projection identity, including for a not-yet-named creation.
+    key: str,
+    parent: str,
+    lineage: Vec<Identity>,
+    leaf: str,
+    target: str,
+    operation: Operation,
+    observed: Option<std.sys.Stat>,
+}
+
+fn Change.path(c: Change, leaf: str) -> str { if c.parent.is_empty() { leaf.clone() } else { "${c.parent}/$leaf" } }
+
+fn Change.caption(c: Change) -> str {
+    let target = review_path(c.path(c.target))
+    match c.operation {
+        .Create(.File) => "Create file  $target",
+        .Create(.Directory) => "Create dir   $target/",
+        .Trash => "Trash        ${review_path(c.path(c.leaf))}",
+        .Rename => "Rename       ${review_path(c.path(c.leaf))} → $target",
+    }
+}
+
+fn review_path(path: str) -> str {
+    if path == path.trim_view() && !path.contains("→") && !path.contains("\"") && !path.contains("\\") { return path.clone() }
+    let label = "\""
+    for ch in path.chars() {
+        if ch == '"' || ch == '\\' { label.push("\\") }
+        label.push(std.text.from_scalar(ch))
+    }
+    label.push("\"")
+    move label
+}
+
+struct Blocker { path: str, identity: Option<std.sys.FileId> }
+
+struct Apply {
+    root: Root,
+    changes: Vec<Change>,
+    blocked: Vec<Blocker>,
+}
+
+struct Completed { key: str, entry: Option<Entry>, needs_refresh: bool }
+struct Applied { done: Vec<Completed> = [], failure: str = "" }
+
+fn Change.pin_parent(c: Change, root: Root) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { Error }
+{
+    try {
+        let dir = root.pin()?
+        if c.parent.is_empty() { return move dir }
+        let parts = std.text.split_views(c.parent, "/")
+        descend_lineage(move dir, parts.view_of(), c.lineage.view_of())?
+    } catch { std.os.Errno { .. } => fail path_error(), _ => ? }
+}
+
+// Check each ancestor, not just the immediate parent: the original directory
+// can have been moved intact under a substituted ancestor since the scan.
+fn descend_lineage(move dir: std.os.DirFd, parts: [view str], expected: [Identity]) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { std.os.Errno, Error }
+{
+    if parts.len == 0 { return move dir }
+    defer std.os.DirFd.close_quiet(move dir)
+    if parts.len != expected.len || !safe_component(parts[0]) { fail path_error() }
+    let sub = dir.open_dir_at_nofollow(parts[0])?
+    let actual = try { dir_identity(sub)? } catch { e => { std.os.DirFd.close_quiet(move sub); fail e } }
+    if actual != expected[0] { std.os.DirFd.close_quiet(move sub); fail path_error() }
+    descend_lineage(move sub, parts[1..], expected[1..])?
+}
+
+fn observe_child(dir: std.os.DirFd, name: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
+    try { .Some(std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)) }
+    catch { std.os.Errno { code } if code == std.os.ENOENT => .None, _ => ? }
+}
+
+fn Change.check(c: Change, parent: std.os.DirFd) needs { std.os.Libc } fails { Error, std.os.Errno } {
+    if !(c.operation is .Create(_)) {
+        if !safe_component(c.leaf) || !safe_relative(c.path(c.leaf)) { fail path_error() }
+        let .Some(snapshot) = c.observed else { fail path_error() }
+        if snapshot.kind != .File || observe_child(parent, c.leaf)? != .Some(snapshot) {
+            fail Error { message: "Source changed: ${c.path(c.leaf)}" }
+        }
+    }
+    if !(c.operation is .Trash) {
+        let target = c.path(c.target)
+        if !safe_component(c.target) || !safe_relative(target) { fail path_error() }
+        if observe_child(parent, c.target)?.is_some() { fail Error { message: "Destination exists: $target" } }
+    }
+}
+
+fn Apply.preflight(job: Apply, deadline: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { Error }
+{
+    if job.changes.is_empty() || job.changes.len() > PLAN_LIMIT { fail Error { message: "Invalid Explorer plan size" } }
+    let targets = Set.new<str>()
+    let sources = Vec.new<std.sys.FileId>()
+    let rename = false
+    let trash = false
+    for c in job.changes {
+        if std.sys.Clock.now() >= deadline { fail apply_budget() }
+        try {
+            let parent = c.pin_parent(job.root)?
+            defer std.os.DirFd.close_quiet(move parent)
+            c.check(parent)?
+        } catch { std.os.Errno { code } => fail change_errno(c, code), _ => ? }
+        if !(c.operation is .Trash) && !targets.insert(c.path(c.target)) {
+            fail Error { message: "Duplicate destination: ${c.path(c.target)}" }
+        }
+        if c.observed is .Some(st) && st.file_id() is .Some(id) {
+            if sources.contains(id) { fail Error { message: "Multiple operations refer to the same file identity" } }
+            sources.push(id)
+        }
+        rename = rename || c.operation == .Rename
+        trash = trash || c.operation == .Trash
+    }
+    job.check_buffers(job.changes.view_of(), sources.view_of(), deadline)?
+    if rename && !rename_supported() { fail rename_unavailable() }
+    if !trash { return "" }
+    if !std.os.linux() { fail Error { message: "Explorer Trash is available only on Linux with gio" } }
+    let .Some(gio) = std.sys.which("gio", .AllowScripts) else { fail Error { message: "Explorer Trash unavailable: gio not on PATH" } }
+    if !gio.starts_with("/") { fail Error { message: "Explorer Trash needs an absolute gio executable on PATH" } }
+    run_gio(gio, ["help", "trash"], deadline)?
+    move gio
+}
+
+// The store is fenced while publishing. Re-observe dirty aliases before
+// each operation because their backing names could still be rebound outside Den.
+fn Apply.check_buffers(job: Apply, changes: [Change], sources: [std.sys.FileId], deadline: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error }
+{
+    for b in job.blocked {
+        if std.sys.Clock.now() >= deadline { fail apply_budget() }
+        if (b.identity is .Some(id) && sources.any(|source| source == id)) ||
+            changes.any(|c| (!(c.operation is .Trash) && absolute(job.root.path(), c.path(c.target)) == b.path) ||
+                (!(c.operation is .Create(_)) && absolute(job.root.path(), c.path(c.leaf)) == b.path)) {
+            fail Error { message: "Unsaved edits in affected buffer: ${b.path}" }
+        }
+        if !sources.is_empty() {
+            let current = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b.path))?.file_id() }
+                catch { std.sys.IoError { kind } if kind is .NotFound => .None,
+                    _ => fail Error { message: "Cannot verify unsaved buffer path: ${b.path}" } }
+            if current is .Some(id) && sources.any(|source| source == id) {
+                fail Error { message: "Unsaved edits in affected buffer: ${b.path}" }
+            }
+        }
+    }
+}
+
+fn run_gio(program: str, move args: Vec<str>, deadline: u64)
+    needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let remaining = deadline.saturating_sub(std.sys.Clock.now())
+    if remaining == 0 { fail apply_budget() }
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = std.num.min(remaining, GIO_NS)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let result = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind } => fail Error { message: "gio: ${kind.message()}" },
+    }
+    if result.timed_out { fail Error { message: "gio timed out" } }
+    if !(result.status is .Code { code: 0 }) { fail Error { message: "gio refused Trash" } }
+}
+
+fn apply_budget() -> Error { Error { message: "Explorer apply exceeded its time budget" } }
+
+fn change_errno(c: Change, code: i32) -> Error {
+    Error { message: "${c.caption()}: ${std.sys.io_of(code, "").kind.message()}" }
+}
+
+fn Change.publish(c: Change, root: Root, gio: str, deadline: u64) -> Completed
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, RenameSys } fails { Error }
+{
+    if std.sys.Clock.now() >= deadline { fail apply_budget() }
+    try {
+        let parent = c.pin_parent(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        c.check(parent)?
+        let entry: Option<Entry> = match c.operation {
+            .Create(kind) => c.create(parent, kind, root.identity)?,
+            .Rename => publish_rename(c, parent, root.identity)?,
+            .Trash => {
+                // gio needs the real original pathname for restore metadata.
+                // A pinned /proc path would put an unusable Path in Trash.
+                let path = absolute(root.path(), c.path(c.leaf))
+                run_gio(gio, ["trash", "--", move path], deadline)?
+                .None
+            },
+        }
+        let needs_refresh = c.operation != .Trash && entry.is_none()
+        Completed { key: c.key.clone(), entry: move entry, needs_refresh }
+    } catch { std.os.Errno { code } => fail change_errno(c, code), _ => ? }
+}
+
+fn Change.create(c: Change, parent: std.os.DirFd, kind: Creation, root: Identity) -> Option<Entry>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let st: Option<std.sys.Stat> = if kind == .Directory {
+        parent.mkdir_at_bytes(c.target, 0o777u32)?
+        try { observe_child(parent, c.target)? } catch { std.os.Errno { .. } => .None }
+    } else {
+        let fd = parent.open_at_bytes(c.target, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() |
+            std.os.O_CLOEXEC, 0o666u32)?
+        defer std.os.close_quiet(move fd)
+        try { .Some(std.sys.stat_meta(fd.fstat()?)) } catch { std.os.Errno { .. } => .None }
+    }
+    // Creation succeeded regardless of whether it could still be observed.
+    if st is .Some(stat) && stat.kind == (if kind == .Directory { std.sys.FileKind.Dir } else { std.sys.FileKind.File }) &&
+        stat.file_id().is_some() {
+        let owner = if c.lineage.is_empty() { root }
+            else { c.lineage[c.lineage.len() - 1] }
+        let path = c.path(c.target)
+        return .Some(Entry { name_at: path.len() - c.target.len(), depth: c.lineage.len(), path: move path,
+            directory: kind == .Directory, identity: Identity { device: stat.dev, inode: stat.inode }, parent: owner,
+            observed: if kind == .File { .Some(stat) } else { .None } })
+    }
+    .None
+}
+
+fn Apply.run(job: Apply) -> Applied needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, RenameSys } {
+    let deadline = std.sys.Clock.now().saturating_add(APPLY_NS)
+    let result = Applied {}
+    let gio = try { job.preflight(deadline)? } catch { e => { result.failure = e.message.clone(); return move result } }
+    for i in 0..job.changes.len() {
+        let c = job.changes[i]
+        try {
+            let source: Vec<std.sys.FileId> = []
+            if !job.blocked.is_empty() && c.observed is .Some(st) && st.file_id() is .Some(id) { source.push(id) }
+            job.check_buffers(job.changes.view_of()[i..i + 1], source.view_of(), deadline)?
+            result.done.push(c.publish(job.root, gio, deadline)?)
+        } catch {
+            e => {
+                result.failure = "${c.caption()}: ${e.message}"
+                if c.operation == .Trash { result.failure.push("; check the original path and Trash before retrying") }
+                break
+            },
+        }
+    }
+    move result
+}

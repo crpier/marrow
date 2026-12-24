@@ -1,0 +1,304 @@
+namespace den.git
+
+// A read is pinned to one checkout, index and HEAD. The worker checks the
+// resolved OID again after reading; the UI only rechecks metadata, never Git.
+struct StagedStamp {
+    root: str,
+    marker: std.sys.Stat,
+    commit: Option<str>,
+    watched: Vec<StagedWatch>,
+}
+
+struct StagedWatch { path: std.path.OsPath, stamp: Option<std.sys.Stat> }
+
+fn StagedWatch.read(path: std.path.OsPath) -> StagedWatch needs { std.sys.Fs } fails { Error } {
+    let stamp = stat_optional(path)?
+    if stamp is .Some(st) && st.kind != .File { fail Error { message: "Unsupported Git metadata path" } }
+    StagedWatch { path: path.clone(), stamp }
+}
+
+fn StagedStamp.validate(s: StagedStamp) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.sys.Fs.resolve(s.root)? != s.root || checkout_marker(s.root)? != s.marker {
+            fail stale_staged()
+        }
+    } catch { std.sys.IoError { .. } => fail stale_staged(), _ => ? }
+    for entry in s.watched { if stat_optional(entry.path)? != entry.stamp { fail stale_staged() } }
+}
+
+fn stale_staged() -> Error { Error { message: "Git checkout, HEAD or index changed; refresh Staged changes" } }
+
+fn StagedStamp.recheck(s: StagedStamp, repo: Repository, now: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    check_worktree(repo, now)?
+    if head(repo, now)? != s.commit { fail stale_staged() }
+    s.validate()?
+}
+
+fn staged_stamp(repo: Repository, now: u64) -> StagedStamp
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let marker = checkout_marker(repo.directory)?
+    let index = index_path(repo, now)?
+    let watched: Vec<StagedWatch> = [StagedWatch.read(index)?]
+    if watched[0].stamp is .Some(st) && st.len > INDEX_LIMIT { fail Error { message: "Unsupported Git index" } }
+    for name in ["HEAD", "packed-refs", "commondir", "config", "config.worktree"] {
+        watched.push(StagedWatch.read(staged_git_path(repo, name, now)?)?)
+    }
+    if watched[1].stamp.is_none() { fail stale_staged() }
+    let format = run(repo.directory, ["config", "--get", "extensions.refStorage"], PATH_LIMIT, now)?
+    if !(exited(format, 1) || (exited(format, 0) && std.bytes.eq(lf_record(format.stdout)?, "files"))) {
+        fail Error { message: "Staged changes requires Git's files ref storage" }
+    }
+    let direct = run(repo.directory, ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"], PATH_LIMIT, now)?
+    if exited(direct, 0) {
+        let name = utf8(lf_record(direct.stdout)?, "Git HEAD ref")?
+        if !name.starts_with("refs/") {
+            fail Error { message: "Unsupported symbolic Git HEAD" }
+        }
+        let rel = std.path.OsPath.from_str(name)
+        if rel.normalize() != rel { fail malformed("Git HEAD ref") }
+        watched.push(StagedWatch.read(staged_git_path(repo, name, now)?)?)
+        let resolved = run(repo.directory, ["symbolic-ref", "--quiet", "HEAD"], PATH_LIMIT, now)?
+        if !exited(resolved, 0) || !std.bytes.eq(resolved.stdout, direct.stdout) {
+            fail Error { message: "Unsupported symbolic Git HEAD" }
+        }
+    } else if !exited(direct, 1) { fail git_error("Git HEAD ref", direct) }
+    let commit = head(repo, now)?
+    if commit.is_none() && (!exited(direct, 0) || watched[watched.len() - 1].stamp.is_some()) {
+        fail Error { message: "Git HEAD could not be resolved" }
+    }
+    let stamp = StagedStamp { root: repo.directory.clone(), marker, commit, watched }
+    stamp.validate()?
+    move stamp
+}
+
+fn staged_git_path(repo: Repository, name: str, now: u64) -> std.path.OsPath
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let out = run(repo.directory, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()], PATH_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Git metadata path", out) }
+    let path = std.path.OsPath.from_bytes(lf_record(out.stdout)?)
+    if !path.is_absolute() || path.normalize() != path || path.has_nul() { fail malformed("Git metadata path") }
+    move path
+}
+
+struct StagedPaths { stamp: StagedStamp, paths: Vec<ReviewPath>, patch: Option<StagedPatch> }
+
+fn staged_paths(start: str, root: str, current: str) -> StagedPaths
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let now = std.sys.Clock.now()
+    let .Some(repo) = discover_live_directory(start, now)? else { fail Error { message: "No Git worktree for Staged changes" } }
+    if !root.is_empty() && repo.directory != root { fail stale_staged() }
+    let stamp = staged_stamp(repo, now)?
+    // Raw cached records contain only IDs, modes and names. No worktree stat
+    // refresh, filters, diff drivers, textconv or rename pairing. Intent-to-add
+    // is not staged content, and unmerged records do not represent stage 0.
+    let args: Vec<str> = ["diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--no-color", "--no-relative", "-O/dev/null", "--ita-invisible-in-index", "--ignore-submodules=all"]
+    if stamp.commit is .Some(id) { args.push(id.clone()) }
+    args.push("--")
+    let out = run(repo.directory, args, RECORD_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Staged changes listing", out) }
+    let (paths, patch) = try {
+        let cmd = command(repo.directory, ["cat-file", "--batch-command"], now)?
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        let result = try { read_staged_paths(repo, stamp, current, out.stdout, mut child, now)? }
+            catch { err => { child.abort(); fail move err } }
+        child.close_stdin()
+        let status = child.wait()?
+        if !(status is .Code { code: 0 }) { fail Error { message: "Git staged blob scan failed" } }
+        move result
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Git staged blob scan", kind), _ => ? }
+    stamp.recheck(repo, now)?
+    paths.sort_by(|a, b| a.path.cmp(b.path))
+    StagedPaths { stamp, paths: move paths, patch: move patch }
+}
+
+fn read_staged_paths(repo: Repository, stamp: StagedStamp, current: str, raw: [u8], mut child: std.sys.IoChild, now: u64)
+    -> (Vec<ReviewPath>, Option<StagedPatch>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let at = 0u64
+    let budget = REVIEW_SCAN_BYTES
+    let paths: Vec<ReviewPath> = []
+    let seen = Map.new<str, bool>()
+    let scratch = std.bytes.Bytes.new()
+    let patch: Option<StagedPatch> = .None
+    while at < raw.len {
+        if std.sys.Clock.now().saturating_sub(now) >= JOB_NS { fail Error { message: "Staged changes scan timed out" } }
+        let end = std.bytes.find_byte(raw, at, raw.len, 0)
+        if at == end || end == raw.len || raw[at] != ':' { fail malformed("Staged changes") }
+        let header = utf8(raw[at + 1..end], "Git staged record")?
+        let parts = std.text.words_views(header)
+        let last = std.bytes.find_byte(raw, end + 1, raw.len, 0)
+        if last == raw.len || parts.len() != 5 { fail malformed("Staged changes") }
+        let name = std.path.OsPath.from_bytes(raw[end + 1..last])
+        at = last + 1
+        let status = parts[4]
+        if status != "A" && status != "D" && status != "M" { continue }
+        if (!regular_mode(parts[0]) && !(status == "A" && parts[0] == "000000")) ||
+            (!regular_mode(parts[1]) && !(status == "D" && parts[1] == "000000")) || !name.is_valid_utf8() { continue }
+        let file = try { repo.file(name)? } catch { Error { .. } => continue }
+        if !staged_blob_ok(mut child, parts[2].to_owned(), parts[0] == "000000", mut seen, mut scratch, mut budget, now)? ||
+            !staged_blob_ok(mut child, parts[3].to_owned(), parts[1] == "000000", mut seen, mut scratch, mut budget, now)? { continue }
+        if paths.len() >= REVIEW_PATH_LIMIT { fail Error { message: "Staged changes exceeds 8192 paths" } }
+        let path = utf8(file.full_path.view_of(), "Git file path")?
+        if path == current { patch = .Some(staged_patch(file, stamp, now)?) }
+        paths.push(ReviewPath { path, label: den.project.path_label(name) })
+    }
+    (move paths, move patch)
+}
+
+fn regular_mode(mode: str) -> bool { mode == "100644" || mode == "100755" }
+
+fn staged_blob_ok(mut child: std.sys.IoChild, oid: str, absent: bool, mut seen: Map<str, bool>,
+    mut bytes: std.bytes.Bytes, mut budget: u64, now: u64) -> bool needs { std.sys.Clock } fails { Error }
+{
+    if absent { return true }
+    if !valid_oid(oid) { fail malformed("Git staged object ID") }
+    if seen.get_view_str(oid) is .Some(valid) { return valid.to_owned() }
+    if seen.len() >= 2 * REVIEW_PATH_LIMIT { fail Error { message: "Staged changes exceeds its blob budget" } }
+    let size = staged_blob_size(mut child, oid, mut bytes, now)?
+    let valid = if size > TEXT_LIMIT { false } else {
+        if size > budget { fail Error { message: "Staged changes exceeds the 32 MiB scan budget" } }
+        budget -= size
+        bytes.clear()
+        let request = "contents $oid\n"
+        write_staged_blob_request(mut child, request)?
+        let line = staged_blob_line(mut child, mut bytes, now)?
+        if staged_size(bytes.view_of()[0..line], oid)? != size { fail malformed("Git staged blob") }
+        let limit = line + 2 + size
+        while bytes.len() < limit { read_staged_blob(mut child, mut bytes, now)? }
+        let raw = bytes.view_of()
+        if raw.len != limit || raw[limit - 1] != 10 { fail malformed("Git staged blob") }
+        let content = raw[line + 1..limit - 1]
+        std.bytes.find_byte(content, 0, content.len, 0) == content.len && std.bytes.is_valid_utf8(content)
+    }
+    let _ = seen.insert(oid.clone(), valid)
+    valid
+}
+
+// One bulk Git process for the list, but never an unbounded write/read cycle.
+// A single request of at most 74 bytes is outstanding; read and validate its
+// entire response before asking for the next one. Oversized blobs are not read.
+fn staged_blob_size(mut child: std.sys.IoChild, oid: str, mut bytes: std.bytes.Bytes, now: u64) -> u64
+    needs { std.sys.Clock } fails { Error }
+{
+    bytes.clear()
+    let request = "info $oid\n"
+    write_staged_blob_request(mut child, request)?
+    let line = staged_blob_line(mut child, mut bytes, now)?
+    if bytes.len() != line + 1 { fail malformed("Git staged blob header") }
+    staged_size(bytes.view_of()[0..line], oid)?
+}
+
+fn staged_size(line: [u8], oid: str) -> u64 fails { Error } {
+    let prefix = "$oid blob "
+    if line.len <= prefix.len() || !std.bytes.eq(line[0..prefix.len()], prefix) { fail malformed("Git staged blob header") }
+    let pos = prefix.len()
+    let size = try { std.bytes.parse_u64(line, 10, mut pos)? } catch { _ => fail malformed("Git staged blob size") }
+    if pos != line.len { fail malformed("Git staged blob size") }
+    size
+}
+
+fn write_staged_blob_request(mut child: std.sys.IoChild, request: str) fails { Error } {
+    try { child.write_all(request)? } catch { std.sys.IoError { kind, .. } => fail io_error("Git staged blob request", kind) }
+}
+
+fn staged_blob_line(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    loop {
+        let raw = bytes.view_of()
+        let end = std.num.min(raw.len, 128)
+        let lf = std.bytes.find_byte(raw, 0, end, 10)
+        if lf < end { return lf }
+        if end == 128 { fail malformed("Git staged blob header") }
+        read_staged_blob(mut child, mut bytes, now)?
+    }
+}
+
+fn read_staged_blob(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now: u64) needs { std.sys.Clock } fails { Error } {
+    let left = JOB_NS.saturating_sub(std.sys.Clock.now().saturating_sub(now))
+    if left == 0 { fail Error { message: "Staged changes scan timed out" } }
+    try {
+        if child.read_stdout_within(mut bytes, left)? == 0 { fail malformed("Git staged blob response") }
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Git staged blob response", kind), _ => ? }
+}
+
+fn staged_file(root: str, path: str) -> File fails { Error } {
+    let base = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if !path.starts_with(base) { fail Error { message: "Git path is outside the review checkout" } }
+    Repository { directory: root.clone() }.file(std.path.OsPath.from_str(path[base.len()..path.len()]))?
+}
+
+fn open_staged_patch(stamp: StagedStamp, path: str) -> StagedPatch
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    stamp.validate()?
+    let now = std.sys.Clock.now()
+    let file = staged_file(stamp.root, path)?
+    let patch = staged_patch(file, stamp, now)?
+    stamp.recheck(file.repo, now)?
+    move patch
+}
+
+fn staged_patch(file: File, stamp: StagedStamp, now: u64) -> StagedPatch
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let diff = file.staged_at(now)?
+    if diff.commit != stamp.commit || diff.index_path != stamp.watched[0].path { fail stale_staged() }
+    if diff.index.is_none() && diff.base.is_none() || is_intent(diff.index) || diff.index == diff.base {
+        fail Error { message: "File has no staged changes; refresh Staged changes" }
+    }
+    diff.staged_text()
+}
+
+// gf checks the existing worktree entry separately from the review snapshots.
+// This does not read working text or bind a buffer. The UI revalidates the same
+// stat through Store.open_review, including when reusing an existing buffer.
+fn staged_working_stamp(root: str, path: str, marker: std.sys.Stat) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let checkout = checkout_marker(root)?
+    if checkout.kind != marker.kind || checkout.file_id().is_none() || checkout.file_id() != marker.file_id() ||
+        (checkout.kind is .File && checkout != marker) { fail stale_staged() }
+    let file = staged_file(root, path)?
+    let disk = check_live_disk(file)?
+    try {
+        if std.sys.Fs.resolve(path)? != path { fail unsupported_disk() }
+    } catch { std.sys.IoError { .. } => fail unsupported_disk(), _ => ? }
+    disk
+}
+
+struct StagedPatch {
+    text: str,
+    // One byte per logical row: '-' removed, '+' added, ' ' context.
+    kinds: Vec<u8>,
+    hunks: Vec<u64>,
+    replacement: bool = false,
+}
+
+fn Comparison.staged_text(diff: Comparison) -> StagedPatch {
+    let patch = StagedPatch { text: "", kinds: [], hunks: [] }
+    let next = 0u64
+    for h in diff.changes {
+        for row in next..h.new_rows.start { patch.append(diff.new, row, ' ') }
+        patch.hunks.push(patch.kinds.len())
+        if h.old_rows.start != h.old_rows.end && h.new_rows.start != h.new_rows.end { patch.replacement = true }
+        for row in h.old_rows.start..h.old_rows.end { patch.append(diff.old, row, '-') }
+        for row in h.new_rows.start..h.new_rows.end { patch.append(diff.new, row, '+') }
+        next = h.new_rows.end
+    }
+    for row in next..rows(diff.new) { patch.append(diff.new, row, ' ') }
+    move patch
+}
+
+fn StagedPatch.append(mut p: StagedPatch, text: Text, row: u64, kind: u8) {
+    // A formerly unterminated line needs a structural separator only when a
+    // subsequent patch row follows it. Keep the original line content exact.
+    if !p.kinds.is_empty() && !p.text.ends_with("\n") { p.text.push("\n") }
+    p.text.push(text.source[text.offsets[row]..text.offsets[row + 1]])
+    p.kinds.push(kind)
+}

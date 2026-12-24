@@ -1,0 +1,239 @@
+/// Small, top-level compatibility layer for the Rust reader's Pandoc blocks.
+namespace den.markdown;
+
+priv struct FixedRow { source: Range, cells: Vec<std.bytes.Bytes> }
+@derive(Copy)
+priv struct Definition { term: Range, content: Range }
+priv enum Pandoc {
+    Lines(Vec<Range>),
+    Definitions(Vec<Definition>),
+    Table(Vec<FixedRow>),
+}
+
+priv fn project_pandoc(mut p: Projection, raw: str, start: u64) -> bool {
+    let next = start
+    let block = parse_pandoc(raw, mut next)
+    let .Some(content) = move block else { return false }
+    p.extension_end = next
+    match move content {
+        .Table(rows) => write_fixed_table(mut p, move rows),
+        .Lines(rows) => {
+            request_gap(mut p, 2)
+            begin_block(mut p, false)
+            let block_start = p.body.text.len()
+            for row in rows {
+                p.body.origins.push(Origin { source: row, rendered: p.body.text.len() })
+                write(mut p.body, raw[row.start..row.end], Marks {}, false)
+                write(mut p.body, "\n", Marks {}, false)
+            }
+            p.verbatim.push(Range { start: block_start, end: p.body.text.len() })
+            request_gap(mut p, 2)
+        }
+        .Definitions(definitions) => {
+            request_gap(mut p, 2)
+            begin_block(mut p, false)
+            for entry in definitions {
+                p.body.origins.push(Origin { source: entry.term, rendered: p.body.text.len() })
+                write(mut p.body, raw[entry.term.start..entry.term.end], Marks { strong: true }, false)
+                write(mut p.body, "\n", Marks {}, false)
+                p.body.origins.push(Origin { source: entry.content, rendered: p.body.text.len() })
+                write(mut p.body, "  ", Marks {}, false)
+                write(mut p.body, raw[entry.content.start..entry.content.end], Marks {}, false)
+                write(mut p.body, "\n", Marks {}, false)
+            }
+            request_gap(mut p, 2)
+        }
+    }
+    true
+}
+
+priv fn parse_pandoc(raw: str, mut next: u64) -> Option<Pandoc> {
+    let start = next
+    let at = start
+    let first = read_line(raw, mut at)
+    let line = raw[first.start..first.end]
+    let content: Option<Pandoc> = if line_block(line) {
+        let rows: Vec<Range> = [Range { start: first.start + 2, end: first.end }]
+        while at < raw.len() {
+            let previous = at
+            let row = read_line(raw, mut at)
+            if !line_block(raw[row.start..row.end]) { at = previous; break }
+            rows.push(Range { start: row.start + 2, end: row.end })
+        }
+        if rows.len() < 2 { return .None }
+        .Some(.Lines(move rows))
+    } else {
+        let rows = compact_definitions(raw, first, mut at)
+        if move rows is .Some(definitions) { .Some(.Definitions(move definitions)) }
+        else if at < raw.len() {
+            let second = read_line(raw, mut at)
+            let columns = divider(line)
+            if columns.len() > 0 {
+                // A separated dashed top border introduces a multiline table.
+                let header = fixed_row(raw, second, columns.view_of(), true)?
+                if at >= raw.len() { return .None }
+                let separator = read_line(raw, mut at)
+                if !same_divider(raw[separator.start..separator.end], columns.view_of()) { return .None }
+                let table = fixed_multiline(raw, mut at, columns.view_of(), move header)?
+                .Some(.Table(move table))
+            } else {
+                let columns = divider(raw[second.start..second.end])
+                if columns.len() == 0 { return .None }
+                let header = fixed_row(raw, first, columns.view_of(), true)?
+                let table: Vec<FixedRow> = [move header]
+                while !blank_or_eof(raw, at) {
+                    let line = read_line(raw, mut at)
+                    table.push(fixed_row(raw, line, columns.view_of(), true)?)
+                }
+                if table.len() < 2 { return .None }
+                .Some(.Table(move table))
+            }
+        } else { .None }
+    }
+    // Reject partial guesses before adjacent Markdown or ordinary continuation text.
+    if !blank_or_eof(raw, at) { return .None }
+    next = at
+    content
+}
+
+priv fn read_line(raw: str, mut at: u64) -> Range {
+    let start = at
+    let end = std.bytes.next_line(raw, mut at)
+    Range { start, end }
+}
+
+priv fn blank_or_eof(raw: str, at: u64) -> bool {
+    if at >= raw.len() { return true }
+    let next = at
+    let line = read_line(raw, mut next)
+    std.text.trim_view(raw[line.start..line.end]).len() == 0
+}
+
+priv fn line_block(line: str) -> bool {
+    line.starts_with("| ") && std.bytes.find_byte(line, 2, line.len(), '|') == line.len()
+}
+
+priv fn compact_definitions(raw: str, first: Range, mut next: u64) -> Option<Vec<Definition>> {
+    let at = next
+    let term = first
+    let rows: Vec<Definition> = []
+    while at < raw.len() {
+        let title = raw[term.start..term.end]
+        if title.len() == 0 || std.text.is_whitespace(std.text.decode_char(title, 0).c) { return .None }
+        let line = read_line(raw, mut at)
+        let value = raw[line.start..line.end]
+        if !value.starts_with("  : ") || std.text.trim_view(value[4..]).len() == 0 { return .None }
+        rows.push(Definition { term, content: Range { start: line.start + 4, end: line.end } })
+        if blank_or_eof(raw, at) { break }
+        term = read_line(raw, mut at)
+        if at >= raw.len() { return .None }
+    }
+    if rows.len() < 2 { return .None }
+    next = at
+    .Some(move rows)
+}
+
+priv fn divider(line: str) -> Vec<u64> {
+    let columns: Vec<u64> = []
+    if !line.starts_with("-") { return columns }
+    let at = 0u64
+    while at < line.len() {
+        let start = at
+        while at < line.len() && line.byte(at) == '-' { at += 1 }
+        if at < start + 3 || columns.len() == 64 { return [] }
+        columns.push(start)
+        while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    }
+    if columns.len() >= 2 { columns } else { [] }
+}
+
+priv fn same_divider(line: str, columns: [u64]) -> bool {
+    let starts = divider(line)
+    if starts.len() != columns.len { return false }
+    for i in 0..columns.len { if starts[i] != columns[i] { return false } }
+    true
+}
+
+priv fn fixed_row(raw: str, source: Range, columns: [u64], required: bool) -> Option<FixedRow> {
+    let line = raw[source.start..source.end]
+    let cells: Vec<std.bytes.Bytes> = []
+    let at = 0u64
+    let from = 0u64
+    let width = 0u64
+    for col in 1..columns.len {
+        let end = columns[col]
+        while at < line.len() && width < end {
+            let cluster = std.text.cluster_at(line, at)
+            width += if line.byte(at) == '\t' { 2 - width % 2 } else { cluster.width }
+            at = cluster.end
+        }
+        if width > end { return .None }
+        if width == end && at < line.len() && !line[from..at].ends_with("  ") { return .None }
+        let cell = fixed_cell(line[from..at], required)?
+        cells.push(move cell)
+        from = at
+    }
+    cells.push(fixed_cell(line[from..], required)?)
+    .Some(FixedRow { source, cells: move cells })
+}
+
+priv fn fixed_cell(value: str, required: bool) -> Option<std.bytes.Bytes> {
+    let text = std.text.trim_view(value)
+    if required && text.len() == 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    .Some(move out)
+}
+
+priv fn fixed_multiline(raw: str, mut at: u64, columns: [u64], move header: FixedRow) -> Option<Vec<FixedRow>> {
+    let table: Vec<FixedRow> = [move header]
+    let row: Option<FixedRow> = .None
+    for _ in 0..4096 {
+        if at >= raw.len() { return .None }
+        let source = read_line(raw, mut at)
+        let text = raw[source.start..source.end]
+        if same_divider(text, columns) {
+            if move row is .Some(completed) { table.push(move completed) }
+            return if table.len() > 1 { .Some(move table) } else { .None }
+        }
+        if std.text.trim_view(text).len() == 0 {
+            let saved = std.mem.take(mut row)
+            if move saved is .Some(completed) { table.push(move completed) }
+        } else if row is .Some { .. } {
+            let saved = std.mem.take(mut row)
+            let .Some(completed) = move saved else { return .None }
+            let continuation = fixed_row(raw, source, columns, false)?
+            completed.source.end = source.end
+            for i in 0..columns.len {
+                let field = continuation.cells[i]
+                if field.len() == 0 { continue }
+                completed.cells[i].push_byte(' ')
+                completed.cells[i].push_bytes(field.view_of())
+            }
+            row = .Some(move completed)
+        } else { row = .Some(fixed_row(raw, source, columns, true)?) }
+    }
+    .None
+}
+
+priv fn write_fixed_table(mut p: Projection, move rows: Vec<FixedRow>) {
+    let columns: Vec<TableColumn> = []
+    for _ in 0..rows[0].cells.len() { columns.push(TableColumn { width: 1, alignment: .Left }) }
+    let draft = table_draft(move columns)
+    let first = true
+    let available = MAX_RENDERED_BYTES - p.body.text.len()
+    for row in move rows {
+        let cells: Vec<Cell> = []
+        for field in row.cells {
+            let part = fragment()
+            write(mut part, field.view_of(), Marks { strong: first }, true)
+            cells.push(measure_cell(move part))
+        }
+        if !add_table_row(mut draft, TableRow { source: row.source, cells: move cells }, available) {
+            p.body.overflow = true
+            return
+        }
+        first = false
+    }
+    write_table(mut p, move draft)
+}

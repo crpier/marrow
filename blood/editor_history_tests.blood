@@ -1,0 +1,212 @@
+namespace den.editing
+
+test "editor Insert tracks both edges of an edit without committing restored bytes" {
+    let original = "αβ💡b\r\nnext"
+    let e = Editor.new(original.clone())
+    e.jump_to(4)
+    type_text(mut e, "i")
+    assert !e.is_dirty()
+    assert e.handle(.Delete) && e.is_dirty()  // Remove right of the origin.
+    assert e.handle(.Backspace) && e.is_dirty()  // Extend left over original bytes.
+    assert e.handle(.Backspace)
+    type_text(mut e, "αβ💡")
+    assert e.text() == original && !e.is_dirty()
+    assert e.handle(.Escape) && e.history().len() == 1
+    assert e.cursor() == 4
+
+    type_text(mut e, "i")
+    assert e.handle(.Delete)
+    assert e.handle(.Backspace) && e.handle(.Backspace)
+    type_text(mut e, "e")
+    type_text(mut e, "\u{301}")
+    assert e.handle(.Delete)  // Extend the tracked edit right again.
+    assert e.handle(.Escape) && e.text() == "e\u{301}\r\nnext"
+    assert e.cursor() == 0 && e.history().len() == 2
+    type_text(mut e, "u")
+    assert e.text() == original && e.cursor() == 4 && !e.is_dirty()
+    assert e.handle(.Redo) && e.text() == "e\u{301}\r\nnext" && e.cursor() == 0
+}
+
+test "editor visits both undo branches and selects the visited branch for redo" {
+    let e = Editor.new("ab\ncd")
+    type_text(mut e, "x")
+    let fork = e.current_revision()
+    type_text(mut e, "j")
+    type_text(mut e, "x")
+    let first = e.current_revision()
+    type_text(mut e, "u")
+    assert e.text() == "b\ncd" && e.cursor() == 2
+    type_text(mut e, "k")
+    type_text(mut e, "x")
+    let second = e.current_revision()
+    assert e.text() == "\ncd" && e.cursor() == 0
+
+    assert e.visit_revision(fork)
+    assert e.history().redo_branches() == [first, second]
+    assert e.handle(.Redo)
+    assert e.current_revision() == second && e.text() == "\ncd"
+    type_text(mut e, "d")
+    assert e.visit_revision(first)
+    assert e.text() == "b\nd" && e.cursor() == 2 && e.pending() == ""
+    assert !e.visit_revision(first) && !e.visit_revision(999)
+    type_text(mut e, "u")
+    assert e.handle(.Redo)
+    assert e.current_revision() == first && e.text() == "b\nd"
+}
+
+test "saving seals counted Insert without expanding it or moving the caret" {
+    let e = Editor.new("Z")
+    type_text(mut e, "3")
+    type_text(mut e, "i")
+    type_text(mut e, "é")
+    assert e.current_revision() == 0 && e.is_dirty()
+    assert !e.visit_revision(0)
+    let saved = e.commit_save_boundary()
+    assert saved == 1 && e.current_revision() == saved && e.is_dirty()
+    assert e.mode() == .Insert && e.text() == "éZ" && e.cursor() == 2
+    assert e.mark_saved(saved) && !e.is_dirty()
+    assert !e.mark_saved(999)
+    assert e.commit_save_boundary() == saved
+    type_text(mut e, "👩‍💻")
+    assert e.is_dirty() && e.current_revision() == saved
+    assert !e.visit_revision(0) && e.mode() == .Insert
+    assert e.handle(.Escape)
+    assert e.text() == "é👩‍💻Z"
+    type_text(mut e, "u")
+    assert e.text() == "éZ" && e.cursor() == 2 && !e.is_dirty()
+    assert e.handle(.Redo)
+    assert e.text() == "é👩‍💻Z" && e.cursor() == 2 && e.is_dirty()
+    type_text(mut e, "u")
+    type_text(mut e, "u")
+    assert e.text() == "Z" && e.cursor() == 0 && e.is_dirty()
+    assert e.handle(.Redo)
+    assert e.text() == "éZ" && e.cursor() == 2 && !e.is_dirty()
+}
+
+test "save leaves the entered part of a counted Insert as an uncounted dot recipe" {
+    let e = Editor.new("Z")
+    type_text(mut e, "4")
+    type_text(mut e, "A")
+    type_text(mut e, "!")
+    let saved = e.commit_save_boundary()
+    assert e.mark_saved(saved)
+    assert e.handle(.Escape)
+    type_text(mut e, ".")
+    assert e.text() == "Z!!" && e.is_dirty()
+    type_text(mut e, "u")
+    assert e.text() == "Z!" && !e.is_dirty()
+}
+
+test "saving preserves a Visual selection and stops mirroring after block Insert" {
+    let e = Editor.new("one\ntwo")
+    assert e.handle(.BlockVisual)
+    type_text(mut e, "j")
+    assert e.commit_save_boundary() == 0 && e.mode() == .Visual(.Blockwise)
+    type_text(mut e, "I")
+    type_text(mut e, "!")
+    assert e.text() == "!one\n!two"
+    let saved = e.commit_save_boundary()
+    assert e.mark_saved(saved) && e.mode() == .Insert
+    type_text(mut e, "?")
+    assert e.handle(.Escape)
+    assert e.text() == "!?one\n!two"
+    type_text(mut e, "u")
+    assert e.text() == "!one\n!two" && !e.is_dirty()
+    type_text(mut e, "u")
+    assert e.text() == "one\ntwo"
+}
+
+test "editor reopens a persisted save with both branches but no later edits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("den-editor-history")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let doc = temp.join("note.txt")?
+        std.sys.write_text(doc, "base\r\n")?
+        let e = Editor.new(std.sys.Fs.read_text(doc)?)
+        assert e.replace_range(0, 4, "👩‍💻", 0)
+        let first = e.current_revision()
+        type_text(mut e, "u")
+        type_text(mut e, "i")
+        type_text(mut e, "é")
+        let saved = e.commit_save_boundary()
+        let bytes = e.text()
+        let snapshot = e.history().to_owned()
+
+        type_text(mut e, "later")
+        assert e.handle(.Escape)
+        std.sys.write_text(doc, bytes)?
+        assert e.mark_saved(saved) && e.is_dirty() && e.current_revision() != saved
+        snapshot.mark_saved()
+        snapshot.persist(state, doc, bytes)?
+
+        let .Some(history) = den.history.restore(state, doc, std.sys.Fs.read_text(doc)?)? else { assert false; return }
+        let mismatch = Editor.new("outside\r\n")
+        assert !mismatch.install_history(history.clone())
+        assert mismatch.text() == "outside\r\n" && mismatch.history().len() == 1
+
+        let reopened = Editor.new(std.sys.Fs.read_text(doc)?)
+        assert reopened.install_history(move history)
+        assert reopened.text() == "ébase\r\n" && reopened.cursor() == 0
+        assert !reopened.is_dirty() && reopened.current_revision() == saved && reopened.history().len() == 3
+        type_text(mut reopened, "u")
+        assert reopened.text() == "base\r\n" && reopened.is_dirty()
+        assert reopened.history().redo_branches() == [first, saved]
+        assert reopened.handle(.Redo)
+        assert reopened.text() == "ébase\r\n" && reopened.cursor() == 2 && !reopened.is_dirty()
+        assert reopened.visit_revision(first)
+        assert reopened.text() == "👩‍💻\r\n" && reopened.cursor() == 0
+        assert reopened.visit_revision(saved) && !reopened.is_dirty()
+        assert !reopened.install_history(snapshot.clone())
+        assert reopened.history().len() == 3 && reopened.current_revision() == saved
+    }
+}
+
+test "Editor repairs restored UTF-8 carets that are not grapheme boundaries" {
+    let history = den.history.History.new("ab")
+    assert history.record_change("ab", 1, "áb", 1)?
+    history.mark_saved()
+    let e = Editor.new("áb")
+    assert e.install_history(move history)
+    type_text(mut e, "u")
+    assert e.text() == "ab" && e.cursor() == 1
+    assert e.handle(.Redo)
+    assert e.text() == "áb" && e.cursor() == 0
+}
+
+test "buffer switching exchanges register and macro contents without local edit state" {
+    let from = Editor.new("red")
+    type_text(mut from, "\"")
+    type_text(mut from, "a")
+    type_text(mut from, "y")
+    type_text(mut from, "i")
+    type_text(mut from, "w")
+    type_text(mut from, "q")
+    type_text(mut from, "a")
+    type_text(mut from, "x")
+    type_text(mut from, "q")
+    type_text(mut from, "q")
+    type_text(mut from, "b")
+    let bank = from.swap_bank(Bank.new())
+    assert from.recording_macro().is_none() && from.register("a").is_none()
+    assert from.text() == "ed" && from.current_revision() == 1
+
+    let to = Editor.new("ZZ")
+    let _ = to.swap_bank(move bank)
+    type_text(mut to, "\"")
+    type_text(mut to, "a")
+    type_text(mut to, "P")
+    assert to.text() == "redZZ"
+    type_text(mut to, "0")
+    type_text(mut to, "@")
+    type_text(mut to, "a")
+    assert to.text() == "edZZ"
+    type_text(mut to, "u")
+    assert to.text() == "redZZ"
+    let _ = from.swap_bank(to.swap_bank(Bank.new()))
+    type_text(mut from, "@")
+    type_text(mut from, "@")
+    assert from.text() == "d"
+    type_text(mut from, "u")
+    assert from.text() == "ed" && to.text() == "redZZ"
+}

@@ -1,0 +1,73 @@
+namespace den.editing
+
+test "range editor: scalar undo seam restores a merged cross-leaf grapheme and keeps its branches" {
+    // e ends one leaf and its combining mark follows a CRLF separator in
+    // the next leaf. Deleting the separator merges the scalars into one cluster.
+    let prefix = std.text.repeat("a", 8191)
+    let before = "${prefix}e\r\n\u{301}tail\r\n${prefix}end"
+    let e = Editor.new(before.clone())
+    let revision = e.text_revision()
+    assert e.replace_range(8192, 8194, "", 8192)
+    assert e.cursor() == 8191 && e.source().line_count() == 2
+    assert e.source().slice(8191, 8198) == "e\u{301}tail"
+    let .Some(edit) = e.key_splices(revision) else { assert false; return }
+    assert edit.len == 1 && edit[0].start == 8192 && edit[0].removed_lines == 1
+    let revision = e.text_revision()
+    assert e.handle(.Text("u")) && e.text() == before && e.source().line_count() == 3
+    let .Some(undo) = e.key_splices(revision) else { assert false; return }
+    assert undo.len == 1 && undo[0].start == 8192 && undo[0].inserted_lines == 1
+    assert e.key_splices(revision - 1).is_none()
+    assert e.replace_range(8191, 8192, "Z", 8191)
+    assert e.visit_revision(1) && e.source().slice(8191, 8198) == "e\u{301}tail"
+    assert e.visit_revision(0) && e.text() == before
+    assert e.handle(.Redo) && e.current_revision() == 1
+}
+
+test "range editor: mirrored Insert journals separate rows and preserves a spanning grapheme" {
+    let prefix = std.text.repeat("a", 8191)
+    let before = "${prefix}e\u{301}\r\nayz\r\na界z\r\n"
+    let e = Editor.new(before.clone())
+    e.jump_to(8196)
+    assert e.handle(.BlockVisual) && e.handle(.Text("j")) && e.handle(.Text("I"))
+    let revision = e.text_revision()
+    assert e.handle(.Text("λ"))
+    let .Some(patches) = e.key_splices(revision) else { assert false; return }
+    assert patches.len == 2 && patches[0].inserted == 2 && patches[1].inserted == 2
+    assert e.handle(.Escape) && e.history().len() == 2
+    assert e.text() == "${prefix}e\u{301}\r\nλayz\r\nλa界z\r\n"
+    let revision = e.text_revision()
+    assert e.handle(.Text("u")) && e.text() == before
+    let .Some(undo) = e.key_splices(revision) else { assert false; return }
+    assert undo.len == 2 && undo[0].start > undo[1].start
+    assert e.handle(.Redo) && e.text() == "${prefix}e\u{301}\r\nλayz\r\nλa界z\r\n"
+}
+
+test "range editor: grapheme and LF motion follow Unicode across the storage seam" {
+    let prefix = std.text.repeat("a", 8191)
+    let e = Editor.new("${prefix}e\u{301}👩‍💻\r\ntail")
+    e.jump_to(8192)
+    assert e.cursor() == 8191
+    assert e.handle(.Right) && e.cursor() == 8194
+    assert e.handle(.Right) && e.cursor() == 8194
+    assert e.handle(.Text("a")) && e.cursor() == 8205
+    assert e.handle(.Backspace) && e.cursor() == 8194
+    assert e.handle(.Escape) && e.cursor() == 8191
+    assert e.handle(.Text("u")) && e.source().slice(8191, 8207) == "e\u{301}👩‍💻\r\n"
+}
+
+
+test "range editor: external plans reject stale or partial scalar cuts before changing any range" {
+    let e = Editor.new("x e\u{301} y")
+    let revision = e.text_revision()
+    let first = RangeEdit { span: SelectedSpan { start: 0, end: 1 }, text: "LONG" }
+    let bad = RangeEdit { span: SelectedSpan { start: 4, end: 5 }, text: "" }
+    assert !e.replace_ranges(revision, [first.clone(), move bad], 0)
+    assert e.text() == "x e\u{301} y" && e.history().len() == 1 && e.text_revision() == revision
+    assert !e.replace_ranges(revision + 1, [first.clone()], 0)
+    // Correct scalar boundaries, although the removal starts inside e's cluster.
+    let good = RangeEdit { span: SelectedSpan { start: 3, end: 5 }, text: "" }
+    assert e.replace_ranges(revision, [move first, move good], 0)
+    assert e.text() == "LONG e y" && e.history().len() == 2
+    assert e.handle(.Text("u")) && e.text() == "x e\u{301} y"
+    assert e.handle(.Redo) && e.text() == "LONG e y"
+}

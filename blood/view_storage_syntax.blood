@@ -1,0 +1,122 @@
+namespace den.syntax
+
+/// Revision-scoped syntax for a live indexed editor. Unlike snapshot syntax,
+/// this owns no second copy of the file. Exact splices prove which checkpoint
+/// prefix/suffix survives; a missing batch rebuilds from line ranges instead.
+struct StorageSyntax {
+    revision: Option<u64> = .None,
+    language: Language = .Plain,
+    size: u64 = 0,
+    valid: bool = false,
+    styles: Vec<Span> = [],
+    checkpoints: Vec<Checkpoint> = [],
+    patch: Patch = Patch {},
+    row: str = "",
+}
+
+fn StorageSyntax.spans(cache: StorageSyntax) -> [Span] { cache.styles.view_of() }
+
+fn StorageSyntax.refresh(mut cache: StorageSyntax, editor: den.editing.Editor, language: Language) {
+    let source = editor.source()
+    let next = editor.text_revision()
+    if language is .Plain || source.len() > MAX_BYTES {
+        if cache.revision.is_some() { cache = StorageSyntax {} }
+        return
+    }
+    let previous = cache.revision
+    if previous == .Some(next) && language == cache.language { return }
+    let prefix = 0u64
+    let suffix = 0u64
+    if cache.valid && cache.language == language && previous is .Some(revision) && editor.key_splices(revision) is .Some(edits) {
+        let size = cache.size
+        prefix = size
+        suffix = size
+        for edit in edits {
+            prefix = std.num.min(prefix, edit.start)
+            suffix = std.num.min(suffix, size - (edit.start + edit.removed))
+            size = size - edit.removed + edit.inserted
+        }
+        prefix = std.num.min(prefix, cache.size - suffix)
+    }
+    storage_patch(mut cache, source, language, prefix, suffix)
+    cache.revision = .Some(next)
+    cache.language = language
+    cache.size = source.len()
+}
+
+priv fn storage_patch(mut cache: StorageSyntax, source: den.text_store.Text, language: Language,
+    prefix: u64, suffix: u64)
+{
+    let kept = checkpoints_through(cache.checkpoints.view_of(), prefix)
+    let start = 0u64
+    let state = line_state(language)
+    if kept > 0 {
+        let last = cache.checkpoints[kept - 1]
+        start = last.offset
+        state = last.state
+    }
+    let patch = std.mem.replace(mut cache.patch, Patch {})
+    let scratch = std.mem.take(mut cache.row)
+    let old_end = cache.size - suffix
+    let new_end = source.len() - suffix
+    let after = checkpoints_through(cache.checkpoints.view_of(), old_end)
+    let old_at = if after > 0 && cache.checkpoints[after - 1].offset == old_end { after - 1 } else { after }
+    let old_stop = cache.size
+    let last = start
+    let at = start
+    let index = source.line_of(at)
+    let first = first_ending_after(cache.styles.view_of(), start)
+    while at < source.len() && first + patch.styles.len() <= MAX_SPANS {
+        if suffix != 0 && at >= new_end {
+            let expected = old_end + (at - new_end)
+            while old_at < cache.checkpoints.len() && cache.checkpoints[old_at].offset < expected { old_at += 1 }
+            if old_at < cache.checkpoints.len() && cache.checkpoints[old_at].offset == expected && cache.checkpoints[old_at].state == state {
+                old_stop = expected
+                break
+            }
+        }
+        let .Some(line) = source.line(index) else { break }
+        checkpoint(mut patch.checkpoints, mut last, at, state)
+        let span = den.text_store.Span { start: at, end: line.end }
+        if source.view_range(span) is .Some(bytes) {
+            lex_line(mut state, language, bytes, at, mut patch.tokens, mut patch.styles)
+        } else {
+            let found = source.read_into(span, mut scratch)
+            assert found
+            lex_line(mut state, language, scratch, at, mut patch.tokens, mut patch.styles)
+        }
+        at = line.next
+        index += 1
+    }
+    let remove_to = first_ending_after(cache.styles.view_of(), old_stop)
+    cache.valid = first + patch.styles.len() + (cache.styles.len() - remove_to) <= MAX_SPANS
+    if cache.valid {
+        replace_slice(mut cache.styles, first, remove_to, patch.styles.view_of())
+        let start_tail = first + patch.styles.len()
+        if at != old_stop {
+            let tail = cache.styles.slice_mut(start_tail, cache.styles.len())
+            for span in mut tail {
+                span.start = at + (span.start - old_stop)
+                span.end = at + (span.end - old_stop)
+            }
+        }
+        let keep_from = if old_stop == cache.size { cache.checkpoints.len() }
+            else if at - last < CHECKPOINT_STRIDE { old_at + 1 } else { old_at }
+        replace_slice(mut cache.checkpoints, kept, keep_from, patch.checkpoints.view_of())
+        if at != old_stop {
+            let start_tail = kept + patch.checkpoints.len()
+            let tail = cache.checkpoints.slice_mut(start_tail, cache.checkpoints.len())
+            for item in mut tail {
+                item.offset = at + (item.offset - old_stop)
+            }
+        }
+    } else {
+        cache.styles.clear()
+        cache.checkpoints.clear()
+    }
+    if patch.styles.len() > 512 { patch.styles = [] } else { patch.styles.clear() }
+    if patch.tokens.len() > 256 { patch.tokens = [] } else { patch.tokens.clear() }
+    patch.checkpoints.clear()
+    cache.patch = move patch
+    if scratch.len() <= 16 * 1024 { cache.row = move scratch }
+}

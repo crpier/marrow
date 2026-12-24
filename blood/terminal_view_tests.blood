@@ -1,0 +1,293 @@
+namespace den.terminal_view
+
+priv fn test_screen(cols: u16, rows: u16) -> terminal.Screen {
+    terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor, undercurl: true }, cols, rows)
+}
+
+priv fn test_snapshot(source: vt.Terminal) -> vt.Snapshot {
+    let snap = vt.Snapshot.empty()
+    source.snapshot_into(mut snap)
+    move snap
+}
+
+test "terminal view: offset paint preserves VT colors and styles without touching the rest of the screen" {
+    let source = vt.Terminal.new(2, 12)
+    source.feed("\x1b]4;1;#da3312\x07\x1b]11;#08090a\x07")
+    source.feed("\x1b[1;2;3;4:3;9;31;48;2;17;34;51mA\x1b[0m\x1b[38;2;1;2;3;48;5;202;7mR\x1b[0m")
+    source.feed("\x1b[8;4;44mhide\x1b[0m\r\n\x1b[48;2;4;5;6m\x1b[2K\x1b[0m\x1b[5 q")
+    let frame = test_snapshot(source)
+    let screen = test_screen(20, 7)
+    terminal.fill_rect(mut screen.grid, terminal.rect(0, 0, 20, 7), std.text.Char('s'), terminal.default_style())
+    let area = terminal.rect(3, 3, 14, 3)
+    let defaults = Colors { fg: terminal.rgb(11, 12, 13), bg: terminal.rgb(14, 15, 16) }
+    let caret = paint(mut screen, area, source, frame, defaults, .Program, [])
+    assert caret == .Some(ScreenCaret { col: 3, row: 4, shape: .BarBlink })
+    assert terminal.cell_text(screen.grid, 3, 3) == "A"
+    let styled = terminal.cell_style(screen.grid, 3, 3)
+    assert styled.fg == terminal.rgb(218, 51, 18)
+    assert styled.bg == terminal.rgb(17, 34, 51)
+    assert styled.attr.bits == vt.ATTR_BOLD | vt.ATTR_DIM | vt.ATTR_ITALIC | vt.ATTR_STRIKE | vt.ATTR_UNDERCURL
+    let inverse = terminal.cell_style(screen.grid, 4, 3)
+    assert inverse.fg == terminal.rgb(1, 2, 3)
+    assert inverse.bg == terminal.rgb(255, 95, 0)
+    assert inverse.attr == terminal.ATTR_REVERSE
+    for col in 5u64..9u64 {
+        assert terminal.cell_text(screen.grid, col, 3) == " "
+        let hidden = terminal.cell_style(screen.grid, col, 3)
+        assert hidden.bg != defaults.bg && hidden.attr == terminal.ATTR_NONE
+    }
+    assert terminal.cell_text(screen.grid, 14, 4) == " "
+    assert terminal.cell_style(screen.grid, 14, 4).bg == terminal.rgb(4, 5, 6)
+    assert terminal.cell_text(screen.grid, 16, 5) == " "
+    assert terminal.cell_style(screen.grid, 16, 5) == terminal.style_fg_bg(defaults.fg, terminal.rgb(8, 9, 10))
+    for row in 0u64..7u64 {
+        for col in 0u64..20u64 {
+            if !terminal.rect_contains(area, col, row) { assert terminal.cell_text(screen.grid, col, row) == "s" }
+        }
+    }
+    assert place_caret(mut screen, caret) == .Some(terminal.CursorShape.BarBlink)
+    assert screen.grid.cursor_visible && screen.grid.cursor_col == 3 && screen.grid.cursor_row == 4
+    assert screen.present(1) > 0
+    let outer = vt.Terminal.new(7, 20)
+    outer.feed(screen.out.view_of())
+    assert outer.row_text(3).contains("AR")
+    assert outer.style_at(3, 3).fg == vt.PackedColor.rgb(218, 51, 18)
+    assert outer.style_at(3, 3).underline is .Curly
+    assert outer.cursor().visible && outer.cursor().row == 4 && outer.cursor().col == 3
+}
+
+test "terminal view: wide and combining glyphs keep their positions and clip to styled spaces" {
+    let source = vt.Terminal.new(2, 12)
+    source.feed("\x1b[7;38;2;92;38;71me\u{301}界Z")
+    let frame = test_snapshot(source)
+    let screen = test_screen(11, 4)
+    let area = terminal.rect(2, 1, 8, 2)
+    terminal.fill_rect(mut screen.grid, terminal.rect(0, 0, 11, 4), std.text.Char('s'), terminal.default_style())
+    let live = paint(mut screen, area, source, frame, Colors {}, .Program, [])
+    assert live is .Some(_)
+    assert terminal.cell_text(screen.grid, 2, 1) == "e\u{301}"
+    assert terminal.cell_text(screen.grid, 3, 1) == "界"
+    assert terminal.cell_width(screen.grid, 3, 1) == 2
+    assert terminal.cell_width(screen.grid, 4, 1) == 0
+    assert terminal.cell_text(screen.grid, 5, 1) == "Z"
+    assert terminal.cell_text(screen.grid, 10, 1) == "s"
+    let original = terminal.cell(screen.grid, 3, 1)
+    let caret = paint(mut screen, area, source, frame, Colors {}, .Inspection { col: 0, row: 0, shape: .Block }, [])
+    assert terminal.cell(screen.grid, 3, 1) == original
+    assert caret == .Some(ScreenCaret { col: 2, row: 1, shape: .Block })
+    let marks: [Highlight; 1] = [Highlight { row: 0, start_col: 2, end_col: 3, bg: terminal.rgb(1, 2, 3) }]
+    let _ = paint(mut screen, area, source, frame, Colors {}, .Hidden, marks[0..1])
+    assert terminal.cell_style(screen.grid, 3, 1).fg == marks[0].bg // reverse keeps its effective background
+    assert terminal.cell_style(screen.grid, 4, 1).fg == marks[0].bg
+    assert terminal.cell_style(screen.grid, 5, 1).fg == terminal.rgb(92, 38, 71)
+    let empty = test_screen(11, 4)
+    terminal.put_char(mut empty.grid, 3, 1, std.text.Char('l'), terminal.default_style())
+    terminal.push_clip(mut empty.grid, terminal.rect(4, 1, 4, 2))
+    let _ = paint(mut empty, area, source, frame, Colors {}, .Hidden, [])
+    assert terminal.cell_text(empty.grid, 3, 1) == "l"
+    assert terminal.cell_text(empty.grid, 4, 1) == " "
+    assert terminal.cell_style(empty.grid, 4, 1).fg == terminal.rgb(92, 38, 71)
+    assert terminal.cell_style(empty.grid, 4, 1).attr == terminal.ATTR_REVERSE
+    assert terminal.cell_text(empty.grid, 5, 1) == "Z"
+    terminal.pop_clip(mut empty.grid)
+    let short = terminal.rect(2, 1, 2, 1)
+    let _ = paint(mut empty, short, source, frame, Colors {}, .Hidden, [])
+    assert terminal.cell_text(empty.grid, 3, 1) == " "
+    assert terminal.cell_style(empty.grid, 3, 1).attr == terminal.ATTR_REVERSE
+    assert terminal.cell_text(empty.grid, 5, 1) == "Z"
+}
+
+test "terminal view: a glyph wider on the host is blanked within its VT footprint" {
+    let source = vt.Terminal.new(2, 8)
+    source.feed("\x1b[?2027h\x1b[44m👩‍💻\x1b[0mZ")
+    assert source.grapheme_at(0, 0) == "👩‍💻"
+    let frame = test_snapshot(source)
+    let area = terminal.rect(1, 1, 8, 2)
+    let screen = test_screen(11, 4)
+    let _ = paint(mut screen, area, source, frame, Colors {}, .Hidden, [])
+    assert terminal.cell_text(screen.grid, 1, 1) == "👩‍💻"
+    assert terminal.cell_width(screen.grid, 2, 1) == 0
+    screen.grid.width_method = .Wcwidth
+    let _ = paint(mut screen, area, source, frame, Colors {}, .Hidden, [])
+    assert terminal.cell_text(screen.grid, 1, 1) == " "
+    assert terminal.cell_width(screen.grid, 2, 1) == 1
+    assert terminal.cell_style(screen.grid, 2, 1).bg == rgb_color(source.palette_color(.Palette(4)))
+    assert terminal.cell_text(screen.grid, 3, 1) == "Z"
+}
+
+test "terminal view: global reverse swaps defaults without altering explicit colors" {
+    let source = vt.Terminal.new(2, 8)
+    source.feed("\x1b[?5h\x1b]10;#aa2200\x07A\x1b[38;2;1;2;3;48;2;4;5;6mB")
+    let frame = test_snapshot(source)
+    let screen = test_screen(11, 4)
+    let defaults = Colors { fg: terminal.rgb(11, 12, 13), bg: terminal.rgb(14, 15, 16) }
+    let _ = paint(mut screen, terminal.rect(1, 1, 8, 2), source, frame, defaults, .Hidden, [])
+    assert terminal.cell_style(screen.grid, 1, 1) == terminal.style_fg_bg(defaults.bg, terminal.rgb(170, 34, 0))
+    assert terminal.cell_style(screen.grid, 2, 1) == terminal.style_fg_bg(terminal.rgb(1, 2, 3), terminal.rgb(4, 5, 6))
+}
+
+test "terminal view: unsafe glyphs and child hyperlink escapes never get to the host" {
+    let source = vt.Terminal.new(2, 12)
+    source.feed("left\u{202e}!\x1b]8;;https://child.invalid\x1b\\linked\x1b]8;;\x1b\\\x1b]2;CHILD_TITLE\x07")
+    let frame = test_snapshot(source)
+    assert frame.rows[0].links.len() > 0
+    assert source.grapheme_at(0, 3).contains("\u{202e}")
+    let screen = test_screen(14, 3)
+    screen.enc.osc8 = true
+    let _ = paint(mut screen, terminal.rect(0, 1, 12, 2), source, frame, Colors {}, .Hidden, [])
+    for col in 0u64..12u64 {
+        assert !terminal.has_term_hazard(terminal.cell_text(screen.grid, col, 1))
+        assert terminal.cell_link(terminal.cell(screen.grid, col, 1).a) == 0
+    }
+    assert terminal.cell_text(screen.grid, 4, 1) == "!"
+    assert terminal.cell_text(screen.grid, 5, 1) == "l"
+    assert screen.present(1) > 0
+    let wire = screen.out.to_str()?
+    assert !wire.contains("\u{202e}") && !wire.contains("CHILD_TITLE") && !wire.contains("child.invalid")
+}
+
+test "terminal view: cursor shows the program shape only when visible and inside its pane" {
+    let source = vt.Terminal.new(2, 8)
+    let frame = vt.Snapshot.empty()
+    let screen = test_screen(10, 6)
+    let area = terminal.rect(2, 3, 8, 2)
+    let shapes: [terminal.CursorShape; 6] = [.BlockBlink, .Block, .UnderlineBlink, .Underline, .BarBlink, .Bar]
+    for n in 1u64..7u64 {
+        source.feed("\x1b[2;4H\x1b[${n} q")
+        source.snapshot_into(mut frame)
+        let caret = paint(mut screen, area, source, frame, Colors {}, .Program, [])
+        assert caret == .Some(ScreenCaret { col: 5, row: 4, shape: shapes[n - 1] })
+    }
+    assert paint(mut screen, terminal.rect(2, 3, 3, 2), source, frame, Colors {}, .Program, []).is_none()
+    assert paint(mut screen, terminal.rect(65535, 65535, 65535, 65535), source, frame, Colors {}, .Program, []).is_none()
+    assert paint(mut screen, area, source, frame, Colors {}, .Hidden, []).is_none()
+    source.feed("\x1b[?25l")
+    source.snapshot_into(mut frame)
+    assert paint(mut screen, area, source, frame, Colors {}, .Program, []).is_none()
+    assert place_caret(mut screen, .None).is_none() && !screen.grid.cursor_visible
+}
+
+test "terminal view: scrollback retains styling and supports a separate inspection caret" {
+    let source = vt.Terminal.new(2, 12)
+    source.feed("\x1b[31mold\x1b[0m\r\nfirst\r\nsecond\r\nlast")
+    let screen = test_screen(16, 5)
+    let area = terminal.rect(2, 2, 12, 2)
+    let frame = test_snapshot(source)
+    let live = paint(mut screen, area, source, frame, Colors {}, .Program, [])
+    assert live == .Some(ScreenCaret { col: 6, row: 3, shape: .Block })
+    assert terminal.cell_text(screen.grid, 2, 2) == "s"
+    source.scroll(.Top)
+    source.snapshot_into(mut frame)
+    assert frame.scroll.viewport_offset == 2 && frame.cursor is .ScrolledAway
+    assert paint(mut screen, area, source, frame, Colors {}, .Program, []).is_none()
+    assert terminal.cell_text(screen.grid, 2, 2) == "o"
+    let remembered = terminal.cell(screen.grid, 2, 2)
+    assert terminal.cell_style(screen.grid, 2, 2).fg == rgb_color(source.palette_color(.Palette(1)))
+    let at = paint(mut screen, area, source, frame, Colors {}, .Inspection { col: 0, row: 0, shape: .Block }, [])
+    assert at == .Some(ScreenCaret { col: 2, row: 2, shape: .Block })
+    assert terminal.cell(screen.grid, 2, 2) == remembered
+    source.scroll(.Bottom)
+    source.snapshot_into(mut frame)
+    assert paint(mut screen, area, source, frame, Colors {}, .Program, []) == live
+    assert terminal.cell_text(screen.grid, 2, 2) == "s"
+}
+
+test "terminal view: decode real outer key bytes into inner modes" {
+    let input = "\x1b[1;2A\x1b[Z\x1b[15~\x03Aé\x1b[57400u\x1b[97:65:113;2:2;65u\x1b[97;1:3u"
+    let decoder = terminal.decoder()
+    let inner = vt.Terminal.new(2, 12)
+    let .Some(up) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert up.key == .Up && up.mods.shift
+    assert (inner.encode_key(up, .None).to_str()?) == "\x1b[1;2A"
+    let .Some(tab) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert tab.key == .Tab && tab.mods.shift
+    assert (inner.encode_key(tab, .None).to_str()?) == "\x1b[Z"
+    let .Some(f5) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert f5.key == .F(5)
+    let .Some(ctrl) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert ctrl.key == .Char('c') && ctrl.mods.ctrl && ctrl.text == ""
+    assert (inner.encode_key(ctrl, .None).to_str()?) == "\x03"
+    let .Some(upper) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert upper.key == .Char('a') && upper.text == "A"
+    assert (inner.encode_key(upper, .None).to_str()?) == "A"
+    let .Some(accent) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert (inner.encode_key(accent, .None).to_str()?) == "é"
+    let .Some(keypad) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert keypad.key == .Keypad(.Digit1)
+    inner.feed("\x1b=")
+    assert (inner.encode_key(keypad, .None).to_str()?) == "\x1bOq"
+    let .Some(repeat) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert repeat.action == .Repeat && repeat.shifted_key == .Some('A') && repeat.base_layout_key == .Some('q')
+    let .Some(release) = translate_key(terminal.next_event(input, mut decoder, true)) else { assert false; return }
+    assert release.action == .Release && release.text == ""
+    assert inner.encode_key(release, .None).len() == 0
+    inner.feed("\x1b[>31u")
+    assert (inner.encode_key(repeat, .None).to_str()?) == "\x1b[97:65:113;2:2;65u"
+    assert (inner.encode_key(release, .None).to_str()?) == "\x1b[97;1:3u"
+    assert translate_key(.Key { code: 57358, key: 57358, mods: 0, kind: terminal.KEY_PRESS }).is_none()
+    assert translate_key(.Focus { gained: true }).is_none()
+}
+
+priv fn stop_view_test_session(move session: den.shell.Session) needs { pty.PtySys, std.os.Libc } {
+    let _ = den.shell.Session.shutdown(move session)
+}
+
+priv fn await_view_test_session(mut session: den.shell.Session, exiting: bool) -> Option<pty.ExitStatus>
+    needs { pty.PtySys, std.os.Libc, std.sys.SleepSys } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 5_000_000_000u64
+    loop {
+        if session.exit_status() is .Some(status) { break .Some(status) }
+        if !exiting && session.terminal().row_text(0).contains("ready") { break .None }
+        if std.perf.now_ns() >= deadline { fail std.sys.io(.TimedOut, "terminal view PTY") }
+        if !session.pump()? { let _ = std.sys.SleepSys.usleep(2000) }
+    }
+}
+
+test "terminal view: route before forwarding, then send keys and paste through a real Session" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let script = r#"
+            export LC_ALL=C
+            stty -icanon -echo min 0 time 20 || exit 90
+            printf '\033[?1h\033[?2004hready'
+            expected=$(printf '\033OA\033x\033[200~caf\303\251\033[201~')
+            input=$(dd bs=1 count="${#expected}" 2>/dev/null)
+            if [ "$input" != "$expected" ]; then exit 91; fi
+            printf '\r\nreceived'
+        "#
+        let args: [str; 2] = ["-c", move script]
+        let session = den.shell.Session.spawn("/bin/sh", args[0..2], "", vt.GridSize.new(2, 12))?
+        defer stop_view_test_session(move session)
+        assert await_view_test_session(mut session, false)?.is_none()
+        let frame = vt.Snapshot.empty()
+        session.snapshot_into(mut frame)
+        let screen = test_screen(14, 5)
+        let area = terminal.rect(1, 2, 12, 2)
+        let _ = paint(mut screen, area, session.terminal(), frame, Colors {}, .Program, [])
+        assert terminal.cell_text(screen.grid, 1, 2) == "r"
+        assert !forward(mut session, .Focus { gained: false }, [])?
+        let bad_span = try {
+            let _ = forward(mut session, .Paste { span: std.bytes.Span { off: 1, len: 7 } }, "a")?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+        assert bad_span
+        let bad_text = try {
+            let _ = forward(mut session, .Paste { span: std.bytes.Span { off: 0, len: 2 } }, b"\xff\xfe")?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+        assert bad_text
+        screen.keys_from_start()
+        let keys = "\x1f\x1b[A\x1bx\x1b[200~café\x1b[201~"
+        let shortcut = screen.read_event_at(keys, 1)
+        assert shortcut is .Key { code: 95u32, mods: 4u8, .. }
+        // Host action consumes the chord; deliberately do not give it to the child.
+        for _ in 0u64..3u64 {
+            let event = screen.read_event_at([], 1)
+            assert forward(mut session, event, screen.rx.view_of())?
+        }
+        assert await_view_test_session(mut session, true)? == .Some(pty.ExitStatus.Exited(0))
+        session.snapshot_into(mut frame)
+        let _ = paint(mut screen, area, session.terminal(), frame, Colors {}, .Hidden, [])
+        assert session.terminal().row_text(1) == "received"
+        assert terminal.cell_text(screen.grid, 1, 3) == "r"
+    }
+}

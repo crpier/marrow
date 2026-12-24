@@ -1,0 +1,173 @@
+namespace den.frontend
+
+const MARKDOWN_TEST_BODY: den.layout.Area = den.layout.Area { width: 84, height: 20 }
+
+fn markdown_test_reply(s: Session, version: MarkdownVersion, previous: Option<str> = .None) -> MarkdownReply {
+    let .Some(source) = s.buffers.get(version.source) else {
+        assert false
+        return MarkdownReply { version, result: .Err(den.markdown.TooLarge { limit: 0 }) }
+    }
+    let result = try MarkdownJob.project(MarkdownJob { version, text: source.editor().text(), previous: previous.clone() })
+    MarkdownReply { version, result: move result }
+}
+
+test "Markdown publication rejects canceled, superseded, and edited toggle requests" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-markdown-tickets")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sample.md")?
+        let s = navigation_edit_fixture(path, "# Saved\n")?
+        let t = MarkdownDisplay {}
+        let source = s.active.id
+        s.toggle_markdown(1)
+        let .Some(first) = s.markdown_version(t, 1) else { assert false; return }
+        let canceled = markdown_test_reply(s, first)
+        s.cancel_markdown(2)
+        s.toggle_markdown(3)
+        let .Some(second) = s.markdown_version(t, 3) else { assert false; return }
+        let stale = markdown_test_reply(s, second)
+        assert !s.finish_markdown(t, move canceled, 4)
+        assert s.markdown.readers.is_empty()
+        s.document_input(.Text("A"), 5)
+        s.document_input(.Text(" live"), 6)
+        s.document_input(.Escape, 7)
+        assert !s.finish_markdown(t, move stale, 8)
+        assert s.active.id == source && s.markdown.readers.is_empty()
+        s.toggle_markdown(9)
+        let .Some(latest) = s.markdown_version(t, 9) else { assert false; return }
+        let current = markdown_test_reply(s, latest)
+        assert s.finish_markdown(t, move current, 10)
+        assert s.markdown_active()
+        assert text_at(s, s.active.id) == "Saved live"
+        assert s.workspace.open_items(s.workspace.active_tab()).len() == 1
+        assert s.workspace.exclusive_items().contains(source)
+        assert s.buffers.get(source) is .Some(b) && b.dirty()
+        assert s.buffers.get(s.active.id) is .Some(b) && b.read_only() && !b.staged_comparison()
+        assert s.buffers.close(source, false) == .Dirty
+        assert std.sys.Fs.read(path)?.view_of() == std.bytes.of_str("# Saved\n").view_of()
+    }
+}
+
+test "Markdown status publishes only the current debounced outline and heading motions reuse it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-heading-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sample.md")?
+        let s = navigation_edit_fixture(path, "Preamble\n\n# Outer\n\n## Old\n")?
+        let display = MarkdownDisplay {}
+        let settle = MARKDOWN_SETTLE_NS
+        s.schedule_markdown(display, 1)
+        assert s.markdown_version(display, settle).is_none()
+        let .Some(first) = s.markdown_version(display, settle + 1) else { assert false; return }
+        let stale = markdown_test_reply(s, first)
+        assert s.buffers.jump_to(s.active.id, 19)
+        s.document_input(.Text("A"), settle + 2)
+        s.document_input(.Text(" edited"), settle + 3)
+        s.document_input(.Escape, settle + 4)
+        s.schedule_markdown(display, settle + 4)
+        assert !s.finish_markdown(display, move stale, settle + 5)
+        assert s.markdown_trail(s.document_cursor()) == ""
+        assert s.markdown_version(display, settle * 2 + 3).is_none()
+        let .Some(latest) = s.markdown_version(display, settle * 2 + 4) else { assert false; return }
+        let current = markdown_test_reply(s, latest)
+        assert s.finish_markdown(display, move current, settle * 2 + 5)
+        assert s.markdown_trail(s.document_cursor()) == "# Outer > # Old edited"
+        assert s.markdown_trail(0) == ""
+        assert s.markdown_version(display, settle * 3).is_none()
+        assert s.buffers.jump_to(s.active.id, 0)
+        assert s.heading_key(']', '2', 1, settle * 3)
+        assert s.markdown.pending.is_none()
+        assert s.markdown_trail(s.document_cursor()) == "# Outer > # Old edited"
+    }
+}
+
+test "Markdown picker resumes scroll and marks by current identity and drops removed marks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-heading-resume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sample.md")?
+        let s = navigation_edit_fixture(path, "# Root\n\n## Earlier\n\n## Marked\n\n## Selected\n")?
+        let p = den.picker.Picker.new()
+        let ticket = p.begin(.MarkdownHeadings(den.picker.HeadingOwner { pane: s.active.pane, item: s.active.id }))
+        let before = den.markdown.source_headings(text_at(s, s.active.id))?
+        assert p.install(ticket, heading_rows(before.view_of(), .Source, s.active.id, 0))
+        p.select(2)
+        assert p.toggle_mark()
+        p.scroll_to(1)
+        p.close()
+
+        let .Some(refresh) = p.resume() else { assert false; return }
+        let shifted = den.markdown.source_headings("# Intro\n\n# Root\n\n## Earlier\n\n## Marked\n\n## Selected\n")?
+        assert p.install(refresh, heading_rows(shifted.view_of(), .Source, s.active.id, 1))
+        assert p.selection() == .Some(4) && p.first() == 2
+        assert p.is_marked(3) && p.mark_count() == 1
+        p.close()
+
+        let .Some(removed) = p.resume() else { assert false; return }
+        let fewer = den.markdown.source_headings("# Root\n\n## Earlier\n\n## Selected\n")?
+        assert p.install(removed, heading_rows(fewer.view_of(), .Source, s.active.id, 2))
+        assert p.selection() == .Some(2) && p.first() == 1 && p.mark_count() == 0
+        assert p.problem().contains("Results changed") && p.plan(.Current).is_none()
+        p.close()
+        let .Some(again) = p.resume() else { assert false; return }
+        assert p.install(again, heading_rows(shifted.view_of(), .Source, s.active.id, 3))
+        assert p.selection() == .Some(4) && p.mark_count() == 0
+        assert p.plan(.Current).is_none()
+        p.select(4)
+        assert p.plan(.Current).is_some()
+    }
+}
+
+test "Markdown live refresh pins the reader and source generations and coalesces revisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("den-markdown-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sample.md")?
+        let s = navigation_edit_fixture(path, "# Saved\n\nRead me.\n")?
+        let t = MarkdownDisplay {}
+        let source = s.active.id
+        let left = s.active.pane
+        s.window_command(.Split(.Columns), MARKDOWN_TEST_BODY, 1)
+        s.toggle_markdown(2)
+        let .Some(initial) = s.markdown_version(t, 2) else { assert false; return }
+        let opening = markdown_test_reply(s, initial)
+        assert s.finish_markdown(t, move opening, 3)
+        let reader = s.active.id
+        let right = s.active.pane
+        let .Some(buffer) = s.buffers.get(reader) else { assert false; return }
+        let generation = buffer.revision()
+        assert s.workspace.open_items(s.workspace.active_tab()).len() == 2
+        assert s.buffers.jump_to(reader, 7)
+        s.prepare_workspace()
+        assert s.workspace.focus(left)
+        s.activate_document()
+        assert s.active.id == source
+        s.document_input(.Text("I"), 4)
+        s.document_input(.Text("## New\n\n"), 5)
+        s.document_input(.Escape, 6)
+        s.schedule_markdown(t, 7)
+        assert s.markdown_version(t, MARKDOWN_SETTLE_NS + 6).is_none()
+        let .Some(first) = s.markdown_version(t, MARKDOWN_SETTLE_NS + 7) else { assert false; return }
+        let stale = markdown_test_reply(s, first, .Some(text_at(s, reader)))
+        s.document_input(.Text("g"), 8)
+        s.document_input(.Text("g"), 8)
+        s.document_input(.Text("r"), 9)
+        s.document_input(.Text("x"), 10)
+        s.schedule_markdown(t, MARKDOWN_SETTLE_NS + 8)
+        assert !s.finish_markdown(t, move stale, MARKDOWN_SETTLE_NS + 9)
+        assert text_at(s, reader) == "Saved\n\nRead me."
+        assert s.markdown_version(t, 2 * MARKDOWN_SETTLE_NS + 7).is_none()
+        let .Some(next) = s.markdown_version(t, 2 * MARKDOWN_SETTLE_NS + 8) else { assert false; return }
+        let previous = text_at(s, reader)
+        let newest = markdown_test_reply(s, next, .Some(previous.clone()))
+        let duplicate = markdown_test_reply(s, next, .Some(move previous))
+        assert s.finish_markdown(t, move newest, 2 * MARKDOWN_SETTLE_NS + 9)
+        assert !s.finish_markdown(t, move duplicate, 2 * MARKDOWN_SETTLE_NS + 10)
+        let .Some(updated) = s.buffers.get(reader) else { assert false; return }
+        assert updated.revision() == generation + 1
+        assert updated.editor().text().ends_with("Saved\n\nRead me.")
+        let .Some(parked) = s.workspace.window(right) else { assert false; return }
+        assert updated.editor().source().byte(parked.current.position.cursor) == 'R'
+        assert s.markdown_version(t, 3 * MARKDOWN_SETTLE_NS).is_none()
+    }
+}

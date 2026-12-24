@@ -1,0 +1,183 @@
+namespace den.editing
+
+/// Borrow the committed tree, not the live text of an unfinished Insert.
+pub fn Editor.history(e: Editor) -> view den.history.History { e.history }
+
+/// The latest committed transaction; use commit_save_boundary to capture live Insert bytes.
+pub fn Editor.current_revision(e: Editor) -> u64 { e.history.current_id() }
+
+pub fn Editor.is_dirty(e: Editor) -> bool {
+    if e.history.is_dirty() { return true }
+    if e.insert_span is .Some(span) && span.changed(e.storage) { return true }
+    for slot in e.mirror_spans { if slot is .Some(span) && span.changed(e.storage) { return true } }
+    false
+}
+
+/// Install a saved tree into a fresh Normal editor. Reject an open history
+/// group, a different current text or an editor that already has revisions.
+/// Keep the editor's opening caret; the tree's recorded carets are for navigation.
+pub fn Editor.install_history(mut e: Editor, move history: den.history.History) -> bool {
+    if !(e.mode is .Normal) || e.history.len() != 1 || !history.matches_saved_text(e.text()) { return false }
+    e.cancel_clipboard_paste()
+    e.history = move history
+    true
+}
+
+/// Seal the transaction at the current caret, leaving Insert active. Like a
+/// successful Insert motion, a save cancels unused count expansion and ends mirroring.
+pub fn Editor.commit_save_boundary(mut e: Editor) -> u64 {
+    e.cancel_clipboard_paste()
+    if e.insert.is_some() {
+        e.invalidate_macro_recording()
+        e.split_insert(e.cursor())
+    }
+    e.current_revision()
+}
+
+/// Mark the revision returned by commit_save_boundary after a successful backing
+/// write, never an export. The id must belong to this editor's current tree.
+/// Marking an earlier revision does not mark newer live edits as saved.
+pub fn Editor.mark_saved(mut e: Editor, revision: u64) -> bool {
+    e.history.mark_saved_revision(revision)
+}
+
+/// Visit a committed revision in Normal mode and make its route preferred for
+/// redo. Unknown ids, the current id and other modes leave editing state alone.
+pub fn Editor.visit_revision(mut e: Editor, revision: u64) -> bool {
+    if !(e.mode is .Normal) { return false }
+    e.begin_changes()
+    if !e.navigate_history(.Revision(revision)) { return false }
+    e.cancel_pending()
+    true
+}
+
+// Within an Insert transaction, bytes outside this envelope are still the
+// original bytes. Capture them only when a later splice expands the envelope.
+struct EditSpan {
+    start: u64,
+    after_end: u64,
+    removed: str,
+    // Store bytes captured to the left in reverse order so Backspace can
+    // extend the span by appending instead of repeatedly copying its prefix.
+    left_reversed: Vec<u8> = [],
+}
+
+fn EditSpan.changed(s: EditSpan, text: den.text_store.Text) -> bool {
+    let left = s.left_reversed.len()
+    if left + s.removed.len() != s.after_end - s.start { return true }
+    let span = den.text_store.Span { start: s.start + left, end: s.after_end }
+    if !text.range_equals(span, s.removed) { return true }
+    for i in 0..left {
+        if text.byte(s.start + i) != s.left_reversed[left - 1 - i] { return true }
+    }
+    false
+}
+
+fn EditSpan.into_removed(move s: EditSpan) -> str {
+    let EditSpan { removed, left_reversed, .. } = move s
+    if left_reversed.is_empty() { return move removed }
+    left_reversed.reverse()
+    left_reversed.push_str(removed)
+    // The left side contains original bytes between UTF-8 splice boundaries.
+    try { Vec.into_str(move left_reversed)? } catch { _ => { assert false; "" } }
+}
+
+fn extend_span(text: den.text_store.Text, move prior: Option<EditSpan>, start: u64, end: u64, len: u64) -> EditSpan {
+    if move prior is .Some(span) {
+        if start < span.start {
+            let bytes: [u8] = text.slice(start, span.start)
+            span.left_reversed.reserve(bytes.len)
+            for i in 0..bytes.len { span.left_reversed.push(bytes[bytes.len - 1 - i]) }
+            span.start = start
+        }
+        if end > span.after_end { span.removed.push(text.slice(span.after_end, end)) }
+        span.after_end = std.num.max(span.after_end, end) - (end - start) + len
+        return move span
+    }
+    EditSpan { start, after_end: start + len, removed: text.slice(start, end) }
+}
+
+fn Editor.track_splice(mut e: Editor, start: u64, end: u64, len: u64) -> Option<EditSpan> {
+    if !(e.mode is .Insert) { return .Some(extend_span(e.storage, .None, start, end, len)) }
+    let prior = std.mem.replace(mut e.insert_span, .None)
+    e.insert_span = .Some(extend_span(e.storage, move prior, start, end, len))
+    .None
+}
+
+/// The per-row envelopes address the final document. Undo visits them in
+/// reverse order, while redo reaches each offset after the preceding rows.
+fn Editor.record_insert_spans(mut e: Editor, before: u64) -> bool {
+    let rows = std.mem.take(mut e.mirror_spans)
+    if rows.is_empty() {
+        let .Some(span) = move std.mem.replace(mut e.insert_span, .None) else { return false }
+        return e.record_span(before, move span)
+    }
+    assert e.insert_span.is_none()
+    e.history.begin_group()
+    let changed = false
+    for slot in move rows {
+        if move slot is .Some(span) && e.record_span(before, move span) { changed = true }
+    }
+    e.history.end_group()
+    changed
+}
+
+fn Editor.finish_splice(mut e: Editor, before_caret: u64, move before: Option<EditSpan>) {
+    e.text_revision += 1
+    e.repair_previous_visual()
+    if move before is .Some(span) {
+        e.clamp_normal()
+        let _ = e.record_span(before_caret, move span)
+    }
+    e.desired_column = .None
+}
+
+fn Editor.record_span(mut e: Editor, before_caret: u64, move span: EditSpan) -> bool {
+    if !span.changed(e.storage) { return false }
+    let start = span.start
+    let patch = e.storage.slice(start, span.after_end)
+    let removed = EditSpan.into_removed(move span)
+    e.history.record_live_splice(start, move removed, move patch, before_caret, e.cursor, .Exact)
+    e.remember_explorer_row(start)
+    e.remember_quotes()
+    true
+}
+
+@derive(Copy)
+enum HistoryTarget { Undo, Redo, Revision(u64) }
+
+fn Editor.undo_change(mut e: Editor) -> bool { e.navigate_history(.Undo) }
+fn Editor.redo_change(mut e: Editor) -> bool { e.navigate_history(.Redo) }
+
+fn Editor.navigate_history(mut e: Editor, target: HistoryTarget) -> bool {
+    let revision: Option<u64> = match target {
+        .Undo => e.history.parent(),
+        .Redo => e.history.preferred_child(),
+        .Revision(id) => .Some(id),
+    }
+    let .Some(id) = revision else { return false }
+    let base = e.changes.len()
+    if !e.explorer_rows.is_empty() && target is .Revision(_) { return false }
+    let node = if target is .Undo { e.history.current_id() } else { id }
+    let step = try { e.history.visit_storage(mut e.storage, id, mut e.changes)? } catch {
+        den.history.Error.Invalid | den.history.Error.Limit | den.history.Error.StaleText |
+            den.history.Error.Unsaved | den.history.Error.InvalidPath | den.history.Error.UnsafeStorage => .None,
+    }
+    let .Some(caret) = step else { return false }
+    if !e.explorer_rows.is_empty() {
+        let stamps = e.explorer_rows[0]
+        let first = stamps.ends[node - 1]
+        let end = stamps.ends[node]
+        assert end - first == e.changes.len() - base
+        for i in 0..end - first {
+            e.changes[base + i].first_row = .Some(stamps.touched[if target is .Undo { end - i - 1 } else { first + i }])
+        }
+    }
+    e.text_revision += e.changes.len() - base
+    e.restore_quotes(id, base)
+    e.cursor = e.storage.caret(caret, false)
+    e.clamp_normal()
+    e.previous_visual = .None
+    e.desired_column = .None
+    true
+}

@@ -1,0 +1,27 @@
+namespace den.history
+
+/// Borrow the payloads in the order they apply, without replaying the tree.
+struct SpliceView {
+    start: u64,
+    removed: view str,
+    inserted: view str,
+}
+
+/// The exact recorded replacement for one parent/child step. On undo, the
+/// same splice runs backward. The same revision is not a transition.
+fn History.single_splice_from(h: History, from_id: u64) -> Option<SpliceView> {
+    let to = h.current
+    if from_id == to || from_id >= h.len() { return .None }
+    let forward = to != 0 && h.nodes[to].parent == from_id
+    if !forward && h.nodes[from_id].parent != to { return .None }
+    let changes = h.nodes[if forward { to } else { from_id }].changes
+    if changes.len() != 1 { return .None }
+    let c = changes[0]
+    if forward { .Some(SpliceView { start: c.start, removed: c.removed, inserted: c.inserted }) }
+    else { .Some(SpliceView { start: c.start, removed: c.inserted, inserted: c.removed }) }
+}
+
+fn History.adjacent_has_multiple_splices(h: History, redo: bool) -> bool {
+    let id = if redo { h.nodes[h.current].preferred } else { h.current }
+    h.nodes[id].changes.len() > 1
+}

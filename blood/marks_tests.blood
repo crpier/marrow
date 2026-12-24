@@ -1,0 +1,128 @@
+namespace den.navigation
+
+priv fn mark_loaded(buffer: den.buffers.Id, offset: u64) -> Option<Location> { .Some(.Loaded { buffer, offset }) }
+
+test "marks use scoped names, exact positions and newest gutter letters" {
+    provide { std.sys.Host } {
+        let buffers = den.buffers.Store.new()
+        let a = buffers.open("")?
+        let b = buffers.open("")?
+        let doc = "one\n  é👋target\nlast"
+        let at = "one\n  é👋".len()
+        let m = Marks.new([], [])
+        let count = 0u64
+        for i in 97..123 {
+            if named_key(i.to_u8()) { count += 1 }
+        }
+        assert count == 19
+        assert mark_scope("/work/one/src/a", "", "") == "/work/one/src"
+        assert mark_scope("/work/one/src/a", "/pinned", "/work/one") == "/pinned"
+        assert mark_scope("/work/one/src/a", "", "/work/one") == "/work/one"
+        let reserved = try m.set(a, "/work/one", 97, "/work/one/src/a", doc, 0, 0)
+        let unrelated = try m.set(a, "/work/one", 116, "/work/oner/a", doc, 0, 0)
+        assert reserved is .Err(.Reserved)
+        assert unrelated is .Err(.OutsideProject)
+        m.set(a, "/work/one", 122, "/work/one/src/a", doc, 6, 9)?
+        m.set(a, "/work/one", 116, "/work/one/src/a", doc, at, 9)?
+        assert m.named("/work/one", 116) == mark_loaded(a, at)
+        assert m.named("/work/two", 116).is_none()
+        m.set(b, "/work/two", 116, "/work/two/b", doc, 2, 9)?
+        assert m.gutter(a, "/work/one", doc)[0].name == 116
+        m.splice(a, 0, 0, 4, false)
+        let edited = "new\none\n  é👋target\nlast"
+        assert m.gutter(a, "/work/one", edited)[0].line == 2
+        assert m.named("/work/one", 116) == mark_loaded(a, at + 4)
+        m.splice(a, 0, 4, 0, false)
+        assert m.named("/work/one", 116) == mark_loaded(a, at)
+        m.set(a, "/work/one", 122, "/work/one/src/a", doc, 6, 9)?
+        assert m.gutter(a, "/work/one", doc)[0].name == 122
+        m.splice(a, 0, 0, 4, false)
+        m.sync_saved(a, edited)
+        let changes = m.changes()
+        let next = Marks.new(move changes, [])
+        let .Some(target) = next.named("/work/one", 116) else { assert false; return }
+        assert target == .Saved { path: "/work/one/src/a", line: 2, column: 8 }
+        next.bind(a, "/work/one/src/a", edited)
+        assert next.named("/work/one", 116) == mark_loaded(a, at + 4)
+        assert next.gutter(a, "/work/one", edited)[0].name == 122
+        // Moving an existing letter to another file removes the old live anchor.
+        next.set(b, "/work/one", 116, "/work/one/b", doc, 1, 50)?
+        assert next.named("/work/one", 116) == mark_loaded(b, 1)
+        next.splice(b, 0, 0, 4, false)
+        next.unload(b) // dirty close without sync_saved keeps the explicit set
+        let .Some(on_disk) = next.named("/work/one", 116) else { assert false; return }
+        assert on_disk == .Saved { path: "/work/one/b", line: 0, column: 1 }
+    }
+}
+
+test "marks route previous jump, last departure, numbered exits and automatic buffer positions" {
+    provide { std.sys.Host } {
+        let buffers = den.buffers.Store.new()
+        let a = buffers.open("")?
+        let b = buffers.open("")?
+        let p = den.layout.PaneId { value: 0 }
+        let visits = Positions.new([SavedPosition { path: "/p/a", line: 0, column: 1, timestamp: 5 }])
+        let exited = SavedPosition { path: "/elsewhere/b", line: 3, column: 1, timestamp: 3 }
+        let m = Marks.new([], [exited.clone()])
+        let j = Jumps.new()
+        let text = "one\r\n  é👋target"
+        let here = MarkContext { pane: p, buffer: a, project: "/p", path: "/p/a", text }
+        assert m.target(96, here, j, visits).is_none()
+        j.record(p, .Loaded { buffer: b, offset: 4 }, 1)
+        assert m.target(96, here, j, visits) == mark_loaded(b, 4)
+        assert m.target(34, here, j, visits) == .Some(.Saved { path: "/p/a", line: 0, column: 1 })
+        m.leave(a, "/p/a", text, 9, 6)
+        assert m.target(34, here, j, visits) == .Some(.Saved { path: "/p/a", line: 1, column: 4 })
+        assert visits.changes().is_empty() // a named-but-unsaved departure is not a durable visit
+        assert m.target(48, here, j, visits) == .Some(exited.location())
+        assert m.target(57, here, j, visits).is_none()
+        m.visual(a, 9, 7)
+        m.yanked(a, 7, 9)
+        assert m.target(60, here, j, visits) == mark_loaded(a, 7)
+        assert m.target(62, here, j, visits) == mark_loaded(a, 9)
+        assert m.target(91, here, j, visits) == mark_loaded(a, 7)
+        assert m.target(93, here, j, visits) == mark_loaded(a, 9)
+        assert m.automatic(b, 91, text).is_none()
+        m.reload(a, "/p/a", text)
+        assert m.target(60, here, j, visits).is_none()
+    }
+}
+
+test "marks capture grouped Insert, inclusive yanks and visual endpoints that follow undo" {
+    provide { std.sys.Host } {
+        let buffers = den.buffers.Store.new()
+        let a = buffers.open("")?
+        let m = Marks.new([], [])
+        m.splice(a, 4, 0, 2, false)
+        m.splice(a, 6, 0, 1, true)
+        m.insert_exit(a, 7, true)
+        let inserted = "one éx two"
+        assert m.automatic(a, 46, inserted) == .Some(4)
+        assert m.automatic(a, 94, inserted) == .Some(7)
+        assert m.automatic(a, 91, inserted) == .Some(4)
+        assert m.automatic(a, 93, inserted) == .Some(7)
+        m.insert_exit(a, 8, false)
+        assert m.automatic(a, 94, inserted) == .Some(8)
+        assert m.automatic(a, 46, inserted) == .Some(4)
+        m.visual(a, 5, 4)
+        m.yanked(a, 4, 5)
+        let joined = "one a👩‍💻b"
+        assert m.automatic(a, 91, joined) == .Some(4)
+        assert m.automatic(a, 93, joined) == .Some(5)
+        assert m.automatic(a, 60, joined) == .Some(4)
+        assert m.automatic(a, 62, joined) == .Some(5)
+        m.splice(a, 0, 2, 0, false)
+        assert m.automatic(a, 60, "e a👩‍💻b") == .Some(2)
+        m.splice(a, 0, 0, 2, false)
+        assert m.automatic(a, 60, joined) == .Some(4)
+        assert m.automatic(a, 93, joined) == .Some(1)
+        m.splice(a, 3, 0, 7, false)
+        m.open_line(a, 5)
+        m.insert_exit(a, 9, true)
+        let opened = "one\r\nhello\r\ntwo"
+        assert m.automatic(a, 46, opened) == .Some(5)
+        assert m.automatic(a, 94, opened) == .Some(9)
+        assert m.automatic(a, 91, opened) == .Some(5)
+        assert m.automatic(a, 93, opened) == .Some(9)
+    }
+}

@@ -1,0 +1,362 @@
+namespace den.git;
+
+const PATCH_LIMIT: u64 = 4 * TEXT_LIMIT;
+const MAX_HUNKS: u64 = 65536;
+const PREVIEW_ROWS: u64 = 512;
+const PREVIEW_COLUMNS: u64 = 512;
+
+pub enum Worktree { Disk, Buffer { text: str } }
+@derive(Eq, Copy)
+pub enum Side { Unstaged, Staged }
+@derive(Eq, Copy)
+pub enum Direction { Next, Previous }
+@derive(Eq, Copy)
+pub enum Selection { Hunk { index: u64 }, All }
+@derive(Eq, Copy)
+pub enum Sign { Added, Changed, Deleted, TopDeleted, ChangedDeleted }
+@derive(Eq, Copy)
+pub enum LineKind { Removed, Added }
+
+/// Zero-based, half-open. An empty span identifies the position between rows.
+@derive(Eq, Copy)
+pub struct Span { pub start: u64, pub end: u64 }
+
+@derive(Eq, Copy)
+pub struct Hunk {
+    pub old_rows: Span,
+    pub new_rows: Span,
+    /// A zero-length working-side deletion lands on the preceding row (or 0).
+    pub landing: u64,
+}
+
+pub struct Location { pub path: std.path.OsPath, pub line: u64, pub column: u64 }
+
+pub struct PreviewLine {
+    pub kind: LineKind,
+    /// Original source characters, with the line ending removed. Render as
+    /// editor text, not as terminal control sequences.
+    pub text: str,
+    pub inline: Option<Span> = .None,
+    pub inserted: bool = false,
+    pub no_final_newline: bool = false,
+}
+
+pub struct Preview {
+    pub title: str,
+    pub rows: Vec<PreviewLine>,
+    pub truncated: bool,
+}
+
+struct Text {
+    source: str,
+    offsets: Vec<u64>,
+    present: bool,
+}
+
+pub struct Comparison {
+    priv file: File,
+    priv side: Side,
+    priv old: Text,
+    priv new: Text,
+    priv changes: Vec<Hunk>,
+    priv index: Option<Entry>,
+    priv base: Option<Entry>,
+    priv commit: Option<str>,
+    priv index_path: std.path.OsPath,
+}
+
+/// Index to working copy. A live buffer never gets written to the worktree.
+pub fn File.unstaged(file: File, input: Worktree) -> Comparison
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let path = index_path(file.repo, now)?
+    let index = index_entry(file, .None, now)?
+    let intent = is_intent(index)
+    let baseline = if intent { "" } else { blob(file.repo, index, now)? }
+    let old = text(move baseline, index.is_some() && !intent)?
+    let working = working_text(file, input)?
+    if index.is_none() && working.present && ignored(file, now)? {
+        fail Error { message: "File is ignored by Git" }
+    }
+    let changes = compare(old, working, now)?
+    Comparison { file: copy_file(file), side: .Unstaged, old: move old, new: move working, changes,
+        index, base: .None, commit: .None, index_path: move path }
+}
+
+/// HEAD to index (empty baseline for unborn HEAD). Never reads the working file.
+pub fn File.staged(file: File) -> Comparison
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    file.staged_at(std.sys.Clock.now())?
+}
+
+fn File.staged_at(file: File, now: u64) -> Comparison
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let path = index_path(file.repo, now)?
+    let index = index_entry(file, .None, now, false)?
+    let commit = head(file.repo, now)?
+    let base: Option<Entry> = if commit is .Some(id) { tree_entry(file, id, now)? } else { .None }
+    let prior = blob(file.repo, base, now)?
+    let intent = is_intent(index)
+    let staged = if intent { "" } else { blob(file.repo, index, now)? }
+    let old = text(move prior, base.is_some())?
+    let new = text(move staged, index.is_some() && !intent)?
+    let changes = compare_blobs(file.repo, base, index, old, new, now)?
+    Comparison { file: copy_file(file), side: .Staged, old: move old, new: move new, changes,
+        index, base, commit, index_path: move path }
+}
+
+pub fn Comparison.side(diff: Comparison) -> Side { diff.side }
+pub fn Comparison.path(diff: Comparison) -> view std.path.OsPath { diff.file.full_path }
+pub fn Comparison.old_text(diff: Comparison) -> view str { diff.old.source }
+pub fn Comparison.new_text(diff: Comparison) -> view str { diff.new.source }
+pub fn Comparison.old_present(diff: Comparison) -> bool { diff.old.present }
+pub fn Comparison.new_present(diff: Comparison) -> bool { diff.new.present }
+pub fn Comparison.hunks(diff: Comparison) -> [Hunk] from { diff } { diff.changes.view_of() }
+
+/// Total removed and added rows, excluding context and newline annotations.
+pub fn Comparison.counts(diff: Comparison) -> (u64, u64) {
+    let removed = 0u64
+    let added = 0u64
+    for h in diff.changes { removed += span_len(h.old_rows); added += span_len(h.new_rows) }
+    (removed, added)
+}
+
+pub fn Comparison.sign(diff: Comparison, row: u64) -> Option<Sign> { sign_at(diff.changes, row) }
+
+pub fn sign_at(hunks: [Hunk], row: u64) -> Option<Sign> {
+    let .Some(at) = hunk_at(hunks, row) else { return .None }
+    let h = hunks[at]
+    let removed = span_len(h.old_rows)
+    let added = span_len(h.new_rows)
+    if added == 0 { return .Some(if h.new_rows.start == 0 { .TopDeleted } else { .Deleted }) }
+    if row >= h.new_rows.start + removed { return .Some(.Added) }
+    .Some(if removed > added && row + 1 == h.new_rows.end { .ChangedDeleted } else { .Changed })
+}
+
+/// Index into `hunks()`, on a changed row or a deletion's display anchor.
+pub fn Comparison.hunk_at(diff: Comparison, row: u64) -> Option<u64> { hunk_at(diff.changes, row) }
+
+pub fn hunk_at(hunks: [Hunk], row: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = hunks.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let h = hunks[mid]
+        if std.num.max(h.landing + 1, h.new_rows.end) <= row { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < hunks.len && hunks[lo].landing <= row { .Some(lo) } else { .None }
+}
+
+/// Counted navigation, with a choice between gutter wrap and viewer clamping.
+/// A non-wrapping jump that starts at/beyond its last stop returns None.
+pub fn Comparison.jump(diff: Comparison, row: u64, direction: Direction, count: u64, wrap: bool) -> Option<u64> {
+    let stops: Vec<u64> = []
+    for h in diff.changes {
+        if stops.len() == 0 || stops[stops.len() - 1] != h.landing { stops.push(h.landing) }
+    }
+    let n = stops.len()
+    if n == 0 { return .None }
+    let steps = std.num.max(1u64, count)
+    let i = 0u64
+    if direction == .Next {
+        while i < n && stops[i] <= row { i += 1 }
+        if !wrap && i == n { return .None }
+        let to = if wrap { (i + (steps - 1) % n) % n } else { std.num.min(n - 1, i.saturating_add(steps - 1)) }
+        return .Some(stops[to])
+    }
+    while i < n && stops[i] < row { i += 1 }
+    if !wrap && i == 0 { return .None }
+    let to = if wrap { (i + n - steps % n) % n } else { i.saturating_sub(steps) }
+    .Some(stops[to])
+}
+
+/// One source location per unstaged navigation stop. Staged patch coordinates
+/// don't identify working-file locations; use `hunks` to build a patch viewer.
+pub fn Comparison.locations(diff: Comparison) -> Vec<Location> {
+    let locations: Vec<Location> = []
+    if diff.side == .Unstaged && diff.new.present {
+        for h in diff.changes {
+            if locations.len() == 0 || locations[locations.len() - 1].line != h.landing {
+                locations.push(Location { path: diff.file.full_path.clone(), line: h.landing, column: 0 })
+            }
+        }
+    }
+    move locations
+}
+
+/// Compact preview with byte ranges in the unprefixed display text. A full
+/// reader can use the hunk spans and both original texts without these limits.
+pub fn Comparison.preview(diff: Comparison, index: u64) -> Option<Preview> {
+    if index >= diff.changes.len() { return .None }
+    let h = diff.changes[index]
+    let removed = span_len(h.old_rows)
+    let added = span_len(h.new_rows)
+    let rows: Vec<PreviewLine> = []
+    for i in h.old_rows.start..std.num.min(h.old_rows.end, h.old_rows.start + PREVIEW_ROWS) {
+        rows.push(preview_line(diff.old, i, .Removed))
+    }
+    for i in h.new_rows.start..std.num.min(h.new_rows.end, h.new_rows.start + PREVIEW_ROWS - rows.len()) {
+        rows.push(preview_line(diff.new, i, .Added))
+    }
+    if removed == added && removed + added <= PREVIEW_ROWS {
+        for i in 0..removed {
+            let (before, after) = inline_spans(rows[i].text, rows[removed + i].text)
+            if before.start != before.end { rows[i].inline = .Some(before) }
+            if after.start != after.end { rows[removed + i].inline = .Some(after) }
+            rows[removed + i].inserted = before.start == before.end && after.start != after.end
+        }
+    }
+    .Some(Preview { title: "Hunk ${index + 1} of ${diff.changes.len()}", rows, truncated: removed + added > PREVIEW_ROWS })
+}
+
+fn preview_line(t: Text, row: u64, kind: LineKind) -> PreviewLine {
+    let raw = t.source[t.offsets[row]..t.offsets[row + 1]]
+    let line = display_line(raw)
+    let clipped = 0u64
+    let col = 0u64
+    for ch in line.chars() {
+        if col == PREVIEW_COLUMNS { break }
+        clipped += if ch < 128 { 1 } else if ch < 2048 { 2 } else if ch < 65536 { 3 } else { 4 }
+        col += 1
+    }
+    PreviewLine { kind, text: if clipped < line.len() { "${line[0..clipped]}…" } else { line.to_owned() },
+        no_final_newline: !raw.ends_with("\n") }
+}
+
+fn display_line(s: str) -> view str {
+    let end = if s.ends_with("\r\n") { s.len() - 2 } else if s.ends_with("\n") { s.len() - 1 } else { s.len() }
+    s[0..end]
+}
+
+fn inline_spans(old: str, new: str) -> (Span, Span) {
+    let a: [u8] = old
+    let b: [u8] = new
+    let prefix = old.floor_char_boundary(std.bytes.common_prefix_len(a, b))
+    let suffix = 0u64
+    let longest = std.num.min(a.len, b.len) - prefix
+    while suffix < longest && a[a.len - 1 - suffix] == b[b.len - 1 - suffix] { suffix += 1 }
+    // Avoid a common continuation byte making a highlight cut through a scalar.
+    while suffix > 0 && !old.is_char_boundary(a.len - suffix) { suffix -= 1 }
+    (Span { start: prefix, end: a.len - suffix }, Span { start: prefix, end: b.len - suffix })
+}
+
+fn working_text(file: File, input: Worktree) -> Text needs { std.sys.Fs } fails { Error } {
+    match input {
+        .Buffer { text: live } => {
+            check_ancestors(file)?
+            // Live source can differ from disk bytes, never from the file's kind.
+            let disk = stat_optional(file.full_path)?
+            if disk is .Some(meta) && meta.kind != .File { fail unsupported_disk() }
+            text(live.clone(), true)?
+        },
+        .Disk => {
+            let disk = read_disk(file)?
+            text(saved_text(disk)?, disk.is_some())?
+        },
+    }
+}
+
+fn copy_file(file: File) -> File {
+    File { repo: Repository { directory: file.repo.directory.clone() }, name: file.name.clone(), full_path: file.full_path.clone() }
+}
+
+fn span_len(span: Span) -> u64 { span.end - span.start }
+fn rows(t: Text) -> u64 { t.offsets.len() - 1 }
+
+fn text(move source: str, present: bool) -> Text fails { Error } {
+    require_text(source)?
+    let raw: [u8] = source
+    let offsets: Vec<u64> = [0]
+    let at = 0u64
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, 10)
+        at = std.num.min(end + 1, raw.len)
+        offsets.push(at)
+    }
+    Text { source: move source, offsets, present }
+}
+
+fn compare(a: Text, b: Text, now: u64) -> Vec<Hunk>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    if a.source == b.source { return [] }
+    try {
+        let temp = std.r#test.TempDir.with_prefix("den-git-diff")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text(temp.join("before"), a.source)?
+        std.sys.write_text(temp.join("after"), b.source)?
+        let out = run(temp.path(), ["-c", "diff.suppressBlankEmpty=false", "-c", "diff.wsErrorHighlight=none",
+            "diff", "--no-index", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--no-indent-heuristic", "--diff-algorithm=myers", "--inter-hunk-context=0", "--unified=0", "--", "before", "after"], PATCH_LIMIT, now)?
+        if !exited(out, 1) { fail git_error("Git text diff", out) }
+        parse_hunks(a, b, out.stdout)?
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Git diff scratch files", kind), _ => ? }
+}
+
+// Compare immutable Git objects directly: no filesystem snapshots, working
+// paths or attribute drivers. For an empty side there is only one possible hunk.
+fn compare_blobs(repo: Repository, base: Option<Entry>, index: Option<Entry>, old: Text, new: Text, now: u64) -> Vec<Hunk>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    if old.source == new.source { return [] }
+    if rows(old) == 0 || rows(new) == 0 {
+        return [Hunk { old_rows: Span { start: 0, end: rows(old) }, new_rows: Span { start: 0, end: rows(new) }, landing: 0 }]
+    }
+    let .Some(a) = base else { fail malformed("Git old blob") }
+    let .Some(b) = index else { fail malformed("Git index blob") }
+    let out = run(repo.directory, ["-c", "diff.suppressBlankEmpty=false", "-c", "diff.wsErrorHighlight=none",
+        "diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative",
+        "--no-indent-heuristic", "--diff-algorithm=myers", "--inter-hunk-context=0", "--unified=0", "-O/dev/null",
+        a.oid.clone(), b.oid.clone(), "--"], PATCH_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Git staged text diff", out) }
+    parse_hunks(old, new, out.stdout)?
+}
+
+// The diff is between our two snapshots, not a patch to apply. Read coordinates
+// only and prove each unchanged interval against the snapshots. Original rows
+// supply previews and edits, preserving CRLF and an unterminated final row.
+fn parse_hunks(a: Text, b: Text, raw: [u8]) -> Vec<Hunk> fails { Error } {
+    let hunks: Vec<Hunk> = []
+    let at = 0u64
+    let left = 0u64
+    let right = 0u64
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, 10)
+        let line = raw[at..end]
+        at = end + 1
+        if line.len >= 4 && std.bytes.eq(line[0..4], "@@ -") {
+            let p = 4u64
+            let old = range_field(line, mut p, rows(a))?
+            if line.len - p < 2 || !std.bytes.eq(line[p..p + 2], " +") { fail malformed("Git hunk") }
+            p += 2
+            let new = range_field(line, mut p, rows(b))?
+            if line.len - p < 3 || !std.bytes.eq(line[p..p + 3], " @@")
+                || old.start < left || new.start < right || (span_len(old) == 0 && span_len(new) == 0) {
+                fail malformed("Git hunk")
+            }
+            if old.start - left != new.start - right || a.source[a.offsets[left]..a.offsets[old.start]]
+                != b.source[b.offsets[right]..b.offsets[new.start]] { fail malformed("Git hunk context") }
+            if hunks.len() >= MAX_HUNKS { fail Error { message: "Git diff has too many hunks" } }
+            let landing = if span_len(new) != 0 { new.start } else { new.start.saturating_sub(1) }
+            hunks.push(Hunk { old_rows: old, new_rows: new, landing })
+            left = old.end
+            right = new.end
+        }
+    }
+    if hunks.len() == 0 || rows(a) - left != rows(b) - right || a.source[a.offsets[left]..a.source.len()]
+        != b.source[b.offsets[right]..b.source.len()] { fail malformed("Git diff context") }
+    move hunks
+}
+
+fn range_field(line: [u8], mut at: u64, total: u64) -> Span fails { Error } {
+    let first = diff_number(line, mut at)?
+    let len = if at < line.len && line[at] == 44 { at += 1; diff_number(line, mut at)? } else { 1 }
+    if first == 0 && len != 0 { fail malformed("Git hunk range") }
+    let start = if len == 0 { first } else { first - 1 }
+    if start > total || len > total - start { fail malformed("Git hunk range") }
+    Span { start, end: start + len }
+}
+
+fn diff_number(raw: [u8], mut at: u64) -> u64 fails { Error } {
+    try { std.bytes.parse_u64(raw, 10, mut at)? } catch { _ => fail malformed("Git line number") }
+}

@@ -1,0 +1,192 @@
+namespace den.view
+
+/// Guide brightness belongs to the window, not the buffer's shared syntax.
+@derive(Copy, Eq)
+pub enum GuideMode { Off, Unfocused, Focused }
+
+const GUIDE_CONTEXT: u64 = 64
+const INDENT_SAMPLE: u64 = 1000
+const TAB_WIDTH: u64 = 2
+
+fn tab_width(column: u64) -> u64 { TAB_WIDTH - column % TAB_WIDTH }
+
+@derive(Copy)
+struct Indentation { depth: u64, blank: bool, tabs: bool }
+
+fn indentation(doc: DocumentText, row: den.text_store.Line) -> Indentation {
+    let depth: u64 = 0
+    let tabs = false
+    for at in row.start..row.end {
+        match doc.byte(at) {
+            ' ' => { depth += 1 }
+            '\t' => { depth += tab_width(depth); tabs = true }
+            _ => { return Indentation { depth, blank: false, tabs } }
+        }
+    }
+    Indentation { depth, blank: true, tabs }
+}
+
+fn line_feed(text: str, start: u64) -> u64 { std.bytes.find_byte(text, start, text.len(), '\n') }
+
+/// The inferred positive column spacing for one text snapshot and language.
+@derive(Copy)
+pub struct GuideUnit { priv cells: u8 }
+
+/// Vote on adjacent space-indent deltas, preferring the smallest tied unit.
+/// Tab-dominant files use the editor stop.
+pub fn indent_unit(text: str, language: den.syntax.Language) -> GuideUnit {
+    let empty = den.text_store.Text.new("")
+    detect_guide_unit(DocumentText { flat: text, storage: empty }, language)
+}
+
+fn guide_unit_for(text: den.text_store.Text, language: den.syntax.Language) -> GuideUnit {
+    detect_guide_unit(DocumentText { flat: "", storage: text, indexed: true }, language)
+}
+
+/// The sample's vote only depends on the leading whitespace and whether the
+/// rest of each row is empty. Common interior keystrokes leave it intact.
+fn guide_sample_changed(editor: den.editing.Editor, previous: u64) -> bool {
+    let .Some(edits) = editor.key_splices(previous) else { return true }
+    if edits.len != 1 { return edits.len != 0 }
+    let edit = edits[0]
+    if edit.first_row is .Some(row) { return row < INDENT_SAMPLE }
+    let text = editor.source()
+    let row = text.line_of(edit.start)
+    if row >= INDENT_SAMPLE { return false }
+    let .Some(line) = text.line(row) else { return true }
+    let at = line.start
+    while at < edit.start && at < line.end {
+        let c = text.byte(at)
+        if c != 32 && c != 9 { return false }
+        at += 1
+    }
+    true
+}
+
+fn detect_guide_unit(doc: DocumentText, language: den.syntax.Language) -> GuideUnit {
+    let votes: [u64; 9] = [0; 9]
+    let tabs: u64 = 0
+    let spaces: u64 = 0
+    let previous: u64 = 0
+    let start: u64 = 0
+    for i in 0..INDENT_SAMPLE {
+        if start >= doc.len() { break }
+        let line = doc.line(i, start)
+        let row = indentation(doc, line)
+        if !row.blank {
+            if doc.byte(start) == '\t' { tabs += 1; previous = 0 }
+            else if !row.tabs {
+                if row.depth != 0 { spaces += 1 }
+                let delta = std.num.max(row.depth, previous) - std.num.min(row.depth, previous)
+                if delta >= 2 && delta < 9 { votes[delta] += 1 }
+                previous = row.depth
+            }
+        }
+        start = line.next
+    }
+    if tabs > spaces { return GuideUnit { cells: TAB_WIDTH.to_u8() } }
+    let width: u64 = 2
+    for candidate in 3..9 {
+        if votes[candidate] > votes[width] { width = candidate }
+    }
+    let cells = if votes[width] > 0 { width.to_u8() }
+        else if language is .Python { 4u8 } else { TAB_WIDTH.to_u8() }
+    GuideUnit { cells }
+}
+
+fn guide_depth_above(doc: DocumentText, start: u64, index: u64) -> u64 {
+    let next = start
+    let i = index
+    for _ in 0..GUIDE_CONTEXT {
+        if i == 0 { break }
+        i -= 1
+        let at = if doc.indexed { 0u64 } else { previous_start(doc.flat, next) }
+        let line = doc.line(i, at)
+        let row = indentation(doc, line)
+        if !row.blank { return row.depth }
+        next = line.start
+    }
+    0
+}
+
+fn guide_depth_below(doc: DocumentText, start: u64, index: u64) -> u64 {
+    let at = start
+    for i in index..index + GUIDE_CONTEXT {
+        if at >= doc.len() { break }
+        let line = doc.line(i, at)
+        let row = indentation(doc, line)
+        if !row.blank { return row.depth }
+        at = line.next
+    }
+    0
+}
+
+@derive(Copy)
+struct ActiveGuide { column: u64, first: u64, end: u64 }
+
+struct IndentGuides {
+    unit: u64 = TAB_WIDTH,
+    rows: Vec<Indentation> = [],
+    active: Option<ActiveGuide> = .None,
+}
+
+fn document_guides(doc: DocumentText, start: u64, height: u64, cursor_row: u64,
+    mode: GuideMode, language: den.syntax.Language, unit: Option<GuideUnit>, top: u64) -> IndentGuides
+{
+    if mode == .Off || height == 0 { return IndentGuides {} }
+    let spacing = unit ?? detect_guide_unit(doc, language)
+    let guides = IndentGuides { unit: spacing.cells.to_u64(), rows: Vec.with_capacity(height) }
+    let at = start
+    for i in 0..height {
+        let line = doc.line(top + i, at)
+        guides.rows.push(indentation(doc, line))
+        at = line.next
+    }
+    let row: u64 = 0
+    while row < height {
+        if !guides.rows[row].blank { row += 1; continue }
+        let first = row
+        while row < height && guides.rows[row].blank { row += 1 }
+        let above = if first == 0 { guide_depth_above(doc, start, top) } else { guides.rows[first - 1].depth }
+        if above == 0 { continue }
+        let below = if row == height { guide_depth_below(doc, at, top + height) } else { guides.rows[row].depth }
+        let shared = std.num.min(above, below)
+        for i in first..row { guides.rows[i].depth = std.num.max(guides.rows[i].depth, shared) }
+    }
+    if mode == .Focused && cursor_row < height {
+        let level = guides.rows[cursor_row].depth / guides.unit * guides.unit
+        if level != 0 {
+            let first = cursor_row
+            let end = cursor_row + 1
+            while first > 0 && guides.rows[first - 1].depth >= level { first -= 1 }
+            while end < height && guides.rows[end].depth >= level { end += 1 }
+            guides.active = .Some(ActiveGuide { column: level - guides.unit, first, end })
+        }
+    }
+    move guides
+}
+
+// Paint after the document and its overlays. The guide borrows the blank's
+// background/attributes and replaces only its foreground and glyph.
+fn paint_guides(mut g: terminal.Grid, row: Row, index: u64, guides: IndentGuides, theme: den.theme.Theme) {
+    if index >= guides.rows.len() { return }
+    let unit = guides.unit
+    let clip = terminal.clip_rect(g)
+    let x = std.num.max(row.x, clip.x.to_u64())
+    let right = std.num.min(row.x + row.width, clip.x.to_u64() + clip.w.to_u64())
+    if x >= right { return }
+    let left_column = row.left + x - row.x
+    let col = (left_column + unit - 1) / unit * unit
+    let end = std.num.min(guides.rows[index].depth / unit * unit, row.left + right - row.x)
+    while col < end {
+        let cell = row.x + col - row.left
+        let old_cell = terminal.cell(g, cell, row.y)
+        if terminal.unpack_glyph(old_cell.a) == 32 && terminal.unpack_width(old_cell.a) == 1 {
+            let bright = guides.active is .Some(a) && col == a.column && a.first <= index && index < a.end
+            let fg = grid_color(if bright { theme.active_indent_guide } else { theme.indent_guide })
+            let old = terminal.unpack_style(old_cell.a, old_cell.b)
+            terminal.put_char(mut g, cell, row.y, std.text.Char(0x258e), terminal.Style { fg, ..old })
+        }
+        col += unit
+    }
+}

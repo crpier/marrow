@@ -1,0 +1,429 @@
+namespace den.frontend
+
+fn Session.new(move buffers: den.buffers.Store, id: den.buffers.Id) -> Session {
+    let buffer = buffers.get(id)
+    let cursor = if buffer is .Some(entry) { entry.editor().cursor() } else { 0 }
+    let workspace = den.windows.Workspace.new(den.windows.Visit { item: id,
+        position: den.windows.Position { cursor } })
+    let active = active_document(workspace.active())
+    Session { buffers: move buffers, workspace: move workspace, active }
+}
+
+fn active_document(window: den.windows.Window) -> ActiveDocument {
+    ActiveDocument { pane: window.id, id: window.current.item, viewport: window.current.position.viewport }
+}
+
+fn Session.document_cursor(s: Session) -> u64 {
+    if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().cursor() } else { 0 }
+}
+
+fn Session.document_mode(s: Session) -> den.editing.Mode {
+    if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().mode() } else { .Normal }
+}
+
+fn Session.park_document(mut s: Session) {
+    let cursor = s.document_cursor()
+    let _ = s.workspace.set_position(s.active.pane, den.windows.Position { cursor, viewport: s.active.viewport })
+}
+
+fn Session.prepare_workspace(mut s: Session) {
+    s.cancel_search()
+    if s.review is .Some(review) { s.restore_origin(review.origin) }
+    s.review = .None
+    s.navigation.jumps.end_run(s.active.pane)
+    s.park_document()
+    s.workspace.park_markdown()
+}
+
+fn Session.activate_document(mut s: Session) {
+    let window = s.workspace.active()
+    if window.id == s.active.pane && window.current.item == s.active.id { return }
+    if s.explorer.pending is .Some(intent) && intent.passive() { s.cancel_explorer(0) }
+    s.departure()
+    if s.active.id != window.current.item {
+        if s.markdown_active() { s.navigation.fence = true }
+        s.reset_search_view()
+    }
+    else { s.search.view_state.forget_landing() }
+    s.active = active_document(window)
+    let _ = s.buffers.jump_to(s.active.id, window.current.position.cursor)
+    s.prune_diffs()
+}
+
+fn Session.select(mut s: Session, id: den.buffers.Id) {
+    if s.active.id == id { return }
+    let old = s.active.id
+    let origin = s.here()
+    let visit = if s.workspace.has_item(id) { den.windows.Visit { item: id } } else { s.resumed_visit(id) }
+    s.select_visit(visit)
+    // Only retire the initial empty placeholder, not a deliberately opened
+    // scratch or a startup buffer that occupies a different window.
+    if s.startup == .Some(old) && !s.workspace.is_displayed(old)
+        && s.buffers.get(old) is .Some(buffer) && buffer.path().is_empty()
+        && buffer.editor().source().len() == 0 && !buffer.dirty()
+        && s.workspace.close_item(old, .None) is .Ok(true) {
+        s.release_buffer(old, false)
+    } else { s.record_jump(origin) }
+}
+
+fn Session.select_visit(mut s: Session, visit: den.windows.Visit) {
+    if s.active.id == visit.item { return }
+    s.prepare_workspace()
+    s.workspace.select(visit)
+    s.activate_document()
+}
+
+fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<den.buffers.Id> needs { std.sys.Fs } {
+    if den.web.looks_like_url(path) {
+        s.notify("Open URLs with :edit, then split the buffer", now)
+        return .None
+    }
+    let id = try { s.buffers.open(path)? }
+    catch { e => { s.notify("Open failed: ${e.message()}", now); return .None } }
+    s.bind_navigation(id)
+    .Some(id)
+}
+
+// Also used when opening a document from terminal inspection.
+fn Session.open(mut s: Session, path: str, now: u64) -> bool needs { std.sys.Fs } {
+    let .Some(id) = s.load_document(path, now) else { return false }
+    s.select(id)
+    true
+}
+
+fn Session.release_buffer(mut s: Session, id: den.buffers.Id, discard: bool) {
+    s.markdown.forget(id)
+    s.explorer.forget(id)
+    s.unload_navigation(id)
+    let closed = s.buffers.close(id, discard)
+    assert closed == .Closed
+    if s.startup == .Some(id) { s.startup = .None }
+    if s.search.last_visit == .Some(id) { s.search.last_visit = .None }
+    for i in 0..s.syntax.len() {
+        if s.syntax[i].id == id { let _ = s.syntax.try_remove(i); break }
+    }
+}
+
+fn Session.close_buffer(mut s: Session, discard: bool, now: u64) needs { std.sys.Fs } {
+    let id = s.active.id
+    // Closing a reader never discards the paired source, even with :bd!.
+    if s.close_reader(now) { return }
+    if !discard && !s.workspace.open_elsewhere(id)
+        && s.buffers.get(id) is .Some(entry) && entry.dirty() {
+        s.notify("Unsaved changes; use :w or :bd!", now)
+        return
+    }
+    let items = s.workspace.open_items(s.workspace.active_tab())
+    let reusable = for item in items { if item != id && s.workspace.reusable(item) { break true } } else { false }
+    let fallback: Option<den.windows.Visit> = if !reusable {
+        let .Some(scratch) = s.load_document("", now) else { return }
+        .Some(den.windows.Visit { item: scratch })
+    } else { .None }
+    match s.workspace.close_item(id, fallback) {
+        .Ok(release) => {
+            s.activate_document()
+            if release { s.release_buffer(id, discard) }
+        },
+        .Err(reason) => {
+            if fallback is .Some(visit) { s.release_buffer(visit.item, false) }
+            s.notify(reason.message(), now)
+        },
+    }
+}
+
+fn Session.close_tab(mut s: Session, discard: bool, now: u64) {
+    if !discard {
+        for id in s.workspace.exclusive_items() {
+            if s.buffers.get(id) is .Some(entry) && entry.dirty() {
+                s.notify("Unsaved changes in this tab; use :wa or :qa!", now)
+                return
+            }
+        }
+    }
+    let panes = s.workspace.window_ids()
+    let return_tab: Option<den.windows.TabId> = for view in s.diff.views {
+        if view.return_tab.is_some() && panes.contains(view.pane) { break view.return_tab }
+    } else { .None }
+    match move s.workspace.close_tab() {
+        .Ok(ids) => {
+            if return_tab is .Some(tab) { let _ = s.workspace.focus_tab(tab) }
+            s.activate_document()
+            for pane in panes { s.navigation.jumps.remove(pane) }
+            for id in ids { if s.buffers.get(id).is_some() { s.release_buffer(id, discard) } }
+        },
+        .Err(reason) => s.notify(reason.message(), now),
+    }
+}
+
+fn Session.split_document(mut s: Session, path: str, axis: den.layout.Axis, body: den.layout.Area, now: u64)
+    needs { std.sys.Fs }
+{
+    // Before reading, require room for at least a split of this item. Once
+    // resolved, split() accounts for a new buffer row only if membership grows.
+    if !s.workspace.can_split(axis, false, body) {
+        s.notify(den.windows.Error.Layout(.NoRoom).message(), now)
+        return
+    }
+    let .Some(id) = s.load_document(path, now) else { return }
+    let source = s.active.pane
+    let origin = s.here()
+    match s.workspace.split(axis, .After, .Some(s.resumed_visit(id)), body) {
+        .Ok(pane) => {
+            s.navigation.jumps.split(source, pane)
+            s.activate_document()
+            s.record_jump(origin)
+        },
+        .Err(reason) => {
+            if !s.workspace.has_item(id) && !s.workspace.open_elsewhere(id) { s.release_buffer(id, false) }
+            s.notify(reason.message(), now)
+        },
+    }
+}
+
+fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
+    let .Some(id) = s.load_document(path, now) else { return }
+    let origin = s.here()
+    match s.workspace.new_tab(s.resumed_visit(id)) {
+        .Ok(_) => { s.activate_document(); s.record_jump(origin) },
+        .Err(reason) => {
+            if !s.workspace.has_item(id) && !s.workspace.open_elsewhere(id) { s.release_buffer(id, false) }
+            s.notify(reason.message(), now)
+        },
+    }
+}
+
+fn Session.window_command(mut s: Session, command: den.windows.Command, body: den.layout.Area, now: u64)
+    needs { std.sys.Fs }
+{
+    if s.pi_tab() && !(command is .Focus { .. } | .CycleWindow { .. } | .Edge(_) | .Previous |
+        .Equalize | .Resize { .. } | .Size { .. } | .NewTab(_) | .CycleTab { .. } | .Quit { all: true, .. }) {
+        s.notify("Pi owns these panes; use :piclose to detach or gt for file editing", now)
+        return
+    }
+    if command is .Focus { direction: .Down, .. } && s.workspace.quickfix().visible &&
+        s.workspace.quickfix_height(body, s.workspace.show_item_row()) > 0 &&
+        !s.workspace.editor_below(s.focus_caret(body), body) {
+        if s.show_quickfix(body, now) { s.quickfix.draining = true }
+        return
+    }
+    if command is .Only && s.workspace.quickfix().visible { s.leave_quickfix(true) }
+    s.prepare_workspace()
+    if s.staged_active() {
+        if command is .Split(_) | .Open { .. } {
+            s.notify("Git diff requires its own window", now)
+            return
+        }
+        if command is .CloseItem(_) {
+            s.window_command(.Close, body, now)
+            return
+        }
+    }
+    if command is .Close | .Quit { all: false, .. } {
+        if s.close_in_place_diff() { return }
+    }
+    let old = s.active
+    let origin = s.here()
+    let panes: Vec<den.layout.PaneId> = if command is .Close | .Only | .Quit { .. } {
+        s.workspace.window_ids()
+    } else { [] }
+    let caret = if command is .Focus { .. } { s.focus_caret(body) } else { den.layout.Caret {} }
+    let dispatched = s.workspace.apply(command, body, caret)
+    match move dispatched {
+        .Err(reason) => s.notify(reason.message(), now),
+        .Ok(.Done) => {
+            s.workspace.prune_markdown_panes()
+            s.activate_document()
+            s.prune_diffs()
+            if command is .Split(_) { s.navigation.jumps.split(old.pane, s.active.pane) }
+            if command is .CycleItem { .. } | .Alternate { s.record_jump(origin) }
+            for pane in panes {
+                if s.workspace.window(pane).is_none() { s.navigation.jumps.remove(pane) }
+            }
+        },
+        .Ok(.Open { path, split: .Some(axis) }) => s.split_document(path, axis, body, now),
+        .Ok(.Open { path, split: .None }) => { let _ = s.open(path, now) },
+        .Ok(.NewTab(path)) => s.new_tab(path, now),
+        .Ok(.CloseItem(discard)) => s.close_buffer(discard, now),
+        .Ok(.CloseTab(discard)) => s.close_tab(discard, now),
+        .Ok(.Quit(force)) => if force { s.quit = true } else { s.quit_clean(now) },
+    }
+}
+
+fn Session.focus_caret(s: Session, body: den.layout.Area) -> den.layout.Caret {
+    if s.buffers.get(s.active.id) is .Some(buffer) {
+        let geometry = s.workspace.geometry(body)
+        if pane_area(geometry, s.active.pane) is .Some(area) {
+            let editor = buffer.editor()
+            if document_wrap(s.workspace.wrap_setting(), buffer, s.active_diff().is_some()) {
+                return s.active.viewport.wrapped_caret(editor.source(), editor.cursor(), area, s.width_method, document_flow(buffer), .Some(editor.verbatim()))
+            }
+            return s.active.viewport.storage_caret(editor.source(), editor.cursor(), area)
+        }
+    }
+    den.layout.Caret {}
+}
+
+fn document_body(t: TerminalUi) -> den.layout.Area {
+    let bottom = t.jobs.visible(.Bottom)
+    let focused = if bottom.is_some() && bottom == t.jobs.focused() { BOTTOM_PANE } else { TOP_PANE }
+    let geometry = terminal_geometry(t.frame, bottom.is_some(), focused)
+    pane_area(geometry, TOP_PANE) ?? den.layout.Area { width: 0, height: 0 }
+}
+
+fn suffix_byte(code: u32, mods: u8) -> u8 {
+    if cancel_key(code, mods) { return 27 }
+    if no_modifier(mods) {
+        if code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE { return 'h' }
+        if code == terminal.KEY_DOWN { return 'j' }
+        if code == terminal.KEY_UP { return 'k' }
+        if code == terminal.KEY_RIGHT { return 'l' }
+        if code < 128 { return code.to_u8() }
+    }
+    if mods == terminal.MOD_CTRL && code >= 'a' && code <= 'z' { return code.to_u8() }
+    0
+}
+
+fn optional_count(pending: str) -> Option<u64> {
+    if pending.is_empty() { .None } else { modal_count(pending) }
+}
+
+fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, code: u32, mods: u8, kind: u8, pending: str,
+    now: u64) -> bool needs { std.sys.Fs, std.sys.Process }
+{
+    if s.window_keys.pending() {
+        if kind != terminal.KEY_PRESS { return true }
+        match move s.window_keys.feed(suffix_byte(code, mods)) {
+            .Run(command) => {
+                if s.pi_tab() && command is .Close | .Quit { all: false, .. } {
+                    if s.pi_queue_focused() { s.pi_queue_return() }
+                    else { s.pi_close(mut t, mut roam, false, now) }
+                }
+                else { s.window_command(command, document_body(t), now) }
+            },
+            .Rejected(reason) => s.notify(reason.message(), now),
+            _ => {},
+        }
+        return true
+    }
+    if s.item_prefix != 0 {
+        if kind != terminal.KEY_PRESS { return true }
+        let prefix = std.mem.replace(mut s.item_prefix, 0)
+        let wrap = std.mem.replace(mut s.wrap_prefix, 0)
+        let count = s.item_count.take()
+        if no_modifier(mods) && code < 128 && !cancel_key(code, mods) {
+            if wrap != 0 {
+                if code == 'w' {
+                    if count.is_some() { s.notify("Soft wrap takes no count", now) }
+                    else { s.set_document_wrap(wrap, now) }
+                }
+            } else if code == 'o' && (prefix == '[' || prefix == ']') {
+                s.buffers.cancel_pending(s.active.id)
+                s.item_prefix = 'o'
+                s.wrap_prefix = prefix
+                s.item_count = count
+            } else if code is 'q' | 'Q' && (prefix == '[' || prefix == ']') {
+                s.quickfix_step(den.quickfix.motion(prefix, code), count ?? 1, document_body(t), now)
+            } else if s.heading_key(prefix, code, count ?? 1, now) {
+                // The heading motion owns this exact suffix.
+            } else if prefix == 'm' || prefix == '`' {
+                if !s.pi_tab() && !s.read_only() { s.mark_key(prefix, code.to_u8(), t.launch_dir, now) }
+            } else if !s.web_active() && code == 'f' && (prefix == '[' || prefix == ']') && s.jump_diff_file(prefix == '[', count ?? 1, now) {
+                // The comparison keeps working focus on file jumps.
+            } else if !s.web_active() && code == 'c' && (prefix == '[' || prefix == ']') {
+                if !s.jump_staged_hunk(prefix == '[', count ?? 1, now) { s.jump_git(prefix == '[', count ?? 1, now) }
+            } else if !s.web_active() && code == 'd' && (prefix == '[' || prefix == ']') {
+                if (count ?? 1) > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
+                else { s.jump_diagnostic(prefix == '[', count ?? 1, now) }
+            } else if move den.windows.navigation_key(prefix, code.to_u8(), count) is .Some(command) {
+                if (count ?? 1) > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
+                else { s.window_command(command, document_body(t), now) }
+            }
+        }
+        return true
+    }
+    // Keep y and its operators in the editor unless the exact option chord
+    // is in progress. A rejected or canceled option never replays its suffix.
+    if no_modifier(mods) && code == 'o' && pending.ends_with("y") {
+        let lead: view str = pending[0..pending.len() - 1]
+        if modal_count(lead).is_some() {
+            if kind == terminal.KEY_PRESS {
+                s.buffers.cancel_pending(s.active.id)
+                s.item_prefix = 'o'
+                s.wrap_prefix = 'y'
+                s.item_count = optional_count(lead)
+            }
+            return true
+        }
+    }
+    // Let the editor own g until the suffix actually selects a tab. This
+    // leaves gg, gJ, g<C-a>, operator+g motions, etc. on their existing path.
+    if no_modifier(mods) && (code == 't' || code == 'T') && pending.ends_with("g") {
+        let digits: view str = pending[0..pending.len() - 1]
+        if modal_count(digits) is .Some(count) {
+            if kind == terminal.KEY_PRESS {
+                let _ = s.buffers.handle(s.active.id, .Escape)
+                if count > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
+                else if move den.windows.navigation_key('g', code.to_u8(), optional_count(digits)) is .Some(command) {
+                    s.window_command(command, document_body(t), now)
+                }
+            }
+            return true
+        }
+    }
+    let .Some(count) = modal_count(pending) else { return false }
+    if no_modifier(mods) && (code == 'H' || code == 'M' || code == 'L') && s.active_diff().is_some() {
+        if kind == terminal.KEY_PRESS { s.diff_screen_motion(code, count, document_body(t)) }
+        return true
+    }
+    if mods == terminal.MOD_CTRL && code == 'q' && !s.pi_tab() {
+        if kind == terminal.KEY_PRESS {
+            s.buffers.cancel_pending(s.active.id)
+            s.quickfix_toggle(document_body(t), now)
+        }
+        return true
+    }
+    if mods == terminal.MOD_CTRL && code == 'w' {
+        if kind == terminal.KEY_PRESS {
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            s.window_keys.start(optional_count(pending))
+        }
+        return true
+    }
+    // Legacy HT is indistinguishable from Tab. Only explicit Ctrl-i
+    // (CSI-u/Kitty or modifyOtherKeys) goes forward; Tab remains Tab.
+    if mods == terminal.MOD_CTRL && (code == 'o' || code == 'i') {
+        if kind == terminal.KEY_PRESS {
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            s.travel_jump(if code == 'o' { .Back } else { .Forward }, count, now)
+        }
+        return true
+    }
+    if no_modifier(mods) && (code == '[' || code == ']' || code == 'm' || code == '`') {
+        if kind == terminal.KEY_PRESS {
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            s.item_prefix = code.to_u8()
+            s.item_count = optional_count(pending)
+        }
+        return true
+    }
+    if alternate_key(code, mods) {
+        if kind == terminal.KEY_PRESS {
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            // Keep the existing outer shell toggle. Otherwise switch the
+            // document alternate in this tab and window only.
+            if s.pi_tab() || s.read_only() || !t.show_last_full() { s.window_command(.Alternate, document_body(t), now) }
+        }
+        return true
+    }
+    if mods == terminal.MOD_CTRL && code < 128 {
+        if move den.windows.control_key(code.to_u8(), count) is .Some(command) {
+            if kind == terminal.KEY_PRESS {
+                let _ = s.buffers.handle(s.active.id, .Escape)
+                if count > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
+                else { s.window_command(command, document_body(t), now) }
+            }
+            return true
+        }
+    }
+    false
+}

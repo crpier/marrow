@@ -1,0 +1,470 @@
+/// Embedded terminal buffer lifecycle and input routing. The frontend owns pane
+/// geometry, document focus, guard prompts, and painting the shared status row.
+namespace den.terminals
+
+pub const MAX_TERMINALS: u64 = 16
+priv const BUSY_NS: u64 = 4_000_000
+priv const IDLE_NS: u64 = 20_000_000
+
+@derive(Copy, Eq, Show)
+pub struct TerminalId { priv serial: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Placement { Full, Bottom }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Input, Normal }
+
+@derive(Copy, Eq, Show)
+pub enum Route { Pass, Handled, Redraw, ToggleBottom, GuardedQuit }
+
+@derive(Copy, Eq, Show)
+pub enum State { Running, Draining, Failed(pty.ExitStatus) }
+
+pub enum Error {
+    Limit,
+    IdsExhausted,
+    BottomExists,
+    Missing,
+    Config(den.config.Error),
+    Io(std.sys.IoError),
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Limit => "At most 16 terminal buffers can be open",
+        .IdsExhausted => "Terminal buffer IDs exhausted",
+        .BottomExists => "The bottom terminal buffer already exists",
+        .Missing => "Terminal buffer no longer exists",
+        .Config(error) => error.message(),
+        .Io(error) => io_message(error),
+    }
+}
+
+pub enum Notice {
+    ClosedCleanly(TerminalId),
+    Failed(TerminalId, pty.ExitStatus),
+    TransportFailed(TerminalId, std.sys.IoError),
+}
+
+pub fn Notice.message(n: Notice) -> str {
+    match n {
+        .ClosedCleanly(_) => "Terminal exited",
+        .Failed(_, .Exited(code)) => "Terminal exited with status $code",
+        .Failed(_, .Signaled(signum)) => "Terminal terminated by signal $signum",
+        .Failed(_, .Unknown) => "Terminal exit status unknown",
+        .TransportFailed(_, error) => "Terminal I/O failed: ${io_message(error)}",
+    }
+}
+
+priv fn io_message(error: std.sys.IoError) -> str {
+    "${error.kind.message()}: ${std.json.encode<str>(error.path)}"
+}
+
+pub struct Turn {
+    pub redraw: bool = false,
+    /// Absolute monotonic nanoseconds, or zero when no live jobs need polling.
+    pub deadline: u64 = 0,
+    pub notices: Vec<Notice> = Vec.new<Notice>(),
+}
+
+priv struct Job {
+    id: TerminalId,
+    placement: Placement,
+    session: den.shell.Session,
+    in_input: bool = true,
+    escape_prefix: bool = false,
+    g_prefix: bool = false,
+    row: u64 = 0,
+    col: u64 = 0,
+}
+
+pub struct Terminals {
+    priv jobs: Vec<Job>,
+    priv next: Option<u64> = .Some(0),
+    priv full: Option<TerminalId> = .None,
+    priv bottom: Option<TerminalId> = .None,
+    priv bottom_visible: bool = false,
+    priv focus: Option<TerminalId> = .None,
+    priv frame: vt.Snapshot = vt.Snapshot.empty(),
+}
+
+pub fn Terminals.new() -> Terminals { Terminals { jobs: Vec.new_linear<Job>() } }
+
+priv fn Terminals.index(t: Terminals, id: TerminalId) -> Option<u64> {
+    for at in 0u64..t.jobs.len_linear() {
+        if t.jobs[at].id == id { return .Some(at) }
+    }
+    .None
+}
+
+pub fn Terminals.visible(t: Terminals, placement: Placement) -> Option<TerminalId> {
+    match placement {
+        .Full => t.full,
+        .Bottom => if t.bottom_visible { t.bottom } else { .None },
+    }
+}
+
+pub fn Terminals.focused(t: Terminals) -> Option<TerminalId> { t.focus }
+
+/// All open buffers in creation order, including hidden and retained failures.
+pub fn Terminals.ids(t: Terminals) -> Vec<TerminalId> {
+    let ids = Vec.with_capacity<TerminalId>(t.jobs.len_linear())
+    for job in t.jobs.view_linear() { ids.push(job.id) }
+    move ids
+}
+
+pub fn Terminals.mode(t: Terminals) -> Option<Mode> {
+    let .Some(id) = t.focus else { return .None }
+    let .Some(at) = t.index(id) else { return .None }
+    let job = t.jobs[at]
+    .Some(if job.in_input { .Input } else { .Normal })
+}
+
+pub fn Terminals.state(t: Terminals, id: TerminalId) -> Option<State> {
+    let .Some(at) = t.index(id) else { return .None }
+    let job = t.jobs[at]
+    .Some(if job.session.exit_status() is .Some(status) { .Failed(status) }
+        else if job.session.accepts_input() { .Running } else { .Draining })
+}
+
+/// Blurs the terminal for a document window without hiding the buffer. Pass a
+/// visible ID to focus a terminal: a live job re-enters Terminal Input on focus.
+pub fn Terminals.focus(mut t: Terminals, id: Option<TerminalId>) -> bool {
+    if id == t.focus { return false }
+    if id.is_some() && t.full != id && (!t.bottom_visible || t.bottom != id) { return false }
+    if t.focus is .Some(old) && t.index(old) is .Some(at) {
+        t.jobs[at].escape_prefix = false
+        t.jobs[at].g_prefix = false
+    }
+    t.focus = id
+    if id is .Some(wanted) && t.index(wanted) is .Some(at) {
+        let _ = t.jobs[at].enter_input()
+    }
+    true
+}
+
+/// Show an existing buffer at its original placement and focus it. Replaces only
+/// the visible Full buffer, not its job. A hidden bottom buffer remains unique.
+pub fn Terminals.show(mut t: Terminals, id: TerminalId) -> bool {
+    let .Some(at) = t.index(id) else { return false }
+    let job = t.jobs[at]
+    if job.placement == .Bottom { t.bottom_visible = true } else { t.full = .Some(id) }
+    let _ = t.focus(.Some(id))
+    true
+}
+
+/// Hide without closing. If the bottom shell had focus, return to the visible
+/// Full terminal, if any; otherwise the frontend resumes document focus.
+pub fn Terminals.hide(mut t: Terminals, placement: Placement) -> bool {
+    let .Some(id) = t.visible(placement) else { return false }
+    if placement == .Bottom { t.bottom_visible = false } else { t.full = .None }
+    if t.focus == .Some(id) {
+        let _ = t.focus(if placement == .Bottom { t.full } else { .None })
+    }
+    true
+}
+
+/// Resolve configured shell paths from Den's absolute launch directory; `cwd`
+/// is where the child runs. Fork/exec may wait. No buffer is installed on error.
+pub fn Terminals.open_shell(mut t: Terminals, config: den.config.Config, launch_dir: str,
+    cwd: str, size: vt.GridSize, placement: Placement) -> TerminalId
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
+    let program = try { config.resolve_shell(launch_dir)? } catch { e => fail .Config(move e) }
+    t.open_program(program, [], cwd, size, placement)?
+}
+
+/// Spawn an explicit executable and argv without a shell command parser.
+/// Prefer an absolute executable path if the child has a different cwd.
+pub fn Terminals.open_program(mut t: Terminals, program: str, args: [str], cwd: str,
+    size: vt.GridSize, placement: Placement) -> TerminalId
+    needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { Error } {
+    let id = t.next_id(placement)?
+    let session = try { den.shell.Session.spawn(program, args, cwd, size)? }
+        catch { e => fail .Io(move e) }
+    t.install(id, placement, move session)
+    id
+}
+
+priv fn Terminals.next_id(t: Terminals, placement: Placement) -> TerminalId fails { Error } {
+    if placement == .Bottom && t.bottom.is_some() { fail .BottomExists }
+    if t.jobs.len_linear() == MAX_TERMINALS { fail .Limit }
+    let .Some(serial) = t.next else { fail .IdsExhausted }
+    TerminalId { serial }
+}
+
+/// Install a freshly spawned Session returned by a worker. If the editor filled
+/// the slot in the meantime, the rejected session is returned for explicit reap.
+pub fn Terminals.attach(mut t: Terminals, placement: Placement, move session: den.shell.Session)
+    -> Result<TerminalId, (Error, den.shell.Session)> {
+    let available = try t.next_id(placement)
+    match move available {
+        .Ok(id) => { t.install(id, placement, move session); .Ok(id) },
+        .Err(error) => .Err((move error, move session)),
+    }
+}
+
+priv fn Terminals.install(mut t: Terminals, id: TerminalId, placement: Placement, move session: den.shell.Session) {
+    let in_input = session.accepts_input()
+    t.jobs.push_linear(Job { id, placement, session: move session, in_input })
+    t.next = if id.serial == u64.MAX { .None } else { .Some(id.serial + 1) }
+    if placement == .Bottom { t.bottom = .Some(id) }
+    let _ = t.show(id)
+}
+
+/// Hide, reveal, or lazily launch the bottom shell. `size` is only used for new
+/// jobs: the frontend resizes existing visible jobs after laying out its panes.
+pub fn Terminals.toggle_bottom(mut t: Terminals, config: den.config.Config, launch_dir: str,
+    size: vt.GridSize) -> Option<TerminalId>
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
+    if t.hide(.Bottom) { return .None }
+    if t.bottom is .Some(id) { let _ = t.show(id); return .Some(id) }
+    .Some(t.open_shell(config, launch_dir, launch_dir, size, .Bottom)?)
+}
+
+/// Explicit close may block when stopping a live child. Hide is the cheap,
+/// non-destructive alternative. A retired ID cannot affect a replacement job.
+pub fn Terminals.close(mut t: Terminals, id: TerminalId) -> bool needs { pty.PtySys, std.os.Libc } {
+    let old = t.detach(id)
+    if move old is .Some(session) {
+        let _ = den.shell.Session.shutdown(move session)
+        true
+    } else { false }
+}
+
+/// Remove a buffer without reaping: transfer the session to a shutdown worker
+/// or consume it inline with `den.shell.Session.shutdown(move session)`.
+pub fn Terminals.detach(mut t: Terminals, id: TerminalId) -> Option<den.shell.Session> {
+    let .Some(at) = t.index(id) else { return .None }
+    if t.full == .Some(id) { let _ = t.hide(.Full) }
+    if t.bottom == .Some(id) { let _ = t.hide(.Bottom); t.bottom = .None }
+    let old = t.jobs.try_remove(at)
+    match move old {
+        .Some(job) => { let Job { session, .. } = move job; .Some(move session) },
+        .None => .None,
+    }
+}
+
+priv fn stop(move j: Job) needs { pty.PtySys, std.os.Libc } {
+    let Job { session, .. } = move j
+    let _ = den.shell.Session.shutdown(move session)
+}
+
+/// Consume the manager on every exit path. Restore the outer Host before waiting
+/// on live child cleanup when the frontend is completely shutting down.
+pub fn Terminals.shutdown(move t: Terminals) needs { pty.PtySys, std.os.Libc } {
+    let Terminals { jobs, .. } = move t
+    Vec.drain_with(move jobs) { move job => stop(move job) }
+}
+
+/// One nonblocking read/write turn per live job (including hidden ones). Never
+/// drain a single child until idle. Completed failures stop polling, but retain
+/// their VT. A fatal transport error stops and removes only the broken child.
+pub fn Terminals.pump(mut t: Terminals, now: u64) -> Turn needs { pty.PtySys, std.os.Libc } {
+    let turn = Turn {}
+    let live = false
+    let busy = false
+    let at = 0u64
+    while at < t.jobs.len_linear() {
+        if t.jobs[at].session.exit_status().is_some() { at += 1; continue }
+        let id = t.jobs[at].id
+        let visible = t.full == .Some(id) || (t.bottom_visible && t.bottom == .Some(id))
+        let input = t.jobs[at].in_input
+        let pumped = try t.jobs[at].session.pump()
+        match move pumped {
+            .Err(error) => {
+                let _ = t.close(id)
+                turn.redraw = turn.redraw || visible
+                turn.notices.push(.TransportFailed(id, move error))
+                continue
+            },
+            .Ok(progress) => {
+                if t.jobs[at].session.exit_status() is .Some(status) {
+                    if status == .Exited(0u32) {
+                        let _ = t.close(id)
+                        turn.notices.push(.ClosedCleanly(id))
+                        turn.redraw = turn.redraw || visible
+                        continue
+                    } else {
+                        t.jobs[at].inspect()
+                        turn.notices.push(.Failed(id, status))
+                    }
+                    turn.redraw = turn.redraw || visible
+                } else {
+                    live = true
+                    busy = busy || progress
+                    if input && !t.jobs[at].session.accepts_input() { t.jobs[at].inspect() }
+                    turn.redraw = turn.redraw || (visible && (progress || input != t.jobs[at].in_input))
+                }
+            },
+        }
+        at += 1
+    }
+    if live { turn.deadline = now + if busy { BUSY_NS } else { IDLE_NS } }
+    turn
+}
+
+/// Resize just this buffer (hidden jobs normally keep their previous size).
+/// True means the grid changed and should be repainted if visible.
+pub fn Terminals.resize(mut t: Terminals, id: TerminalId, size: vt.GridSize) -> bool
+    needs { pty.PtySys } fails { Error } {
+    let .Some(at) = t.index(id) else { fail .Missing }
+    if t.jobs[at].session.terminal().size() == size { return false }
+    try { t.jobs[at].session.resize(size)? } catch { e => fail .Io(move e) }
+    t.jobs[at].row = std.num.min(t.jobs[at].row, size.rows - 1)
+    t.jobs[at].col = std.num.min(t.jobs[at].col, size.cols - 1)
+    true
+}
+
+/// Compose cells only, in the supplied body rectangle. Paint other panes and
+/// the status row separately; apply only the focused caret after composing.
+pub fn Terminals.paint(mut t: Terminals, id: TerminalId, mut screen: terminal.Screen,
+    area: ui.tokens.Area, colors: den.terminal_view.Colors) -> Option<den.terminal_view.ScreenCaret> {
+    if t.visible(.Full) != .Some(id) && t.visible(.Bottom) != .Some(id) { return .None }
+    let .Some(at) = t.index(id) else { return .None }
+    t.jobs[at].session.snapshot_into(mut t.frame)
+    let job = t.jobs[at]
+    let caret: den.terminal_view.Caret = if t.focus != .Some(id) { .Hidden }
+        else if job.in_input { .Program }
+        else { .Inspection { row: job.row, col: job.caret_col(), shape: .Block } }
+    den.terminal_view.paint(mut screen, area, job.session.terminal(), t.frame, colors, caret, [])
+}
+
+/// Read an individual viewport row, including retained scrollback when scrolled.
+pub fn Terminals.row_text(t: Terminals, id: TerminalId, row: u64) -> Option<str> {
+    let .Some(at) = t.index(id) else { return .None }
+    let job = t.jobs[at]
+    let vt = job.session.terminal()
+    if row < vt.rows() { .Some(vt.row_text(row)) } else { .None }
+}
+
+priv fn Job.inspect(mut j: Job) {
+    if !j.in_input { return }
+    let cursor = j.session.terminal().cursor()
+    j.row = cursor.row
+    j.col = cursor.col
+    j.in_input = false
+    j.escape_prefix = false
+    j.g_prefix = false
+}
+
+priv fn Job.enter_input(mut j: Job) -> bool {
+    if !j.session.accepts_input() { return false }
+    j.in_input = true
+    j.g_prefix = false
+    j.session.scroll(.Bottom)
+    true
+}
+
+priv fn Job.caret_col(j: Job) -> u64 {
+    let vt = j.session.terminal()
+    let col = j.col
+    if col > 0 && vt.cell(j.row, col).width() is .WideTail { col - 1 } else { col }
+}
+
+priv fn control(mods: u8, code: u32, key: u32, target: u32) -> bool {
+    mods == terminal.MOD_CTRL && (code == target || key == target)
+}
+
+priv fn toggle_key(mods: u8, code: u32, key: u32) -> bool {
+    control(mods, code, key, '/') || control(mods, code, key, '_')
+}
+
+priv fn prefix_key(mods: u8, code: u32, key: u32) -> bool {
+    control(mods, code, key, '\\') || control(mods, code, key, '4')
+}
+
+/// Call before document dispatch, except while a frontend overlay owns input.
+/// When a document has focus, call only in its Normal mode. `input` is Screen.rx,
+/// not the latest Host.read chunk. Intercept paste confirmation before routing.
+pub fn Terminals.handle(mut t: Terminals, event: terminal.Event, input: [u8]) -> Route
+    fails { std.sys.IoError } {
+    if t.focus is .Some(id) && t.index(id) is .Some(at) {
+        return t.jobs[at].handle(event, input)?
+    }
+    if event is .Key { code, mods, kind, key, .. } && toggle_key(mods, code, key) {
+        return if kind == terminal.KEY_PRESS { .ToggleBottom } else { .Handled }
+    }
+    .Pass
+}
+
+priv fn Job.handle(mut j: Job, event: terminal.Event, input: [u8]) -> Route fails { std.sys.IoError } {
+    if event is .Key { code, mods, kind, key, .. } {
+        // Shortcut releases aren't useful and must not reach a child. This slice
+        // only forwards presses/repeats even when the child requests key releases.
+        if kind == terminal.KEY_RELEASE { return .Handled }
+        if toggle_key(mods, code, key) {
+            if kind != terminal.KEY_PRESS { return .Handled }
+            if j.in_input && j.placement == .Full { j.inspect(); return .Redraw }
+            return .ToggleBottom
+        }
+        if !j.in_input { return j.inspect_key(code, mods, kind) }
+        let prefix = prefix_key(mods, code, key)
+        if prefix && kind != terminal.KEY_PRESS { return .Handled }
+        if j.escape_prefix {
+            if control(mods, code, key, 'n') || control(mods, code, key, 'q') {
+                j.inspect()
+                return if kind == terminal.KEY_PRESS && control(mods, code, key, 'q') {
+                    .GuardedQuit
+                } else { .Redraw }
+            }
+        } else if prefix {
+            j.escape_prefix = true
+            return .Handled
+        }
+    } else if !(event is .Paste { .. }) { return .Pass }
+    if !j.in_input { return .Handled }
+    if j.escape_prefix {
+        j.session.send_key(vt.KeyEvent { key: .Char('\\'), mods: vt.KeyMods { ctrl: true } })?
+        j.escape_prefix = false
+        if event is .Key { code, mods, key, .. } && prefix_key(mods, code, key) { return .Handled }
+    }
+    let _ = den.terminal_view.forward(mut j.session, event, input)?
+    .Handled
+}
+
+priv fn Job.inspect_key(mut j: Job, code: u32, mods: u8, kind: u8) -> Route {
+    let size = j.session.terminal().size()
+    let prior_g = j.g_prefix
+    j.g_prefix = false
+    if mods == terminal.MOD_CTRL {
+        let count = std.num.max(1u64, size.rows / 2).to_i64()
+        if code == 'u' { j.session.scroll(.Delta(count)); return .Redraw }
+        if code == 'd' { j.session.scroll(.Delta(-count)); return .Redraw }
+        if code == 'b' { j.session.scroll(.PageUp); return .Redraw }
+        if code == 'f' { j.session.scroll(.PageDown); return .Redraw }
+        return .Handled
+    }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .Handled }
+    match code {
+        'i' | 'I' | 'a' | 'A' => if kind == terminal.KEY_PRESS && j.enter_input() { .Redraw } else { .Handled },
+        ':' => .Pass,
+        n if n == 'h' || n == terminal.KEY_LEFT => {
+            let col = j.caret_col()
+            if col > 0 { j.col = col - 1 }
+            .Redraw
+        },
+        n if n == 'l' || n == terminal.KEY_RIGHT => {
+            let col = j.caret_col()
+            let wide = j.session.terminal().cell(j.row, col).width() is .Wide
+            j.col = std.num.min(size.cols - 1, col + if wide { 2u64 } else { 1u64 })
+            .Redraw
+        },
+        n if n == 'j' || n == terminal.KEY_DOWN => {
+            if j.row + 1 < size.rows { j.row += 1 } else { j.session.scroll(.Delta(-1)) }
+            .Redraw
+        },
+        n if n == 'k' || n == terminal.KEY_UP => {
+            if j.row > 0 { j.row -= 1 } else { j.session.scroll(.Delta(1)) }
+            .Redraw
+        },
+        n if n == '0' || n == terminal.KEY_HOME => { j.col = 0; .Redraw },
+        n if n == '$' || n == terminal.KEY_END => { j.col = size.cols - 1; .Redraw },
+        n if n == terminal.KEY_PAGE_UP => { j.session.scroll(.PageUp); .Redraw },
+        n if n == terminal.KEY_PAGE_DOWN => { j.session.scroll(.PageDown); .Redraw },
+        'g' if prior_g => { j.session.scroll(.Top); j.row = 0; j.col = 0; .Redraw },
+        'g' => { j.g_prefix = true; .Handled },
+        'G' => { j.session.scroll(.Bottom); j.row = size.rows - 1; j.col = 0; .Redraw },
+        _ => .Handled,
+    }
+}

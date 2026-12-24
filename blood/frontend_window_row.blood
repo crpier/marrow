@@ -1,0 +1,131 @@
+namespace den.frontend
+
+struct ItemLabel {
+    name: str,
+    dirty: bool,
+}
+
+fn ItemLabel.width(label: ItemLabel, grid: terminal.Grid) -> u64 {
+    ui.tokens.str_width_with(label.name, grid.width_method) + if label.dirty { 4 } else { 2 }
+}
+
+fn suffix_start(path: str, boundary: u64) -> u64 {
+    let end = boundary
+    while end > 0 {
+        if path.byte(end - 1) == '/' { break }
+        end -= 1
+    }
+    end
+}
+
+fn Session.item_label(s: Session, items: [den.buffers.Id], index: u64) -> ItemLabel {
+    let .Some(buffer) = s.buffers.get(items[index]) else { return ItemLabel { name: "[Closed]", dirty: false } }
+    if buffer.pi_private() { return ItemLabel { name: buffer.snapshot_label().to_owned(), dirty: false } }
+    if buffer.read_only() { return ItemLabel { name: buffer.snapshot_label().to_owned(), dirty: false } }
+    let path = buffer.path()
+    if path.is_empty() {
+        let count = index + 1
+        return ItemLabel { name: "[No Name $count]", dirty: buffer.dirty() }
+    }
+    let start = suffix_start(path, path.len())
+    while start > 0 {
+        let suffix: view str = path[start..path.len()]
+        if !s.duplicate_suffix(items, index, suffix) { break }
+        start = suffix_start(path, start - 1)
+    }
+    let name: view str = path[start..path.len()]
+    let safe = if terminal.has_term_hazard(name) { terminal.sanitize_visible(name) } else { name.to_owned() }
+    ItemLabel { name: move safe, dirty: buffer.dirty() }
+}
+
+fn Session.duplicate_suffix(s: Session, items: [den.buffers.Id], index: u64, suffix: str) -> bool {
+    for i in 0..items.len() {
+        if i == index { continue }
+        if s.buffers.get(items[i]) is .Some(other) {
+            let path = other.path()
+            if path.len() >= suffix.len() && path.ends_with(suffix) {
+                let before = path.len() - suffix.len()
+                if before == 0 || path.byte(before - 1) == '/' { return true }
+            }
+        }
+    }
+    false
+}
+
+fn row_color(color: den.theme.ThemeColor) -> terminal.Color {
+    match color { .Terminal => .Default, .Rgb { r, g, b } => terminal.rgb(r, g, b) }
+}
+
+fn paint_item_label(mut grid: terminal.Grid, label: ItemLabel, x: u64, y: u64, width: u64,
+    ink: terminal.Style)
+{
+    if width == 0 { return }
+    terminal.clear_rect(mut grid, terminal.rect(x, y, width, 1), ink)
+    let pad = if width > 2 { 1u64 } else { 0u64 }
+    let marker = if label.dirty && width >= 5 { " +" } else { "" }
+    let end = terminal.put_str_fit(mut grid, x + pad, y, width - 2 * pad - marker.len(), label.name, ink, .Right)
+    if !marker.is_empty() { let _ = terminal.put_str(mut grid, end, y, marker, ink) }
+}
+
+fn Session.paint_open_items(s: Session, mut grid: terminal.Grid, body: den.layout.Area) {
+    if body.width == 0 { return }
+    let row = terminal.rect(body.x, body.y, body.width, 1)
+    terminal.push_clip(mut grid, row)
+    defer { terminal.pop_clip(mut grid) }
+    let normal = terminal.style_fg_bg(row_color(s.theme.overlay_muted), row_color(s.theme.status_background))
+    let selected = terminal.style_fg_bg(row_color(s.theme.status_foreground), row_color(s.theme.picker_selection))
+    terminal.clear_rect(mut grid, row, normal)
+    let tab = s.workspace.active_tab()
+    let ids = s.workspace.open_items(tab)
+    let labels: Vec<ItemLabel> = []
+    let current = 0u64
+    let total_width = 0u64
+    for i in 0..ids.len() {
+        let label = s.item_label(ids.view_of(), i)
+        total_width += label.width(grid)
+        labels.push(move label)
+        if ids[i] == s.active.id { current = i }
+    }
+    if labels.is_empty() { return }
+    let x = body.x
+    let remaining = body.width
+    let current_width = labels[current].width(grid)
+    let tabs = s.workspace.tab_ids()
+    if tabs.len() > 1 && remaining > current_width {
+        let room = remaining - current_width - 1
+        let names: Vec<str> = []
+        let total = 0u64
+        let active_tab = 0u64
+        for i in 0..tabs.len() {
+            let number = i + 1
+            let active = tabs[i] == tab
+            let mark = if active { "*" } else { "" }
+            let text = " [$number$mark]"
+            total += text.len()
+            names.push(move text)
+            if active { active_tab = i }
+        }
+        // On narrow screens retain the current tab if its label fits beside
+        // the selected buffer; otherwise omit tabs before clipping that buffer.
+        let first = if total <= room { 0u64 } else { active_tab }
+        for i in first..names.len() {
+            let name = names[i]
+            if name.len() + current_width + 1 > remaining { break }
+            let _ = terminal.put_str(mut grid, x, body.y, name, if i == active_tab { selected } else { normal })
+            x += name.len()
+            remaining -= name.len()
+        }
+        if x != body.x { x += 1; remaining -= 1 }
+    }
+    // Preserve open order where possible, but never hide the active item just
+    // because previous items consume the available width.
+    let first = if total_width <= remaining { 0u64 } else { current }
+    for i in first..labels.len() {
+        let width = labels[i].width(grid)
+        if i != current && width > remaining { break }
+        let used = std.num.min(width, remaining)
+        paint_item_label(mut grid, labels[i], x, body.y, used, if i == current { selected } else { normal })
+        x += used
+        remaining -= used
+    }
+}

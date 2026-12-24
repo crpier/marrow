@@ -1,0 +1,233 @@
+namespace den.syntax;
+
+// A checkpoint every KiB or so, always at a physical line start. Very long lines
+// cannot be resumed within the line and are handled by the ordinary lexer.
+priv const CHECKPOINT_STRIDE: u64 = 1024
+priv const PATCH_BYTES: u64 = 16 * 1024
+
+@derive(Copy)
+priv struct Checkpoint {
+    offset: u64,
+    state: LineState,
+}
+
+// Reuse small staging vectors rather than allocating on every key. An unusually
+// dense patch or line can borrow more space transiently, but does not keep it.
+priv struct Patch {
+    styles: Vec<Span> = [],
+    checkpoints: Vec<Checkpoint> = [],
+    tokens: Vec<syntax.Span> = [],
+}
+
+@inline(never)
+priv fn refresh_snapshot(mut cache: Syntax, key: Key, text: str) {
+    let previous = cache.key
+    cache.key = .Some(key)
+    let language = key.language
+    if !key.enabled || language is .Plain || text.len() > MAX_BYTES {
+        clear_snapshot(mut cache)
+    } else if !(previous is .Some(old) && old.language == language && update_snapshot(mut cache, language, text)) {
+        rebuild_snapshot(mut cache, language, text)
+    }
+}
+
+priv fn clear_snapshot(mut cache: Syntax) {
+    cache.styles.clear()
+    cache.snapshot = std.bytes.Bytes.new()
+    cache.checkpoints = []
+    cache.patch = Patch {}
+}
+
+priv fn rebuild_snapshot(mut cache: Syntax, language: Language, text: str) {
+    cache.styles.clear()
+    cache.checkpoints.clear()
+    scan_snapshot_tail(mut cache, language, text, 0, line_state(language), 0)
+}
+
+priv fn scan_snapshot_tail(mut cache: Syntax, language: Language, text: str, from: u64, initial: LineState, checkpoint_at: u64) {
+    let state = initial
+    let scratch: Vec<syntax.Span> = []
+    let at = from
+    let last = checkpoint_at
+    while at < text.len() && cache.styles.len() <= MAX_SPANS {
+        checkpoint(mut cache.checkpoints, mut last, at, state)
+        let base = at
+        let end = std.bytes.next_line(text, mut at)
+        lex_line(mut state, language, text[base..end], base, mut scratch, mut cache.styles)
+    }
+    if cache.styles.len() > MAX_SPANS {
+        clear_snapshot(mut cache)
+    } else {
+        store_snapshot(mut cache.snapshot, text)
+    }
+}
+
+priv fn needs_snapshot_capacity(snapshot: std.bytes.Bytes, size: u64) -> bool {
+    snapshot.cap() < size || snapshot.cap() > 2 * size + 4096
+}
+
+priv fn store_snapshot(mut snapshot: std.bytes.Bytes, text: str) {
+    let size = text.len()
+    if needs_snapshot_capacity(snapshot, size) {
+        // Bounded edit room, not Bytes' usual doubling (a single keystroke
+        // must not grow a 400 KiB snapshot to 800 KiB).
+        let spare = std.num.min(size / 8, 4096u64)
+        snapshot = std.bytes.Bytes.with_capacity(std.num.min(size + spare, MAX_BYTES))
+    }
+    snapshot.clear()
+    snapshot.push_str(text)
+}
+
+priv fn update_snapshot(mut cache: Syntax, language: Language, text: str) -> bool {
+    if cache.snapshot.len() == 0 { return false }
+    let patch = std.mem.replace(mut cache.patch, Patch {})
+    apply_patch(mut cache, language, text, mut patch)
+    if cache.snapshot.len() > 0 {
+        if patch.styles.len() > 512 { patch.styles = [] } else { patch.styles.clear() }
+        patch.checkpoints.clear()
+        patch.tokens.clear()
+        cache.patch = move patch
+    }
+    true
+}
+
+/// Reuse only proven identical bytes, with a matching complete line lexer at the
+/// suffix boundary. Revisions identify draws, not the shape or order of edits.
+priv fn apply_patch(mut cache: Syntax, language: Language, text: str, mut patch: Patch) {
+    let old_len = cache.snapshot.len()
+    let bytes: [u8] = text
+    let old_bytes = cache.snapshot.view_of()
+    let prefix = std.bytes.common_prefix_len(old_bytes, bytes)
+    if prefix == old_len && prefix == bytes.len { return }
+    let suffix = common_suffix(old_bytes[prefix..], bytes[prefix..])
+    let old_suffix = old_len - suffix
+    let new_suffix = bytes.len - suffix
+
+    let kept = checkpoints_through(cache.checkpoints.view_of(), prefix)
+    let start: u64 = 0
+    let state = line_state(language)
+    if kept > 0 {
+        let saved: Checkpoint = cache.checkpoints[kept - 1]
+        start = saved.offset
+        state = saved.state
+    }
+
+    let first = first_ending_after(cache.styles.view_of(), start)
+    let at = start
+    let last = start
+    // Only the unchanged tail can be reused; start at the first checkpoint in it.
+    let through = checkpoints_through(cache.checkpoints.view_of(), old_suffix)
+    let next = if through > 0 && cache.checkpoints[through - 1].offset == old_suffix { through - 1 } else { through }
+    let old_stop = old_len
+    while at < bytes.len && patch.styles.len() <= MAX_SPANS {
+        if at >= new_suffix {
+            let old_at = old_suffix + (at - new_suffix)
+            while next < cache.checkpoints.len() && cache.checkpoints[next].offset < old_at { next += 1 }
+            if next < cache.checkpoints.len() && cache.checkpoints[next].offset == old_at && cache.checkpoints[next].state == state {
+                old_stop = old_at
+                break
+            }
+        }
+        checkpoint(mut patch.checkpoints, mut last, at, state)
+        let base = at
+        let end = std.bytes.next_line(text, mut at)
+        // If a change propagates far, keep the known prefix and finish directly
+        // in the result. Do not retain a second unbounded vector of spans or rescan
+        // the unchanged prefix just because a multiline construct changed state.
+        if at - start > PATCH_BYTES {
+            cache.styles.truncate(first)
+            cache.styles.append_copy(patch.styles)
+            cache.checkpoints.truncate(kept)
+            cache.checkpoints.append_copy(patch.checkpoints)
+            scan_snapshot_tail(mut cache, language, text, base, state, last)
+            return
+        }
+        lex_line(mut state, language, text[base..end], base, mut patch.tokens, mut patch.styles)
+        if patch.tokens.len() > 256 { patch.tokens = [] }
+    }
+
+    // next_line excludes LF (and CRLF); spans cannot straddle these splice boundaries.
+    let after = first_ending_after(cache.styles.view_of(), old_stop)
+    if first + patch.styles.len() + (cache.styles.len() - after) > MAX_SPANS {
+        clear_snapshot(mut cache)
+        return
+    }
+    replace_slice(mut cache.styles, first, after, patch.styles.view_of())
+    if at != old_stop {
+        let tail = cache.styles.slice_mut(first + patch.styles.len(), cache.styles.len())
+        for span in mut tail {
+            span.start = at + (span.start - old_stop)
+            span.end = at + (span.end - old_stop)
+        }
+    }
+
+    let keep_from = cache.checkpoints.len()
+    if old_stop < old_len {
+        keep_from = if at - last < CHECKPOINT_STRIDE { next + 1 } else { next }
+    }
+    replace_slice(mut cache.checkpoints, kept, keep_from, patch.checkpoints.view_of())
+    if at != old_stop {
+        let tail = cache.checkpoints.slice_mut(kept + patch.checkpoints.len(), cache.checkpoints.len())
+        for saved in mut tail { saved.offset = at + (saved.offset - old_stop) }
+    }
+
+    if needs_snapshot_capacity(cache.snapshot, bytes.len) {
+        store_snapshot(mut cache.snapshot, text)
+    } else {
+        // Prefix bytes stay put; a length change moves the shared suffix once.
+        if bytes.len > old_len { cache.snapshot.resize(bytes.len, 0) }
+        if old_suffix != new_suffix { cache.snapshot.copy_within(new_suffix, old_suffix, suffix) }
+        cache.snapshot.copy_from_slice(prefix, bytes, prefix, new_suffix - prefix)
+        cache.snapshot.truncate(bytes.len)
+    }
+}
+
+priv fn checkpoint(mut out: Vec<Checkpoint>, mut last: u64, offset: u64, state: LineState) {
+    if offset - last >= CHECKPOINT_STRIDE {
+        out.push(Checkpoint { offset, state })
+        last = offset
+    }
+}
+
+priv fn checkpoints_through(checkpoints: [Checkpoint], offset: u64) -> u64 {
+    let low: u64 = 0
+    let high = checkpoints.len
+    while low < high {
+        let mid = low + (high - low) / 2
+        if checkpoints[mid].offset <= offset { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Compare blocks from the end without allocating or relying on hashes. A failed
+/// block comparison narrows the next probe down to the last few differing bytes.
+priv fn common_suffix(a: [u8], b: [u8]) -> u64 {
+    let end_a = a.len
+    let end_b = b.len
+    let size: u64 = 4096
+    while size >= 16 {
+        while end_a >= size && end_b >= size && std.bytes.eq(a[end_a - size..end_a], b[end_b - size..end_b]) {
+            end_a -= size
+            end_b -= size
+        }
+        size /= 4
+    }
+    while end_a > 0 && end_b > 0 && a[end_a - 1] == b[end_b - 1] {
+        end_a -= 1
+        end_b -= 1
+    }
+    a.len - end_a
+}
+
+/// Replace a short run of Copy items, moving the surviving suffix in place.
+priv fn replace_slice<T: Copy>(mut items: Vec<T>, first: u64, after: u64, patch: [T]) {
+    let old_len = items.len()
+    let end = first + patch.len
+    if end > after {
+        items.reserve(end - after)
+        for _ in after..end { items.push(patch[0].clone()) }
+    }
+    items.copy_within(end, after, old_len - after)
+    for i in 0..patch.len { items[first + i] = patch[i].clone() }
+    items.truncate(end + old_len - after)
+}

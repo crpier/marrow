@@ -1,0 +1,125 @@
+namespace den.replay
+
+// tests/registers.rs: explicit cuts remain undoable, but replay has no writer.
+test "headless replay edits explicit cuts without needing a clipboard frontend" {
+    assert apply("one two three four", "yiw\"+dw.\"+dwP")? == "onefour"
+    assert apply("one two three four", "\"+dw\"+dwuu")? == "one two three four"
+}
+
+// Fixtures ported from tests/editing_basics.rs and tests/foundation_edges.rs.
+test "hybrid Insert controls preserve registers and recompute word deletion at dot" {
+    let source = "first café\t\r\nsecond 👩‍💻  \r\n"
+    let typed = "yiwA<C-w>done<Esc>"
+    assert apply(source.clone(), "${typed}j.")? == "first done\r\nsecond done\r\n"
+    assert apply(source.clone(), "${typed}j.uu")? == source
+    assert apply(source.clone(), "${typed}P")? == "first donfirste\r\nsecond 👩‍💻  \r\n"
+    assert apply(source.clone(), "i<C-w><Esc>j0i<C-w><Esc>")? == "first café\tsecond 👩‍💻  \r\n"
+    assert apply(source, "A<C-u>short<Esc>j.")? == "short\r\nshort\r\n"
+    let edges = "  café  \r\nnext\r\n"
+    assert apply(edges.clone(), "wi<C-a><<<C-e>><Esc>")? == "<  café  >\r\nnext\r\n"
+    assert apply(edges.clone(), "wi<C-a><<<C-e>><Esc>uu")? == edges
+    assert apply(edges, "j0i<C-u>X<Esc>")? == "  café  \r\nXnext\r\n"
+}
+
+test "block Insert word and row deletion stop at each mirrored origin" {
+    let source = "beforeA\r\nbeforeB\r\n"
+    assert apply(source.clone(), "6l<C-v>jIone two <C-w><Esc>")? == "beforeone A\r\nbeforeone B\r\n"
+    assert apply(source.clone(), "6l<C-v>jIone two <C-w><C-w><C-w>X<Esc>")? == "beforeXA\r\nbeforeXB\r\n"
+    assert apply(source.clone(), "6l<C-v>jIone two<C-u><C-u>X<Esc>u")? == source
+    assert apply(source, "6l<C-v>jIone two<C-u>X<Esc>")? == "beforeXA\r\nbeforeXB\r\n"
+}
+
+test "numeric changes retain padding, counts, register contents and case" {
+    let source = "item 009\r\n  0x10\r\n  -2\r\n"
+    assert apply(source.clone(), "2<C-a>j<C-x>j.")? == "item 011\r\n  0x0f\r\n  -3\r\n"
+    assert apply(source.clone(), "2<C-a>j<C-x>j.uuu")? == source
+    assert apply("word 0X00F 0b001 09", "yiwg<C-a>w<C-x>w2g<C-a>p")? == "word 0X010 0b000 11word"
+    assert apply("-001 -000 0x000B -0b01", "<C-a>w<C-x>w<C-a>w<C-a>")? == "000 -001 0x000C -0b10"
+    assert apply("12 99", "l<C-a>")? == "13 99"
+    assert apply("1é 99", "<C-a>")? == "2é 99"
+    assert apply("1́ 99", "<C-a>")? == "1́ 100"
+}
+
+test "Visual numeric progressions skip nonnumbers and preserve the original selection width on repeat" {
+    let source = "  01, 7\r\n  none\r\n  01, 7\r\n  01, 7"
+    assert apply(source.clone(), "V3j2g<C-a>")? == "  03, 7\r\n  none\r\n  05, 7\r\n  07, 7"
+    assert apply(source.clone(), "V3j2g<C-a>u")? == source
+    assert apply(source.clone(), "2l<C-v>3jlg<C-x>")? == "  00, 7\r\n  none\r\n  -01, 7\r\n  -02, 7"
+    assert apply(source, "V3j<C-a>")? == "  02, 7\r\n  none\r\n  02, 7\r\n  02, 7"
+    assert apply("1x\n2x\n3x\n4x\n5x", "Vj2g<C-a>2j3.")? == "3x\n6x\n6x\n10x\n5x"
+    for suffix in ["é", "é", "👩‍💻"] {
+        assert apply("1${suffix}\r\n9", "v$<C-a>")? == "2${suffix}\r\n9"
+    }
+}
+
+test "numeric overflow is atomic and never replaces an existing dot recipe" {
+    let max = "170141183460469231731687303715884105727"
+    let min = "-170141183460469231731687303715884105728"
+    assert apply("-$max", "<C-x>")? == min
+    assert apply(min.clone(), "<C-a>")? == "-$max"
+    assert apply(min.clone(), "<C-x>")? == min
+    assert apply(max.clone(), "<C-a>")? == max
+    for source in ["a 1\nb 999999999999999999999999999999999999999999\nlast",
+        "a 0x01\r\nb 0xffffffffffffffff", "a 0b01\nb 0b${std.text.repeat("1", 64)}"] {
+        assert apply(source.clone(), "VGg<C-a>")? == source
+    }
+    for source in ["a 0x01\nb 0x0", "a 0b01\nb 0b0"] {
+        assert apply(source.clone(), "VG<C-x>")? == source
+    }
+    assert apply("1\n$max\n4", "<C-a>j<C-a>j.")? == "2\n$max\n5"
+}
+
+test "line shifts use detected units across counted and Visual rows without changing CRLF" {
+    let source = "root\r\n    child\r\n        grandchild\r\n    child\r\nroot"
+    assert apply(source.clone(), "i<Tab><Esc>u2>>")? == "    root\r\n        child\r\n        grandchild\r\n    child\r\nroot"
+    assert apply(source.clone(), "2>>Vj<<")? == source
+    assert apply(source.clone(), "2>>u<C-r>u")? == source
+    let tabs = "root\n\tchild\n\t\tgrandchild"
+    assert apply(tabs.clone(), "i<Tab><Esc>")? == "\troot\n\tchild\n\t\tgrandchild"
+    assert apply(tabs, "j2<<<<")? == "root\nchild\n\tgrandchild"
+    assert apply("a\n\nb\nc\nd", "V2j>3j.")? == "  a\n\n  b\n  c\n  d"
+    assert apply_with_path("run()", "i<Tab><Esc>", "main.pyi")? == "    run()"
+}
+
+test "comment toggle is mixed-row aware and repeat uses file syntax" {
+    let source = "  one\r\n\t# two\r\n\r\nthree\r\nfour"
+    let script = "2gcc3j.ggVjgc"
+    assert apply_with_path(source.clone(), "2gcc", "/project/test.py")? == "  # one\r\n\t# two\r\n\r\nthree\r\nfour"
+    assert apply_with_path(source.clone(), script, "test.py")? == "  one\r\n\ttwo\r\n\r\n# three\r\n# four"
+    assert apply_with_path(source.clone(), "${script}uuu", "test.py")? == source
+    let rust = "//! module docs\n/// public docs\nfn f() {}\n"
+    assert apply_with_path(rust.clone(), "VGgc", "code.rs")? == "//! module docs\n/// public docs\n// fn f() {}\n"
+    assert apply_with_path(rust.clone(), "VGgcggVGgc", "code.rs")? == rust
+    assert apply_with_path("#!/bin/sh\necho ready", "VGgc", "run.sh")? == "#!/bin/sh\n# echo ready"
+    assert apply_with_path("#![allow(dead_code)]\n//// banner", "gccjgcc", "sample.rs")? == "// #![allow(dead_code)]\n// banner"
+    assert apply("one\ntwo", "gco dd<Esc>")? == "one\ntwo"
+}
+
+test "counted comment opens and inherited indentation are one undo group" {
+    let lua = "one\n\ttwo"
+    assert apply_with_path(lua.clone(), "2gconote<Esc>j1.", "sample.lua")? == "one\n-- note\n-- note\n\ttwo\n\t-- note"
+    assert apply_with_path(lua.clone(), "2gconote<Esc>j1.uu", "sample.lua")? == lua
+    assert apply_with_path("one\ntwo", "qagcOnote<Esc>qjj@a", "sample.py")? == "# note\none\n# note\ntwo"
+    let rust = "fn main() {\r\n    run();\r\n}\r\n"
+    assert apply_with_path(rust.clone(), "gco", "main.rs")? == "fn main() {\r\n    // \r\n    run();\r\n}\r\n"
+    assert apply_with_path(rust.clone(), "gco下面<Esc>ujgcOabove<Esc>", "main.rs")? == "fn main() {\r\n    // above\r\n    run();\r\n}\r\n"
+    assert apply_with_path(rust.clone(), "gco下面<Esc>ujgcOabove<Esc>u", "main.rs")? == rust
+}
+
+test "lexical brace indentation ignores comments and strings and falls back on large text" {
+    let rust = "fn f() {\n    if true { // an opener\n        let s = r#\"{\"#;\n        // {\n        /* { */\n    }\n}\n"
+    let commands = ["o", "jo", "2jo", "3jo", "4jo", "5jo", "jO"]
+    let spaces: [u64; 7] = [4, 8, 8, 8, 8, 4, 4]
+    for i in 0..commands.len() {
+        let command = commands[i]
+        let indent = std.text.repeat(" ", spaces[i])
+        let result = apply_with_path(rust.clone(), "${command}x<Esc>", "code.rs")?
+        assert result.contains("\n${indent}x\n")
+        assert apply_with_path(rust.clone(), "${command}x<Esc>u", "code.rs")? == rust
+    }
+    assert apply_with_path("const message = `\n  {\n`;", "jox<Esc>", "demo.ts")? == "const message = `\n  {\n  x\n`;"
+    assert apply_with_path("const run = () => ", "A{<Enter>x<Esc>", "demo.tsx")? == "const run = () => {\n  x"
+    assert apply_with_path("fn f<'a>(s: &'a str) {", "ox<Esc>", "code.rs")? == "fn f<'a>(s: &'a str) {\n  x"
+    let huge = "fn f() {\n    if true {\n    }\n}\n/*${std.text.repeat("_", 70 * 1024)}*/"
+    assert apply_with_path(huge, "jox<Esc>", "large.rs")?.starts_with("fn f() {\n    if true {\n    x\n")
+}

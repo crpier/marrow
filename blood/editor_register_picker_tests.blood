@@ -1,0 +1,91 @@
+namespace den.frontend
+
+priv fn register_keys(mut store: den.buffers.Store, id: den.buffers.Id, keys: str) {
+    for ch in keys.chars() { let _ = store.handle(id, .Text(std.text.from_scalar(ch))) }
+}
+
+priv fn require_register_buffer(store: den.buffers.Store, id: den.buffers.Id) -> view den.buffers.Buffer
+    fails { den.buffers.Error } {
+    let .Some(b) = store.get(id) else { fail .Gone }
+    b
+}
+
+test "register workflow: whole draft stash across prompt replacement preserves trusted quote and undo" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let plain = store.open("")?
+        register_keys(mut store, plain, "iother")
+        let _ = store.handle(plain, .Escape)
+        register_keys(mut store, plain, "gg\"ayy")
+        let draft = store.insert_pi_prompt()
+        register_keys(mut store, draft, "iIntro 🧪")
+        let _ = store.handle(draft, .Enter)
+        let _ = store.handle(draft, .Escape)
+        let quote = quote_content("unsaved.rs:3", "one\r\n界", 3)
+        let b = require_register_buffer(store, draft)?
+        let at = b.editor().source().len()
+        assert store.replace_quotes(draft, b.revision(), at, at, quote, at)
+        let original = require_register_buffer(store, draft)?.editor().draft_view()
+        let text = original.text.slice(0, original.text.len())
+        let old_rev = require_register_buffer(store, draft)?.revision()
+        let stamp = store.registers().stamp
+        assert store.stash_pi_draft(draft, old_rev) == .Stored('b')
+        assert store.registers().stamp != stamp
+        assert store.registers().peek('a') is .Some(a) && a.text() == "other\n"
+        assert store.registers().peek('"') is .Some(unnamed) && unnamed.text() == "other\n"
+        assert require_register_buffer(store, draft)?.editor().draft_len() == 0
+        register_keys(mut store, draft, "u")
+        assert quote_test_wire(require_register_buffer(store, draft)?.editor()) == text
+        assert require_register_buffer(store, draft)?.editor().quote_snapshot(at) == .Some(("unsaved.rs:3", "one\r\n界"))
+        let _ = store.handle(draft, .Redo)
+        assert require_register_buffer(store, draft)?.editor().draft_len() == 0
+
+        store.replace_pi_prompt(draft, "", [])
+        let rev = require_register_buffer(store, draft)?.revision()
+        let stamp = store.registers().stamp
+        assert store.put_register(draft, old_rev, 'b', stamp) == .Unavailable
+        let plain_rev = require_register_buffer(store, plain)?.revision()
+        assert store.put_register(plain, plain_rev, 'b', stamp) == .Rich
+        assert require_register_buffer(store, plain)?.revision() == plain_rev
+        assert require_register_buffer(store, plain)?.editor().text() == "other"
+        let transcript = store.insert_pi_transcript()
+        let reader_rev = require_register_buffer(store, transcript)?.revision()
+        assert store.put_register(transcript, reader_rev, 'a', stamp) == .Unavailable
+        assert store.put_register(draft, rev, 'b', stamp) == .Applied
+        assert quote_test_wire(require_register_buffer(store, draft)?.editor()) == text
+        assert require_register_buffer(store, draft)?.editor().quote_snapshot(at) == .Some(("unsaved.rs:3", "one\r\n界"))
+        assert store.registers().stamp == stamp
+        register_keys(mut store, draft, "u")
+        assert require_register_buffer(store, draft)?.editor().draft_len() == 0
+        assert !store.clear_register('a', stamp - 1)
+        assert store.clear_register('b', stamp)
+        assert store.registers().peek('b').is_none()
+        assert store.registers().peek('a').is_some() && store.registers().peek('"').is_some()
+    }
+}
+
+test "register workflow: full stash refusal leaves all slots and undo unchanged" {
+    provide { std.sys.Host } {
+        let store = den.buffers.Store.new()
+        let source = store.open("")?
+        register_keys(mut store, source, "ivalue")
+        let _ = store.handle(source, .Escape)
+        for i in 97u64..123 {
+            let name = std.text.from_scalar(i.to_u32())
+            register_keys(mut store, source, "\"${name}yy")
+        }
+        let draft = store.insert_pi_prompt()
+        register_keys(mut store, draft, "iunsent")
+        let _ = store.handle(draft, .Escape)
+        let b = require_register_buffer(store, draft)?
+        let rev = b.revision()
+        let undo = b.editor().current_revision()
+        let stamp = store.registers().stamp
+        assert store.stash_pi_draft(draft, rev) == .Full
+        assert store.registers().stamp == stamp
+        assert require_register_buffer(store, draft)?.revision() == rev
+        assert require_register_buffer(store, draft)?.editor().current_revision() == undo
+        register_keys(mut store, draft, "u")
+        assert require_register_buffer(store, draft)?.editor().draft_len() == 0
+    }
+}

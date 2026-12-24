@@ -1,0 +1,170 @@
+namespace den.text_store
+
+/// Build the editor's pieces directly from an exact, separately owned
+/// backing snapshot; do not interpose a whole contiguous editor copy.
+fn Text.copy_open_text(input: str) -> Text {
+    let t = Text.new("")
+    let at = 0u64
+    while at < input.len() {
+        let stop = at + pack_size(input.len() - at)
+        while !input.is_char_boundary(stop) { stop -= 1 }
+        let bytes: view str = input[at..stop]
+        append_piece(mut t, bytes.to_owned())
+        at = stop
+    }
+    move t
+}
+
+/// Export just the requested scalar-aligned range. Most local readers can
+/// borrow `view_range`; use this when the caller needs to own the bytes.
+pub fn Text.slice(t: Text, start: u64, end: u64) -> str {
+    let span = Span { start, end }
+    if t.view_range(span) is .Some(bytes) { return bytes.to_owned() }
+    let out = ""
+    let ok = t.read_into(span, mut out)
+    assert ok
+    move out
+}
+
+fn Text.starts_at(t: Text, at: u64, end: u64, prefix: str) -> bool {
+    prefix.len() <= end - at && t.range_equals(Span { start: at, end: at + prefix.len() }, prefix)
+}
+
+pub fn Text.byte(t: Text, at: u64) -> u8 { t.byte_at(at) ?? 0 }
+pub fn Text.caret(t: Text, at: u64, right: bool) -> u64 {
+    let scratch = ""
+    t.align(at, right, mut scratch)
+}
+pub fn Text.next(t: Text, at: u64) -> u64 {
+    let scratch = ""
+    t.next_from(at, mut scratch)
+}
+pub fn Text.prev(t: Text, at: u64) -> u64 {
+    let scratch = ""
+    t.prev_grapheme(at, mut scratch)
+}
+pub fn Text.grapheme_boundary(t: Text, at: u64) -> bool {
+    t.is_boundary(at) && t.caret(at, false) == at
+}
+
+pub fn Text.at_line_start(t: Text, at: u64) -> bool { at == 0 || t.byte(at - 1) == 10 }
+pub fn Text.at_line_end(t: Text, at: u64) -> bool {
+    at == t.len() || t.byte(at) == 10 || (t.byte(at) == 13 && t.byte(at + 1) == 10)
+}
+pub fn Text.row_start(t: Text, at: u64) -> u64 { t.line_start(t.line_of(at)) ?? 0 }
+pub fn Text.row_end(t: Text, at: u64) -> u64 { (t.line(t.line_of(at)) ?? Line { start: 0, end: 0, next: 0 }).end }
+pub fn Text.row_after(t: Text, at: u64) -> u64 { t.line_start(t.line_of(at) + 1) ?? t.len() }
+pub fn Text.step_lines(t: Text, start: u64, down: bool, count: u64) -> u64 {
+    let row = t.line_of(start)
+    let target = if down { row + std.num.min(count, t.line_count() - 1 - row) } else { row - std.num.min(count, row) }
+    t.line_start(target) ?? start
+}
+
+// A storage leaf never ends inside a scalar (it can end inside a cluster).
+pub fn Text.decode(t: Text, at: u64) -> std.text.Decoded {
+    let b = t.byte(at)
+    if b < 128 { return std.text.Decoded { c: std.text.Char(b.to_u32()), len: 1 } }
+    let len = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+    let .Some(scalar) = t.view_range(Span { start: at, end: at + len }) else { return std.text.Decoded { c: std.text.Char(0xfffd), len: 1 } }
+    std.text.decode_char(scalar, 0)
+}
+
+pub fn Text.horizontal(t: Text, start: u64, right: bool, count: u64) -> u64 {
+    let at = start
+    for _ in 0..count {
+        if right {
+            if t.at_line_end(at) { break }
+            at = t.next(at)
+        } else {
+            if t.at_line_start(at) { break }
+            at = t.prev(at)
+        }
+    }
+    at
+}
+
+pub fn Text.nonblank(t: Text, start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end {
+        let b = t.byte(at)
+        if (b != 32 && b != 9) || t.next(at) != at + 1 { break }
+        at += 1
+    }
+    at
+}
+
+pub fn Text.cell_width(t: Text, start: u64, end: u64, column: u64) -> u64 {
+    if end == start + 1 {
+        if t.byte(start) == 9 { return 2 - column % 2 }
+        return 1
+    }
+    if t.view_range(Span { start, end }) is .Some(glyph) { return std.num.max(1, std.text.grapheme_width(glyph)) }
+    std.num.max(1, std.text.grapheme_width(t.slice(start, end)))
+}
+
+// Printable ASCII consumes one cell per byte. Stop before a possible
+// cluster with the following non-ASCII scalar, including at a leaf edge.
+priv fn printable_run(t: Text, at: u64, end: u64) -> u64 {
+    let bytes: [u8] = t.chunk(at, end)
+    let n = 0u64
+    let space = std.simd.u8x32.splat(32u8)
+    let del = std.simd.u8x32.splat(127u8)
+    while bytes.len - n >= 32 {
+        let block = std.simd.u8x32.load(bytes, n)
+        let special = (block < space).bitmask() | (block >= del).bitmask()
+        if special != 0 { n += special.trailing_zeros().to_u64(); break }
+        n += 32
+    }
+    while n < bytes.len && bytes[n] >= 32 && bytes[n] < 127 { n += 1 }
+    if n == 0 || at + n == end { return n }
+    let following = if n < bytes.len { bytes[n] } else { t.byte(at + n) }
+    if following >= 128 { n - 1 } else { n }
+}
+
+pub fn Text.column_at(t: Text, start: u64, end: u64) -> u64 {
+    let at = start
+    let column = 0u64
+    while at < end {
+        let run = printable_run(t, at, end)
+        if run != 0 { column += run; at += run; continue }
+        let next = t.next(at)
+        column += t.cell_width(at, next, column)
+        at = next
+    }
+    column
+}
+
+pub fn Text.at_column(t: Text, start: u64, end: u64, goal: u64) -> u64 {
+    let at = start
+    let column = 0u64
+    while at < end {
+        let run = printable_run(t, at, end)
+        if run != 0 {
+            if goal - column < run { return at + (goal - column) }
+            column += run
+            at += run
+            continue
+        }
+        let next = t.next(at)
+        column += t.cell_width(at, next, column)
+        if column > goal { break }
+        at = next
+    }
+    at
+}
+
+/// A suffix of the leaf containing `start`, capped to the requested scalar
+/// boundary. Callers must not treat a leaf end as a grapheme boundary.
+fn Text.chunk(t: Text, start: u64, end: u64) -> view str {
+    if start >= end { return "" }
+    let p = locate(t, start)
+    let text: view str = t.nodes[p.node].text
+    text[start - p.start..std.num.min(end - p.start, text.len())]
+}
+
+fn Text.scalar_before(t: Text, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let previous = at - 1
+    while !t.is_boundary(previous) { previous -= 1 }
+    previous
+}
