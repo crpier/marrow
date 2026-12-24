@@ -27,7 +27,7 @@ The [workflow specification](docs/workflows.md) records the intended behavior, i
 | Navigate from an unsaved document and return | Verified [language navigation](scripts/lsp-pty.py) with isolated fake servers, including multiple definitions, picker splits, stale replies and shutdown. The same suite covers symbol help, diagnostic navigation and clearing stale results. |
 | Complete a word, call or import in Insert | Verified [completion](scripts/completion-pty.py) using nearby words and a fake language server, including Unicode, undo and stale replies. |
 | Complete or insert a local path | Verified [path completion and picker insertion](scripts/path-pty.py) in documents, command prompts and Pi drafts, including stale recipient refusal. |
-| Review and apply a rename or quick fix | Verified [refactoring](scripts/refactor-pty.py) with fake servers, including stale targets, earlier unsaved edits, group undo after save and a partial save failure. The [real TypeScript smoke](scripts/rename-typescript-pty.py) covers two open files; an unopened consumer was missed in a separate probe. |
+| Review and apply a rename or quick fix | Verified [refactoring](scripts/refactor-pty.py) with fake servers, including stale targets, earlier unsaved edits, group undo after save and a partial save failure. The [real TypeScript smoke](scripts/rename-typescript-pty.py) covers both files open and a first rename with only the declaration file open. |
 | Review Git hunks, reset or stage a change | Verified [in-editor hunks](scripts/git-pty.py) in a temporary Git repository, including saved and unsaved edits, index conflicts and stale replies. |
 | Edit a working file in a Git comparison | Verified [comparison tabs and Changes](scripts/git-diff-pty.py), including shared edits, undo, resizing, cancellation and unsafe paths. |
 | Review staged changes before committing | Verified [read-only staged comparisons](scripts/git-staged-pty.py), including the first commit, deleted paths, stale scans and returning to unsaved work. |
@@ -43,12 +43,13 @@ The [workflow specification](docs/workflows.md) records the intended behavior, i
 
 ## Run
 
-Install Clang 16 or newer and [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), as pinned in the [manifest](package.blood). The first check fetches the first-party packages pinned in [package.lock](package.lock). Run these commands from the repository root.
+Install Git, Clang 16 or newer, and [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), as pinned in the [manifest](package.blood). Run these commands from the repository root. `pkg fetch` downloads the first-party packages pinned in [package.lock](package.lock) and records their provenance without changing the lockfile. With a complete package cache, the commands work offline.
 
 **Use trusted workspaces or set `DEN_LSP=off` before launch.** After the first draw, focusing a supported file can start an installed language server. Rust tooling can run workspace build scripts. Den does not install servers.
 
 ```sh
 BLOOD="$HOME/.blood/bin/blood"  # or use blood from PATH
+"$BLOOD" pkg fetch
 "$BLOOD" check
 mkdir -p .blood
 "$BLOOD" build --release --frozen -o .blood/den
@@ -62,7 +63,7 @@ printf 'one two three' | ./.blood/den --replay '2dwu<C-r>'
 
 ## Verification
 
-Run `./scripts/verify.sh` with Git, ripgrep, Node, Python 3.10+ and uv on PATH. It checks the package, lint, Blood tests, isolated interactive PTYs and benchmark correctness. Only Den’s `unwired_export` warnings are advisory. Set `BLOOD` to an absolute compiler path to override the default lookup. If `/tmp` has limited space, set `TMPDIR` to an existing directory on disk outside the checkout.
+Before verifying, fetch the locked Blood packages as above. Run `./scripts/verify.sh` with Git, ripgrep, Node, Python 3.10+ and uv on PATH. It checks the package, lint, Blood tests, isolated interactive PTYs and benchmark correctness. Only Den’s `unwired_export` warnings are advisory. Set `BLOOD` to an absolute compiler path to override the default lookup. If `/tmp` has limited space, set `TMPDIR` to an existing directory on disk outside the checkout.
 
 The default suite needs no Rust binary, installed language servers or Roam credentials. The [testing guide](docs/testing.md) covers optional real-server checks and comparison against the archived editor.
 
@@ -215,6 +216,7 @@ Replay reads at most 256 KiB of UTF-8 from stdin and takes one UTF-8 argument of
 Run the [interactive benchmark](scripts/benchmark.py) on the current release without any historical checkout. The first run for each editor and fixture warms the caches; the output file includes the raw runs and executable hashes.
 
 ```sh
+~/.blood/bin/blood pkg fetch
 ~/.blood/bin/blood check
 mkdir -p .blood
 ~/.blood/bin/blood build --release --frozen -o .blood/den-release

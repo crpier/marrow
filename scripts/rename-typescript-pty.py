@@ -10,7 +10,8 @@
 Uses the existing .blood/den-release, /usr/bin/bwrap with namespaces,
 and the installed /usr/bin/{node,tsc,typescript-language-server}. The fixture uses
 /usr/lib/node_modules/typescript. No builds, installs, Git, or network; the
-sandbox gets a fresh project, HOME and XDG directories under a temporary root.
+sandbox gets a fresh project, HOME and XDG directories for each case. Tests
+renaming with both files open and with only the declaration's file open.
 """
 
 import importlib.util
@@ -89,16 +90,19 @@ def preview(den, new_name, source):
     den.status("NORMAL", dirty=False, buffer=source.name)
 
 
-def smoke(Pty, root, args, paths):
+def smoke(Pty, root, args, paths, *, open_consumer):
     source, usage = paths
+    first = usage if open_consumer else source
     # bwrap inherits the harness's controlling PTY. Do not use --new-session.
     with patch.dict(os.environ, HOST_ENV, clear=True), \
-            Pty(BWRAP, root, *args, "/den", usage.name, columns=112, rows=18) as den:
-        den.status("NORMAL", dirty=False, buffer=usage.name)
+            Pty(BWRAP, root, *args, "/den", first.name, columns=112, rows=18) as den:
+        den.status("NORMAL", dirty=False, buffer=first.name)
         assert not termios.tcgetattr(den.slave)[3] & termios.ICANON, "PTY did not enter raw mode"
-        # Keep the consumer loaded so this checks the two-open-buffer workflow.
-        den.send(b":e source.ts\r")
-        den.status("NORMAL", dirty=False, buffer=source.name)
+        if open_consumer:
+            den.send(b":e source.ts\r")
+            den.status("NORMAL", dirty=False, buffer=source.name)
+        # In the source-only case, rename is the first tooling action. Never warm
+        # the server with another lookup or open the consumer to get the edits.
 
         preview(den, "canceledName", source)
         check_bytes(paths, ORIGINAL)
@@ -108,6 +112,12 @@ def smoke(Pty, root, args, paths):
         den.send(b":wa\r")
         den.see("Wrote 0 buffer(s)")
         check_bytes(paths, ORIGINAL)
+        if not open_consumer:
+            den.send(b":buffers\r")
+            den.see("Open Buffers")
+            den.see("1/1")  # The preview did not leave the consumer loaded.
+            den.send(b"\x03")
+            den.wait(lambda: all("Open Buffers" not in row for row in den.screen.display), "buffer picker dismissed")
         print("Canceled the three-edit server preview without changing buffers or disk.", flush=True)
 
         preview(den, "renamedSymbol", source)
@@ -137,6 +147,22 @@ def smoke(Pty, root, args, paths):
         print("Group undo plus :wa restored both original byte strings; terminal restored.")
 
 
+def fixture(root):
+    project = root / "project"
+    project.mkdir(mode=0o700, parents=True)
+    modules = project / "node_modules"
+    modules.mkdir()
+    (modules / "typescript").symlink_to("/usr/lib/node_modules/typescript")
+    paths = (project / "source.ts", project / "use.ts")
+    for path, content in zip(paths, ORIGINAL):
+        path.write_bytes(content)
+    (project / "tsconfig.json").write_text(
+        '{"compilerOptions":{"strict":true,"noEmit":true,"types":[]},'
+        '"typeAcquisition":{"enable":false},"files":["source.ts","use.ts"]}\n', encoding="utf-8"
+    )
+    return paths
+
+
 def main():
     if sys.platform != "linux":
         raise SystemExit("This smoke test requires Linux and bubblewrap namespaces.")
@@ -146,25 +172,18 @@ def main():
     harness = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(harness)
 
-    with tempfile.TemporaryDirectory(prefix="den-rename-typescript-", dir=Path.home() / ".cache") as temporary:
-        root = Path(temporary).resolve()
-        project = root / "project"
-        project.mkdir(mode=0o700)
-        modules = project / "node_modules"
-        modules.mkdir()
-        (modules / "typescript").symlink_to("/usr/lib/node_modules/typescript")
-        paths = (project / "source.ts", project / "use.ts")
-        for path, content in zip(paths, ORIGINAL):
-            path.write_bytes(content)
-        (project / "tsconfig.json").write_text(
-            '{"compilerOptions":{"strict":true,"noEmit":true,"types":[]},'
-            '"typeAcquisition":{"enable":false},"files":["source.ts","use.ts"]}\n', encoding="utf-8"
-        )
-        args = sandbox(root, binary)
-        for tool in ("typescript-language-server", "tsc"):
-            print(f"/usr/bin/{tool}: {run_tool(root, args, tool, '--version')}", flush=True)
-        run_tool(root, args, "tsc", "--project", "tsconfig.json")
-        smoke(harness.Pty, root, args, paths)
+    temp_parent = os.environ.get("TMPDIR") or Path.home() / ".cache"
+    with tempfile.TemporaryDirectory(prefix="den-rename-typescript-", dir=temp_parent) as temporary:
+        for case, open_consumer in (("two-open", True), ("source-only", False)):
+            root = Path(temporary).resolve() / case
+            paths = fixture(root)
+            args = sandbox(root, binary)
+            if open_consumer:
+                for tool in ("typescript-language-server", "tsc"):
+                    print(f"/usr/bin/{tool}: {run_tool(root, args, tool, '--version')}", flush=True)
+            print(f"TypeScript rename ({case}):", flush=True)
+            run_tool(root, args, "tsc", "--project", "tsconfig.json")
+            smoke(harness.Pty, root, args, paths, open_consumer=open_consumer)
 
 
 if __name__ == "__main__":

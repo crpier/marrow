@@ -217,6 +217,8 @@ def features(language):
             assert caps["textDocument"]["completion"]["completionItem"]["snippetSupport"]
             assert caps["textDocument"]["signatureHelp"]["signatureInformation"]["parameterInformation"]["labelOffsetSupport"]
             assert caps["workspace"]["workspaceEdit"]["documentChanges"] and not caps["workspace"].get("applyEdit")
+            if language == "js":
+                assert params["initializationOptions"]["tsserver"]["useSyntaxServer"] == "never"
             send(id=req, result={"capabilities": {
                 "textDocumentSync": 1, "documentSymbolProvider": True,
                 "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
