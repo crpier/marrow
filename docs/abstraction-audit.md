@@ -84,7 +84,7 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 ### 7. Make comparison layout own row identity and visibility
 
-**Implemented after the audit:** `PatchText` maps generated lines to hunk rows and changed-row ordinals. Snapshot and reader painting, motion and exploration use the same text viewport. For the editable side, [Git layout](../src/workspace/panes/git_diff/layout.rs) indexes changes in patch order and maps the editor’s prepared rows to the displayed comparison. Painting, screen-relative motions and exploration consult this projection. Deleted rows can count as seen without becoming editable lines. Exploration still owns the dwell rule, fingerprints and transfer of visits.
+**Implemented after the audit:** `PatchText` maps generated lines to hunk rows and changed-row ordinals. Snapshot and reader painting, motion and exploration use the same text viewport. For the editable side, [Git layout](https://github.com/crpier/den/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/src/workspace/panes/git_diff/layout.rs) indexes changes in patch order and maps the editor’s prepared rows to the displayed comparison. Painting, screen-relative motions and exploration consult this projection. Deleted rows can count as seen without becoming editable lines. Exploration still owns the dwell rule, fingerprints and transfer of visits.
 
 **Rule:** Exploration counts only changed rows the user could see. The Git renderer imports `WorkingRow`, `working_rows` and `display_changes` from exploration (`src/terminal_ui/git_diff.rs:1–7,241,845`), while ordinary viewer movement uses its own `visible_lines` (`src/workspace/panes/git_diff.rs:489–535`). The reader knows its scroll offset (`src/workspace/preview.rs:48–75`), but sampling reconstructs a conservative range across *all possible* scroll offsets (`src/workspace/coverage/diff.rs:277–302`). This can leave visible neighboring rows uncredited.
 
@@ -94,7 +94,7 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 ### 8. Separate confirmation policy from terminal event delivery
 
-**Implemented after the audit:** The [confirmation module](../src/workspace/confirmation.rs) identifies the decision, classifies keys and checks that an approval still matches the visible target. The terminal reports what fit and when queued input has drained. A resize invalidates the previous draw. Replacing a decision, even with one of the same kind, invalidates the earlier approval. Operation-specific safeguards such as Git plan revalidation remain in place.
+**Implemented after the audit:** The [confirmation module](https://github.com/crpier/den/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/src/workspace/confirmation.rs) identifies the decision, classifies keys and checks that an approval still matches the visible target. The terminal reports what fit and when queued input has drained. A resize invalidates the previous draw. Replacing a decision, even with one of the same kind, invalidates the earlier approval. Operation-specific safeguards such as Git plan revalidation remain in place.
 
 **Rule:** The frontend delivers input; Den decides whether an action may apply. `src/main.rs:811–852,875–902` knows the keys that approve staging, Explorer and close choices, which repeats to ignore and when to drain buffered input. Git and Explorer independently estimate whether choices fit (`src/workspace/git/project_stage.rs:100–120`, `src/workspace/panes/explorer.rs:731–758`). Close and exploration track drawing differently (`src/workspace/panes.rs:1046–1059`, `src/workspace/coverage/menu.rs:220–222,365–375`).
 
@@ -108,9 +108,9 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 - `ExplorationProgress` carries counts and a unit. The picker, command and status row format those values without parsing each other’s output.
 - Exploration calls `show_review_diff` directly. `show_document_for_diff` still deliberately preserves the comparison during a document switch.
-- [Draft composition](../src/workspace/panes/agent_draft.rs) uses one byte budget for preview and append, including the separator. Pi inserts rich content as an undoable edit; Nest keeps plain text for the branch. Neither borrows the other’s delivery protocol.
-- [Project facts](../src/workspace/project.rs) distinguish a pin, Explorer, a comparison, the source file and its checkout, a project terminal, the launch directory and Pi’s working directory. Callers ask for the scope of a specific operation. A resumed picker uses its captured scope.
-- [Private state](../src/state_file.rs) provides bounded reads and a lock held through temporary-file replacement. The six stores below own their limits, validation and merge rules. This is not a document-saving interface.
+- [Draft composition](https://github.com/crpier/den/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/src/workspace/panes/agent_draft.rs) uses one byte budget for preview and append, including the separator. Pi inserts rich content as an undoable edit; Nest keeps plain text for the branch. Neither borrows the other’s delivery protocol.
+- [Project facts](https://github.com/crpier/den/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/src/workspace/project.rs) distinguish a pin, Explorer, a comparison, the source file and its checkout, a project terminal, the launch directory and Pi’s working directory. Callers ask for the scope of a specific operation. A resumed picker uses its captured scope.
+- [Private state](https://github.com/crpier/den/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/src/state_file.rs) provides bounded reads and a lock held through temporary-file replacement. The six stores below own their limits, validation and merge rules. This is not a document-saving interface.
 
 **Original findings:**
 

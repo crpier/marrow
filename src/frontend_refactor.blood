@@ -1,0 +1,259 @@
+namespace den.frontend
+
+struct RefactorUi {
+    phase: Option<RefactorPhase> = .None,
+    draining: bool = false,
+    name: str = "",
+    pending: Option<EditCheck> = .None,
+    group: Vec<RenameMember> = [],
+    root: str = "",
+}
+
+enum RefactorPhase {
+    Naming { origin: den.picker_ui.Origin, prompt: den.prompt.Prompt },
+    Waiting,
+    Preview(EditReview),
+    Checking { query: LspQuery, epoch: u64 },
+    Group(ReviewCursor),
+}
+
+@derive(Copy)
+struct ReviewCursor { selected: u64 = 0, top: u64 = 0, shown: bool = false }
+
+struct EditReview {
+    query: LspQuery,
+    epoch: u64,
+    proposals: Vec<EditProposal>,
+    cursor: ReviewCursor = ReviewCursor {},
+}
+
+fn Session.start_refactor(mut s: Session, rename: bool, now: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let language = den.lsp.Language.for_path(buffer.path())
+    if s.lsp.enabled && language == .Some(.Blood) {
+        s.notify(if rename { "Blood language server does not support rename" }
+            else { "Blood language server does not support quick fixes" }, now)
+        return
+    }
+    if !s.lsp.enabled || !(language is .Some(kind) && kind.can_refactor()) {
+        s.notify("Refactoring requires a Rust, Python or JS/TS language workspace", now)
+        return
+    }
+    if buffer.editor().recording_macro().is_some() {
+        s.notify("Refactoring is not available during macro recording", now)
+        return
+    }
+    s.navigation.jumps.end_run(s.active.pane)
+    s.lsp.inspection = .None
+    if rename {
+        let prompt = den.prompt.Prompt.new(.Rename, buffer.editor().rename_seed(den.prompt.RENAME_BYTES))
+        s.attach_prompt(mut prompt)
+        s.refactor.phase = .Some(.Naming { origin: s.picker_origin(), prompt: move prompt })
+    } else { s.request_refactor(.Actions, "", now) }
+}
+
+fn Session.request_refactor(mut s: Session, kind: LspCommand, move name: str, now: u64) {
+    s.lookup_language(kind, now)
+    if s.lsp.query is .Some(query) && query.command == kind {
+        s.refactor.phase = .Some(.Waiting)
+        s.refactor.name = move name
+    }
+    // Do not pass keys batched with submission to the source or a reply.
+    s.refactor.draining = true
+}
+
+fn Session.cancel_refactor(mut s: Session) {
+    if s.refactor.phase.is_none() { return }
+    if s.refactor.phase is .Some(.Checking { .. }) ||
+        (s.refactor.phase is .Some(.Waiting) && s.lsp.query.is_some()) {
+        s.lsp.query = .None
+        s.lsp.submitted = false
+        s.lsp.query_at = 0
+        s.lsp.generation += 1
+    }
+    s.refactor.name = ""
+    s.refactor.pending = .None
+    if move s.refactor.phase.take() is .Some(.Naming { prompt, .. }) { s.detach_prompt(mut prompt) }
+}
+
+fn valid_rename_name(text: str) -> bool {
+    if text.is_empty() || terminal.has_term_hazard(text) { return false }
+    let at = 0u64
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if std.text.is_whitespace(c.c) { return false }
+        at += c.len
+    }
+    true
+}
+
+fn Session.refactor_input(mut s: Session, event: terminal.Event, input: [u8], now: u64) -> bool needs { std.sys.Fs } {
+    if s.refactor.phase.is_none() { return false }
+    let handled = event is .Key { kind, .. } && kind != terminal.KEY_RELEASE || event is .Paste { .. }
+    if !handled { return true }
+    if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
+        let hide = s.refactor.phase is .Some(.Group(_))
+        s.cancel_refactor()
+        s.refactor.draining = true
+        if !hide { s.notify("Refactor canceled", now) }
+        return true
+    }
+    // Neither typing nor bracketed paste may reach a buffer while a plan
+    // is being computed or validated. Escape cancels explicitly.
+    if s.refactor.phase is .Some(.Waiting | .Checking { .. }) { return true }
+    let .Some(phase) = s.refactor.phase.take() else { return false }
+    match move phase {
+        .Naming { origin, prompt } => {
+            let action: den.prompt.Action = match event {
+                .Key { code, mods, kind, .. } => {
+                    if (code != terminal.KEY_ENTER || kind == terminal.KEY_PRESS) &&
+                        document_key(code, mods, prompt.mode()) is .Some(key) { prompt.handle(key) } else { .None }
+                },
+                .Paste { span } => {
+                    let start = span.off.to_u64()
+                    let end = start + span.len.to_u64()
+                    if end <= input.len { prompt.paste(input[start..end]) } else { .None }
+                },
+                _ => .None,
+            }
+            match move action {
+                .Submit(name) => {
+                    if origin != s.picker_origin() {
+                        s.detach_prompt(mut prompt)
+                        s.refactor.draining = true
+                        s.notify("Rename canceled: buffer changed", now)
+                        return true
+                    }
+                    if valid_rename_name(name) {
+                        s.detach_prompt(mut prompt)
+                        s.request_refactor(.Rename, move name, now)
+                        return true
+                    }
+                    s.notify("Enter a symbol name without whitespace", now)
+                },
+                .Refused(message) => s.notify(move message, now),
+                _ => (),
+            }
+            s.refactor.phase = .Some(.Naming { origin, prompt: move prompt })
+        },
+        .Waiting | .Checking { .. } => (),
+        .Preview(review) => s.preview_refactor_input(move review, event, now),
+        .Group(cursor) => s.rename_group_input(move cursor, event, now),
+    }
+    true
+}
+
+fn ReviewCursor.move_selection(mut cursor: ReviewCursor, code: u32, count: u64) {
+    if count == 0 { return }
+    let before = cursor.selected
+    if code == 'j' || code == terminal.KEY_DOWN { cursor.selected = std.num.min(count - 1, cursor.selected + 1) }
+    else if code == 'k' || code == terminal.KEY_UP { cursor.selected -= std.num.min(1, cursor.selected) }
+    else if code == terminal.KEY_HOME { cursor.selected = 0 }
+    else if code == terminal.KEY_END { cursor.selected = count - 1 }
+    if cursor.selected != before { cursor.shown = false }
+}
+
+fn Session.preview_refactor_input(mut s: Session, move review: EditReview, event: terminal.Event, now: u64) {
+    if event is .Key { code, mods, kind, .. } && no_modifier(mods) {
+        let rename = review.query.command == .Rename
+        if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS && review.cursor.shown {
+            s.refactor.draining = true
+            let index = if rename { 0u64 } else { review.cursor.selected }
+            let .Some(proposal) = review.proposals.try_remove(index) else { return }
+            s.confirm_refactor(review.query, review.epoch, move proposal, now)
+            return
+        }
+        let count = if rename { review.proposals[0].rows.len() } else { review.proposals.len() }
+        review.cursor.move_selection(code, count)
+    }
+    s.refactor.phase = .Some(.Preview(move review))
+}
+
+fn Session.edit_target(s: Session, file: den.lsp.DocumentEdits, source: Option<LspRevision>) -> bool {
+    if source is .Some(stamp) && file.disk.is_none() {
+        return s.buffers.get(stamp.id) is .Some(buffer) && buffer.path() == file.path &&
+            buffer.revision() == stamp.revision && stamp.revision == file.revision &&
+            buffer.editor().mode() == .Normal && buffer.saved_baseline().is_some()
+    }
+    source.is_none() && file.disk.is_some() && s.buffers.by_path(file.path).is_none()
+}
+
+fn Session.proposal_current(s: Session, proposal: EditProposal) -> bool {
+    for i in 0..proposal.plan.files.len() {
+        if !s.edit_target(proposal.plan.files[i], proposal.sources[i]) { return false }
+    }
+    true
+}
+
+fn Session.install_edit_review(mut s: Session, query: LspQuery, epoch: u64, move proposals: Vec<EditProposal>, shell: bool,
+    now: u64) -> bool {
+    if !s.waiting_for_refactor(query) { return false }
+    let current = s.finish_inspection(query, shell)
+    s.cancel_refactor()
+    if !current || s.lsp.epoch != epoch {
+        s.notify("Refactor canceled: focus, buffer or language workspace changed", now)
+        return true
+    }
+    // An unsynchronized open target cannot masquerade as an unopened file.
+    // Never filter away one member of a rename and offer the rest.
+    proposals.retain(|proposal| s.proposal_current(proposal))
+    if proposals.is_empty() {
+        s.notify(if query.command == .Rename { "No usable rename edits (a target may have changed)" }
+            else { "No usable same-buffer code actions" }, now)
+    } else {
+        s.notice = ""
+        s.refactor.phase = .Some(.Preview(EditReview { query, epoch, proposals: move proposals }))
+    }
+    true
+}
+
+fn Session.waiting_for_refactor(s: Session, query: LspQuery) -> bool {
+    s.refactor.phase is .Some(.Waiting) && s.lsp.query is .Some(current) && current.generation == query.generation
+}
+
+fn Session.confirm_refactor(mut s: Session, query: LspQuery, epoch: u64, move proposal: EditProposal, now: u64) {
+    if epoch != s.lsp.epoch || s.lsp.workspace.is_none() || s.picker_origin() != query.origin || !s.proposal_current(proposal) {
+        s.notify("Refactor canceled: buffer or language workspace changed", now)
+        return
+    }
+    let .Some(id) = query.origin.item else { return }
+    let .Some(origin) = s.buffers.get(id) else { return }
+    let baselines: Vec<Option<str>> = []
+    let remaining = LSP_DESTINATION_BYTES
+    for source in proposal.sources {
+        if source is .Some(stamp) && s.buffers.get(stamp.id) is .Some(buffer) && buffer.saved_baseline() is .Some(saved) {
+            if saved.len() > remaining { s.notify("Refactor refused: saved baselines exceed the read limit", now); return }
+            remaining -= saved.len()
+            baselines.push(.Some(saved.to_owned()))
+        } else { baselines.push(.None) }
+    }
+    s.refactor.pending = .Some(EditCheck { query, epoch, origin_path: origin.path().to_owned(), proposal: move proposal,
+        baselines: move baselines })
+    s.refactor.phase = .Some(.Checking { query, epoch })
+    s.notify("Checking refactor targets…", now)
+}
+
+fn Session.send_edit_check(mut s: Session, work: std.sync.Channel<LspWork>, now: u64) {
+    let .Some(check) = s.refactor.pending.take() else { return }
+    match move work.try_send(.CheckEdits(move check)) {
+        .Err { error: .Full { item: .CheckEdits(back) } } => s.refactor.pending = .Some(move back),
+        .Err { .. } => { s.cancel_refactor(); s.notify("Language worker is unavailable", now) },
+        .Ok { .. } => (),
+    }
+}
+
+fn Session.finish_edit_check(mut s: Session, query: LspQuery, epoch: u64, move result: Result<Vec<CheckedEdit>, str>,
+    shell: bool, now: u64) -> bool needs { std.sys.Fs } {
+    if !(s.refactor.phase is .Some(.Checking { query: checked, epoch: checked_epoch }) &&
+        checked.generation == query.generation && checked_epoch == epoch) { return false }
+    s.cancel_refactor()
+    if shell || epoch != s.lsp.epoch || s.picker_origin() != query.origin || s.lsp.workspace.is_none() || s.document_mode() != .Normal {
+        s.notify("Refactor canceled: focus or language workspace changed", now)
+        return true
+    }
+    match move result {
+        .Ok(changes) => s.apply_checked_edits(query.command == .Rename, move changes, now),
+        .Err(problem) => s.notify("Refactor refused: $problem", now),
+    }
+    true
+}

@@ -1,390 +1,1162 @@
 #!/usr/bin/env python3
-"""Exercise navigation and both jump trails through Den's real terminal and stdio."""
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
+# ///
+"""Controlling PTY, stdio peers only. No Cargo, Node, or language server needed."""
+
+import argparse
+import importlib.util
+import json
 import os
 from pathlib import Path
-from shlex import quote
+import shlex
 import sys
-from tempfile import TemporaryDirectory
-
-from pty_session import Session
-from lsp_occurrences import run as run_occurrences
-
-
-def send_wait(keys, marker):
-    before = len(session.output)
-    session.send(keys)
-    session.wait_for(marker, since=before)
+import tempfile
+import threading
+import time
+from unittest.mock import patch
 
 
-with TemporaryDirectory(prefix="den-lsp-") as directory:
-    root = Path(directory).resolve()
-    src = root / "member/src"
-    src.mkdir(parents=True)
-    (root / "Cargo.toml").write_text('[workspace]\nresolver = "2"\nmembers = ["member"]\n')
-    (root / "member/Cargo.toml").write_text('[package]\nname = "den-lsp-fixture"\nversion = "0.1.0"\nedition = "2021"\n')
-    main = src / "main.rs"
-    main.write_bytes("/*😀*/ abc(); // ORIGIN\r\nmultiple();\r\ndelayed();\r\nnothing();\r\n".encode())
-    first = src / "first #π.rs"
-    first.write_bytes("/*😀*/ first_original\r\nreturn_marker\r\n".encode())
-    second = src / "second.rs"
-    second.write_text("// preceding context\nfn second_target() {}\n")
-    fixture = Path(__file__).with_name("fake-rust-analyzer.py").resolve()
-    analyzer = root / "rust-analyzer"
-    analyzer.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(fixture))}\n")
-    analyzer.chmod(0o700)
-    session = Session(main, binary=sys.argv[1], columns=110, rows=24, cwd=root,
-                      extra_env={"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
+CTRL_C = b"\x03"
+CTRL_O = b"\x0f"
+CTRL_T = b"\x14"
+ESC = b"\x1b"
+ORIGIN = "// 😀 call\r\nUNRELATED\r\nSEARCH_NEXT\r\n"
+HELPER = "// top\r\n// 😀 from_disk\r\njump_after\r\n"
 
-    try:
-        session.wait_for(b"NORMAL")
-        session.wait_until(lambda: (root / "initialized").exists(), "server initializes before any input")
-        session.wait_until(lambda: (root / "held-outline").exists(), "server is holding background breadcrumbs")
-        send_wait(b"2jK", b"Symbol help")
-        assert (root / "canceled-outline").exists(), "explicit hover must preempt the held outline"
-        send_wait(b"\x1b[27u", "󰆧".encode())
-        assert b"stale-outline" not in session.output
-        session.send(b"gg")
-        send_wait(f":e {first}\r".encode(), b"first_original")
-        session.send(b"6lciwfirst_unsaved\x1b[27u")
-        send_wait(f":e {main}\r".encode(), b"ORIGIN")
-        # The choice of :project must not affect Cargo workspace lookup.
-        session.send(f":project {src}\r".encode())
-        send_wait(b"6lgd", b"first_unsaved")
-        # This edit proves the landing column and exercises incremental sync at the next gd.
-        send_wait(b"i!\x1b[27u", b"!first_unsaved")
-        session.send(b"/return_marker\r")
-        send_wait(b"\x14", b"ORIGIN")  # Ctrl-t ignores the intervening search jump.
-        send_wait(b"j0gd", b"Definitions")
-        send_wait(b"\x14", b"Regex")  # Ctrl-t advances from default Fuzzy.
-        send_wait(b"\x14", b"Exact")
-        send_wait(b"\x14", b"Fuzzy")
-        session.send(b"\x03")  # Dismiss without recording a definition origin.
-        send_wait(b"\x14", b"earlier")
-        send_wait(b"gd", b"Definitions")
-        send_wait(b"\x0a", b"preceding context")  # Ctrl-j previews the second result.
-        send_wait(b"\r", b"second_target")
-        send_wait(b"\x0f", b"multiple")  # Accepted definitions also use the ordinary jump trail.
-        session.send(b"j0gd")
-        session.wait_until(lambda: (root / "pending").exists(), "server is holding the reply")
-        before = len(session.output)
-        session.send(b"j0gd")
-        (root / "release").touch()
-        # The toast replaces "Looking up definition…"; unchanged cells need not be emitted.
-        session.wait_for(b" No ", since=before)  # No definition found on line four.
-        before = len(session.output)
-        send_wait(b"gg6lgrr", b"References")  # Show a picker for even one result.
-        session.wait_for(b"!first_unsaved", since=before)  # Unsaved preview.
-        session.send(b"\x1b[27u")
-        send_wait(b"grr", b"References")  # Escape preserved the symbol and its column.
-        send_wait(b"\r", b"first_unsaved")
-        send_wait(b"\x0f", b"ORIGIN")  # The new lookups use the ordinary jump trail.
-        send_wait(b"gri", b"Implementations")
-        session.send(b"\r\x03ddQ", drain=False)  # Cancel the open, not its picker.
-        session.drain(0.2)
-        assert session.child.poll() is None, session.output[-3000:]
-        send_wait(b"\r", b"second_target")
-        send_wait(b"\x0f", b"ORIGIN")
-        send_wait(b"grs", b"fixture::delayed")  # Descend into the symbol tree.
-        send_wait(b"\x1b[200~delayed\x1b[201~", b"fixture::")
-        # The second opened buffer adds one row above the source.
-        send_wait(b"\r", b"\x1b[4;3H")  # Accept the filtered symbol and prove the exact landing.
-        before = len(session.output)
-        send_wait(b"K", b"Symbol help")
-        session.wait_for(b"fn delayed()", since=before)
-        session.wait_for(b"Wait for a result.", since=before)
-        send_wait(b"\x1b[27uj", b"\x1b[5;3H")  # Close then move, with no focus or jump to the popup.
-        session.send(b":qa!\r")
-        session.finish()
-        assert (root / "stopped").exists(), session.output[-3000:]
-        assert b"first_original" in first.read_bytes()  # Sync never saves a dirty document.
-    finally:
-        session.close()
 
-with TemporaryDirectory(prefix="den-python-lsp-") as directory:
-    root = Path(directory).resolve()
-    (root / "pyproject.toml").write_text("[tool.ruff]\nline-length = 90\n")
-    pkg = root / "pkg"
-    pkg.mkdir()
-    main = pkg / "main.py"
-    original = b"value = helper()\r\n# EOF marker"
-    main.write_bytes(original)
-    target = pkg / "helper.pyi"
-    target.write_text("def helper() -> str: ...\n# DEFINITION-TARGET\n")
-    tools = root / "bin"
-    tools.mkdir()
-    empty_path = root / "no-tools"
-    empty_path.mkdir()
-    session = Session(main, binary=sys.argv[1], columns=110, rows=24, extra_env={"PATH": str(empty_path)})
-    try:
-        session.wait_for(b"ty not found on PATH")
-        session.send(b"gq")
-        # The preceding ty message shares a cell in “Formatting”.
-        session.wait_for(b"failed: ruff not found")
-        session.send(b":qa!\r")
-        session.finish()
-        assert main.read_bytes() == original
-    finally:
-        session.close()
+def note(root, event, **fields):
+    with (root / "events.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps({"event": event, **fields}, ensure_ascii=True) + "\n")
 
-    fixture = Path(__file__).with_name("fake-ty.py").resolve()
-    ty = tools / "ty"
-    ty.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(fixture))} \"$@\"\n")
-    ty.chmod(0o700)
-    ruff_script = root / "ruff.py"
-    ruff_script.write_text(
-        "from pathlib import Path\nimport sys\n"
-        f"assert sys.argv[-4:] == ['--no-cache', '--stdin-filename', {str(main)!r}, '-']\n"
-        f"assert Path.cwd() == Path({str(pkg)!r})\n"
-        "source = sys.stdin.buffer.read()\n"
-        "stage = sys.argv[1:-4]\n"
-        "fix = ['check', '--fix', '--no-unsafe-fixes', '--exit-zero']\n"
-        "if stage == fix:\n"
-        "    assert source == b'unsaved = helper()\\r\\n# EOF marker', source\n"
-        "    sys.stdout.buffer.write(b'unsaved = helper()\\n# Fixed text')\n"
-        "elif stage == fix + ['--select=I001']:\n"
-        "    assert source == b'unsaved = helper()\\n# Fixed text', source\n"
-        "    sys.stdout.buffer.write(b'unsaved = helper()\\n# Sorted imports')\n"
-        "else:\n"
-        "    assert stage == ['format']\n"
-        "    assert source == b'unsaved = helper()\\n# Sorted imports', source\n"
-        f"    if Path({str(root / 'fail-format')!r}).exists():\n"
-        "        sys.exit('STAGE-FAILED')\n"
-        "    sys.stdout.buffer.write(b'unsaved = helper()\\n# Formatted text\\n')\n"
-    )
-    ruff = tools / "ruff"
-    ruff.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(ruff_script))} \"$@\"\n")
-    ruff.chmod(0o700)
-    session = Session(main, binary=sys.argv[1], columns=110, rows=24, extra_env={"PATH": str(tools)})
-    try:
-        session.wait_until(lambda: (root / "ty-initialized").exists(), "ty starts in the nearest Python project before input")
-        session.send(b"ciwunsaved\x1b[27u")
-        session.wait_until(lambda: (root / "ty-synced").exists(), "ty receives unsaved changes")
-        send_wait(b"gd", b"DEFINITION-TARGET")
-        send_wait(b"\x14", b"unsaved = helper()")
-        # Fail after two successful stages; neither intermediate result may reach the buffer.
-        (root / "fail-format").touch()
-        send_wait(b"gq", b"STAGE-FAILED")
-        assert b"Fixed text" not in session.output and b"Sorted imports" not in session.output
-        (root / "fail-format").unlink()
-        # The second request must still see the original live snapshot.
-        send_wait(b"gq", b"Formatted text")
-        assert main.read_bytes() == original
-        send_wait(b"u", b"EOF marker")
-        send_wait(b"gq", b"Formatted text")
-        session.send(b":wq\r")
-        session.finish()
-        assert main.read_bytes() == b"unsaved = helper()\r\n# Formatted text"
-        assert (root / "ty-stopped").exists()
-    finally:
-        session.close()
 
-with TemporaryDirectory(prefix="den-js-ts-lsp-") as directory:
-    root = Path(directory).resolve()
-    (root / "package-lock.json").write_text("{}")
-    src = root / "src"
-    src.mkdir()
-    app = src / "app.tsx"
-    original = b"const view=<section/>;\r\n// UNSTYLED_MARKER"
-    app.write_bytes(original)
-    (src / "view.jsx").write_text("const node = <section />;\n")
-    (src / "util.js").write_text("export const util = 1;\n")
-    (src / "model.ts").write_text("export const MODEL_DEFINITION = 42;\n")
-    deno = root / "deno"
-    deno.mkdir()
-    (deno / "deno.jsonc").write_text("{}")
-    (deno / "main.ts").write_text("// DENO_ONLY\n")
-    tools = root / "bin"
-    tools.mkdir()
-    fixture = Path(__file__).with_name("fake-typescript-language-server.py").resolve()
-    server = tools / "typescript-language-server"
-    server.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(fixture))} \"$@\"\n")
-    server.chmod(0o700)
-    prettier_script = tools / "prettier.py"
-    prettier_script.write_text(
-        "from pathlib import Path\nimport sys\n"
-        f"assert sys.argv[1:] == ['--stdin-filepath', {str(app)!r}]\n"
-        f"assert Path.cwd() == Path({str(src)!r})\n"
-        "data = sys.stdin.buffer.read()\n"
-        "assert data.startswith(b'// unsaved ') and b'\\r\\n' in data\n"
-        "sys.stdout.buffer.write(data.replace(b'\\r\\n', b'\\n').replace(b'UNSTYLED_MARKER', b'CLEAN_MARKER') + b'\\n')\n"
-    )
-    prettier = tools / "prettier"
-    prettier.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(prettier_script))} \"$@\"\n")
-    prettier.chmod(0o700)
-    session = Session(app, binary=sys.argv[1], columns=110, rows=24, extra_env={"PATH": str(tools)})
-    try:
-        def opened(language):
-            session.wait_until((root / f"opened-{language}").exists, language)
+def read_message():
+    line = sys.stdin.buffer.readline()
+    if not line:
+        return None
+    assert line.startswith(b"Content-Length: "), line
+    size = int(line.split(b":")[1])
+    assert sys.stdin.buffer.readline() == b"\r\n"
+    return json.loads(sys.stdin.buffer.read(size))
 
-        def edit(path, marker=None):
-            command = f":e {path}\r".encode()
-            if marker is None:
-                session.send(command)
+
+PEER_OUTPUT = threading.Lock()
+
+
+def send_message(**message):
+    data = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode()
+    with PEER_OUTPUT:
+        sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+        sys.stdout.buffer.flush()
+
+
+def respond(request, result):
+    send_message(id=request["id"], result=result)
+
+
+def location(path, row, column):
+    position = {"line": row, "character": column}
+    return {"uri": path.as_uri(), "range": {"start": position, "end": position}}
+
+
+def peer(program, argv):
+    root = Path.cwd()
+    if program == "cargo":
+        assert argv == ["locate-project", "--workspace", "--message-format", "plain"], argv
+        manifest = next((p / "Cargo.toml" for p in (root, *root.parents) if (p / "Cargo.toml").is_file()), None)
+        assert manifest is not None, root
+        note(manifest.parent, "cargo", cwd=str(root))
+        print(manifest)
+        return
+    args = {"rust-analyzer": [], "ty": ["server"], "typescript-language-server": ["--stdio"],
+            "ngserver": ["--stdio", "--tsProbeLocations", ".", "--ngProbeLocations", "."], "blood": ["lsp"]}
+    assert argv == args[program]
+    note(root, "start", tool=program, pid=os.getpid())
+    opening = read_message()
+    assert opening is not None and opening["method"] == "initialize"
+    assert opening["params"]["rootUri"] == root.as_uri()
+    note(root, "initialize")
+    if program == "blood":
+        blood_peer(root, opening)
+        return
+    mode = (root / "scenario").read_text()
+    if mode == "quickfix":
+        quickfix_peer(root, opening)
+        return
+    if mode == "inspection":
+        inspection_peer(root, opening)
+        return
+    if mode == "ts-inspection":
+        ts_peer(root, opening)
+        return
+    if mode == "malformed":
+        sys.stdout.buffer.write(b"Content-Length: 4\r\n\r\n{bad")
+        sys.stdout.buffer.flush()
+        sys.stdin.buffer.read()
+        return
+    if mode == "crash":
+        sys.exit(12)
+    if mode == "held-initialize":
+        while not (root / "init").exists():
+            time.sleep(0.005)
+    encoding = "utf-8" if mode == "utf8" else "utf-16"
+    caps = dict(textDocumentSync={"openClose": True, "change": 2}, definitionProvider=True,
+                referencesProvider=True, implementationProvider=True, documentSymbolProvider=True)
+    # Exercise the UTF-16 default and explicit UTF-8 separately.
+    if encoding == "utf-8":
+        caps["positionEncoding"] = encoding
+    respond(opening, {"capabilities": caps})
+    if mode == "held-initialize":
+        send_message(method="experimental/serverStatus", params={"quiescent": False})
+
+        def finish_index():
+            while not (root / "index").exists():
+                time.sleep(0.005)
+            send_message(method="experimental/serverStatus", params={"quiescent": True})
+            (root / "indexed").touch()
+
+        threading.Thread(target=finish_index, daemon=True).start()
+    documents = {}
+    held = None
+    after_shutdown = False
+    while (request := read_message()) is not None:
+        method = request["method"]
+        params = request["params"]
+        assert not after_shutdown or method == "exit"
+        if method == "initialized":
+            note(root, "ready")
+        elif method in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
+            info = params["textDocument"]
+            uri = info["uri"]
+            if method == "textDocument/didOpen":
+                assert uri not in documents
+                documents[uri] = (info["version"], info["text"])
+                note(root, "open", tool=program, uri=uri, version=info["version"],
+                     text=info["text"], language=info["languageId"])
+            elif method == "textDocument/didChange":
+                old_version, old = documents[uri]
+                assert info["version"] > old_version
+                change, = params["contentChanges"]
+                old_lines = old.replace("\r\n", "\n").split("\n")
+                last = old_lines[-1]
+                units = len(last.encode("utf-8")) if encoding == "utf-8" else len(last.encode("utf-16-le")) // 2
+                assert change["range"] == {"start": {"line": 0, "character": 0},
+                                           "end": {"line": len(old_lines)-1, "character": units}}
+                documents[uri] = (info["version"], change["text"])
+                note(root, "change", tool=program, uri=uri, version=info["version"], text=change["text"])
             else:
-                send_wait(command, marker)  # Wait for navigation to clear the input fence.
+                del documents[uri]
+                note(root, "close", uri=uri)
+        elif method == "textDocument/definition":
+            uri = params["textDocument"]["uri"]
+            note(root, "definition", uri=uri, position=params["position"], text=documents[uri][1])
+            variant = (root / "reply").read_text() if (root / "reply").is_file() else "default"
+            if variant == "hold":
+                held = request
+                continue
+            if variant == "bad-location":
+                respond(request, location(root / "helper.rs", 2, 4))  # inside the surrogate pair
+                continue
+            if variant == "multi":
+                respond(request, [location(root / "a space.rs", 0, 0), location(root / "z.rs", 0, 0),
+                                  location(root / "not-regular.rs", 0, 0)])
+                continue
+            if mode == "angular":
+                assert program == "ngserver"
+                destination = root / "component.ts"
+                assert documents[destination.as_uri()][1] == "COMPONENT!\n"
+                respond(request, location(destination, 0, 3))
+                continue
+            if mode == "utf8":
+                assert params["position"] == {"line": 0, "character": 8}
+                respond(request, location(root / "other.ts", 0, 8))
+                continue
+            if mode == "held-initialize":
+                assert params["position"] == {"line": 0, "character": 6}
+                assert documents[uri][1] == ORIGIN.replace("call", "call!")
+                destination = root / "helper.rs"
+                assert documents[destination.as_uri()][1] == "// unsaved\r\n" + HELPER
+                one = location(destination, 2, 6)
+            else:
+                one = location(root / "target.rs", 0, 0)
+            respond(request, [one, {"targetUri": one["uri"], "targetSelectionRange": one["range"],
+                                    "targetRange": one["range"]}])
+        elif method == "$/cancelRequest":
+            note(root, "cancel", id=params["id"])
+            if held is not None:
+                assert held["id"] == params["id"]
+                respond(held, location(root / "z.rs", 0, 0))
+                note(root, "late-reply")
+                held = None
+        elif method in ("textDocument/references", "textDocument/implementation"):
+            uri = params["textDocument"]["uri"]
+            assert documents[uri][1] == ORIGIN.replace("call", "call!")
+            if method.endswith("references"):
+                assert params["context"] == {"includeDeclaration": False}
+            note(root, method.split("/")[1])
+            respond(request, [location(root / "helper.rs", 2, 6)])
+        elif method == "textDocument/documentSymbol":
+            note(root, "symbols")
+            uri = params["textDocument"]["uri"]
+            start = {"line": 0, "character": 0}
+            stop = {"line": 2, "character": 11}
+            name = {"line": 2, "character": 0}
+            respond(request, [{"name": "Outer", "kind": 5, "range": {"start": start, "end": stop},
+                               "selectionRange": {"start": start, "end": start},
+                               "children": [{"name": "Inner", "kind": 6, "range": {"start": name, "end": stop},
+                                             "selectionRange": {"start": name, "end": stop}}]}])
+        elif method == "shutdown":
+            note(root, "shutdown")
+            respond(request, None)
+            after_shutdown = True
+        elif method == "exit":
+            assert after_shutdown
+            note(root, "exit")
+            return
+        else:
+            raise AssertionError(request)
 
-        opened("typescriptreact")
-        edit(src / "view.jsx")
-        opened("javascriptreact")
-        edit(src / "util.js")
-        opened("javascript")
-        # Reopening a clean path must advance its LSP version even without edits.
-        send_wait(b":bd\r", b"section")
-        (src / "util.js").write_text("export const REOPENED = 2;\n")
-        edit(src / "util.js", b"REOPENED")
-        session.wait_until((root / "js-reopened").exists, "server received new disk text and version")
-        send_wait(b"gg0ioops \x1b[27u", b"FRESH_CHECK")
-        assert b"STALE_PUSH" not in session.output
-        send_wait(b"gra", b"Repair typo")
-        send_wait(b"\r", b"FIXED")
-        send_wait(b"u", b"oops")
-        assert (src / "util.js").read_text() == "export const REOPENED = 2;\n"
-        edit(deno / "main.ts")
-        session.wait_for(b"DENO_ONLY")
-        send_wait(b"gd", b"disabled in Deno projects")
-        session.send(b"iDIRTY \x1b[27u")
-        edit(app, b"UNSTYLED")
-        session.send(b"i// unsaved \x1b[27u")
-        send_wait(b"gd", b"MODEL_DEFINITION")
-        opened("typescript")
-        edit(app, b"UNSTYLED")
-        send_wait(b"gq", b"CLEAN")  # The shared suffix may not repaint.
-        assert app.read_bytes() == original
-        send_wait(b"u", b"UNSTYLED")
-        prettier.unlink()
-        send_wait(b"gq", b"Formatting failed: prettier")
-        session.send(b":w\r")
-        session.wait_until(lambda: app.read_bytes() == b"// unsaved " + original, "one undo retained preceding edit and CRLF/EOF")
-        session.send(b":qa!\r")
-        session.finish()
-        assert (root / "ts-started").read_text() == "started\n"
-        assert (root / "ts-stopped").exists()
-        assert (deno / "main.ts").read_text() == "// DENO_ONLY\n"
-    finally:
-        session.close()
 
-with TemporaryDirectory(prefix="den-angular-lsp-") as directory:
-    root = Path(directory).resolve()
-    ordinary = root / "index.html"
-    ordinary.write_text("<h1>PLAIN_HTML</h1>\n")
-    project = root / "workspace"
-    src = project / "src"
-    src.mkdir(parents=True)
-    (project / "angular.json").write_text("{}")
-    template = src / "app.html"
-    template.write_text("<p>{{ displayName }}</p>\n")
-    component = src / "app.ts"
-    component.write_text("// Component source\nconst BEHIND_TEMPLATE = true;\n")
-    tools = root / "bin"
-    tools.mkdir()
-    fixture = Path(__file__).with_name("fake-ngserver.py").resolve()
-    server = tools / "ngserver"
-    server.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(fixture))} \"$@\"\n")
-    server.chmod(0o700)
-    session = Session(ordinary, binary=sys.argv[1], columns=125, rows=24,
-                      extra_env={"PATH": str(tools), "DEN_ANGULAR_PROBE": str(root / 'probe')})
+def blood_peer(root, opening):
+    assert (root / "package.blood").is_file()
+    params = opening["params"]
+    assert params["workspaceFolders"] == [{"uri": root.as_uri(), "name": root.name}]
+    assert "utf-16" in params["capabilities"]["general"]["positionEncodings"]
+    caps = dict(positionEncoding="utf-16", textDocumentSync={"openClose": True, "change": 1,
+                "save": {"includeText": False}}, definitionProvider=True, hoverProvider=True,
+                documentSymbolProvider=True, workspaceSymbolProvider=True, foldingRangeProvider=True)
+    respond(opening, {"capabilities": caps, "serverInfo": {"name": "blood", "version": "0.0.22"}})
+    sources = {}
+    prior_version = 0
+    awaiting_publish = None
+    shutdown = False
+    origin, helper = ((root / name).as_uri() for name in ("src/main.blood", "src/helper.blood"))
+    target = location(root / "src/helper.blood", 2, 6)
+
+    def diagnostic(version, label):
+        item = {"range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 10}},
+                "source": "blood", "severity": 1, "message": label}
+        payload = dict(uri=origin, diagnostics=[item] if label else [])
+        if version is not None:
+            payload["version"] = version
+        send_message(method="textDocument/publishDiagnostics", params=payload)
+
+    while (request := read_message()) is not None:
+        method = request["method"]
+        params = request["params"]
+        assert not shutdown or method == "exit"
+        if method == "initialized":
+            note(root, "ready")
+        elif method in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
+            info = params["textDocument"]
+            uri = info["uri"]
+            assert uri in (origin, helper), f"unexpected package companion: {uri}"
+            if method == "textDocument/didClose":
+                del sources[uri]
+                note(root, "close", uri=uri)
+                continue
+            version = info["version"]
+            assert version > prior_version
+            prior_version = version
+            if method == "textDocument/didOpen":
+                assert uri not in sources and info["languageId"] == "blood"
+                text = info["text"]
+                note(root, "open", uri=uri, version=version)
+                if uri == origin:
+                    diagnostic(None, "VERSIONLESS BLOOD DIAGNOSTIC")
+            else:
+                old, _ = sources[uri]
+                change, = params["contentChanges"]
+                assert set(change) == {"text"}, "Blood sync is full text, not a ranged edit"
+                text = change["text"]
+                note(root, "change", uri=uri, text=text, version=version)
+                if uri == origin:
+                    diagnostic(old, "STALE BLOOD DIAGNOSTIC")
+                    if "call!" in text:
+                        # Wait for a later definition request so the test observes
+                        # the stale publication with no fresh one to overwrite it.
+                        awaiting_publish = version
+                    else:
+                        diagnostic(version, "")
+            sources[uri] = (version, text)
+        elif method in ("textDocument/hover", "textDocument/definition"):
+            assert params["textDocument"]["uri"] == origin
+            assert params["position"] == {"line": 0, "character": 6}, params
+            assert sources[helper][1] == "// unsaved\r\n" + HELPER
+            if method == "textDocument/hover":
+                note(root, "hover")
+                respond(request, {"contents": {"kind": "markdown", "value": "```blood\nfn helper() -> i64\n```\n\nUnsaved Blood hover docs"}})
+            else:
+                note(root, "definition")
+                if awaiting_publish is not None:
+                    diagnostic(awaiting_publish, "current Blood diagnostic")
+                    awaiting_publish = None
+                    respond(request, None)
+                else:
+                    respond(request, target)
+        elif method == "textDocument/documentSymbol":
+            assert params["textDocument"]["uri"] == helper
+            assert sources[helper][1] == "// unsaved\r\n" + HELPER
+            note(root, "symbols")
+            selection = {"start": target["range"]["start"], "end": {"line": 2, "character": 15}}
+            respond(request, [dict(name="unsaved_outline", kind=12, range=selection, selectionRange=selection)])
+        elif method == "shutdown":
+            note(root, "shutdown")
+            respond(request, None)
+            shutdown = True
+        elif method == "exit":
+            assert shutdown
+            note(root, "exit")
+            return
+        else:
+            raise AssertionError(request)
+
+
+def quickfix_peer(root, opening):
+    respond(opening, {"capabilities": {"textDocumentSync": {"openClose": True, "change": 1},
+                                       "referencesProvider": True}})
+    while (request := read_message()) is not None:
+        method = request["method"]
+        params = request["params"]
+        if method in ("textDocument/didOpen", "textDocument/didChange"):
+            info = params["textDocument"]
+            uri = info["uri"]
+            note(root, "quickfix-synced", uri=uri, version=info["version"])
+            if uri.endswith("/main.rs") and method == "textDocument/didChange":
+                continue  # Main's original diagnostic is now display-only.
+            if uri.endswith("/destination.rs"):
+                continue
+            spots = [(0, 0, "stale main issue")] if uri.endswith("/main.rs") else [
+                (0, 0, "hidden short issue"), (1, 2, "hidden long issue")]
+            label = "current " if method == "textDocument/didChange" else ""
+            issues = [{"range": location(root, row, column)["range"], "message": label + message,
+                       "severity": 2, "source": "fake"} for row, column, message in spots]
+            send_message(method="textDocument/publishDiagnostics", params={"uri": uri,
+                         "version": info["version"], "diagnostics": issues})
+        elif method == "textDocument/references":
+            dest = root / "destination.rs"
+            unicode = location(dest, 0, 6)
+            respond(request, [unicode, location(dest, 0, 3), unicode, location(dest, 1, 8200)])
+        elif method == "shutdown":
+            respond(request, None)
+        elif method == "exit":
+            return
+        elif method not in ("initialized", "textDocument/didClose", "$/cancelRequest"):
+            raise AssertionError(request)
+
+
+def inspection_peer(root, opening):
+    respond(opening, {"capabilities": {"textDocumentSync": 1, "hoverProvider": True}})
+    uri = (root / "main.rs").as_uri()
+    doc = {"version": 0, "text": ""}
+    held = None
+    opener = 0
+    hazard = "\x1b]52;c;UNTRUSTED_OSC_PAYLOAD\x07\x1b[31m\u202e"
+
+    def issue(row, col, end, severity, label):
+        return {"range": {"start": {"line": row, "character": col},
+                          "end": {"line": row, "character": end}},
+                "severity": severity, "source": "fixture", "message": label}
+
+    def publish(name):
+        params = {"uri": uri, "version": doc["version"]}
+        if name == "initial":
+            del params["version"]  # clean first open only
+            params["diagnostics"] = [issue(0, 6, 10, 1, "initial-error" + hazard),
+                                     issue(0, 6, 10, 2, "warning-detail\nsecond detail row"),
+                                     issue(2, 2, 3, 3, "last-info")]
+        elif name == "fresh":
+            params["diagnostics"] = [issue(0, 3, 5, 1, "fresh-emoji" + hazard)]
+        elif name == "clear":
+            params["diagnostics"] = []
+        elif name == "malformed":
+            params["diagnostics"] = [issue(0, 4, 5, 1, "wrong-surrogate")]
+        else:
+            params["diagnostics"] = [issue(0, 0, 1, 1, "unexpected-stale")]
+            if name == "old":
+                params["version"] = opener
+            elif name == "unversioned":
+                del params["version"]
+            elif name == "foreign":
+                params["uri"] = (root / "not-open.rs").as_uri()
+        send_message(method="textDocument/publishDiagnostics", params=params)
+        note(root, "published", name=name)
+
+    def mailbox():
+        while True:
+            path = root / "publish"
+            if path.exists():
+                name = path.read_text()
+                if name:
+                    path.unlink()
+                    publish(name)
+            time.sleep(0.005)
+
+    threading.Thread(target=mailbox, daemon=True).start()
+    for request in iter(read_message, None):
+        method, params = request["method"], request["params"]
+        if method == "initialized":
+            continue
+        if method == "textDocument/didOpen":
+            assert params["textDocument"]["uri"] == uri
+            doc = params["textDocument"]
+            opener = doc["version"]
+            note(root, "open", text=doc["text"])
+            publish("initial")
+        elif method == "textDocument/didChange":
+            version = params["textDocument"]["version"]
+            assert version > doc["version"]
+            doc = {"version": version, "text": params["contentChanges"][0]["text"]}
+            note(root, "change", text=doc["text"])
+        elif method == "textDocument/hover":
+            assert params["textDocument"]["uri"] == uri
+            note(root, "hover", text=doc["text"], position=params["position"])
+            mode = (root / "reply").read_text() if (root / "reply").exists() else "default"
+            if mode == "hold":
+                held = request
+            elif mode == "malformed":
+                respond(request, {"contents": {"kind": "markdown", "value": 23}})
+            else:
+                value = "```rust\nfn sample()" + hazard + "\n```\n" + "\n".join(f"Documentation {i:02}" for i in range(32))
+                respond(request, {"contents": {"kind": "markdown", "value": value}})
+        elif method == "$/cancelRequest":
+            if held is not None:
+                assert params["id"] == held["id"]
+                respond(held, {"contents": "DELAYED_HOVER_MUST_NOT_INSTALL"})
+                held = None
+                note(root, "late-reply")
+        elif method == "shutdown":
+            respond(request, None)
+        elif method == "exit":
+            note(root, "exit")
+            return
+        else:
+            raise AssertionError(request)
+
+
+def ts_peer(root, opening):
+    extension = "typescript.tsserverRequest"
+    respond(opening, {"capabilities": {"textDocumentSync": 1,
+                                    "executeCommandProvider": {"commands": [extension, "do-not-run"]}}})
+    uri = (root / "main.ts").as_uri()
+    document = None
+    canceled = None
+
+    def reply(request, command, label):
+        start = {"line": 1, "offset": 4}
+        end = {"line": 1, "offset": 6}
+        items = [{"startLocation": start, "endLocation": end, "message": label,
+                  "category": "error", "source": "ts-fixture"},
+                 {"startLocation": {"line": 1, "offset": 9999}, "endLocation": {"line": 1, "offset": 9999},
+                  "message": "ts-bogus-position", "category": "error"}] if label else []
+        respond(request, {"command": command, "success": True, "body": items})
+
+    for request in iter(read_message, None):
+        method, params = request["method"], request["params"]
+        if method == "initialized":
+            continue
+        if method == "textDocument/didOpen":
+            document = params["textDocument"]["text"]
+            note(root, "open", text=document)
+            send_message(method="textDocument/publishDiagnostics", params={"uri": uri, "diagnostics": []})
+        elif method == "textDocument/didChange":
+            document = params["contentChanges"][0]["text"]
+            note(root, "change", text=document)
+        elif method == "workspace/executeCommand":
+            assert params["command"] == extension
+            command, options = params["arguments"]
+            assert options == {"file": uri, "includeLinePosition": True}
+            assert command in ("syntacticDiagnosticsSync", "semanticDiagnosticsSync", "suggestionDiagnosticsSync")
+            note(root, "ts-check", command=command, text=document)
+            if "call!\r" in document:
+                assert command == "syntacticDiagnosticsSync"
+                canceled = request
+            else:
+                label = "ts-fresh-finding" if command == "semanticDiagnosticsSync" and "call!?" in document else None
+                reply(request, command, label)
+        elif method == "$/cancelRequest":
+            if canceled is not None:
+                assert params["id"] == canceled["id"]
+                reply(canceled, "syntacticDiagnosticsSync", "ts-stale-finding")
+                canceled = None
+                note(root, "ts-cancel")
+        elif method == "shutdown":
+            respond(request, None)
+        elif method == "exit":
+            note(root, "exit")
+            return
+        else:
+            raise AssertionError(request)
+
+
+def events(root, event):
+    log = root / "events.jsonl"
+    if not log.exists():
+        return []
+    lines = log.read_text().split("\n")[:-1]
+    return [entry for line in lines if (entry := json.loads(line))["event"] == event]
+
+
+def await_event(den, root, event, count=1):
+    den.wait(lambda: len(events(root, event)) >= count, f"{count} × {event} in {root.name}")
+
+
+def status(den, name, position=None):
+    def seen():
+        line = den.screen.display[-1]
+        return line.startswith(" NORMAL ") and name in line and (position is None or line.endswith(f" {position}"))
+    den.wait(seen, f"{name} at {position or 'any caret'}")
+
+
+def workspace(root, name, mode="normal"):
+    directory = root / name
+    directory.mkdir()
+    (directory / "Cargo.toml").write_text("[workspace]\n")
+    (directory / "scenario").write_text(mode)
+    return directory
+
+
+def finish(den):
+    den.send(b":qa!\r")
+    den.finish()
+
+
+def navigation(Pty, binary, root):
+    work = workspace(root, "navigation", "held-initialize")
+    (work / "main.rs").write_bytes(ORIGIN.encode())
+    (work / "helper.rs").write_bytes(HELPER.encode())
+    (work / "a space.rs").write_text("SPACE_TARGET\n")
+    (work / "z.rs").write_text("Z_TARGET\n")
+    os.mkfifo(work / "not-regular.rs")
+    with Pty(binary, work, "main.rs", columns=100, rows=24) as den:
+        status(den, "main.rs", "1:1")
+        await_event(den, work, "initialize")
+        # Indexing can overlap input. The first draw and the edit are both
+        # observable while the peer is still withholding initialize.
+        den.send(b"A!" + ESC)
+        den.see("call!")
+        (work / "init").touch()
+        await_event(den, work, "open")
+        assert not events(work, "definition")
+        den.send(b":e helper.rs\r")
+        status(den, "helper.rs")
+        await_event(den, work, "open", 2)
+        den.send(b"ggO// unsaved" + ESC)
+        den.see("unsaved")
+        status(den, "helper.rs")
+        den.send(b":e main.rs\r")
+        status(den, "main.rs")
+        den.send(b"05lgd")
+        den.see("Waiting for language server")
+        assert not events(work, "definition")
+        (work / "index").touch()
+        den.wait(lambda: (work / "indexed").exists(), "rust-analyzer quiescent")
+        await_event(den, work, "definition")
+        status(den, "helper.rs", "3:7")
+        den.send(b"/jump_after\r")
+        status(den, "helper.rs", "4:1")
+        den.send(CTRL_O)
+        status(den, "helper.rs", "3:7")
+        den.send(CTRL_T)
+        status(den, "main.rs", "1:7")
+        den.send(b"gd")
+        status(den, "helper.rs", "3:7")
+        den.send(b":vsplit\r")
+        den.send(CTRL_T)
+        status(den, "main.rs", "1:7")
+        den.send(b":close\r")
+        status(den, "helper.rs", "3:7")
+        den.send(CTRL_T)
+        status(den, "main.rs", "1:7")
+        (work / "reply").write_text("bad-location")
+        den.send(b"gd")
+        den.see("No usable language server results")
+        status(den, "main.rs", "1:7")
+        (work / "reply").write_text("hold")
+        den.send(b"gd")
+        await_event(den, work, "definition", 4)
+        # A newer key invalidates the request even if it leaves the caret
+        # unchanged. The late reply must not visit z.rs.
+        den.send(ESC)
+        await_event(den, work, "late-reply")
+        status(den, "main.rs", "1:7")
+        (work / "reply").write_text("multi")
+        den.send(b"gd")
+        den.see("Definitions")
+        den.see("SPACE_TARGET")
+        den.send(CTRL_T)
+        den.see("Regex")
+        den.send(CTRL_C)
+        status(den, "main.rs", "1:7")
+        den.send(b"gd")
+        den.see("Definitions")
+        # A preflighted result can also go stale on disk while the picker is open.
+        (work / "a space.rs").write_text("CHANGED_SINCE_LOOKUP\n")
+        den.send(b"\r")
+        den.see("Language server destination changed")
+        den.send(CTRL_C)
+        status(den, "main.rs", "1:7")
+        den.send(b"gd")
+        den.see("Definitions")
+        den.send(b"z.rs\r")
+        status(den, "z.rs", "1:1")
+        den.send(CTRL_O)
+        status(den, "main.rs", "1:7")
+        den.send(b"gd")
+        den.see("Definitions")
+        den.send(b"\t\t\x13")
+        status(den, "a space.rs", "1:1")
+        den.wait(lambda: "z.rs" in den.screen.display[0], "second marked definition enrolled")
+        den.send(b":close\r")
+        status(den, "main.rs", "1:7")
+        for binding, title in ((b"grr", "References"), (b"gri", "Implementations")):
+            den.send(binding)
+            den.see(title)
+            den.see("from_disk")
+            den.send(CTRL_C)
+            status(den, "main.rs", "1:7")
+        den.send(b"grs")
+        den.see("Document Symbols")
+        den.send(b"Inner")
+        den.see("Outer::Inner")
+        den.send(b"\r")
+        status(den, "main.rs", "3:1")
+        den.send(CTRL_O)
+        status(den, "main.rs", "1:7")
+        assert len(events(work, "start")) == 1
+        finish(den)
+    assert events(work, "shutdown") and events(work, "exit")
+    assert (work / "main.rs").read_bytes() == ORIGIN.encode()
+    assert (work / "helper.rs").read_bytes() == HELPER.encode()
+
+
+def quickfix_pins(Pty, binary, root):
+    work = workspace(root, "quickfix-pins", "quickfix")
+    original = {"main.rs": b"main source\n", "helper.rs": b"hidden source\n" + b"b" * 5000 + b"\n",
+                "destination.rs": "// 😀 exact hit\n".encode() + b"c" * 8250 + b"\n"}
+    for name, data in original.items():
+        (work / name).write_bytes(data)
+
+    def exact_path(name):
+        return CTRL_T * 2 + b"\x1b[200~" + os.fsencode(work / name) + b"\x1b[201~"
+
+    reader = "[Quickfix List] [-]"
+    with Pty(binary, work, "main.rs", columns=127, rows=32) as den:
+        den.see("stale main issue")
+        den.send(b"A!" + ESC)
+        await_event(den, work, "quickfix-synced", 2)
+        den.send(b":e helper.rs\r")
+        den.see("hidden short issue")
+        den.send(b"A!" + ESC)
+        await_event(den, work, "quickfix-synced", 4)
+        den.see("current hidden short issue")
+        den.send(b":e main.rs\r")
+        status(den, "main.rs [+]")
+        den.send(b"sd" + exact_path("helper.rs"))
+        den.see("Diagnostics")
+        den.see("2/2")
+        den.see("Warning (fake): current")
+        den.see("hidden source!")  # Preview is the loaded, hidden buffer.
+        den.send(b"\t\t\x11dd:w! rejected.rs\r")
+        status(den, reader, "1:1")
+        den.see("helper.rs|1 col 1| Warning (fake): current hidden short issue")
+        den.see("helper.rs|2 col 3| Warning (fake): current hidden long issue")
+        den.send(b"\r")
+        status(den, "helper.rs [+]", "1:1")
+        den.see("hidden source!")  # The pin captured and checked dirty text.
+        den.send(b"2Grd]q")
+        status(den, "helper.rs [+]", "2:3")  # The long diagnostic had no complete evidence.
+        den.send(b"\x11")  # Close the reader, without losing the list.
+        status(den, "helper.rs [+]", "2:3")
+        den.send(b"grr")
+        den.see("References")
+        den.send(exact_path("destination.rs"))
+        den.see("3/3")  # One repeated location deduplicates; other columns don't.
+        den.send(b"\x11dd:w! rejected.rs\r")
+        status(den, reader, "1:1")
+        den.see("destination.rs|1 col 4|")
+        den.see("destination.rs|1 col 9|")
+        den.see("destination.rs|2 col 8201|")
+        destination = work / "destination.rs"
+        try:
+            # The truncated preview isn't a complete line. A new snapshot at
+            # the original coordinate remains visitable, not relocatable.
+            destination.write_bytes(original["destination.rs"].replace(b"c" * 8250, b"d" * 8250))
+            den.send(b"G\r")
+            status(den, "destination.rs", "2:8201")
+        finally:
+            destination.write_bytes(original["destination.rs"])
+        finish(den)
+    assert {(work / name).name: (work / name).read_bytes() for name in original} == original
+    assert not (work / "rejected.rs").exists()
+
+
+def inspection(Pty, binary, root):
+    work = workspace(root, "inspection", "inspection")
+    main = work / "main.rs"
+    main.write_bytes(ORIGIN.encode())
+    with Pty(binary, work, "main.rs", columns=100, rows=20) as den:
+        def markup(title):
+            return any(title in row for row in den.screen.display)
+
+        def no_markup(*titles):
+            den.wait(lambda: not any(markup(title) for title in titles), f"hidden: {titles}")
+
+        def screen_caret():
+            return (den.screen.cursor.x, den.screen.cursor.y)
+
+        def publish(name):
+            stage = work / "publish-next"
+            stage.write_text(name)
+            stage.rename(work / "publish")
+            den.wait(lambda: events(work, "published")[-1]["name"] == name, f"sent {name}")
+
+        status(den, "main.rs", "1:1")
+        den.see("initial-error")
+        den.see("last-info")
+        no_markup("Diagnostics", "Symbol help")
+        den.send(b"2]d")
+        status(den, "main.rs", "3:3")
+        den.see("Diagnostics")
+        den.send(b"]d")  # wrap, deduplicating the two issues at the same position
+        status(den, "main.rs", "1:7")
+        den.see("Diagnostics")
+        den.see("warning-detail")
+        source = screen_caret()
+        den.send(b"g;")
+        den.wait(lambda: screen_caret()[1] != source[1], "focused diagnostic preview")
+        den.send(b"j")
+        den.wait(lambda: screen_caret()[1] >= source[1] + 3, "moving the preview caret")
+        den.send(ESC)
+        den.wait(lambda: screen_caret() == source, "return to source caret")
+        no_markup("Diagnostics")
+        den.send(CTRL_O)
+        status(den, "main.rs", "3:3")
+        den.send(b"[d")
+        status(den, "main.rs", "1:7")
+        den.send(b"h")  # different command closes the unfocused popup and still acts
+        status(den, "main.rs", "1:6")
+        no_markup("Diagnostics")
+        den.send(b"g;")
+        den.see("Diagnostics")
+        den.send(ESC)
+        no_markup("Diagnostics")
+
+        # Observe both panes without putting the popup over either split divider.
+        den.send(b":vsplit\r")
+        den.wait(lambda: sum(row.count("initial-error") for row in den.screen.display) == 2,
+                 "inline messages in both splits")
+        den.send(b":close\r")
+        den.wait(lambda: sum(row.count("initial-error") for row in den.screen.display) == 1,
+                 "original pane after closing split")
+
+        den.send(b"ggOnew" + ESC)
+        status(den, "main.rs", "1:3")
+        den.wait(lambda: "call" in den.screen.display[1] and "initial-error" in den.screen.display[1],
+                 "old diagnostics follow the edited line")
+        den.send(b"]d")
+        den.see("No diagnostics in this document")
+        status(den, "main.rs", "1:3")
+        den.send(b"u")
+        den.wait(lambda: "call" in den.screen.display[0] and "initial-error" in den.screen.display[0],
+                 "old anchor through undo")
+        den.send(b"gg05lA!")
+        await_event(den, work, "change")
+        den.wait(lambda: events(work, "change")[-1]["text"] == ORIGIN.replace("call", "call!"), "unsaved sync")
+        den.see("initial-error")
+        for name in ("old", "unversioned", "foreign", "malformed"):
+            publish(name)
+        publish("fresh")
+        no_markup("initial-error", "fresh-emoji", "unexpected-stale", "wrong-surrogate")
+        den.send(ESC)
+        den.see("fresh-emoji")
+        den.send(b"0]d")
+        status(den, "main.rs", "1:4")  # start of the UTF-16 surrogate pair
+        den.see("Diagnostics")
+        den.send(b"A?")
+        den.wait(lambda: events(work, "change")[-1]["text"] == ORIGIN.replace("call", "call!?"), "second unsaved sync")
+        den.see("fresh-emoji")
+        publish("clear")
+        no_markup("fresh-emoji", "Diagnostics")
+        den.send(ESC)
+        status(den, "main.rs", "1:12")
+        den.send(b"05lK")
+        await_event(den, work, "hover")
+        den.see("Symbol help")
+        den.see("fn sample()")
+        no_markup("```", "UNTRUSTED_OSC_PAYLOAD")
+        status(den, "main.rs", "1:7")
+        hover = events(work, "hover")[-1]
+        assert hover["text"] == ORIGIN.replace("call", "call!?") and hover["position"] == {"line": 0, "character": 6}
+        source = screen_caret()
+        den.send(b"K")
+        den.wait(lambda: screen_caret()[1] != source[1], "focused symbol help")
+        den.send(b"\x04" * 4)
+        den.see("Documentation 31")
+        den.send(b":idshouldnotedit")
+        den.see("Symbol help")
+        status(den, "main.rs", "1:7")
+        den.send(b"q")
+        no_markup("Symbol help")
+        den.wait(lambda: screen_caret() == source, "caret after quitting help")
+        assert len(events(work, "hover")) == 1
+
+        (work / "reply").write_text("hold")
+        den.send(b"K")
+        await_event(den, work, "hover", 2)
+        den.send(b"Kj")  # repeat in flight must not spawn another lookup; j still moves
+        await_event(den, work, "late-reply")
+        status(den, "main.rs", "2:7")
+        no_markup("Symbol help", "DELAYED_HOVER_MUST_NOT_INSTALL")
+        (work / "reply").write_text("malformed")
+        den.send(b"K")
+        den.see("Invalid language server reply")
+        assert len(events(work, "hover")) == 3
+        assert not any(token in den.output for token in
+                       (b"UNTRUSTED_OSC_PAYLOAD", b"\x1b]52;", b"unexpected-stale", b"wrong-surrogate"))
+        finish(den)
+    assert main.read_bytes() == ORIGIN.encode()
+    assert events(work, "exit")
+
+
+def ts_diagnostics(Pty, binary, root):
+    work = workspace(root, "ts-inspection", "ts-inspection")
+    (work / "package.json").write_text("{}")
+    source = work / "main.ts"
+    source.write_bytes(ORIGIN.encode())
+    with Pty(binary, work, "main.ts", columns=100, rows=20) as den:
+        await_event(den, work, "open")
+        den.send(b"A!")
+        await_event(den, work, "ts-check")
+        assert events(work, "ts-check")[0]["text"] == ORIGIN.replace("call", "call!")
+        den.send(b"?")
+        await_event(den, work, "ts-cancel")
+        await_event(den, work, "ts-check", 4)
+        fresh = events(work, "ts-check")[1:]
+        assert [event["command"] for event in fresh] == ["syntacticDiagnosticsSync", "semanticDiagnosticsSync",
+                                                       "suggestionDiagnosticsSync"]
+        assert all(event["text"] == ORIGIN.replace("call", "call!?") for event in fresh)
+        assert not any("ts-fresh-finding" in row for row in den.screen.display)
+        den.send(ESC)
+        den.see("ts-fresh-finding")
+        den.send(b"[d")
+        status(den, "main.ts", "1:4")
+        den.see("Diagnostics")
+        den.send(b"u")
+        await_event(den, work, "ts-check", 7)
+        den.wait(lambda: not any("ts-fresh-finding" in row for row in den.screen.display), "fresh TS empty clear")
+        assert b"ts-stale-finding" not in den.output and b"ts-bogus-position" not in den.output
+        finish(den)
+    assert source.read_bytes() == ORIGIN.encode()
+    assert len(events(work, "start")) == 1 and events(work, "exit")
+
+
+def utf8_and_exclusion(Pty, binary, root):
+    work = workspace(root, "node", "utf8")
+    (work / "package.json").write_text("{}")
+    (work / "main.tsx").write_bytes(ORIGIN.encode())
+    (work / "other.ts").write_text("// 😀 target\n")
+    nested = work / "nested"
+    nested.mkdir()
+    (nested / "deno.json").write_text("{}")
+    (nested / "excluded.ts").write_text("DENO_NESTED\n")
+    with Pty(binary, work, "nested/excluded.ts", columns=98, rows=20) as den:
+        status(den, "excluded.ts", "1:1")
+        den.send(b"gd")
+        den.see("No language workspace")
+        assert not events(work, "start")
+        den.send(b"A dirty" + ESC)
+        den.see("DENO_NESTED dirty")
+        status(den, "excluded.ts")
+        den.send(b":e main.tsx\r")
+        status(den, "main.tsx", "1:1")
+        await_event(den, work, "open")
+        den.send(b"05lgd")
+        status(den, "other.ts", "1:7")
+        await_event(den, work, "open", 2)
+        den.send(CTRL_T)
+        status(den, "main.tsx", "1:7")
+        finish(den)
+    assert [entry["language"] for entry in events(work, "open")] == ["typescriptreact", "typescript"]
+    assert len(events(work, "start")) == 1 and events(work, "exit")
+
+
+def angular(Pty, binary, root):
+    work = workspace(root, "angular", "angular")
+    (work / "angular.json").write_text("{}")
+    (work / "template.html").write_text("TEMPLATE\n")
+    (work / "component.ts").write_text("COMPONENT\n")
+    (root / "plain.html").write_text("PLAIN_HTML\n")
+    (root / "standalone.rs").write_text("STANDALONE\n")
+    with Pty(binary, root, "plain.html", columns=108, rows=20) as den:
+        status(den, "plain.html", "1:1")
+        den.send(b"gd")
+        den.see("No language workspace")
+        den.send(b":e standalone.rs\r")
+        status(den, "standalone.rs", "1:1")
+        den.send(b"gd")
+        den.see("No language workspace")
+        den.send(b":e angular/template.html\r")
+        status(den, "template.html", "1:1")
+        await_event(den, work, "open")
+        den.send(b":e angular/component.ts\r")
+        status(den, "component.ts", "1:1")
+        den.send(b"A!" + ESC)
+        status(den, "component.ts", "1:10")
+        den.send(b":e angular/template.html\r")
+        status(den, "template.html", "1:1")
+        den.send(b"gd")
+        status(den, "component.ts", "1:4")
+        den.send(CTRL_T)
+        status(den, "template.html", "1:1")
+        finish(den)
+    angular_docs = [item for item in events(work, "open") if item["tool"] == "ngserver"]
+    assert [item["language"] for item in angular_docs] == ["html", "typescript"]
+    assert len([item for item in events(work, "start") if item["tool"] == "ngserver"]) == 1
+    assert not events(root, "start") and not events(root, "cargo")
+    assert (work / "component.ts").read_text() == "COMPONENT\n"
+
+
+def reuse(Pty, binary, root):
+    roots = [workspace(root, f"pool{i}") for i in range(5)]
+    files = ["main.rs", "a.py", "main.rs", "main.rs", "main.rs"]
+    for i, folder in enumerate(roots):
+        if files[i].endswith(".py"):
+            (folder / "pyproject.toml").write_text("[project]\nname = 'fixture'\n")
+        (folder / files[i]).write_text(f"ROOT_NUMBER_{i}\n")
+        (folder / "target.rs").write_text(f"TARGET_NUMBER_{i}\n")
+    with Pty(binary, roots[0], files[0], columns=112, rows=24) as den:
+        await_event(den, roots[0], "open")
+        den.send(b"A!" + ESC)
+        await_event(den, roots[0], "change")
+        for i in (1, 2, 3, 0, 4):
+            den.send(f":e {roots[i] / files[i]}\r".encode())
+            status(den, f"pool{i}/{files[i]}")
+            await_event(den, roots[i], "open")
+        await_event(den, roots[1], "exit")  # root 0's recent use saves it from eviction
+        den.send(f":e {roots[0] / files[0]}\r".encode())
+        status(den, "pool0/main.rs")
+        den.send(b"gd")
+        await_event(den, roots[0], "definition")
+        assert events(roots[0], "definition")[0]["text"] == "ROOT_NUMBER_0!\n"
+        status(den, "target.rs", "1:1")
+        finish(den)
+    assert [len(events(folder, "start")) for folder in roots] == [1, 1, 1, 1, 1]
+    assert all(events(folder, "exit") for folder in roots)
+
+
+def reopen(Pty, binary, root):
+    work = workspace(root, "reopen")
+    main = work / "main.rs"
+    main.write_text("OLD_DISK\n")
+    (work / "target.rs").write_text("OTHER_DISK\n")
+    with Pty(binary, work, "main.rs", columns=108, rows=20) as den:
+        await_event(den, work, "open")
+        den.send(b"A!" + ESC)
+        status(den, "main.rs", "1:9")
+        await_event(den, work, "change")
+        den.send(b":e target.rs\r")
+        status(den, "target.rs")
+        await_event(den, work, "open", 2)
+        den.send(b":e main.rs\r")
+        status(den, "main.rs")
+        den.send(b":bd!\r")
+        status(den, "target.rs")
+        await_event(den, work, "close")
+        assert events(work, "close")[0]["uri"] == main.as_uri()
+        assert main.read_text() == "OLD_DISK\n"
+        main.write_text("NEW_DISK\n")
+        den.send(b":e main.rs\r")
+        status(den, "main.rs")
+        await_event(den, work, "open", 3)
+        latest = events(work, "open")[-1]
+        assert latest["text"] == "NEW_DISK\n" and latest["version"] > events(work, "change")[0]["version"]
+        finish(den)
+    assert len(events(work, "start")) == 1 and events(work, "exit")
+
+
+def stopped(pid, description):
     try:
-        session.wait_for(b"PLAIN_HTML")
-        send_wait(b"gd", b"Angular workspace (angular.json)")
-        assert not (project / "ng-started").exists()
-        session.send(f":e {template}\r".encode())
-        session.wait_until((project / "opened-template").exists, "Angular template startup")
-        session.send(f":e {component}\r".encode())
-        session.wait_for(b"BEHIND_TEMPLATE")
-        session.send(b"i// unsaved \x1b[27u")
-        send_wait(f":e {template}\r".encode(), b"displayName")
-        session.send(b"iUNSAVED_TEMPLATE \x1b[27u")
-        session.wait_until((project / "pending-check").exists, "isolated Angular snapshot")
-        send_wait(b"iREVISED \x1b[27u", b"LIVE-NG-CHECK")
-        session.wait_until((project / "check-stopped").exists, "Angular snapshot shutdown")
-        assert b"STALE-NG-PUSH" not in session.output
-        send_wait(b"gd", b"BEHIND_TEMPLATE")
-        session.send(b":qa!\r")
-        session.finish()
-        # One warm interactive server and two immutable checks (one superseded).
-        assert (project / "ng-started").read_text() == "started\n" * 3
-        assert (project / "ng-stopped").exists()
-        assert template.read_text() == "<p>{{ displayName }}</p>\n"
-        assert component.read_text() == "// Component source\nconst BEHIND_TEMPLATE = true;\n"
-    finally:
-        session.close()
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"{description} peer was not reaped")
 
-with TemporaryDirectory(prefix="den-ruff-lint-") as directory:
-    root = Path(directory).resolve()
-    source = root / "check.py"
-    source.write_bytes(b"original\n")
-    seen = root / "lint-input"
-    fixture = root / "ruff.py"
-    fixture.write_text(
-        "from pathlib import Path\nimport json, sys\n"
-        f"assert sys.argv[1:] == ['check', '--no-fix', '--no-fix-only', '--no-cache', "
-        f"'--force-exclude', '--output-format=json', '--stdin-filename', {str(source)!r}, '-']\n"
-        "data = sys.stdin.buffer.read()\n"
-        f"Path({str(seen)!r}).write_bytes(data)\n"
-        "marker = 'UNSAVED-LINT' if data == b'updated_original\\n' else 'OPEN-LINT'\n"
-        "print(json.dumps([{'code': 'F821', 'message': marker, "
-        "'location': {'row': 1, 'column': 1}, 'end_location': {'row': 1, 'column': 2}}]))\n"
-        "sys.exit(1)\n"
-    )
-    ruff = root / "ruff"
-    ruff.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(fixture))} \"$@\"\n")
-    ruff.chmod(0o700)
-    session = Session(source, binary=sys.argv[1], columns=110, rows=24, extra_env={"PATH": str(root)})
-    try:
-        session.wait_for(b"OPEN-LINT")
-        assert seen.read_bytes() == b"original\n"
-        session.send(b"iupdated_")
-        session.drain(0.35)  # Longer than the lint debounce, still in Insert.
-        assert seen.read_bytes() == b"original\n"
-        send_wait(b"\x1b[27u", b"UNSAVED-LINT")
-        assert seen.read_bytes() == b"updated_original\n"
-        send_wait(b"g;", b"Diagnostics")
-        assert source.read_bytes() == b"original\n"
-        session.send(b"\x1b[27u:q!\r")
-        session.finish()
-    finally:
-        session.close()
 
-with TemporaryDirectory(prefix="den-lsp-projects-") as directory:
-    root = Path(directory).resolve()
-    projects = [root / f"project{i}" for i in range(5)]
-    sources = [project / "src/main.rs" for project in projects]
-    for i, source in enumerate(sources):
-        source.parent.mkdir(parents=True)
-        (projects[i] / "Cargo.toml").write_text(f'[package]\nname = "fixture{i}"\nversion = "0.1.0"\n')
-        source.write_text(f"fn main() {{}} // SOURCE-{i}\n")
-    fixture = Path(__file__).with_name("fake-rust-analyzer.py").resolve()
-    analyzer = root / "rust-analyzer"
-    analyzer.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(fixture))} --project-pool\n")
-    analyzer.chmod(0o700)
-    session = Session(sources[0], binary=sys.argv[1], columns=110, rows=24,
-                      extra_env={"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
+def quit_during_initialize(Pty, binary, root):
+    work = workspace(root, "quit-during-initialize", "held-initialize")
+    (work / "main.rs").write_text("plain\n")
+    with Pty(binary, work, "main.rs", columns=96, rows=20) as den:
+        status(den, "main.rs", "1:1")
+        await_event(den, work, "initialize")
+        finish(den)
+    stopped(events(work, "start")[0]["pid"], "initializing")
 
-    def visit(i):
-        send_wait(f":e {sources[i]}\r".encode(), f"SOURCE-{i}".encode())
-        session.wait_until(lambda: (projects[i] / "starts").exists(), "server starts on focus before lookup")
-        send_wait(b"K", f"Hover from project{i}:".encode())
-        session.send(b"\x1b[27u")
 
-    try:
-        session.wait_until(lambda: (projects[0] / "starts").exists(), "first server starts")
-        session.send(b"A UNSAVED\x1b[27u")
-        visit(1)
-        send_wait(f":e {sources[0]}\r".encode(), b"UNSAVED")
-        send_wait(b"K", b"Hover from project0: fn main() {} // SOURCE-0 UNSAVED")
-        session.send(b"\x1b[27u")
-        assert (projects[0] / "starts").read_text() == "started\n"
-        assert not any((project / "stopped").exists() for project in projects[:2])
-        for i in (2, 3, 4):
-            visit(i)
-        assert (projects[1] / "stopped").exists(), "least recently used server was not evicted"
-        assert not (projects[0] / "stopped").exists()
-        session.send(b":qa!\r")
-        session.finish()
-        assert all((project / "stopped").exists() for project in projects)
-        assert b"UNSAVED" not in sources[0].read_bytes()
-    finally:
-        session.close()
+def failure(Pty, binary, root, mode, path=None):
+    work = workspace(root, mode, mode)
+    (work / "main.rs").write_text("plain\n")
+    with patch.dict(os.environ, {} if path is None else {"PATH": str(path)}):
+        with Pty(binary, work, "main.rs", columns=96, rows=20) as den:
+            status(den, "main.rs", "1:1")
+            den.see("Language server:")
+            den.send(b"A safe" + ESC)
+            den.see("plain safe")
+            status(den, "main.rs")
+            finish(den)
+    assert (work / "main.rs").read_text() == "plain\n"
+    starts = events(work, "start")
+    if mode != "missing":
+        assert len(starts) == 1
+        stopped(starts[0]["pid"], mode)
+    else:
+        assert not starts
 
-run_occurrences(sys.argv[1], scripted=True)
-print("LSP PTY: Rust occurrence jumps and cancellation; Rust, Python, JS/TS and Angular startup, roots and eligibility, warm reuse and eviction, unsaved sync, navigation, stale replies, shutdown, optional-tool warnings, Ruff cleanup/lint and explicit Prettier OK")
+
+def blood_package(root, name):
+    work = root / name
+    source = work / "src"
+    source.mkdir(parents=True)
+    (work / "package.blood").write_text('Package { name: "pty_fixture" }\n')
+    (source / "main.blood").write_bytes(ORIGIN.encode())
+    (source / "helper.blood").write_bytes(HELPER.encode())
+    return work
+
+
+def blood_navigation(Pty, binary, root):
+    work = blood_package(root, "blood-work")
+    nested = blood_package(work, "nested")
+    pin = root / "unrelated-project"
+    pin.mkdir()
+    with Pty(binary, pin, str(work / "src/main.blood"), columns=110, rows=22) as den:
+        status(den, "main.blood", "1:1")
+        await_event(den, work, "open")
+        den.send(f":project {pin}\r".encode())
+        den.send(f":e {work / 'src/helper.blood'}\r".encode())
+        status(den, "helper.blood")
+        await_event(den, work, "open", 2)
+        den.send(b"ggO// unsaved" + ESC)
+        den.see("// unsaved")
+        status(den, "helper.blood")
+        den.send(b"grs")
+        den.see("Document Symbols")
+        den.see("unsaved_outline")
+        den.send(b"\r")
+        status(den, "helper.blood", "3:7")
+
+        # Open the nested package first, then return to the outer warm server.
+        den.send(f":e {nested / 'src/main.blood'}\r".encode())
+        await_event(den, nested, "open")
+        den.send(f":e {work / 'src/main.blood'}\r".encode())
+        status(den, "main.blood", "1:1")
+        den.send(b"05lK")
+        den.see("Unsaved Blood hover docs")
+        assert all("VERSIONLESS BLOOD DIAGNOSTIC" not in row for row in den.screen.display)
+        den.send(ESC)
+        den.wait(lambda: all("Unsaved Blood hover docs" not in row for row in den.screen.display), "hover dismissed")
+        den.send(b"gd")
+        status(den, "helper.blood", "3:7")
+        den.send(CTRL_O)
+        status(den, "main.blood", "1:7")
+        den.send(b"gd")
+        status(den, "helper.blood", "3:7")
+        den.send(b"/jump_after\r")
+        status(den, "helper.blood", "4:1")
+        den.send(CTRL_T)
+        status(den, "main.blood", "1:7")
+        den.send(b"grn")
+        den.see("Blood language server does not support rename")
+        den.send(b"gra")
+        den.see("Blood language server does not support quick fixes")
+        den.send(b"grr")
+        den.see("lookup is not supported by this language server")
+
+        den.send(b"A!" + ESC)
+        den.see("call!")
+        status(den, "main.blood")
+        den.send(b"05lK")  # The response is a wire barrier after the stale publication.
+        den.see("Unsaved Blood hover docs")
+        assert all("STALE BLOOD DIAGNOSTIC" not in row for row in den.screen.display)
+        den.send(ESC)
+        den.wait(lambda: all("Unsaved Blood hover docs" not in row for row in den.screen.display), "hover dismissed")
+        den.send(b"gd")  # Release the current-version publication without jumping.
+        den.see("current Blood diagnostic")
+        den.send(b"g;")
+        den.see("Error (blood): current Blood diagnostic")
+        den.send(ESC)
+        den.wait(lambda: all("Error (blood):" not in row for row in den.screen.display), "diagnostic help dismissed")
+        den.send(b"$x")
+        den.wait(lambda: all("current Blood diagnostic" not in row for row in den.screen.display), "current diagnostics cleared")
+        den.send(b"g;")
+        den.see("No diagnostics on this line")
+        finish(den)
+    assert len(events(work, "start")) == len(events(nested, "start")) == 1
+    assert len(events(work, "open")) == 2  # Nested source is never overlaid on the outer server.
+    assert events(work, "exit") and events(nested, "exit")
+    assert (work / "src/main.blood").read_bytes() == ORIGIN.encode()
+    assert (work / "src/helper.blood").read_bytes() == HELPER.encode()
+
+
+def blood_exclusion(Pty, binary, root):
+    work = blood_package(root, "blood-exclusion")
+    # Relative PATH's slashless lookup, including '.' and empty entries, must
+    # not execute a project file. Even starting the peer would log the error.
+    shim(work, "blood")
+    with patch.dict(os.environ, {"PATH": ":.:src:"}):
+        with Pty(binary, work, "src/main.blood", columns=100, rows=20) as den:
+            status(den, "main.blood")
+            den.see("Blood compiler (set BLOOD to an absolute path)")
+            finish(den)
+    with patch.dict(os.environ, {"DEN_LSP": "off"}):
+        with Pty(binary, work, "src/main.blood", columns=100, rows=20) as den:
+            status(den, "main.blood")
+            den.send(b"K")
+            den.see("No language server for this file")
+            finish(den)
+    assert not events(work, "start")
+
+
+def shim(directory, program):
+    cmd = " ".join(map(shlex.quote, [sys.executable, "-I", "-u", str(Path(__file__).resolve()), "--peer", program]))
+    target = directory / program
+    target.write_text(f'#!/bin/sh\nexec {cmd} "$@"\n')
+    target.chmod(0o700)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    binary = str(args.binary.resolve(strict=True))
+    spec = importlib.util.spec_from_file_location("den_pty", Path(__file__).with_name("windows-pty.py"))
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+    with tempfile.TemporaryDirectory(prefix="blood-lsp-") as temporary:
+        root = Path(temporary).resolve()
+        tools = root / "bin"
+        tools.mkdir(mode=0o700)
+        preflight = root / "only-cargo"
+        preflight.mkdir(mode=0o700)
+        shim(preflight, "cargo")
+        for tool in ("cargo", "rust-analyzer", "ty", "typescript-language-server", "ngserver", "blood"):
+            shim(tools, tool)
+        env = {"PATH": str(tools), "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CEILING_DIRECTORIES": str(root)}
+        with patch.dict(os.environ, env, clear=True):
+            for run in (blood_navigation, blood_exclusion, navigation, inspection, ts_diagnostics, quickfix_pins,
+                        utf8_and_exclusion, angular, reuse, reopen, quit_during_initialize):
+                with harness.pty.isolated_case(root, run.__name__ + "-state"):
+                    run(harness.Pty, binary, root)
+            for mode in ("missing", "malformed", "crash"):
+                with harness.pty.isolated_case(root, mode + "-state"):
+                    failure(harness.Pty, binary, root, mode, preflight if mode == "missing" else None)
+    print("Blood LSP navigation, symbol help, diagnostics and server lifecycle PTY passed")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "--peer":
+        peer(sys.argv[2], sys.argv[3:])
+    else:
+        main()

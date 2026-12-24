@@ -1,0 +1,147 @@
+namespace den.editing
+
+@derive(Copy)
+priv struct Argument {
+    start: u64,
+    end: u64,
+    previous: Option<u64> = .None,
+    next: Option<u64> = .None,
+    open: u64 = 0,
+    close: u64,
+}
+
+fn argument_span(syntax: StructuralSyntax, text: str, at: u64, limit: u64, around: bool, kind: FileKind) -> Option<Span> {
+    let blood = kind is .Blood
+    let containers = syntax.query(if blood { "[(arguments) (parameters)] @list" }
+        else { "[(arguments) (formal_parameters)] @list\n(arrow_function parameter: (identifier) @single)" })
+    let .Some(containers) = move containers else { return .None }
+    let cursor = syntax.cursor(at, limit)
+    let containing: Option<tree_sitter.QueryNode> = .None
+    let ahead: Vec<tree_sitter.QueryNode> = []
+    while syntax.next(mut cursor, containers) is .Some(hit) {
+        if syntax.expired() { return .None }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() != 1 { return .None }
+        let node = captures[0].node
+        let .Some(span) = structural_checked_node(text, node) else { return .None }
+        if structural_contains(span, at) {
+            if !(containing is .Some(old) && (node.start_byte < old.start_byte || node.end_byte > old.end_byte)) {
+                containing = .Some(node)
+            }
+        } else if span.start >= at && span.start < limit { ahead.push(node) }
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { return .None }
+    let items = syntax.query("(_) @item")
+    let .Some(items) = move items else { return .None }
+    if containing is .Some(inner) {
+        // Do not turn a miss in an empty/unsafe inner list into an edit of the
+        // surrounding call argument, or jump to an unrelated list below it.
+        let .Some(arg) = argument_in(syntax, text, items, inner, at, limit, blood) else { return .None }
+        return arg.span(text, around, blood)
+    }
+    let first: Option<Argument> = .None
+    for node in ahead {
+        if syntax.expired() { return .None }
+        if first is .Some(old) && node.start_byte.to_u64() >= old.start { continue }
+        if argument_in(syntax, text, items, node, at, limit, blood) is .Some(arg) &&
+            !(first is .Some(old) && old.start <= arg.start) { first = .Some(arg) }
+    }
+    let .Some(arg) = first else { return .None }
+    arg.span(text, around, blood)
+}
+
+priv fn argument_in(syntax: StructuralSyntax, text: str, items: tree_sitter.Query,
+                    node: tree_sitter.QueryNode, at: u64, limit: u64, blood: bool) -> Option<Argument> {
+    let range = structural_range(node)
+    if structural_name(syntax, node, "identifier") {
+        return .Some(Argument { start: range.start, end: range.end, close: range.end })
+    }
+    // These are the two supported kinds of list, not arbitrary parentheses.
+    let close = range.end - 1
+    if text.byte(range.start) != '(' || text.byte(close) != ')' { return .None }
+    let cursor = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_exec_at(mut cursor, syntax.tree, node)
+    tree_sitter.query_cursor_set_max_start_depth(mut cursor, .Some(1u32))
+    tree_sitter.query_cursor_set_match_limit(mut cursor, 128)
+    let previous: Option<u64> = .None
+    let chosen: Option<Argument> = .None
+    let seen: Option<Span> = .None
+    while syntax.next(mut cursor, items) is .Some(hit) {
+        if syntax.expired() { return .None }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() != 1 { return .None }
+        let child = captures[0].node
+        if child.id == node.id || child.is_extra() { continue }
+        let .Some(item) = structural_checked_node(text, child) else { return .None }
+        if item.start <= range.start || item.end > close ||
+            (previous is .Some(old) && old > item.start) { return .None }
+        if blood {
+            if !(structural_name(syntax, child, "argument") || structural_name(syntax, child, "parameter")) { return .None }
+            if seen is .Some(before) && (before.end > item.start || !blood_separator(text[before.end..item.start])) { return .None }
+            seen = .Some(item)
+        }
+        if chosen is .Some(selected) {
+            if selected.next.is_none() {
+                if selected.end > item.start { return .None }
+                let arg = selected
+                arg.next = .Some(item.start)
+                chosen = .Some(arg)
+            }
+            if !blood { break }
+        } else if item.end <= at { previous = .Some(item.end) }
+        else if item.start < limit {
+            chosen = .Some(Argument { start: item.start, end: item.end, previous, open: range.start + 1, close })
+        }
+        else if !blood { break }
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { .None } else { chosen }
+}
+
+// The upstream highlighting grammar also tokenizes adjacent same-line items
+// without a comma. The compiler does not; refuse that entire argument list.
+priv fn blood_separator(text: str) -> bool {
+    let at = 0u64
+    let comma = false
+    let newline = false
+    while at < text.len() {
+        let ch = text.byte(at)
+        if ch is '\r' | '\n' { newline = true }
+        else if ch == ',' {
+            if comma { return false }
+            comma = true
+        } else if ch == '/' && at + 1 < text.len() && text.byte(at + 1) == '/' {
+            while at < text.len() && !(text.byte(at) is '\r' | '\n') { at += 1 }
+            continue
+        } else if !(ch == ' ' || (ch >= 9 && ch <= 13)) { return false }
+        at += 1
+    }
+    comma || newline
+}
+
+priv fn Argument.span(arg: Argument, text: str, around: bool, blood: bool) -> Option<Span> {
+    let item = Span { start: arg.start, end: arg.end }
+    if blood && text[item.start..item.end].starts_with("...") { return .None }
+    if !around { return .Some(item) }
+    if blood {
+        let left = arg.previous ?? arg.open
+        let right = arg.next ?? arg.close
+        if text[left..item.start].contains("//") || text[item.end..right].contains("//") { return .None }
+    }
+    if arg.next is .Some(next) {
+        if comma_only(text[item.end..next]) { return .Some(Span { start: item.start, end: next }) }
+    } else if comma_only(text[item.end..arg.close]) {
+        let comma = std.text.find_byte_in(text, item.end, arg.close, ',')
+        return .Some(Span { start: item.start, end: comma + 1 })
+    }
+    if arg.previous is .Some(previous) && comma_only(text[previous..item.start]) {
+        return .Some(Span { start: previous, end: item.end })
+    }
+    if arg.previous.is_none() && arg.next.is_none() && structural_space(text[item.end..arg.close]) {
+        .Some(item)
+    } else { .None }
+}
+
+priv fn comma_only(text: str) -> bool {
+    let comma: [u8] = ","
+    std.bytes.trim_ascii(text) == comma
+}

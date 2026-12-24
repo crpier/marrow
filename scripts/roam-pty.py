@@ -1,51 +1,72 @@
 """Called by roam/bridge.test.mjs with a disposable Roam server and home."""
+
+import os
 from pathlib import Path
 import sys
 
 from pty_session import Session
 
 
-binary, directory, session_id, *options = sys.argv[1:]
-root = Path(directory)
-(root / 'sample.txt').touch(exist_ok=False)
-editor = Session(root / 'sample.txt', {'XDG_STATE_HOME': str(root.parent)},
-                 binary=binary, cwd=root, columns=120, rows=24)
-try:
-    editor.wait_for(b'NORMAL')
-    editor.send(b':pi ' + session_id.encode() + b'\r')
-    if options == ['reviews']:
-        editor.wait_for(b'REVIEW_DONE')
-        editor.send(b'  r')
-        editor.wait_for(b'REVIEW_NOTE')
-        mark = len(editor.output)
-        editor.send(b':pithread\r')
-        editor.wait_for(b'REVIEW_DRAFT', mark)
-        editor.send(b'q')
-        mark = len(editor.output)
-        editor.send(b'\r')
-        editor.wait_for(b'changed', mark)
-        mark = len(editor.output)
-        editor.send(b':pireply DEN_DRAFT\r')
-        editor.wait_for(b'Changes;', mark)
-        editor.send(b':qa\r')
-    elif options == ['agents']:
-        editor.wait_for(b'MAIN_DONE')
-        editor.send(b'iMAIN_DRAFT\x1b')
-        editor.send(b'  g')
-        editor.wait_for(b'reviewer')
-        editor.send(b'reviewer\r')
-        editor.wait_for(b'CHILD_FOLLOWUP')
-        editor.send(b'iCHILD_DRAFT\x1b')
-        mark = len(editor.output)
-        editor.send(b'  b')
-        editor.wait_for(b'MAIN_DRAFT', mark)
-        editor.wait_for(b'MAIN_DONE', mark)
-        editor.send(b':qa!\r')
-    else:
-        editor.wait_for(b'HELLO_ROAM')
-        editor.send(b'iAnother question\x19')
-        editor.wait_for(b'DEN_RECEIVED')
-        editor.send(b':qa\r')
-    editor.finish()
-finally:
-    editor.close()
+def run(binary, directory, session_id, scenario="messages"):
+    if scenario not in {"messages", "agents", "reviews"}:
+        raise ValueError(f"Unknown Roam PTY scenario: {scenario}")
+    root = Path(directory).resolve(strict=True)
+    home = root.parent  # The JS fixture stores its device under home/den/roam.
+    bridge = Path(os.environ["DEN_ROAM_BRIDGE"])
+    if not bridge.is_absolute():
+        raise ValueError("DEN_ROAM_BRIDGE must be an absolute path")
+    env = {
+        "HOME": str(home), "XDG_STATE_HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
+        "XDG_CACHE_HOME": str(home / "cache"), "DEN_LSP": "off",
+        "PATH": os.environ["PATH"], "DEN_ROAM_BRIDGE": str(bridge),
+    }
+    sample = root / "sample.txt"
+    sample.touch(exist_ok=False)
+    with Session(binary, root, sample, env) as editor:
+        editor.wait_for(b"NORMAL")
+        editor.send(b":pi " + session_id.encode() + b"\r")
+        if scenario == "reviews":
+            editor.wait_for(b"REVIEW_DONE")
+            mark = len(editor.output)
+            editor.send(b"gt  r")  # The Quickfix review inbox belongs to the editing tab.
+            editor.wait_for(b"REVIEW_NOTE", mark)
+            mark = len(editor.output)
+            editor.send(b":pithread\r")
+            editor.wait_for(b"REVIEW_DRAFT", mark)
+            editor.wait_for(b"changed line", mark)
+            editor.send(b"q")
+            if sys.platform == "linux":  # Blood's safe source visit needs procfs.
+                mark = len(editor.output)
+                editor.send(b"\r")
+                editor.wait_for(b"changed line", mark)
+            mark = len(editor.output)
+            editor.send(b":pireply DEN_DRAFT\r")
+            editor.wait_for(b"Review draft saved on Roam", mark)
+        elif scenario == "agents":
+            editor.wait_for(b"MAIN_DONE")
+            editor.send(b"iMAIN_DRAFT\x1b[27u")
+            editor.wait_for(b"MAIN_DRAFT")
+            mark = len(editor.output)
+            editor.send(b"  g")
+            editor.wait_for(b"Pi agents", mark)
+            editor.wait_for(b"@reviewer", mark)
+            editor.send(b"reviewer\r")
+            editor.wait_for(b"CHILD_FOLLOWUP", mark)
+            editor.send(b"iCHILD_DRAFT\x1b[27u")
+            editor.wait_for(b"CHILD_DRAFT", mark)
+            mark = len(editor.output)
+            editor.send(b"  b")
+            editor.wait_for(b"MAIN_DRAFT", mark)
+            editor.wait_for(b"MAIN_DONE", mark)
+        else:
+            editor.wait_for(b"HELLO_ROAM")
+            mark = len(editor.output)
+            editor.send(b"iAnother question\x1b[27u\x19")
+            editor.wait_for(b"Accepted by Roam", mark)
+            editor.wait_for(b"DEN_RECEIVED", mark)
+        editor.finish(b":qa!\r" if scenario == "agents" else b":qa\r")
+
+
+if __name__ == "__main__":
+    run(*sys.argv[1:])

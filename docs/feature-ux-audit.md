@@ -6,7 +6,7 @@ The reference user knows modal editing, works quickly, uses macros, and [moves b
 
 ## Accepted direction and implementation notes
 
-The user approved a pass across all 41 findings. Keep these original examples as the rationale, not a second manual. The [decision record](design.md#feature-ux-pass) identifies superseded decisions; the [README](../README.md#available-now-modal-editing-panes-and-pickers) describes commands and limits. In particular:
+The user approved a pass across all 41 findings. Keep these original examples as the rationale, not a second manual. The [decision record](design.md#feature-ux-pass) identifies superseded decisions; the [README](workflows.md#available-now-modal-editing-panes-and-pickers) describes commands and limits. In particular:
 
 - **Protect work:** offer save, selective reconciliation and review before loss. Project visits are not pins. Keep staging disk-only, warning about narrower scope or unsaved work; never implicitly save to stage. Agent drafts stay in memory, with `Ctrl-y` to submit instead of `Ctrl-s`.
 - **Find and return:** include eligible open edits by default, not as an opt-in. Preserve independent edited search drafts and revisit more than one previous Quickfix list. Resume ordinary pickers by identity, not stale row numbers. Transient language-server and agent choices are excluded.

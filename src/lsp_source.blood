@@ -1,0 +1,296 @@
+namespace den.lsp
+
+pub const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(Copy, Eq)
+pub enum Language { Rust, Python, JsTs, Angular, Blood }
+
+pub fn Language.for_path(path: str) -> Option<Language> {
+    let extension = std.path.extension_view_in(.Posix, path)?
+    match extension {
+        "rs" => .Some(.Rust),
+        "py" | "pyi" => .Some(.Python),
+        "js" | "jsx" | "ts" | "tsx" => .Some(.JsTs),
+        "html" => .Some(.Angular),
+        "blood" => .Some(.Blood),
+        _ => .None,
+    }
+}
+
+/// The default server invocation, with no shell and no installation side effects.
+pub fn Language.command(language: Language) -> (str, Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    match language {
+        .Blood => (blood_program()?, ["lsp"]),
+        .Rust => ("rust-analyzer", []),
+        .Python => ("ty", ["server"]),
+        .JsTs => ("typescript-language-server", ["--stdio"]),
+        .Angular => {
+            let locations = "."
+            if std.sys.Env.var("DEN_ANGULAR_PROBE") is .Some(extra) {
+                if !absolute_path(extra) || extra.contains(",") {
+                    fail std.sys.io(.Invalid, "DEN_ANGULAR_PROBE must be one absolute path without commas")
+                }
+                locations = ".,$extra"
+            }
+            ("ngserver", ["--stdio", "--tsProbeLocations", locations.clone(), "--ngProbeLocations", move locations])
+        },
+    }
+}
+
+priv fn blood_program() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let root = try { std.os.DirFd.open_dir("/")? } catch { _ => fail std.sys.io(.Invalid, "cannot check Blood compiler permissions") }
+    defer std.os.DirFd.close_quiet(move root)
+    let explicit = std.sys.Env.var("BLOOD") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("PATH") ?? ""
+    select_blood_program(root, explicit, home, path)?
+}
+
+priv fn select_blood_program(root: std.os.DirFd, explicit: str, home: str, path: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !explicit.is_empty() {
+        if !absolute_path(explicit) { fail std.sys.io(.Invalid, "BLOOD must be an absolute executable path") }
+        if lsp_executable(root, explicit) { return explicit.clone() }
+        fail std.sys.io(.NotFound, "BLOOD does not name an executable file")
+    }
+    if absolute_path(home) {
+        let installed = std.path.join(home, ".blood/bin/blood")
+        if lsp_executable(root, installed) { return installed }
+    }
+    for dir in path.split(":") {
+        // Unlike spawn's default lookup, relative and empty entries can never run
+        // a binary out of Den's cwd or the package being inspected.
+        if !absolute_path(dir) { continue }
+        let installed = std.path.join(dir, "blood")
+        if lsp_executable(root, installed) { return installed }
+    }
+    fail std.sys.io(.NotFound, "Blood compiler (set BLOOD to an absolute path)")
+}
+
+priv fn lsp_executable(root: std.os.DirFd, path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == std.sys.FileKind.File
+            && root.access_bytes(path, std.os.X_OK)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn language_id(language: Language, path: str) -> Option<str> {
+    let extension = std.path.extension_view_in(.Posix, path)?
+    match (language, extension) {
+        (.Blood, "blood") => .Some("blood"),
+        (.Rust, "rs") => .Some("rust"),
+        (.Python, "py" | "pyi") => .Some("python"),
+        (.Angular, "html") => .Some("html"),
+        (.Angular, "ts") | (.JsTs, "ts") => .Some("typescript"),
+        (.JsTs, "tsx") => .Some("typescriptreact"),
+        (.JsTs, "js") => .Some("javascript"),
+        (.JsTs, "jsx") => .Some("javascriptreact"),
+        _ => .None,
+    }
+}
+
+priv fn absolute_path(path: str) -> bool {
+    path.starts_with("/") && !path.contains("\x00")
+}
+
+priv fn within(directory: str, root: str) -> bool {
+    directory == root || root == "/" || (directory.starts_with(root) && directory.byte(root.len()) == '/')
+}
+
+priv fn nearest(directory: str, markers: [str], regular: bool) -> Option<str> needs { std.sys.Fs } {
+    let at = directory.clone()
+    loop {
+        for marker in markers {
+            let path = std.path.join(at, marker)
+            if regular {
+                let os_path = std.path.OsPath.from_str(path)
+                if try { std.sys.Fs.stat_follow_os(os_path)?.kind is .File } catch { std.sys.IoError { .. } => false } {
+                    return .Some(move at)
+                }
+            } else if try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } { return .Some(move at) }
+        }
+        if at == "/" { return .None }
+        at = try { std.path.parent(at)? } catch { std.NotFound { .. } => return .None }
+    }
+}
+
+/// Discover a workspace for an absolute file path, independently of Den's project root.
+/// The Rust branch invokes bounded `cargo locate-project --workspace`; call off the UI loop.
+/// `.None` means there is no supported workspace for the file.
+pub fn Language.workspace_root(language: Language, path: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !absolute_path(path) { fail std.sys.io(.Invalid, "LSP requires an absolute path") }
+    let clean = std.path.normalize(path)
+    let dir = try { std.path.parent(clean)? } catch { _ => fail std.sys.io(.Invalid, path) }
+    match language {
+        // The pinned server initializes without a manifest but cannot analyze
+        // standalone files. Do not start it just to return empty results.
+        .Blood => nearest(dir, ["package.blood"], true),
+        .Rust => if cargo_member(path).is_some() { .Some(cargo_workspace(dir)?) } else { .None },
+        .Python => {
+            let root = nearest(dir, ["ty.toml", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", ".git"], false)
+            .Some(root ?? dir)
+        },
+        .Angular => nearest(dir, ["angular.json"], true),
+        .JsTs => {
+            let project = nearest(dir, ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock", ".git"], false)
+            if project.is_none() { project = nearest(dir, ["tsconfig.json", "jsconfig.json", "package.json"], false) }
+            let config = nearest(dir, ["deno.json", "deno.jsonc"], false)
+            let lock = nearest(dir, ["deno.lock"], false)
+            if config is .Some(found) {
+                if project.is_none() || within(found, project ?? dir) { return .None }
+            }
+            if lock is .Some(found) {
+                if project.is_none() || (found != (project ?? dir) && within(found, project ?? dir)) { return .None }
+            }
+            .Some(project ?? dir)
+        },
+    }
+}
+
+/// Nearest Cargo package/manifest directory, which may differ from its workspace.
+/// Files under the same manifest share the focus lookup's Cargo membership proof.
+pub fn cargo_member(path: str) -> Option<str> needs { std.sys.Fs } {
+    let directory = try { std.path.parent_in(.Posix, path)? } catch { std.NotFound {} => return .None }
+    nearest(directory, ["Cargo.toml"], true)
+}
+
+priv fn cargo_workspace(directory: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("cargo")
+    cmd.args = ["locate-project", "--workspace", "--message-format", "plain"]
+    cmd.cwd = directory.clone()
+    cmd.timeout_ns = 3_000_000_000
+    let output = std.sys.run_bytes(cmd, 16 * 1024)?
+    if output.spawn is .Some(error) { fail error }
+    if output.timed_out { fail std.sys.io(.TimedOut, "cargo locate-project") }
+    if output.truncated || !(output.status is .Code(0)) {
+        fail std.sys.io(.Invalid, "cargo locate-project did not find a workspace for $directory")
+    }
+    let raw = try { std.text.from_utf8(output.stdout)? } catch { _ => fail std.sys.io(.Invalid, "non-UTF-8 Cargo path") }
+    let manifest = raw[0..if raw.ends_with("\n") { raw.len() - 1 } else { raw.len() }]
+    if !absolute_path(manifest) { fail std.sys.io(.Invalid, "Cargo did not return an absolute workspace manifest") }
+    try { std.path.parent(manifest)? } catch { _ => fail std.sys.io(.Invalid, "missing Cargo workspace directory") }
+}
+
+/// Unix file URIs only: escape UTF-8 bytes, whitespace, `%`, query and fragment delimiters.
+pub fn file_uri(path: str) -> Option<str> {
+    if !absolute_path(path) { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(path.len() + 7)
+    bytes.push_str("file://")
+    let hex = "0123456789ABCDEF"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '/' || c == '-' || c == '.' || c == '_' || c == '~' {
+            bytes.push_byte(c)
+        } else {
+            bytes.push_byte('%')
+            bytes.push_byte(hex.byte((c >> 4).to_u64()))
+            bytes.push_byte(hex.byte((c & 15u8).to_u64()))
+        }
+    }
+    try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    .None
+}
+
+/// Accept local (empty authority or `localhost`) UTF-8 file paths. No URI query or fragment.
+pub fn uri_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") || uri.contains("#") || uri.contains("?") { return .None }
+    let at = if uri.starts_with("file://localhost/") { 16u64 } else { 7u64 }
+    if at == uri.len() || uri.byte(at) != '/' { return .None }
+    let out = std.bytes.Bytes.with_capacity(uri.len() - at)
+    while at < uri.len() {
+        let byte = uri.byte(at)
+        at += 1
+        if byte == '%' {
+            if uri.len() - at < 2 { return .None }
+            let high = hex_digit(uri.byte(at))?
+            let low = hex_digit(uri.byte(at + 1))?
+            byte = high * 16u8 + low
+            at += 2
+        }
+        if byte == 0 { return .None }
+        out.push_byte(byte)
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+@derive(Copy, Eq)
+pub enum Encoding { Utf8, Utf16, Utf32 }
+
+@derive(Copy, Eq)
+pub struct Position { line: u64, character: u64 }
+
+@derive(Copy, Eq)
+pub struct Range { start: Position, end: Position }
+
+priv fn code_units(encoding: Encoding, scalar: u32, bytes: u64) -> u64 {
+    match encoding {
+        .Utf8 => bytes,
+        .Utf16 => if scalar > 0xffff { 2 } else { 1 },
+        .Utf32 => 1,
+    }
+}
+
+/// Convert an absolute UTF-8 byte offset, counting LSP lines (LF, CRLF, and lone CR).
+/// An offset in a scalar or between CR and LF is not representable.
+pub fn Encoding.position(encoding: Encoding, text: str, offset: u64) -> Option<Position> {
+    if offset > text.len() || !text.is_char_boundary(offset) { return .None }
+    let start = 0u64
+    let line = 0u64
+    let at = 0u64
+    while at < offset {
+        let c = text.byte(at)
+        at += 1
+        if c == '\r' || c == '\n' {
+            if c == '\r' && at < text.len() && text.byte(at) == '\n' {
+                if at == offset { return .None }
+                at += 1
+            }
+            line += 1
+            start = at
+        }
+    }
+    if encoding is .Utf8 { return .Some(Position { line, character: offset - start }) }
+    let character = 0u64
+    at = start
+    while at < offset {
+        let scalar = std.text.decode_char(text, at)
+        character += code_units(encoding, scalar.c, scalar.len)
+        at += scalar.len
+    }
+    .Some(Position { line, character })
+}
+
+/// Convert a server position to an absolute UTF-8 byte offset. A column beyond EOL can be
+/// clamped for navigation; a column halfway through a UTF-8 scalar or surrogate pair is invalid.
+pub fn Encoding.byte_offset(encoding: Encoding, text: str, p: Position, clamp: bool) -> Option<u64> {
+    let line = 0u64
+    let at = 0u64
+    while line < p.line && at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == '\n' || c == '\r' {
+            if c == '\r' && at < text.len() && text.byte(at) == '\n' { at += 1 }
+            line += 1
+        }
+    }
+    if line != p.line { return .None }
+    let units = 0u64
+    while at < text.len() && units < p.character {
+        let c = text.byte(at)
+        if c == '\r' || c == '\n' { break }
+        let scalar = std.text.decode_char(text, at)
+        units += code_units(encoding, scalar.c, scalar.len)
+        if units > p.character { return .None }
+        at += scalar.len
+    }
+    if units == p.character || clamp { .Some(at) } else { .None }
+}

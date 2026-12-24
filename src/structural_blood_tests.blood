@@ -1,0 +1,113 @@
+namespace den.editing
+
+priv fn blood_editor(source: str) -> Editor {
+    let e = Editor.new(source.clone())
+    e.set_file_path("/not/a/project/demo.blood")
+    e
+}
+
+priv fn blood_text(source: str, marker: str, object: StructuralObject, around: bool) -> Option<str> {
+    let at = source.find(marker) ?? source.len()
+    let .Some(span) = structural_span(source, at, .Blood, object, around) else { return .None }
+    let result: view str = source[span.start..span.end]
+    .Some(result.to_owned())
+}
+
+test "Blood structural functions include docs and clauses but not signatures or neighbors" {
+    let source = "namespace demo;\r\nservice Printer {\r\n  fn declared(x: str) -> str;\r\n}\r\n\r\n/// unrelated\r\n\r\n/// attached 🌱\r\n@inline\r\npub fn Print.run(x: str) -> str needs { Printer } fails { Trouble } {\r\n  combine(x, \"é\")\r\n}\r\nfn other() -> i64 = 123;\r\n"
+    let body = blood_text(source, "attached", .Function, false)
+    assert body == .Some("combine(x, \"é\")")
+    let whole = blood_text(source, "combine", .Function, true)
+    assert whole == .Some("/// attached 🌱\r\n@inline\r\npub fn Print.run(x: str) -> str needs { Printer } fails { Trouble } {\r\n  combine(x, \"é\")\r\n}\r\n")
+    assert blood_text(source, "other", .Function, false) == .Some("123")
+    assert blood_text(source, "declared", .Function, true).is_none()
+}
+
+test "Blood structural arguments distinguish nested calls, parameter types, and interpolation" {
+    let source = "namespace demo;\nfn worker(mut input: Vec<str>, suffix: str) -> str {\n  Printer.send(\"🌱 // still text $${join(input, suffix)}\", r###\"\"# //// ), {\n🦀\"###)\n}\n"
+    assert blood_text(source, "mut input", .Argument, false) == .Some("mut input: Vec<str>")
+    assert blood_text(source, "suffix)}", .Argument, true) == .Some(", suffix")
+    assert blood_text(source, "🦀", .Argument, false) == .Some("r###\"\"# //// ), {\n🦀\"###")
+    assert blood_text(source, "🌱", .Argument, false) == .Some("\"🌱 // still text $${join(input, suffix)}\"")
+    let nested = "fn run() { target.apply<str>(\"$${inner(\"}\", 86)}\", '界') }"
+    assert blood_text(nested, "86", .Argument, true) == .Some(", 86")
+    assert blood_text(nested, "界", .Argument, false) == .Some("'界'")
+}
+
+test "Blood structural treats block literals as one byte-exact argument, not inner pseudo-calls" {
+    let block = "\"\"\"\n  🌲 call(not, code)\n  $${format(1, 23)}\n  \"\"\""
+    let source = "fn say() { write(${block}, b\"ascii\ntext\", c\"é\") }"
+    assert blood_text(source, "🌲", .Argument, true) == .Some("${block}, ")
+    assert blood_text(source, "23", .Argument, false).is_none()
+    assert blood_text(source, "ascii", .Argument, false) == .Some("b\"ascii\ntext\"")
+    assert blood_text(source, "é", .Argument, false) == .Some("c\"é\"")
+    let bad_margin = "fn say() { write(\"\"\"\nno margin\n  \"\"\") }"
+    assert blood_text(bad_margin, "say", .Function, true).is_none()
+}
+
+test "Blood structural newline guards do not turn tuples, lists or variants into postfixes" {
+    let source = "fn run() {\n  use(1) // boundary\n  (23, 45)\n  [56, 67]\n  .Some(89)\n  result\n    .method(90, 12)\n}\n"
+    assert blood_text(source, "23", .Argument, false) == .Some("89")
+    assert blood_text(source, "56", .Argument, false) == .Some("89")
+    assert blood_text(source, "90", .Argument, true) == .Some("90, ")
+    assert blood_text("fn run() { use(1)\n  (23, 45)\n}\n", "23", .Argument, false).is_none()
+    assert blood_text("fn run() { assert (23, 45) }", "23", .Argument, false).is_none()
+}
+
+test "Blood structural refuses broken trees and unsafe argument separators" {
+    for (source, marker) in [
+        ("fn broken() { outer(inner(1, 2), 3)\nfn good() {}", "inner"),
+        ("fn broken() { let x = ; }\nfn good() {}", "good"),
+        ("fn broken() { outer(r##\"bad\"#, 1) }", "bad"),
+        ("fn broken() { outer(\"bad $${x\", 1) }", "bad"),
+    ] {
+        assert blood_text(source, marker, .Function, true).is_none()
+        assert blood_text(source, marker, .Argument, true).is_none()
+    }
+    let source = "fn run() { outer(inner(), 33, // keep\n  44) }"
+    assert blood_text(source, "(),", .Argument, false).is_none()
+    assert blood_text(source, "33", .Argument, true).is_none()
+    assert blood_text(source, "44", .Argument, false) == .Some("44")
+    assert blood_text("fn run() { call(11 22) }", "11", .Argument, false).is_none()
+    let multiline = "fn run() { call(11\n  22) }"
+    assert blood_text(multiline, "11", .Argument, false) == .Some("11")
+    assert blood_text(multiline, "11", .Argument, true).is_none()
+    let above_limit = std.text.repeat("x", STRUCTURAL_MAX_BYTES)
+    let over = "fn run() { 1 }\n// $above_limit"
+    assert blood_text(over, "run", .Function, true).is_none()
+    let bad_escape = "fn run() { call(\"\\u{D800}\", 2) }"
+    assert blood_text(bad_escape, "run", .Function, true).is_none()
+}
+
+test "Blood structural commands edit unsaved text, repeat the new object and undo" {
+    let source = "fn run() {\n  outer(inner(1, 2), 3)\n}\nfn next() {\n  outer(inner(44, 5), 6)\n}\n"
+    let e = blood_editor(source)
+    e.visual_keys("2Gf1i7\x1b0f7cia90\x1b5Gf4.")
+    assert e.text() == "fn run() {\n  outer(inner(90, 2), 3)\n}\nfn next() {\n  outer(inner(90, 5), 6)\n}\n"
+    e.visual_keys("uuu")
+    assert e.text() == source
+    e.visual_keys("2Gf1vaad")
+    assert e.text() == "fn run() {\n  outer(inner(2), 3)\n}\nfn next() {\n  outer(inner(44, 5), 6)\n}\n"
+    e.visual_keys("u")
+    assert e.text() == source
+}
+
+test "Blood brace indent and comments ignore literal interiors and preserve undo" {
+    let e = blood_editor("fn run() { // trailing {\n}\n")
+    e.visual_keys("ohello\x1b")
+    assert e.text() == "fn run() { // trailing {\n  hello\n}\n"
+    e.visual_keys("ugcc")
+    assert e.text() == "// fn run() { // trailing {\n}\n"
+    e.visual_keys("u")
+    assert e.text() == "fn run() { // trailing {\n}\n"
+    let docs = blood_editor("#!/usr/bin/env blood\n/// keep\nfn run() {}\n")
+    docs.visual_keys("gggcc2Ggcc")
+    assert docs.text() == "#!/usr/bin/env blood\n/// keep\nfn run() {}\n"
+    for source in ["let s = \"raw {\nnext\"", "let s = r##\"raw {\nnext\"##", "let s = \"\"\"\nraw {\n\"\"\"", "// {\n"] {
+        let at = source.find("{") ?? 0u64
+        assert !opens_brace(.Blood, source, line_start(source, at), at + 1)
+    }
+    let source = "let s = \"$${name(\"}\")}\"\nfn next() { // brace"
+    let row = source.find("fn next") ?? source.len()
+    assert opens_brace(.Blood, source, row, source.len())
+}

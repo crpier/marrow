@@ -1,4 +1,5 @@
-"""Drive the real Den binary through a controlling PTY on Linux/macOS."""
+"""Drive Den from a controlling PTY without third-party Python packages."""
+
 import errno
 import fcntl
 import os
@@ -13,36 +14,46 @@ import time
 
 
 class Session:
-    def __init__(self, path, extra_env=None, *, binary="target/debug/den", rows=12,
-                 columns=60, on_output=None, argument=None, cwd=None):
+    def __init__(self, binary, cwd, path, env):
         self.master, self.slave = os.openpty()
-        self.original = termios.tcgetattr(self.slave)
-        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        self.output = bytearray()
 
         def controlling_terminal():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-        argv = [str(Path(binary).resolve()), str(path) if argument is None else argument]
+        argv = [str(Path(binary).resolve()), str(path)]
         if sys.platform == "darwin":
             # Darwin revokes the slave when the controlling session leader
-            # exits. Let a supervisor outlive Den long enough to check it.
+            # exits. A supervisor checks the attributes before that happens.
             argv = [sys.executable, str(Path(__file__).resolve()), *argv]
         try:
+            self.original = termios.tcgetattr(self.slave)
+            fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 150, 0, 0))
             self.child = subprocess.Popen(
-                argv,
-                stdin=self.slave, stdout=self.slave,
-                stderr=self.slave, preexec_fn=controlling_terminal, cwd=cwd,
-                env={**os.environ, "TERM": "xterm-256color",
-                     "XDG_STATE_HOME": str(path.parent / "state"),
-                     "XDG_CONFIG_HOME": str(path.parent / "config"), **(extra_env or {})},
+                argv, cwd=cwd, env={**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
+                stdin=self.slave, stdout=self.slave, stderr=self.slave,
+                preexec_fn=controlling_terminal,
             )
         except BaseException:
             os.close(self.master)
             os.close(self.slave)
             raise
-        self.output = b""
-        self.on_output = on_output
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            if self.child.poll() is None:
+                try:
+                    os.killpg(self.child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.child.wait(timeout=5)
+        finally:
+            os.close(self.master)
+            os.close(self.slave)
 
     def drain(self, seconds=0.1):
         deadline = time.monotonic() + seconds
@@ -58,51 +69,31 @@ class Session:
                 raise
             if not chunk:
                 break
-            self.output += chunk
-            if self.on_output is not None:
-                self.on_output(chunk)
-
-    def wait_until(self, predicate, description):
-        deadline = time.monotonic() + 8
-        while not predicate():
-            self.drain(0.05)
-            if time.monotonic() > deadline:
-                raise AssertionError(f"Missing {description}; output: {self.output[-3000:]!r}")
-            if self.child.poll() is not None:
-                raise AssertionError(f"Editor exited early: {self.output[-3000:]!r}")
+            self.output.extend(chunk)
 
     def wait_for(self, marker, since=0):
-        self.wait_until(lambda: self.output.find(marker, since) != -1, repr(marker))
+        deadline = time.monotonic() + 8
+        while self.output.find(marker, since) == -1:
+            if self.child.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(f"Missing {marker!r}; output: {self.output[-3000:]!r}")
+            self.drain(0.05)
 
-    def send(self, data, *, drain=True):
-        # Keep the write bounded; callers drain between longer bursts.
+    def send(self, data):
         assert os.write(self.master, data) == len(data), "short PTY input write"
-        if drain:
-            self.drain()
+        self.drain()
 
-    def finish(self, expected=0):
+    def finish(self, quit_keys):
+        mark = len(self.output)
+        self.send(quit_keys)
         deadline = time.monotonic() + 8
         while self.child.poll() is None and time.monotonic() < deadline:
             self.drain(0.05)
-        assert self.child.poll() is not None, f"Editor did not exit; output: {self.output[-3000:]!r}"
         self.drain()
-        assert self.child.returncode == expected, self.output[-3000:]
+        assert self.child.poll() == 0, f"Editor failed to exit cleanly; output: {self.output[-3000:]!r}"
         if sys.platform != "darwin":
             assert termios.tcgetattr(self.slave) == self.original, "Terminal attributes not restored"
-        assert b"\x1b[?1049l" in self.output, "Alternate screen not restored"
-        assert b"\x1b[?2004l" in self.output, "Paste mode not restored"
-        assert b"\x1b[<u" in self.output, "Keyboard flags not restored"
-        assert b"\x1b[0 q" in self.output, "Cursor style not reset"
-
-    def close(self):
-        if self.child.poll() is None:
-            if sys.platform == "darwin":
-                os.killpg(self.child.pid, signal.SIGKILL)
-            else:
-                self.child.kill()
-            self.child.wait()
-        os.close(self.master)
-        os.close(self.slave)
+        for sequence in (b"\x1b[?1049l", b"\x1b[?2004l", b"\x1b[0 q", b"\x1b[?25h"):
+            assert self.output.find(sequence, mark) != -1, (sequence, self.output[-1024:])
 
 
 def supervise(argv):
@@ -116,10 +107,9 @@ def supervise(argv):
         signal.signal(signum, forward)
     status = editor.wait()
     restored = termios.tcgetattr(0)
-    if sys.platform == "darwin" and restored[3] & termios.PENDIN:
+    if restored[3] & termios.PENDIN:
         # XNU sets PENDIN when TCSANOW switches back to canonical mode.
-        # FIONREAD lets the line discipline reprocess pending input and clear
-        # that flag without reading bytes or setting any terminal attributes.
+        # FIONREAD reprocesses pending input without changing attributes.
         fcntl.ioctl(0, termios.FIONREAD, struct.pack("i", 0))
         restored = termios.tcgetattr(0)
     if restored != original:

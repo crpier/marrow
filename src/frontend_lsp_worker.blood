@@ -1,0 +1,397 @@
+namespace den.frontend
+
+const WARM_SERVERS: u64 = 4
+const LSP_POLL_NS: u64 = 12_000_000
+const LOOKUP_NS: u64 = 4_000_000_000
+const INDEX_WAIT_NS: u64 = 12_000_000_000
+const COMPLETION_READY_NS: u64 = 8_000_000_000
+
+@derive(Copy, Eq)
+struct LspRevision { id: den.buffers.Id, revision: u64 }
+
+struct LspStamp { path: str, source: LspRevision }
+struct LspSnapshot { stamp: LspStamp, text: str, clean: bool }
+struct LspWorkspace {
+    epoch: u64, root: str, language: den.lsp.Language, sent: Vec<LspStamp>,
+    completion: bool, triggers: Vec<str>,
+}
+
+@derive(Copy, Eq)
+enum LspCommand { Navigate(den.lsp.Navigation), Hover, Rename, Actions, Complete { start: u64, trigger: CompletionReason }, Choose { batch: u64, item: u64 } }
+
+@derive(Copy, Eq)
+enum CompletionReason { Invoked, Character(u32), Incomplete }
+
+@derive(Copy)
+struct LspQuery {
+    generation: u64,
+    command: LspCommand,
+    origin: den.picker_ui.Origin,
+}
+
+struct LspUpdate {
+    epoch: u64,
+    close: Vec<str>,
+    snapshots: Vec<LspSnapshot>,
+    query: Option<LspQuery>,
+    rename: str = "",
+}
+
+enum LspWork { Focus { epoch: u64, path: str }, Update(LspUpdate), CheckEdits(EditCheck) }
+
+enum LspReply {
+    Ready(LspWorkspace),
+    Applied(u64),
+    Failed(u64, str),
+    Result { query: LspQuery, rows: Vec<LspRow>, files: Vec<den.buffers.LspFile> = [], problem: str = "" },
+    Help { query: LspQuery, text: str },
+    Suggestions { query: LspQuery, epoch: u64, rows: Vec<ServerSuggestion>, incomplete: bool },
+    Accepted { query: LspQuery, epoch: u64, edit: Option<den.editing.InsertCompletion>, signature: str = "" },
+    EditReview { query: LspQuery, epoch: u64, proposals: Vec<EditProposal> },
+    CheckedEdits { query: LspQuery, epoch: u64, result: Result<Vec<CheckedEdit>, str> },
+    Findings { source: LspRevision, items: Vec<den.lsp.Diagnostic>, workspace: Vec<LspRevision> },
+}
+
+struct Server {
+    session: den.lsp.Session,
+    sent: Vec<LspStamp> = [],
+    excluded: Set<str> = Set.new(),
+    fixes: Map<str, den.lsp.Diagnostics> = Map.new(),
+    indexing: bool = false,
+    /// A session remains warm when unfocused; only the last selected one receives updates.
+    used: u64,
+}
+
+struct LspWorker {
+    servers: Vec<Server> = [],
+    epoch: u64 = 0,
+    path: str = "",
+    published: bool = false,
+    update: Option<LspUpdate> = .None,
+    lookup: Option<LspQuery> = .None,
+    request: Option<u64> = .None,
+    rename: str = "",
+    index_deadline: u64 = 0,
+    completions: Option<WorkerCompletions> = .None,
+    completion_retry: CompletionRetry = .None,
+}
+
+fn LspWorker.active(w: LspWorker) -> Option<u64> {
+    for i in 0..w.servers.len() { if w.servers[i].used == w.epoch { return .Some(i) } }
+    .None
+}
+
+fn lsp_worker(work: std.sync.Channel<LspWork>, replies: std.sync.Channel<LspReply>, generation: std.sync.Atomic<u64>,
+    state: Option<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let worker = LspWorker {}
+    while !work.is_closed() {
+        worker.cancel_stale(generation.load(.Acquire))
+        let delay = if worker.servers.is_empty() { 0u64 }
+            else if worker.servers.any(|server| server.session.output_pending()) { 2_000_000 }
+            else if worker.lookup.is_some() || worker.update.is_some() || !worker.published { LSP_POLL_NS }
+            else { 60_000_000 }
+        let input: Option<LspWork> = if delay == 0 {
+            try { .Some(work.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        }
+            else if move work.recv_timeout(delay) is .Ok(item) { .Some(move item) } else { .None }
+        if work.is_closed() { break }
+        if move input is .Some(item) {
+            match move item {
+                .Focus { epoch, path } => worker.focus(epoch, move path, work, replies),
+                .Update(update) => if update.epoch == worker.epoch { worker.update = .Some(move update) },
+                .CheckEdits(check) => worker.check_edits(move check, replies, generation, state),
+            }
+        }
+        worker.cancel_stale(generation.load(.Acquire))
+        worker.pump(work, replies, generation, state)
+    }
+    shutdown_servers(move worker.servers)
+}
+
+fn LspWorker.cancel_stale(mut w: LspWorker, generation: u64) needs { std.sys.Clock } {
+    if !(w.lookup is .Some(query) && query.generation != generation) { return }
+    if w.active() is .Some(i) { let _ = w.servers[i].session.cancel() }
+    w.lookup = .None
+    w.request = .None
+    w.completion_retry = .None
+    w.rename = ""
+}
+
+fn LspWorker.focus(mut w: LspWorker, epoch: u64, move path: str,
+    work: std.sync.Channel<LspWork>, replies: std.sync.Channel<LspReply>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if w.active() is .Some(i) {
+        let _ = w.servers[i].session.cancel()
+        w.servers[i].session.cancel_diagnostic_check()
+    }
+    w.epoch = epoch
+    w.path = move path
+    w.published = false
+    w.update = .None
+    w.lookup = .None
+    w.request = .None
+    w.rename = ""
+    w.completions = .None
+    w.completion_retry = .None
+    if w.path.is_empty() { w.published = true; return }
+    try {
+        let .Some(language) = den.lsp.Language.for_path(w.path) else { return }
+        let .Some(root) = language.workspace_root(w.path)? else {
+            let _ = replies.send(.Failed(epoch, ""))
+            return
+        }
+        if work.is_closed() { return }
+        for server in mut w.servers {
+            if server.session.language() == language && server.session.root() == root {
+                server.used = epoch
+                return
+            }
+        }
+        if w.servers.len() == WARM_SERVERS {
+            let oldest = 0u64
+            for i in 1..w.servers.len() { if w.servers[i].used < w.servers[oldest].used { oldest = i } }
+            if move w.servers.try_remove(oldest) is .Some(evicted) { shutdown_servers([move evicted]) }
+        }
+        if work.is_closed() { return }
+        let session = den.lsp.Session.start(language, root)?
+        w.servers.push(Server { session: move session, used: epoch })
+    } catch { e => { let _ = replies.send(.Failed(epoch, lsp_problem(e))) } }
+}
+
+fn lsp_problem(error: std.sys.IoError) -> str {
+    let message = error.kind.message()
+    let path = error.path
+    let clipped: view str = path[0..path.floor_char_boundary(std.num.min(path.len(), 240))]
+    let detail = terminal.sanitize_visible(clipped)
+    "Language server: $message ($detail)"
+}
+
+fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: std.sync.Channel<LspReply>,
+    generation: std.sync.Atomic<u64>, state: Option<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let i = w.servers.len()
+    while i > 0 {
+        i -= 1
+        let active = w.epoch == w.servers[i].used
+        let result = try w.servers[i].session.pump()
+        match move result {
+            .Err(e) => {
+                abort_lsp_server(w.servers.try_remove(i))
+                if active {
+                    w.lookup = .None
+                    w.request = .None
+                    w.update = .None
+                    w.completions = .None
+                    let _ = replies.send(.Failed(w.epoch, lsp_problem(e)))
+                }
+            },
+            .Ok(events) => for event in move events {
+                match move event {
+                    .ServerStatus { quiescent } => w.servers[i].indexing = !quiescent,
+                    .Diagnostics(batch) => {
+                        let server = w.servers[i]
+                        if batch.is_current(server.session) && lsp_stamp(server, batch.path) is .Some(source)
+                            && source.revision == batch.revision {
+                            let workspace = if batch.checked_workspace { [stamp.source for stamp in server.sent] } else { [] }
+                            if server.session.supports(.CodeActions) {
+                                w.servers[i].fixes.insert(batch.path.clone(), batch.clone())
+                            }
+                            let _ = replies.send(.Findings { source, workspace: move workspace,
+                                items: den.lsp.Diagnostics.into_entries(move batch) })
+                        }
+                    },
+                    .Reply { ticket, result } => {
+                        if active && w.request == .Some(ticket.id) && w.lookup is .Some(query) {
+                            w.request = .None
+                            if query.generation != generation.load(.Acquire) {
+                                w.lookup = .None
+                            } else if !ticket.is_current(w.servers[i].session) {
+                                w.lookup = .None
+                                if query.command is .Rename | .Actions {
+                                    let _ = replies.send(.Result { query, rows: [], problem: "Refactor canceled: stale language reply" })
+                                }
+                            } else if query.command is .Complete { .. } | .Choose { .. } {
+                                w.completion_reply(i, query, move ticket, move result, replies)
+                            } else {
+                                w.lookup = .None
+                                let reply = if query.command is .Rename | .Actions {
+                                    refactor_reply(w.servers[i], query, ticket, move result)
+                                } else { inspection_reply(w.servers[i], query, ticket, move result, generation, state) }
+                                if query.generation == generation.load(.Acquire) { let _ = replies.send(move reply) }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    let .Some(active) = w.active() else { return }
+    if w.servers[active].session.phase() != .Ready { return }
+    if !w.published {
+        w.published = true
+        let server = w.servers[active]
+        let _ = replies.send(.Ready(LspWorkspace { epoch: w.epoch, root: server.session.root().to_owned(),
+            language: server.session.language(), sent: server.sent.clone(),
+            completion: server.session.supports(.Completion), triggers: server.session.completion_triggers().to_vec() }))
+    }
+    if w.update.is_some() && !w.servers[active].session.output_pending() {
+        let .Some(update) = w.update.take() else { return }
+        let applied = try apply_lsp_update(mut w.servers[active], update, w.path, work)
+        if work.is_closed() { return }
+        if applied is .Err(e) {
+            // Some notifications may have been enqueued before failure. Drop this
+            // connection rather than reporting a partially applied workspace.
+            abort_lsp_server(w.servers.try_remove(active))
+            w.lookup = .None
+            w.request = .None
+            let _ = replies.send(.Failed(w.epoch, lsp_problem(e)))
+            return
+        }
+        let _ = replies.send(.Applied(w.epoch))
+        if update.query is .Some(query) && query.generation == generation.load(.Acquire) {
+            w.lookup = .Some(query)
+            w.rename = move update.rename
+            w.request = .None
+            let patience = if query.command is .Complete { .. } { COMPLETION_READY_NS } else { INDEX_WAIT_NS }
+            w.index_deadline = std.sys.Clock.now() + patience
+            w.completion_retry = .None
+        }
+    }
+    // Do not start the request's reply timer while unsaved snapshots are
+    // still waiting to be written in front of it.
+    if w.request.is_some() || w.servers[active].session.output_pending() { return }
+    let .Some(query) = w.lookup else { w.servers[active].session.check_diagnostics(w.path); return }
+    if query.generation != generation.load(.Acquire) { w.lookup = .None; return }
+    if query.command is .Navigate(_) | .Rename | .Actions && w.servers[active].session.language() == .Rust && w.servers[active].indexing {
+        if std.sys.Clock.now() < w.index_deadline { return }
+        w.lookup = .None
+        let _ = replies.send(.Result { query, rows: [], problem: "Language server is still indexing" })
+        return
+    }
+    if query.command is .Choose { batch, item } {
+        w.choose_completion(active, query, batch, item, replies)
+        return
+    }
+    if query.command is .Complete { .. } && w.completion_retry == .Waiting {
+        if std.sys.Clock.now() >= w.index_deadline {
+            w.lookup = .None
+            let _ = replies.send(.Suggestions { query, epoch: w.epoch, rows: [], incomplete: false })
+            return
+        }
+        if w.servers[active].indexing { return }
+        w.completion_retry = .Retried
+    }
+    try {
+        let server = w.servers[active]
+        let origin = query.origin
+        w.request = .Some(match query.command {
+            .Navigate(kind) => w.servers[active].session.navigate(kind, w.path, origin.revision, origin.cursor, LOOKUP_NS)?,
+            .Hover => {
+                if !server.session.supports(.Hover) {
+                    w.lookup = .None
+                    let _ = replies.send(.Result { query, rows: [], problem: "Language server does not support symbol help" })
+                    return
+                }
+                w.servers[active].session.hover(w.path, origin.revision, origin.cursor, LOOKUP_NS)?
+            },
+            .Rename => w.servers[active].session.rename_for_review(w.path, origin.revision, origin.cursor, w.rename, LOOKUP_NS)?,
+            .Actions => {
+                let batch: Option<den.lsp.Diagnostics> = server.fixes.get_cloned(w.path)
+                w.servers[active].session.actions_for_review(w.path, origin.revision, origin.cursor, batch, LOOKUP_NS)?
+            },
+            .Complete { start, trigger } => {
+                let request: den.lsp.CompletionTrigger = match trigger {
+                    .Character(code) => .Character(std.text.from_scalar(code)),
+                    .Invoked => den.lsp.CompletionTrigger.Invoked,
+                    .Incomplete => .Incomplete,
+                }
+                w.servers[active].session.request_synced_completion(w.path, origin.revision,
+                    den.lsp.ByteSpan { start, end: origin.cursor }, request, LOOKUP_NS)?
+            },
+            .Choose { .. } => 0, // dispatched before entering the request path
+        })
+    } catch { e => {
+        w.lookup = .None
+        if query.command is .Complete { .. } {
+            let _ = replies.send(.Suggestions { query, epoch: w.epoch, rows: [], incomplete: false })
+        } else { let _ = replies.send(.Result { query, rows: [], problem: lsp_problem(e) }) }
+    } }
+}
+
+fn apply_lsp_update(mut server: Server, update: LspUpdate, focus: str, work: std.sync.Channel<LspWork>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    for path in update.close {
+        server.session.close_document(path)?
+        server.sent.retain(|entry| entry.path != path)
+        let _ = server.fixes.remove(path)
+    }
+    let language = server.session.language()
+    let member = if language == .Rust { den.lsp.cargo_member(focus) } else { Option<str>.None }
+    let metadata_deadline = std.sys.Clock.now() + 180_000_000
+    for snap in update.snapshots {
+        if work.is_closed() { return }
+        let path = snap.stamp.path
+        if path != focus {
+            if server.excluded.contains(path) { continue }
+            let .Some(allowed) = lsp_companion(language, path, member, server.session.root(), metadata_deadline) else { continue }
+            if !allowed {
+                server.session.close_document(path)?
+                server.sent.retain(|entry| entry.path != path)
+                let _ = server.fixes.remove(path)
+                if server.excluded.len() < 128 { let _ = server.excluded.insert(path.clone()) }
+                continue
+            }
+        } else if server.excluded.contains(path) { let _ = server.excluded.remove(path.clone()) }
+        if snap.clean { let _ = server.session.sync_clean(path, snap.text, snap.stamp.source.revision)? }
+        else { let _ = server.session.sync(path, snap.text, snap.stamp.source.revision)? }
+        server.sent.retain(|entry| entry.path != path)
+        server.sent.push(snap.stamp.clone())
+    }
+}
+
+fn shares_cargo_member(path: str, focus: Option<str>, root: str) -> bool needs { std.sys.Fs } {
+    let .Some(member) = den.lsp.cargo_member(path) else { return false }
+    member == root || (focus is .Some(known) && member == known)
+}
+
+fn lsp_companion(language: den.lsp.Language, path: str, member: Option<str>, root: str, deadline: u64) -> Option<bool>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if language == .Rust {
+        if shares_cargo_member(path, member, root) { return .Some(true) }
+        if std.sys.Clock.now() >= deadline { return .None }
+    }
+    let checked = try language.workspace_root(path)
+    .Some(checked is .Ok(.Some(found)) && found == root)
+}
+
+fn shutdown_servers(move servers: Vec<Server>) needs { std.sys.Process, std.sys.Clock } {
+    let pending = false
+    for server in mut servers {
+        if server.session.phase() == .Ready && (try server.session.begin_shutdown()).is_ok() { pending = true }
+    }
+    let until = std.sys.Clock.now() + 330_000_000
+    while pending && std.sys.Clock.now() < until {
+        pending = false
+        for server in mut servers {
+            if server.session.phase() is .ShuttingDown | .Exiting {
+                if (try server.session.pump()).is_ok() && server.session.phase() is .ShuttingDown | .Exiting {
+                    pending = true
+                }
+            }
+        }
+        if pending { std.sys.Clock.sleep(std.time.millis(4)) }
+    }
+    for server in move servers { abort_lsp_server(.Some(move server)) }
+}
+
+fn abort_lsp_server(move entry: Option<Server>) needs { std.sys.Process } {
+    match move entry {
+        .Some(server) => {
+            let Server { session, .. } = move server
+            den.lsp.Session.abort(move session)
+        },
+        .None => (),
+    }
+}

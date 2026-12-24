@@ -1,0 +1,187 @@
+namespace den.editing
+
+const MAX_AUTO_INDENT: u64 = 1024
+priv const BRACE_SCAN_BYTES: u64 = 64 * 1024
+
+@derive(Copy)
+enum FileKind { Plain, Blood, Rust, JavaScript, TypeScript, Python, Slash, Hash, Dash, Semicolon }
+
+/// Set a buffer's file-type editing rules from its logical path. Pass an empty
+/// path for scratch. This does not open a file, change the text or create undo.
+pub fn Editor.set_file_path(mut e: Editor, path: str) {
+    e.file_kind = file_kind(path)
+}
+
+priv fn file_kind(path: str) -> FileKind {
+    let base = try { path.rfind("/")? + 1 } catch { std.NotFound { .. } => 0u64 }
+    let name: view str = path[base..path.len()]
+    if name == "Makefile" || name == "Dockerfile" { return .Hash }
+    let dot = name.rfind(".") ?? name.len()
+    if dot == 0 || dot == name.len() { return .Plain }
+    match name[dot + 1..name.len()] {
+        "rs" => .Rust,
+        "js" | "jsx" => .JavaScript,
+        "ts" | "tsx" => .TypeScript,
+        "py" | "pyi" => .Python,
+        "blood" => .Blood,
+        "c" | "h" | "cpp" | "cc" | "hpp" | "go" | "java" | "swift" | "kt" | "zig" | "qml" => .Slash,
+        "sh" | "bash" | "zsh" | "fish" | "rb" | "toml" | "yaml" | "yml" | "r" | "R" => .Hash,
+        "lua" | "sql" | "hs" => .Dash,
+        "ini" | "asm" | "el" | "lisp" => .Semicolon,
+        _ => .Plain,
+    }
+}
+
+fn FileKind.comment_marker(kind: FileKind) -> str {
+    match kind {
+        .Blood | .Rust | .JavaScript | .TypeScript | .Slash => "//",
+        .Python | .Hash => "#", .Dash => "--", .Semicolon => ";", .Plain => "",
+    }
+}
+
+@derive(Copy)
+enum Indentation { Default, Tabs, Spaces(u64) }
+
+/// The unit detected in the opened text (first 1,000 rows), or a file-type
+/// default when the sample is inconclusive. Edits do not re-detect the unit.
+pub fn Editor.indent_unit(e: Editor) -> str {
+    let width: u64 = match e.indentation {
+        .Tabs => return "\t",
+        .Default => if e.file_kind is .Python { 4u64 } else { 2u64 },
+        .Spaces(n) => n,
+    }
+    std.text.repeat(" ", width)
+}
+
+fn detect_indentation(text: str) -> Indentation {
+    let tabs: u64 = 0
+    let spaces: u64 = 0
+    let votes: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let previous: u64 = 0
+    let row: u64 = 0
+    for _ in 0..1000 {
+        if row >= text.len() { break }
+        let lf = next_lf(text, row)
+        let end = if lf < text.len() && lf > row && text.byte(lf - 1) == 13 { lf - 1 } else { lf }
+        let at = row
+        let tab = false
+        while at < end && (text.byte(at) == ' ' || text.byte(at) == '\t') {
+            if text.byte(at) == '\t' { tab = true }
+            at += 1
+        }
+        if at < end {
+            if text.byte(row) == '\t' {
+                tabs += 1
+                previous = 0
+            } else if !tab {
+                let depth = at - row
+                if depth > 0 { spaces += 1 }
+                let delta = if depth > previous { depth - previous } else { previous - depth }
+                if delta >= 2 && delta <= 8 { votes[delta] += 1 }
+                previous = depth
+            }
+        }
+        row = if lf < text.len() { lf + 1 } else { lf }
+    }
+    if tabs > spaces { return .Tabs }
+    let width: u64 = 2
+    for i in 3..9 {
+        if votes[i] > votes[width] { width = i }
+    }
+    if votes[width] > 0 { .Spaces(width) } else { .Default }
+}
+
+fn inherited_indent(text: str, row: u64, end: u64) -> str {
+    let at = row
+    while at < end && at - row < MAX_AUTO_INDENT {
+        let ch = text.byte(at)
+        if ch != ' ' && ch != '\t' { break }
+        at += 1
+    }
+    let leading: view str = text[row..at]
+    leading.to_owned()
+}
+
+// A bounded lexical check, not a syntax tree. Start at the document beginning
+// to distinguish a brace on this row from one in a multiline literal/comment.
+fn opens_brace(kind: FileKind, text: str, row: u64, end: u64) -> bool {
+    if text.len() > BRACE_SCAN_BYTES || !text[row..end].contains("{") { return false }
+    if kind is .Blood { return den.grammars.blood_opens_brace(text[..end], row) }
+    if !(kind is .Rust | .JavaScript | .TypeScript) { return false }
+    let rust = kind is .Rust
+    let at: u64 = 0
+    let opener = false
+    while at < end {
+        let ch = text.byte(at)
+        let next = if at + 1 < end { text.byte(at + 1) } else { 0u8 }
+        if ch == '/' && next == '/' {
+            while at < end && text.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        if ch == '/' && next == '*' {
+            at = after_block_comment(text, at + 2, end, rust)
+            continue
+        }
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { at += 1; continue }
+        opener = at >= row && ch == '{'
+        if rust && ch == 'r' && (next == '#' || next == '"') {
+            let raw = after_raw_string(text, at + 1, end)
+            if raw != at + 1 { at = raw; continue }
+        }
+        if ch == '"' || (!rust && (ch == '\'' || ch == '`')) {
+            at = after_quote(text, at + 1, end, ch)
+        } else if rust && ch == '\'' {
+            // A Rust apostrophe may be a lifetime. Only scan a character
+            // literal when what follows cannot begin a lifetime or is closed.
+            if at + 1 < end && (next == '_' || std.text.is_alphabetic(std.text.decode_char(text, at + 1).c)) {
+                let following = at + 1 + std.text.decode_char(text, at + 1).len
+                at = if following < end && text.byte(following) == '\'' { following + 1 } else { at + 1 }
+            } else { at = after_quote(text, at + 1, end, ch) }
+        } else { at += 1 }
+    }
+    opener
+}
+
+priv fn after_block_comment(text: str, start: u64, end: u64, nested: bool) -> u64 {
+    let at = start
+    let depth: u64 = 1
+    while at + 1 < end {
+        let a = text.byte(at)
+        let b = text.byte(at + 1)
+        if a == '*' && b == '/' {
+            at += 2
+            depth -= 1
+            if depth == 0 { return at }
+        } else if nested && a == '/' && b == '*' { at += 2; depth += 1 }
+        else { at += 1 }
+    }
+    end
+}
+
+priv fn after_raw_string(text: str, start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end && text.byte(at) == '#' { at += 1 }
+    if at == end || text.byte(at) != '"' { return start }
+    let hashes = at - start
+    at += 1
+    while at < end {
+        if text.byte(at) == '"' {
+            let last = at + 1
+            while last < end && last - at <= hashes && text.byte(last) == '#' { last += 1 }
+            if last - at - 1 == hashes { return last }
+        }
+        at += 1
+    }
+    end
+}
+
+priv fn after_quote(text: str, start: u64, end: u64, quote: u8) -> u64 {
+    let at = start
+    while at < end {
+        let ch = text.byte(at)
+        at += 1
+        if ch == quote { break }
+        if ch == '\\' && at < end { at += 1 }
+    }
+    at
+}
