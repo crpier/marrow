@@ -1,4 +1,4 @@
-// One pipe per Den attachment. Closing this pipe never stops a Roam turn.
+// One pipe per Marrow attachment. Closing this pipe never stops a Roam turn.
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
@@ -12,7 +12,7 @@ const output = process.stdout;
 function emit(event) {
   const line = JSON.stringify(event) + '\n';
   if (Buffer.byteLength(line) > 16 * 1024 * 1024 || output.writableLength > 16 * 1024 * 1024) {
-    throw new Error('Roam update exceeds Den’s size limit');
+    throw new Error('Roam update exceeds Marrow’s size limit');
   }
   output.write(line);
 }
@@ -92,7 +92,7 @@ async function run() {
     for await (const line of lines) {
       const action = JSON.parse(line);
       if (!conversation) {
-        if (action.type !== 'open' || action.version !== 1) throw new Error('Incompatible Den bridge');
+        if (action.type !== 'open' || action.version !== 1) throw new Error('Incompatible Marrow bridge');
         await start(action.session, action.directory);
         continue;
       }

@@ -1,6 +1,6 @@
 # Rust code quality
 
-Den uses [BeautifulRust](https://github.com/morganlinton/BeautifulRust/tree/b9718436d77ee7bcf17cdcb6aa27628feb95d97a) as a writing and review reference, not a runtime dependency. Den is an application with a shared core, not a published general-purpose library. Keep its Rust 1.90 minimum and the core/frontend boundary; resist library ceremony and speculative abstractions.
+Marrow uses [BeautifulRust](https://github.com/morganlinton/BeautifulRust/tree/b9718436d77ee7bcf17cdcb6aa27628feb95d97a) as a writing and review reference, not a runtime dependency. Marrow is an application with a shared core, not a published general-purpose library. Keep its Rust 1.90 minimum and the core/frontend boundary; resist library ceremony and speculative abstractions.
 
 ## Writing and refactoring
 

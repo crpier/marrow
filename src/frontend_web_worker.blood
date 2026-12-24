@@ -1,35 +1,35 @@
-namespace den.frontend
+namespace marrow.frontend
 
 enum WebInput {
     Fetch { before_source: Option<str> = .None, before_reader: Option<str> = .None },
     Project { text: str, before: Option<str> },
 }
 struct WebWork { serial: u64, deadline: u64, url: std.url.Url, render: bool, input: WebInput }
-struct WebPrepared { editor: den.editing.Editor, fetched: std.time.Timestamp, shift: Option<den.markdown.ReaderShift> }
+struct WebPrepared { editor: marrow.editing.Editor, fetched: std.time.Timestamp, shift: Option<marrow.markdown.ReaderShift> }
 struct WebPayload { snapshot: Option<WebPrepared> = .None, projection: Option<MarkdownProjection> = .None }
-struct WebReply { serial: u64, result: Result<WebPayload, den.web.Error> }
+struct WebReply { serial: u64, result: Result<WebPayload, marrow.web.Error> }
 
 fn WebWork.run(move job: WebWork, generation: std.sync.Atomic<u64>) -> WebPayload
-    needs { std.sys.Process, std.sys.Clock } fails { den.web.Error }
+    needs { std.sys.Process, std.sys.Clock } fails { marrow.web.Error }
 {
     let WebWork { serial, deadline, url, render, input } = move job
     try {
         match move input {
             .Fetch { before_source, before_reader } => {
-                let den.web.Snapshot { text, fetched } = den.web.fetch(url, generation, serial, deadline)?
+                let marrow.web.Snapshot { text, fetched } = marrow.web.fetch(url, generation, serial, deadline)?
                 let projection: Option<MarkdownProjection> = if render {
                     .Some(project_markdown(text.clone(), before_reader)?)
                 } else { .None }
-                let shift: Option<den.markdown.ReaderShift> = if before_source is .Some(before) {
-                    .Some(den.markdown.ReaderShift.between(before, text))
+                let shift: Option<marrow.markdown.ReaderShift> = if before_source is .Some(before) {
+                    .Some(marrow.markdown.ReaderShift.between(before, text))
                 } else { .None }
-                let editor = den.editing.Editor.web_snapshot(move text)
+                let editor = marrow.editing.Editor.web_snapshot(move text)
                 WebPayload { snapshot: .Some(WebPrepared { editor: move editor, fetched, shift }), projection: move projection }
             },
             .Project { text, before } => WebPayload { projection: .Some(project_markdown(move text, before)?) },
         }
     } catch {
-        den.markdown.TooLarge { limit } => fail den.web.Error { message: "Markdown projection exceeds ${limit / 1024} KiB" },
+        marrow.markdown.TooLarge { limit } => fail marrow.web.Error { message: "Markdown projection exceeds ${limit / 1024} KiB" },
         _ => ?,
     }
 }
@@ -46,14 +46,14 @@ fn web_worker(work: std.sync.Channel<WebWork>, replies: std.sync.Channel<WebRepl
     }
 }
 
-fn open_startup_web(mut buffers: den.buffers.Store, path: str) -> den.buffers.Id
+fn open_startup_web(mut buffers: marrow.buffers.Store, path: str) -> marrow.buffers.Id
     needs { std.sys.Process, std.sys.Clock } fails { Error }
 {
     let generation = std.sync.Atomic.new(0u64)
-    let deadline = std.perf.now_ns() + den.web.FETCH_NS
+    let deadline = std.perf.now_ns() + marrow.web.FETCH_NS
     try {
-        let den.web.Target { url, .. } = den.web.parse(path)?
-        let den.web.Snapshot { text, fetched } = den.web.fetch(url, generation, 0, deadline)?
-        buffers.insert_web(url, fetched, den.editing.Editor.web_snapshot(move text))
+        let marrow.web.Target { url, .. } = marrow.web.parse(path)?
+        let marrow.web.Snapshot { text, fetched } = marrow.web.fetch(url, generation, 0, deadline)?
+        buffers.insert_web(url, fetched, marrow.editing.Editor.web_snapshot(move text))
     } catch { e => fail .Open(move e.message) }
 }

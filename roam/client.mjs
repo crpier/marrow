@@ -10,7 +10,7 @@ import { AgentKind, SessionWorkspace } from '@earendil-works/pi-roam/v1/sessions
 import WebSocket from 'ws';
 
 const state = process.env.XDG_STATE_HOME;
-const folder = join(state && isAbsolute(state) ? state : join(homedir(), '.local/state'), 'den/roam');
+const folder = join(state && isAbsolute(state) ? state : join(homedir(), '.local/state'), 'marrow/roam');
 const file = join(folder, 'device.json');
 const loginHint = 'Run node roam/client.mjs login to sign in to Pi Roam.';
 

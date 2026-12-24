@@ -1,64 +1,64 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const EXPLORER_POLL_NS: u64 = 8_000_000
 
 struct ExplorerScan {
-    root: den.explorer.Root,
+    root: marrow.explorer.Root,
     expanded: Set<str>,
     reveal: str = "",
     refresh: bool = false,
     discard: bool = false,
-    branch: Option<den.explorer.Entry> = .None,
+    branch: Option<marrow.explorer.Entry> = .None,
 }
 
 struct ExplorerScanned {
     scan: ExplorerScan,
-    entries: Vec<den.explorer.Entry>,
-    git: Option<den.explorer.GitSnapshot>,
+    entries: Vec<marrow.explorer.Entry>,
+    git: Option<marrow.explorer.GitSnapshot>,
 }
 
 struct ExplorerOpened {
-    file: den.explorer.File,
+    file: marrow.explorer.File,
     observed: std.sys.Stat,
     live: Option<FollowBuffer>,
-    prepared: Option<den.buffers.LspFile>,
+    prepared: Option<marrow.buffers.LspFile>,
 }
 
 enum ExplorerJob {
-    Resolve(den.project.Facts),
-    Apply(den.explorer.Apply),
+    Resolve(marrow.project.Facts),
+    Apply(marrow.explorer.Apply),
     Scan(ExplorerScan),
-    Open { file: den.explorer.File, live: Option<FollowBuffer> },
+    Open { file: marrow.explorer.File, live: Option<FollowBuffer> },
 }
 
-enum ExplorerResult { Resolved(den.explorer.Root), Scanned(ExplorerScanned), Opened(ExplorerOpened), Applied(den.explorer.Applied) }
+enum ExplorerResult { Resolved(marrow.explorer.Root), Scanned(ExplorerScanned), Opened(ExplorerOpened), Applied(marrow.explorer.Applied) }
 struct ExplorerWork { serial: u64, job: ExplorerJob }
-struct ExplorerReply { serial: u64, outcome: Result<ExplorerResult, den.explorer.Error> }
+struct ExplorerReply { serial: u64, outcome: Result<ExplorerResult, marrow.explorer.Error> }
 
 fn ExplorerJob.run(move job: ExplorerJob, state: Option<str>) -> ExplorerResult
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, den.explorer.RenameSys } fails { den.explorer.Error }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, marrow.explorer.RenameSys } fails { marrow.explorer.Error }
 {
     match move job {
-        .Resolve(facts) => .Resolved(den.explorer.Root.resolve(facts)?),
+        .Resolve(facts) => .Resolved(marrow.explorer.Root.resolve(facts)?),
         .Apply(plan) => .Applied(plan.run()),
         .Scan(scan) => {
-            let git: Option<den.explorer.GitSnapshot> = if scan.refresh {
+            let git: Option<marrow.explorer.GitSnapshot> = if scan.refresh {
                 scan.root.check()?
-                .Some(den.explorer.git_snapshot(scan.root)?)
+                .Some(marrow.explorer.git_snapshot(scan.root)?)
             } else { .None }
             let entries = if scan.branch is .Some(folder) {
-                den.explorer.scan_branch(scan.root, folder, scan.expanded)?
+                marrow.explorer.scan_branch(scan.root, folder, scan.expanded)?
             } else {
-                den.explorer.scan(scan.root, scan.expanded, scan.reveal,
+                marrow.explorer.scan(scan.root, scan.expanded, scan.reveal,
                     if git is .Some(snapshot) { .Some(snapshot) } else { .None })?
             }
             .Scanned(ExplorerScanned { scan: move scan, entries: move entries, git: move git })
         },
         .Open { file, live } => {
             let observed = file.observe()?
-            let prepared: Option<den.buffers.LspFile> = if live.is_some() { .None } else {
+            let prepared: Option<marrow.buffers.LspFile> = if live.is_some() { .None } else {
                 let content = file.read(observed)?
-                .Some(den.buffers.prepare_lsp_file(file.path(), move content, observed, state))
+                .Some(marrow.buffers.prepare_lsp_file(file.path(), move content, observed, state))
             }
             .Opened(ExplorerOpened { file: move file, observed, live, prepared: move prepared })
         },
@@ -66,7 +66,7 @@ fn ExplorerJob.run(move job: ExplorerJob, state: Option<str>) -> ExplorerResult
 }
 
 fn explorer_worker(work: std.sync.Channel<ExplorerWork>, replies: std.sync.Channel<ExplorerReply>, state: Option<str>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, den.explorer.RenameSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, marrow.explorer.RenameSys }
 {
     loop {
         let job = try { work.recv()? } catch { std.sync.ChannelClosed {} => return }

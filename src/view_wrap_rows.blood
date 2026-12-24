@@ -1,6 +1,6 @@
 /// Indexed display-row projection. Starts and columns refer to the original
 /// text, not to synthesized line breaks or continuation padding.
-namespace den.display_rows
+namespace marrow.display_rows
 
 /// Source carries visual indentation; reader prose breaks at words; literal
 /// cells preserve source whitespace without duplicating it on continuations.
@@ -20,7 +20,7 @@ struct Start {
 }
 
 @derive(Copy)
-struct Row { start: Start, line: den.text_store.Line, indent: u64, end: u64, last: bool }
+struct Row { start: Start, line: marrow.text_store.Line, indent: u64, end: u64, last: bool }
 
 @derive(Copy)
 struct Point { byte: u64, column: u64, span: u64 = 1 }
@@ -65,7 +65,7 @@ fn glyph(text: str, at: u64, end: u64, col: u64, method: ui.tokens.WidthMethod) 
     Glyph { end: after, width: 1, scalar: .Some(0xfffd) }
 }
 
-priv fn stored_glyph(text: den.text_store.Text, end: u64, at: u64, col: u64, method: ui.tokens.WidthMethod,
+priv fn stored_glyph(text: marrow.text_store.Text, end: u64, at: u64, col: u64, method: ui.tokens.WidthMethod,
     mut scratch: str) -> Glyph
 {
     let chunk = text.chunk(at, end)
@@ -73,13 +73,13 @@ priv fn stored_glyph(text: den.text_store.Text, end: u64, at: u64, col: u64, met
     if item.end < chunk.len() || at + item.end == end { return Glyph { end: at + item.end, ..item } }
     let next = text.next_from(at, mut scratch)
     if next == at + chunk.len() { return Glyph { end: next, ..item } }
-    let read = text.read_into(den.text_store.Span { start: at, end: next }, mut scratch)
+    let read = text.read_into(marrow.text_store.Span { start: at, end: next }, mut scratch)
     assert read
     let item = glyph(scratch, 0, scratch.len(), col, method)
     Glyph { end: next, ..item }
 }
 
-priv fn ascii_run(text: den.text_store.Text, at: u64, end: u64, room: u64) -> u64 {
+priv fn ascii_run(text: marrow.text_store.Text, at: u64, end: u64, room: u64) -> u64 {
     let chunk = text.chunk(at, end)
     let size = chunk.len()
     let n = ascii_end(chunk, 0, std.num.min(size, room), size)
@@ -90,16 +90,16 @@ priv fn ascii_run(text: den.text_store.Text, at: u64, end: u64, room: u64) -> u6
     last
 }
 
-priv fn breakable(text: den.text_store.Text, at: u64, end: u64, mut scratch: str) -> bool {
+priv fn breakable(text: marrow.text_store.Text, at: u64, end: u64, mut scratch: str) -> bool {
     if end == at + 1 { return text.byte(at) == ' ' || text.byte(at) == '\t' }
-    let read = text.read_into(den.text_store.Span { start: at, end }, mut scratch)
+    let read = text.read_into(marrow.text_store.Span { start: at, end }, mut scratch)
     assert read
     let cp = std.text.decode_char_bounded(scratch, 0, scratch.len())
     cp.len == scratch.len() && (cp.c == 0x1680 || (cp.c >= 0x2000 && cp.c <= 0x2006) ||
         (cp.c >= 0x2008 && cp.c <= 0x200a) || cp.c == 0x205f || cp.c == 0x3000)
 }
 
-priv fn leading_indent(text: den.text_store.Text, line: den.text_store.Line, width: u64) -> u64 {
+priv fn leading_indent(text: marrow.text_store.Text, line: marrow.text_store.Line, width: u64) -> u64 {
     let limit = width.saturating_sub(20)
     let col = 0u64
     for at in line.start..line.end {
@@ -113,15 +113,15 @@ priv fn leading_indent(text: den.text_store.Text, line: den.text_store.Line, wid
     std.num.min(col, limit)
 }
 
-fn first(text: den.text_store.Text, row: u64) -> Start {
+fn first(text: marrow.text_store.Text, row: u64) -> Start {
     let byte = text.line_start(row) ?? text.len()
     Start { row, byte, through: byte }
 }
 
 @derive(Copy)
-struct Walker { next_start: Option<Start>, line: den.text_store.Line, indent: u64, words: bool }
+struct Walker { next_start: Option<Start>, line: marrow.text_store.Line, indent: u64, words: bool }
 
-priv fn prose_line(space: Space, start: u64, runs: Option<[den.markdown.Range]>) -> bool {
+priv fn prose_line(space: Space, start: u64, runs: Option<[marrow.markdown.Range]>) -> bool {
     if !(space.flow is .Prose) { return false }
     let .Some(verbatim) = runs else { return true }
     let lo = 0u64
@@ -133,15 +133,15 @@ priv fn prose_line(space: Space, start: u64, runs: Option<[den.markdown.Range]>)
     lo == verbatim.len || verbatim[lo].start > start
 }
 
-fn Walker.at(text: den.text_store.Text, space: Space, start: Start,
-    verbatim: Option<[den.markdown.Range]> = .None) -> Walker {
-    let line = text.line(start.row) ?? den.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
+fn Walker.at(text: marrow.text_store.Text, space: Space, start: Start,
+    verbatim: Option<[marrow.markdown.Range]> = .None) -> Walker {
+    let line = text.line(start.row) ?? marrow.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
     let indent = if space.flow is .Source { leading_indent(text, line, space.width) } else { 0u64 }
     Walker { next_start: .Some(start), line, indent, words: prose_line(space, line.start, verbatim) }
 }
 
-fn Walker.next(mut w: Walker, text: den.text_store.Text, space: Space, insert: Option<u64>, mut scratch: str,
-    verbatim: Option<[den.markdown.Range]> = .None) -> Row {
+fn Walker.next(mut w: Walker, text: marrow.text_store.Text, space: Space, insert: Option<u64>, mut scratch: str,
+    verbatim: Option<[marrow.markdown.Range]> = .None) -> Row {
     let .Some(start) = w.next_start else { assert false; return Row { start: Start {}, line: w.line, indent: 0, end: w.line.end, last: true } }
     let line = w.line
     let indent = if start.byte == line.start { 0u64 } else { w.indent }
@@ -201,11 +201,11 @@ fn Walker.next(mut w: Walker, text: den.text_store.Text, space: Space, insert: O
     Row { start, line, indent, end: at, last }
 }
 
-fn containing(text: den.text_store.Text, space: Space, byte: u64, insert: Option<u64>, hint: Option<Start>,
-    mut scratch: str, verbatim: Option<[den.markdown.Range]> = .None) -> Row
+fn containing(text: marrow.text_store.Text, space: Space, byte: u64, insert: Option<u64>, hint: Option<Start>,
+    mut scratch: str, verbatim: Option<[marrow.markdown.Range]> = .None) -> Row
 {
     let row = text.line_of(byte)
-    let line = text.line(row) ?? den.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
+    let line = text.line(row) ?? marrow.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
     let start = if hint is .Some(h) && h.row == row && h.byte <= byte &&
         (h.byte < line.end || (h.byte == line.end && insert == .Some(h.byte))) { h }
         else { first(text, row) }
@@ -222,8 +222,8 @@ struct Back { start: Start, checkpoint: Start }
 /// Move back at most `count` display rows. Memory is independent of the
 /// logical line length. Retain one nearby predecessor for subsequent upward
 /// movement, so nudging the viewport doesn't rescan the entire prefix.
-fn before(text: den.text_store.Text, space: Space, start: Start, count: u64, insert: Option<u64>,
-    hint: Option<Start>, mut scratch: str, verbatim: Option<[den.markdown.Range]> = .None) -> Back
+fn before(text: marrow.text_store.Text, space: Space, start: Start, count: u64, insert: Option<u64>,
+    hint: Option<Start>, mut scratch: str, verbatim: Option<[marrow.markdown.Range]> = .None) -> Back
 {
     if count == 0 { return Back { start, checkpoint: start } }
     let queue: Vec<Start> = []
@@ -259,8 +259,8 @@ fn before(text: den.text_store.Text, space: Space, start: Start, count: u64, ins
     }
 }
 
-fn forward(text: den.text_store.Text, space: Space, start: Start, count: u64, insert: Option<u64>, mut scratch: str,
-    verbatim: Option<[den.markdown.Range]> = .None) -> Row {
+fn forward(text: marrow.text_store.Text, space: Space, start: Start, count: u64, insert: Option<u64>, mut scratch: str,
+    verbatim: Option<[marrow.markdown.Range]> = .None) -> Row {
     let walk = Walker.at(text, space, start, verbatim)
     let row = walk.next(text, space, insert, mut scratch, verbatim)
     for _ in 0..count {
@@ -270,7 +270,7 @@ fn forward(text: den.text_store.Text, space: Space, start: Start, count: u64, in
     row
 }
 
-fn point(text: den.text_store.Text, space: Space, row: Row, byte: u64, mut scratch: str) -> Point {
+fn point(text: marrow.text_store.Text, space: Space, row: Row, byte: u64, mut scratch: str) -> Point {
     let at = row.start.byte
     let col = row.start.column
     while at < row.end {
@@ -293,14 +293,14 @@ fn Row.cell(row: Row, column: u64) -> u64 { row.indent + column.saturating_sub(r
 
 /// Resolve a logical display column without wrapping or choosing a virtual
 /// caret. A tab or wide cluster owns all of its cells but has one byte start.
-fn logical_destination(text: den.text_store.Text, line: den.text_store.Line, row: u64, goal: u64,
+fn logical_destination(text: marrow.text_store.Text, line: marrow.text_store.Line, row: u64, goal: u64,
     method: ui.tokens.WidthMethod) -> Point {
     let scratch: str = ""
     let logical = Row { start: Start { row, byte: line.start }, line, indent: 0, end: line.end, last: true }
     destination(text, Space { width: 0, method }, logical, goal, false, mut scratch)
 }
 
-fn destination(text: den.text_store.Text, space: Space, row: Row, cell: u64, block: bool, mut scratch: str) -> Point {
+fn destination(text: marrow.text_store.Text, space: Space, row: Row, cell: u64, block: bool, mut scratch: str) -> Point {
     let goal = row.start.column + cell.saturating_sub(row.indent)
     let at = row.start.byte
     let col = row.start.column

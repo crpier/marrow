@@ -72,7 +72,7 @@ def fixture(mode):
             assert params["rootUri"] == ROOT.as_uri(), params
             assert params["workspaceFolders"] == [{"uri": ROOT.as_uri(), "name": ROOT.name}]
             assert params["capabilities"]["general"]["positionEncodings"] == ["utf-16", "utf-8", "utf-32"]
-            assert params["clientInfo"]["name"] == "den" and params["processId"] > 0
+            assert params["clientInfo"]["name"] == "marrow" and params["processId"] > 0
             if mode == "bad-header":
                 sys.stdout.buffer.write(b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
                 sys.stdout.buffer.flush()

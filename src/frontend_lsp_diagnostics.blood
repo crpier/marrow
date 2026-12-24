@@ -1,11 +1,11 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const FINDING_DOCUMENTS: u64 = 24
 const ANCHOR_CHECKPOINTS: u64 = 64
 
 struct Finding {
-    span: den.lsp.ByteSpan,
-    level: den.view.DiagnosticLevel,
+    span: marrow.lsp.ByteSpan,
+    level: marrow.view.DiagnosticLevel,
     source: str,
     message: str,
 }
@@ -16,26 +16,26 @@ struct DocumentFindings {
     source: LspRevision,
     publication: u64 = 0,
     entries: Vec<Finding>,
-    errors: Vec<den.search.Span>,
-    lines: Vec<den.view.DiagnosticLine>,
+    errors: Vec<marrow.search.Span>,
+    lines: Vec<marrow.view.DiagnosticLine>,
     staged: bool,
     live: u64,
     node: u64,
     checkpoints: Vec<AnchorCheckpoint> = [],
 }
 
-fn LspUi.findings(ui: LspUi, id: den.buffers.Id) -> Option<u64> {
+fn LspUi.findings(ui: LspUi, id: marrow.buffers.Id) -> Option<u64> {
     for i in 0..ui.diagnostics.len() { if ui.diagnostics[i].source.id == id { return .Some(i) } }
     .None
 }
 
-fn LspUi.clear_findings(mut ui: LspUi, id: den.buffers.Id) -> bool {
+fn LspUi.clear_findings(mut ui: LspUi, id: marrow.buffers.Id) -> bool {
     let .Some(i) = ui.findings(id) else { return false }
     let _ = ui.diagnostics.try_remove(i)
     true
 }
 
-fn Session.install_diagnostics(mut s: Session, source: LspRevision, move items: Vec<den.lsp.Diagnostic>) -> bool {
+fn Session.install_diagnostics(mut s: Session, source: LspRevision, move items: Vec<marrow.lsp.Diagnostic>) -> bool {
     let .Some(buffer) = s.buffers.get(source.id) else { return false }
     if buffer.revision() != source.revision { return false }
     let inspecting = s.lsp.inspection is .Some(preview) && preview.origin.item == .Some(source.id)
@@ -45,7 +45,7 @@ fn Session.install_diagnostics(mut s: Session, source: LspRevision, move items: 
         if inspecting { s.lsp.inspection = .None }
         return cleared
     }
-    let entries = [Finding { span: item.span, level: den.view.DiagnosticLevel.from_lsp(item.severity ?? 1),
+    let entries = [Finding { span: item.span, level: marrow.view.DiagnosticLevel.from_lsp(item.severity ?? 1),
         source: safe_inspection_text(item.source ?? "", false),
         message: safe_inspection_text(item.message, true) } for item in items]
     entries.sort_by(|a, b| {
@@ -73,20 +73,20 @@ fn Session.install_diagnostics(mut s: Session, source: LspRevision, move items: 
     true
 }
 
-fn finding_errors(entries: [Finding]) -> Vec<den.search.Span> {
-    let spans: Vec<den.search.Span> = []
+fn finding_errors(entries: [Finding]) -> Vec<marrow.search.Span> {
+    let spans: Vec<marrow.search.Span> = []
     for entry in entries {
         if entry.level != .Error || entry.span.start == entry.span.end { continue }
         let last = spans.len()
         if last != 0 && entry.span.start <= spans[last - 1].end {
             spans[last - 1].end = std.num.max(spans[last - 1].end, entry.span.end)
-        } else { spans.push(den.search.Span { start: entry.span.start, end: entry.span.end }) }
+        } else { spans.push(marrow.search.Span { start: entry.span.start, end: entry.span.end }) }
     }
     spans
 }
 
-fn finding_lines(entries: [Finding], text: den.text_store.Text) -> Vec<den.view.DiagnosticLine> {
-    let rows: Vec<den.view.DiagnosticLine> = []
+fn finding_lines(entries: [Finding], text: marrow.text_store.Text) -> Vec<marrow.view.DiagnosticLine> {
+    let rows: Vec<marrow.view.DiagnosticLine> = []
     let first_source: view str = for entry in entries {
         if !entry.source.is_empty() { break entry.source }
     } else { "" }
@@ -96,7 +96,7 @@ fn finding_lines(entries: [Finding], text: den.text_store.Text) -> Vec<den.view.
         let .Some(row) = text.line(text.line_of(entries[i].span.start)) else { break }
         let anchor = row.start
         let limit = if row.next == text.len() && row.end == row.next { row.next + 1 } else { row.next }
-        let marks: Vec<den.view.DiagnosticLevel> = []
+        let marks: Vec<marrow.view.DiagnosticLevel> = []
         let featured = i
         for j in i..entries.len {
             if entries[j].span.start >= limit { break }
@@ -109,7 +109,7 @@ fn finding_lines(entries: [Finding], text: den.text_store.Text) -> Vec<den.view.
         let entry = entries[featured]
         let message = entry.message.replace("\n", "  ")
         let label = if many_sources && !entry.source.is_empty() { "${entry.source}: $message" } else { move message }
-        rows.push(den.view.DiagnosticLine { anchor, marks: move marks, label })
+        rows.push(marrow.view.DiagnosticLine { anchor, marks: move marks, label })
     }
     rows
 }
@@ -120,7 +120,7 @@ fn DocumentFindings.checkpoint(mut batch: DocumentFindings) {
     batch.checkpoints.push(AnchorCheckpoint { node: batch.node, offsets: [row.anchor for row in batch.lines] })
 }
 
-fn DocumentFindings.track(mut batch: DocumentFindings, editor: den.editing.Editor, generation: u64) {
+fn DocumentFindings.track(mut batch: DocumentFindings, editor: marrow.editing.Editor, generation: u64) {
     let live = editor.text_revision()
     let node = editor.current_revision()
     if live != batch.live {
@@ -135,7 +135,7 @@ fn DocumentFindings.track(mut batch: DocumentFindings, editor: den.editing.Edito
             for patch in edits {
                 // Right gravity preserves the original row on O or a split at
                 // column zero. A consumed anchor coalesces at the replacement.
-                let from = den.view.diagnostic_floor(batch.lines.view_of(), patch.start)
+                let from = marrow.view.diagnostic_floor(batch.lines.view_of(), patch.start)
                 let end = patch.start + patch.removed
                 for i in from..batch.lines.len() {
                     let at = batch.lines[i].anchor
@@ -157,7 +157,7 @@ fn Session.track_diagnostics(mut s: Session, generation: u64) {
     s.track_buffer_diagnostics(s.active.id, generation)
 }
 
-fn Session.track_buffer_diagnostics(mut s: Session, id: den.buffers.Id, generation: u64) {
+fn Session.track_buffer_diagnostics(mut s: Session, id: marrow.buffers.Id, generation: u64) {
     let .Some(i) = s.lsp.findings(id) else { return }
     let .Some(buffer) = s.buffers.get(id) else { return }
     s.lsp.diagnostics[i].track(buffer.editor(), generation)
@@ -174,10 +174,10 @@ fn Session.open_diagnostics(mut s: Session, now: u64) {
     s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Diagnostics(move details) })
 }
 
-fn diagnostic_details(editor: den.editing.Editor, entries: [Finding]) -> Vec<den.view.InspectionText> {
+fn diagnostic_details(editor: marrow.editing.Editor, entries: [Finding]) -> Vec<marrow.view.InspectionText> {
     let text = editor.source()
     let .Some(row) = text.line(text.line_of(editor.cursor())) else { return [] }
-    let details: Vec<den.view.InspectionText> = []
+    let details: Vec<marrow.view.InspectionText> = []
     let budget = 8192u64
     for entry in entries {
         if entry.span.start > row.end { break }
@@ -186,7 +186,7 @@ fn diagnostic_details(editor: den.editing.Editor, entries: [Finding]) -> Vec<den
         let source = if entry.source.is_empty() { "" } else { " (${entry.source})" }
         let message = "$label$source: ${entry.message}"
         let stop = message.floor_char_boundary(std.num.min(message.len(), budget))
-        details.push(den.view.InspectionText { text: message[0..stop].clone(), level: .Some(entry.level) })
+        details.push(marrow.view.InspectionText { text: message[0..stop].clone(), level: .Some(entry.level) })
         budget -= stop
         if budget < 4 { break }
         budget -= 1

@@ -1,32 +1,32 @@
-namespace den.frontend
+namespace marrow.frontend
 
-const TOP_PANE: den.layout.PaneId = den.layout.PaneId { value: 0 }
-const BOTTOM_PANE: den.layout.PaneId = den.layout.PaneId { value: 1 }
+const TOP_PANE: marrow.layout.PaneId = marrow.layout.PaneId { value: 0 }
+const BOTTOM_PANE: marrow.layout.PaneId = marrow.layout.PaneId { value: 1 }
 
-fn frame_area(screen: terminal.Screen) -> den.layout.Area {
-    den.layout.Area { width: screen.grid.cols, height: screen.grid.rows }
+fn frame_area(screen: terminal.Screen) -> marrow.layout.Area {
+    marrow.layout.Area { width: screen.grid.cols, height: screen.grid.rows }
 }
 
-fn terminal_geometry(frame: den.layout.Area, bottom: bool, focused: den.layout.PaneId) -> den.layout.Geometry {
-    let body = den.view.body_area(frame)
-    let layout = den.layout.Layout.new(TOP_PANE)
+fn terminal_geometry(frame: marrow.layout.Area, bottom: bool, focused: marrow.layout.PaneId) -> marrow.layout.Geometry {
+    let body = marrow.view.body_area(frame)
+    let layout = marrow.layout.Layout.new(TOP_PANE)
     if bottom && layout.append_bottom(BOTTOM_PANE, body, vt.MAX_ROWS) is .Err(_) &&
         focused == BOTTOM_PANE {
         // After shrinking a live split, keep the input owner visible until
         // there is room again, without hiding or changing the running job.
-        return den.layout.Layout.new(BOTTOM_PANE).geometry(body, BOTTOM_PANE)
+        return marrow.layout.Layout.new(BOTTOM_PANE).geometry(body, BOTTOM_PANE)
     }
     layout.geometry(body, focused)
 }
 
-fn pane_area(geometry: den.layout.Geometry, id: den.layout.PaneId) -> Option<den.layout.Area> {
+fn pane_area(geometry: marrow.layout.Geometry, id: marrow.layout.PaneId) -> Option<marrow.layout.Area> {
     for pane in geometry.panes {
         if pane.id == id { return .Some(pane.area) }
     }
     .None
 }
 
-fn grid_size(area: den.layout.Area) -> vt.GridSize {
+fn grid_size(area: marrow.layout.Area) -> vt.GridSize {
     vt.GridSize.new(std.num.clamp(area.height, vt.MIN_DIM, vt.MAX_ROWS),
         std.num.clamp(area.width, vt.MIN_DIM, vt.MAX_COLS))
 }
@@ -42,8 +42,8 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
     let focus = t.jobs.focused()
     let bottom_focused = bottom.is_some() && bottom == focus
     let geometry = terminal_geometry(frame, bottom.is_some(), if bottom_focused { BOTTOM_PANE } else { TOP_PANE })
-    let body = den.view.begin_frame_themed(mut screen.grid, frame, s.theme)
-    let caret: Option<den.view.ScreenCaret> = .None
+    let body = marrow.view.begin_frame_themed(mut screen.grid, frame, s.theme)
+    let caret: Option<marrow.view.ScreenCaret> = .None
     let shape: terminal.CursorShape = .Default
     let line = 0u64
     let column = 0u64
@@ -52,7 +52,7 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         if id is .Some(job) {
             let at = s.paint_terminal(mut t, mut screen, job, pane.area, now)
             if at is .Some(cursor) {
-                caret = .Some(den.view.ScreenCaret { x: cursor.col, y: cursor.row })
+                caret = .Some(marrow.view.ScreenCaret { x: cursor.col, y: cursor.row })
                 shape = cursor.shape
                 line = cursor.row - pane.area.y
                 column = cursor.col - pane.area.x
@@ -66,11 +66,11 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
             }
         }
     }
-    den.view.draw_separators_themed(mut screen.grid, body, geometry, s.theme)
+    marrow.view.draw_separators_themed(mut screen.grid, body, geometry, s.theme)
 
     let status = if s.picker.control.active() {
         let area = pane_area(geometry, TOP_PANE) ?? body
-        let layout = den.picker_view.for_grid(screen.grid, area, s.picker.control, s.picker.path_only())
+        let layout = marrow.picker_view.for_grid(screen.grid, area, s.picker.control, s.picker.path_only())
         s.picker.control.fit(layout.list.height)
         if s.picker.registers is .Some(regs) && regs.input is .Unpainted {
             let displayed = regs
@@ -79,44 +79,44 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         }
         s.refresh_picker_preview(layout)
         let drawing = if s.lsp.preview is .Some(preview) {
-            den.picker_view.draw(mut screen.grid, layout, s.picker.control, .Some(preview), s.theme)
+            marrow.picker_view.draw(mut screen.grid, layout, s.picker.control, .Some(preview), s.theme)
         } else if s.picker.preview_reply is .Some(reply) {
-            den.picker_view.draw(mut screen.grid, layout, s.picker.control, .Some(reply.preview), s.theme)
-        } else { den.picker_view.draw(mut screen.grid, layout, s.picker.control, .None, s.theme) }
+            marrow.picker_view.draw(mut screen.grid, layout, s.picker.control, .Some(reply.preview), s.theme)
+        } else { marrow.picker_view.draw(mut screen.grid, layout, s.picker.control, .None, s.theme) }
         caret = drawing.caret
         shape = drawing.shape
         let active = if s.picker.live is .Some(live) && live.draft.grep_prompt() is .Some(controls) {
-            let draw = den.picker_view.live_query(mut screen.grid, layout, live.draft.editor(), controls,
+            let draw = marrow.picker_view.live_query(mut screen.grid, layout, live.draft.editor(), controls,
                 s.picker.control, s.theme)
             caret = draw.caret
             shape = draw.shape
             live.draft.status()
         } else { s.picker.control.status() }
         let path = if s.buffers.get(s.active.id) is .Some(buffer) { buffer.path().to_owned() } else { "" }
-        den.view.Status { mode: move active.mode, pending: move active.pending, path: move path, line, column }
+        marrow.view.Status { mode: move active.mode, pending: move active.pending, path: move path, line, column }
     } else if s.picker.active() {
         caret = .None
-        den.view.Status { mode: "PROJECT" }
+        marrow.view.Status { mode: "PROJECT" }
     } else if focus is .Some(job) {
         let entering = t.jobs.mode() == .Some(.Input)
         let name = if bottom_focused { "bottom shell" } else { "shell" }
         let label = terminal_status_label(name, t.jobs.state(job))
         let mode = if t.confirm.is_some() { "PASTE" } else if entering { "TERMINAL INPUT" } else { "NORMAL" }
-        den.view.Status { mode, path: move label, line, column }
+        marrow.view.Status { mode, path: move label, line, column }
     } else if s.workspace.quickfix().focused && s.workspace.quickfix().list is .Some(list) {
-        let active = den.view.InputStatus.from_editor(list.editor)
-        shape = den.view.cursor_shape(list.editor.mode(), active.pending)
+        let active = marrow.view.InputStatus.from_editor(list.editor)
+        shape = marrow.view.cursor_shape(list.editor.mode(), active.pending)
         let pending = if list.prefix != 0 {
             if list.prefix == 'w' { "Ctrl-w" } else { std.text.from_scalar(list.prefix.to_u32()) }
         } else { move active.pending }
-        den.view.Status { mode: move active.mode, pending, path: "[Quickfix List] [-]", line, column }
+        marrow.view.Status { mode: move active.mode, pending, path: "[Quickfix List] [-]", line, column }
     } else if s.diff_list_focused() {
-        den.view.Status { mode: "CHANGES", pending: if s.explorer.changes_leader { " " } else { "" },
+        marrow.view.Status { mode: "CHANGES", pending: if s.explorer.changes_leader { " " } else { "" },
             path: if s.staged_active() { "Ctrl-l Staged patch · Enter Open · Space E Explorer" }
             else { "Ctrl-l Working buffer · Enter Open · Space E Explorer" } }
     } else if s.buffers.get(s.active.id) is .Some(buffer) {
-        let active = den.view.InputStatus.from_editor(buffer.editor())
-        shape = den.view.cursor_shape(buffer.editor().mode(), active.pending)
+        let active = marrow.view.InputStatus.from_editor(buffer.editor())
+        shape = marrow.view.cursor_shape(buffer.editor().mode(), active.pending)
         let pending = if s.pi.chord != .Idle { "Space Space" }
             else if s.window_keys.pending() { s.window_keys.label() }
             else if s.picker.prefix == PI_CHANGED_PREFIX { "sg" }
@@ -131,7 +131,7 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
             else if buffer.explorer() && buffer.dirty() { "${buffer.snapshot_label()} · :w review · u undo" }
             else if buffer.read_only() { buffer.snapshot_label().to_owned() }
             else if s.picker.pin.is_empty() {
-                if s.project_explorer() is .Some(i) && den.explorer.relative(s.explorer.trees[i].root.path(), buffer.path()) is .Some(path) {
+                if s.project_explorer() is .Some(i) && marrow.explorer.relative(s.explorer.trees[i].root.path(), buffer.path()) is .Some(path) {
                     path.to_owned()
                 } else { buffer.path().to_owned() }
             }
@@ -139,11 +139,11 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
                 let pin = std.path.file_name(s.picker.pin) ?? s.picker.pin.clone()
                 "${buffer.path()} [pin: $pin]"
             }
-        den.view.Status { mode: move active.mode, path: move path, dirty: buffer.dirty(),
+        marrow.view.Status { mode: move active.mode, path: move path, dirty: buffer.dirty(),
             line, column, pending: move pending, recording: move active.recording, search: s.search_position(),
             trail: if buffer.pi_private() { s.pi.agent_activity() } else { s.markdown_trail(buffer.editor().cursor()) } }
     } else {
-        den.view.Status { mode: "NORMAL" }
+        marrow.view.Status { mode: "NORMAL" }
     }
     if s.pi.annotation.is_some() {
         status.mode = "PI QUOTE"
@@ -186,22 +186,22 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         else { s.notice.clone() }
     } else { s.feedback() }
     if s.refactor.phase is .Some(.Naming { prompt, .. }) {
-        let panel = den.view.Prompt.from_input(prompt, body, "")
-        return den.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
+        let panel = marrow.view.Prompt.from_input(prompt, body, "")
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
     if s.quickfix.search is .Some(search) {
-        let panel = den.view.Prompt.from_input(search, body, "Exact")
-        return den.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
+        let panel = marrow.view.Prompt.from_input(search, body, "Exact")
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
     if s.search.prompt is .Some(search) {
-        let avoid: Option<den.view.ScreenCaret> = if status.search.is_some() { caret } else { .None }
+        let avoid: Option<marrow.view.ScreenCaret> = if status.search.is_some() { caret } else { .None }
         s.search.preview_cell = avoid
-        let panel = den.view.Prompt.from_input(search.draft.input, body, mode_label(search.mode), avoid)
-        return den.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
+        let panel = marrow.view.Prompt.from_input(search.draft.input, body, mode_label(search.mode), avoid)
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
     if s.command is .Some(command) {
-        let panel = den.view.Prompt.from_input(command, body, "")
-        return den.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
+        let panel = marrow.view.Prompt.from_input(command, body, "")
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
     if !s.picker.active() && focus.is_none() && s.navigation.list.is_none() && s.review.is_none()
         && caret is .Some(at) {
@@ -215,16 +215,16 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
     if s.explorer.review.is_some() {
         status.mode = "EXPLORER PLAN"
         status.pending = ""
-        let _ = den.view.draw_chrome_themed(mut screen.grid, frame, status, .None, .Default, .None, "", s.theme)
+        let _ = marrow.view.draw_chrome_themed(mut screen.grid, frame, status, .None, .Default, .None, "", s.theme)
         s.paint_explorer_review(mut screen.grid, document_body(t))
         return .Default
     }
     if s.refactor.phase is .Some(.Preview(_) | .Group(_)) {
-        let _ = den.view.draw_chrome_themed(mut screen.grid, frame, status, .None, .Default, .None, feedback, s.theme)
+        let _ = marrow.view.draw_chrome_themed(mut screen.grid, frame, status, .None, .Default, .None, feedback, s.theme)
         s.paint_refactor(mut screen.grid, pane_area(geometry, TOP_PANE) ?? body)
         return .Default
     }
-    let cursor = den.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .None, feedback, s.theme)
+    let cursor = marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .None, feedback, s.theme)
     if s.completion.menu.is_some() || !s.completion.signature.is_empty() {
         let area = pane_area(geometry, TOP_PANE) ?? body
         s.paint_insert_completion(mut screen.grid, area, caret, focus.is_some())
@@ -232,7 +232,7 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
     cursor
 }
 
-priv fn terminal_status_label(name: str, state: Option<den.terminals.State>) -> str {
+priv fn terminal_status_label(name: str, state: Option<marrow.terminals.State>) -> str {
     match state {
         .Some(.Failed(.Exited(code))) => "$name · exit $code",
         .Some(.Failed(.Signaled(signal))) => "$name · signal $signal",
@@ -242,47 +242,47 @@ priv fn terminal_status_label(name: str, state: Option<den.terminals.State>) -> 
     }
 }
 
-fn Session.paint_terminal(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, id: den.terminals.TerminalId,
-    area: den.layout.Area, now: u64) -> Option<den.terminal_view.ScreenCaret> needs { pty.PtySys }
+fn Session.paint_terminal(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, id: marrow.terminals.TerminalId,
+    area: marrow.layout.Area, now: u64) -> Option<marrow.terminal_view.ScreenCaret> needs { pty.PtySys }
 {
     try { let _ = t.jobs.resize(id, grid_size(area))? } catch {
         e => s.notify("Terminal resize: ${e.message()}", now),
     }
     let rect = terminal.rect(area.x, area.y, area.width, area.height)
-    t.jobs.paint(id, mut screen, rect, den.terminal_view.Colors {})
+    t.jobs.paint(id, mut screen, rect, marrow.terminal_view.Colors {})
 }
 
 struct SyntaxEntry {
-    id: den.buffers.Id,
+    id: marrow.buffers.Id,
     path: str = "",
     revision: Option<u64> = .None,
-    language: den.syntax.Language = .Plain,
-    cache: den.syntax.StorageSyntax = den.syntax.StorageSyntax {},
+    language: marrow.syntax.Language = .Plain,
+    cache: marrow.syntax.StorageSyntax = marrow.syntax.StorageSyntax {},
     base: u64 = 0,
-    guide_unit: Option<den.view.GuideUnit> = .None,
+    guide_unit: Option<marrow.view.GuideUnit> = .None,
 }
 
-fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: den.buffers.Buffer) {
+fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer) {
     let revision = buffer.revision()
     let path = buffer.syntax_path()
     let changed_path = entry.path != path
     if entry.revision == .Some(revision) && !changed_path { return }
     let editor = buffer.editor()
     let text = editor.source()
-    let known: den.syntax.Language = if buffer.pi_prompt { .Markdown } else { den.syntax.Language.for_path(path) }
+    let known: marrow.syntax.Language = if buffer.pi_prompt { .Markdown } else { marrow.syntax.Language.for_path(path) }
     let language = if known is .Plain && buffer.web_info().is_none() && !path.is_empty() && text.byte(0) == '#' && text.byte(1) == '!' {
         let cap = std.num.min(260, text.len())
         let end = cap
         while !text.is_boundary(end) { end -= 1 }
-        den.syntax.Language.detect(path, text.slice(0, end))
+        marrow.syntax.Language.detect(path, text.slice(0, end))
     } else { known }
     let base = revision - editor.text_revision()
-    if entry.base != base || changed_path { entry.cache = den.syntax.StorageSyntax {} }
+    if entry.base != base || changed_path { entry.cache = marrow.syntax.StorageSyntax {} }
     entry.cache.refresh(editor, language)
     if language is .Plain { entry.guide_unit = .None }
     else if changed_path || language != entry.language || entry.base != base || entry.guide_unit.is_none() ||
-        den.view.guide_sample_changed(editor, (entry.revision ?? base) - base) {
-        entry.guide_unit = .Some(den.view.guide_unit_for(text, language))
+        marrow.view.guide_sample_changed(editor, (entry.revision ?? base) - base) {
+        entry.guide_unit = .Some(marrow.view.guide_unit_for(text, language))
     }
     if changed_path { entry.path = path.to_owned() }
     entry.revision = .Some(revision)
@@ -290,7 +290,7 @@ fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: den.buffers.Buffer) {
     entry.base = base
 }
 
-fn Session.syntax_index(mut s: Session, id: den.buffers.Id) -> Option<u64> {
+fn Session.syntax_index(mut s: Session, id: marrow.buffers.Id) -> Option<u64> {
     let buffer = s.buffers.get(id)?
     for i in 0..s.syntax.len() {
         if s.syntax[i].id != id { continue }
@@ -306,7 +306,7 @@ fn Session.syntax_index(mut s: Session, id: den.buffers.Id) -> Option<u64> {
 
 // A buffer can be hidden indefinitely. Keep derived snapshots for the
 // document panes actually displayed instead of pinning one per open buffer.
-fn Session.prune_syntax(mut s: Session, geometry: den.layout.Geometry) {
+fn Session.prune_syntax(mut s: Session, geometry: marrow.layout.Geometry) {
     let i = s.syntax.len()
     while i > 0 {
         i -= 1
@@ -318,14 +318,14 @@ fn Session.prune_syntax(mut s: Session, geometry: den.layout.Geometry) {
     }
 }
 
-fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area,
-    focused: bool) -> den.view.DocumentCaret
+fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area,
+    focused: bool) -> marrow.view.DocumentCaret
 {
     let content = s.workspace.pane_body(body)
     if content.y != body.y && content.height > 0 { s.paint_open_items(mut grid, body) }
     let geometry = s.workspace.geometry(body)
     s.prune_syntax(geometry)
-    let caret = den.view.DocumentCaret { line: 0, column: 0, cell: .None }
+    let caret = marrow.view.DocumentCaret { line: 0, column: 0, cell: .None }
     let quickfix = s.workspace.quickfix_area(body)
     let reader = s.workspace.quickfix().focused
     if quickfix == .Some(body) { return s.paint_quickfix(mut grid, body, body, focused && reader) }
@@ -339,10 +339,10 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: den.la
             let viewport = if active { s.active.viewport } else { parked.viewport }
             let editor = buffer.editor()
             let preview: Option<u64> = if s.search.prompt.is_some() && s.search_position().is_some() { .Some(editor.cursor()) } else { .None }
-            let result = den.view.draw_explorer(mut grid, pane.area, mut viewport, editor,
+            let result = marrow.view.draw_explorer(mut grid, pane.area, mut viewport, editor,
                 if active { editor.cursor() } else { parked.cursor }, active && focused, tree.list.rows.view_of(),
                 tree.list.row(tree.highlighted),
-                if active && focused { .Some(den.view.SearchPaint { spans: s.search_highlights(), preview_cursor: preview }) } else { .None },
+                if active && focused { .Some(marrow.view.SearchPaint { spans: s.search_highlights(), preview_cursor: preview }) } else { .None },
                 s.theme)
             if active && focused { caret = result; s.active.viewport = viewport }
             continue
@@ -352,27 +352,27 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: den.la
         // document just because the shell temporarily changed the outer geometry.
         let viewport = if active { s.active.viewport } else { window.current.position.viewport }
         let syntax = s.syntax[index]
-        let guides: den.view.GuideMode = if syntax.language == .Plain { .Off }
+        let guides: marrow.view.GuideMode = if syntax.language == .Plain { .Off }
             else if active && focused { .Focused } else { .Unfocused }
-        let empty: [den.search.Span; 0] = []
-        let diagnostics: Option<den.view.DiagnosticPaint> = if s.lsp.findings(window.current.item) is .Some(i)
+        let empty: [marrow.search.Span; 0] = []
+        let diagnostics: Option<marrow.view.DiagnosticPaint> = if s.lsp.findings(window.current.item) is .Some(i)
             && !s.lsp.diagnostics[i].staged {
             let batch = s.lsp.diagnostics[i]
-            .Some(den.view.DiagnosticPaint { lines: batch.lines.view_of(), colors: s.theme.virtual_text,
+            .Some(marrow.view.DiagnosticPaint { lines: batch.lines.view_of(), colors: s.theme.virtual_text,
                 errors: if batch.source.revision == buffer.revision() { batch.errors.view_of() } else { empty[..] } })
         } else { .None }
         let area = pane.area
         let list_focused = false
-        let list_caret: Option<den.view.ScreenCaret> = .None
-        let diff: Option<den.view.DiffPaint> = .None
-        let staged: Option<den.view.StagedPaint> = .None
+        let list_caret: Option<marrow.view.ScreenCaret> = .None
+        let diff: Option<marrow.view.DiffPaint> = .None
+        let staged: Option<marrow.view.StagedPaint> = .None
         let comparison = s.diff_view(pane.id, window.current.item)
         if comparison is .Some(i) {
             if move s.diff.views[i].list.take() is .Some(list) {
                 list_focused = list.focused && active && focused
                 let width = diff_list_width(area)
                 if list.visible && width > 0 {
-                    list_caret = paint_diff_list(mut grid, den.layout.Area { width, ..area }, mut list,
+                    list_caret = paint_diff_list(mut grid, marrow.layout.Area { width, ..area }, mut list,
                         s.diff.views[i].path, list_focused, s.theme)
                     area.x += width + 1
                     area.width -= width + 1
@@ -382,7 +382,7 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: den.la
             let split = review_split(s.diff.views[i].layout, area.width)
             if s.diff.views[i].staged_rows is .Some(rows) {
                 let split_review = split && !(s.diff.views[i].layout is .Auto && rows.replacement)
-                staged = .Some(den.view.StagedPaint { kinds: rows.kinds.view_of(), split: split_review })
+                staged = .Some(marrow.view.StagedPaint { kinds: rows.kinds.view_of(), split: split_review })
                 paint_staged_header(mut grid, area, split_review, s.diff.views[i].staged_outdated, s.theme)
             } else {
                 diff = s.diff.paint(window.current.item, buffer.revision(), split)
@@ -395,10 +395,10 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: den.la
         let reader = s.markdown.by_reader(window.current.item)
         let spans = if buffer.pi_transcript() { s.pi.syntax.view_of() }
             else if reader is .Some(i) { s.markdown.readers[i].metadata.syntax.view_of() } else { syntax.cache.spans() }
-        let markdown: Option<[den.markdown.StyleSpan]> = if reader is .Some(i) {
+        let markdown: Option<[marrow.markdown.StyleSpan]> = if reader is .Some(i) {
             .Some(s.markdown.readers[i].metadata.spans.view_of())
         } else if buffer.pi_transcript() { .Some(s.pi.marks.view_of()) } else { .None }
-        let source = den.view.SourcePaint { spans, language: syntax.language, guides,
+        let source = marrow.view.SourcePaint { spans, language: syntax.language, guides,
             guide_unit: syntax.guide_unit, git: s.git.hunks(window.current.item, buffer.revision()), diff, staged,
             diagnostics: if diagnostics is .Some(paint) { .Some(paint) } else { .None }, wrap, wrap_center: center,
             flow: document_flow(buffer), markdown,
@@ -416,23 +416,23 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: den.la
                 s.search.center = false
             }
             let hit = s.substitute_hit()
-            let spans = [hit.unwrap_or(den.search.Span { start: 0, end: 0 })]
+            let spans = [hit.unwrap_or(marrow.search.Span { start: 0, end: 0 })]
             let highlights = if hit.is_some() { spans[0..1] } else { s.search_highlights() }
             let preview_cursor: Option<u64> = if s.search.prompt.is_some() && s.search_position().is_some() {
                 .Some(buffer.editor().cursor())
             } else { .None }
-            caret = den.view.draw_editor_with_syntax(mut grid, area, mut viewport, buffer.editor(),
-                s.theme, .Some(den.view.SearchPaint { spans: highlights, preview_cursor }), source)
+            caret = marrow.view.draw_editor_with_syntax(mut grid, area, mut viewport, buffer.editor(),
+                s.theme, .Some(marrow.view.SearchPaint { spans: highlights, preview_cursor }), source)
             if focused { s.active.viewport = viewport }
             if list_focused { caret.cell = list_caret }
         } else {
             let saved = window.current.position
-            let _ = den.view.draw_storage_with_syntax(mut grid, area, mut viewport,
+            let _ = marrow.view.draw_storage_with_syntax(mut grid, area, mut viewport,
                 buffer.editor().source(), saved.cursor, s.theme, source)
-            if focused { let _ = s.workspace.set_position(pane.id, den.windows.Position { viewport, ..saved }) }
+            if focused { let _ = s.workspace.set_position(pane.id, marrow.windows.Position { viewport, ..saved }) }
         }
     }
-    den.view.draw_separators_themed(mut grid, content, geometry, s.theme)
+    marrow.view.draw_separators_themed(mut grid, content, geometry, s.theme)
     if quickfix is .Some(area) {
         let at = s.paint_quickfix(mut grid, body, area, focused && reader)
         if reader { return at }

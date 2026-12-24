@@ -1,4 +1,4 @@
-namespace den.quickfix
+namespace marrow.quickfix
 
 const MAX_ENTRIES: u64 = 4096
 const MAX_LINE_BYTES: u64 = 4096
@@ -22,19 +22,19 @@ struct Entry {
 @derive(Copy, Eq)
 enum Landing { Exact(u64), Nearby { row: u64, offset: u64 }, Missing, Ambiguous, Stale }
 
-priv fn Entry.matches(e: Entry, text: den.text_store.Text, row: u64) -> bool {
+priv fn Entry.matches(e: Entry, text: marrow.text_store.Text, row: u64) -> bool {
     let .Some(line) = text.line(row) else { return false }
     let .Some(expected) = e.captured else { return false }
-    text.range_equals(den.text_store.Span { start: line.start, end: line.end }, expected)
+    text.range_equals(marrow.text_store.Span { start: line.start, end: line.end }, expected)
 }
 
-priv fn Entry.offset(e: Entry, text: den.text_store.Text, row: u64) -> Option<u64> {
+priv fn Entry.offset(e: Entry, text: marrow.text_store.Text, row: u64) -> Option<u64> {
     let line = text.line(row)?
     if e.column > line.end - line.start || !text.is_boundary(line.start + e.column) { return .None }
     .Some(line.start + e.column)
 }
 
-fn Entry.resolve(e: Entry, text: den.text_store.Text) -> Landing {
+fn Entry.resolve(e: Entry, text: marrow.text_store.Text) -> Landing {
     if e.review.is_some() { return .Stale }
     if e.captured.is_none() || e.matches(text, e.line) {
         return if e.offset(text, e.line) is .Some(at) { .Exact(at) } else { .Stale }
@@ -68,19 +68,19 @@ fn motion(prefix: u8, suffix: u32) -> Motion {
 
 /// A row number is mutable; an entry identity is not reused within its list.
 @derive(Copy, Eq)
-struct Key { tab: den.windows.TabId, list: u64, entry: u64 }
+struct Key { tab: marrow.windows.TabId, list: u64, entry: u64 }
 
 struct List {
     entries: Vec<Entry>,
     identity: u64,
     ids: Vec<u64>,
     current: Current = .First,
-    editor: den.editing.Editor,
-    viewport: den.view.Viewport = den.view.Viewport.new(),
-    repeat: den.search.RepeatSearch = den.search.RepeatSearch.new(),
-    search: den.search.SearchView = den.search.SearchView.new(),
+    editor: marrow.editing.Editor,
+    viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
+    repeat: marrow.search.RepeatSearch = marrow.search.RepeatSearch.new(),
+    search: marrow.search.SearchView = marrow.search.SearchView.new(),
     revision: u64 = 0,
-    paint: Vec<den.syntax.Span> = [],
+    paint: Vec<marrow.syntax.Span> = [],
     bytes: u64 = 0,
     // These chord prefixes are local, never forwarded to the editor behind us.
     prefix: u8 = 0,
@@ -175,20 +175,20 @@ priv fn Entry.captured_bytes(e: Entry) -> u64 {
         (if e.review is .Some(pin) { pin.bytes() } else { 0 })
 }
 
-priv fn projection(entries: [Entry]) -> (den.editing.Editor, Vec<den.syntax.Span>) {
+priv fn projection(entries: [Entry]) -> (marrow.editing.Editor, Vec<marrow.syntax.Span>) {
     let text = std.text.with_capacity(entries.len * 72)
-    let styles = Vec.with_capacity<den.syntax.Span>(entries.len * 2)
+    let styles = Vec.with_capacity<marrow.syntax.Span>(entries.len * 2)
     for e in entries {
         if !text.is_empty() { text.push("\n") }
         let start = text.len()
         text.push(e.label)
-        styles.push(den.syntax.Span { start, end: text.len(), role: .Function })
+        styles.push(marrow.syntax.Span { start, end: text.len(), role: .Function })
         text.push("|")
         let at = text.len()
         std.text.push_u64(mut text, e.line + 1)
         text.push(" col ")
         std.text.push_u64(mut text, e.column + 1)
-        styles.push(den.syntax.Span { start: at, end: text.len(), role: .Type })
+        styles.push(marrow.syntax.Span { start: at, end: text.len(), role: .Type })
         text.push("|")
         let display: Option<view str> = if !e.excerpt.is_empty() { Option<view str>.Some(e.excerpt) } else if e.captured is .Some(full) { .Some(full) } else { .None }
         if display is .Some(full) {
@@ -208,7 +208,7 @@ priv fn projection(entries: [Entry]) -> (den.editing.Editor, Vec<den.syntax.Span
             }
         }
     }
-    (den.editing.Editor.reader(move text, []), move styles)
+    (marrow.editing.Editor.reader(move text, []), move styles)
 }
 
 /// Owned by a tab, not a document ID. A hidden reader keeps its independent
@@ -219,7 +219,7 @@ struct State {
     newer: Vec<List> = [],
     visible: bool = false,
     focused: bool = false,
-    last_editor: Option<den.layout.PaneId> = .None,
+    last_editor: Option<marrow.layout.PaneId> = .None,
     epoch: u64 = 0,
 }
 

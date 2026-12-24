@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
 # ///
-"""Compare release Den editing and persistent undo in local, isolated PTYs."""
+"""Compare release Marrow editing and persistent undo in local, isolated PTYs."""
 
 import argparse
 from dataclasses import dataclass
@@ -119,66 +119,66 @@ def position(row):
     return f"{row + 1}G0".encode()
 
 
-def measure_edit(den, path, fixture, batch_size, expected):
+def measure_edit(marrow, path, fixture, batch_size, expected):
     lines, keys = fixture.lines, fixture.keys
-    startup = den.observe(lambda: den.ready(lines[0]) and den.screen.cursor.y == 0
-                          and den.document_row(1, lines[1]) is not None, "initial file in raw alternate screen")
-    rss = {"startup": bench.peak_rss_kib(den.child.pid)}
-    den.close_slave()
+    startup = marrow.observe(lambda: marrow.ready(lines[0]) and marrow.screen.cursor.y == 0
+                          and marrow.document_row(1, lines[1]) is not None, "initial file in raw alternate screen")
+    rss = {"startup": bench.peak_rss_kib(marrow.child.pid)}
+    marrow.close_slave()
     syntax_ms = None
     if fixture.filename.endswith(".lua"):
         def keyword_styled():
-            start = den.document_row(1, lines[1])
+            start = marrow.document_row(1, lines[1])
             if start is None:
                 return False
-            cells = den.screen.buffer[1]
+            cells = marrow.screen.buffer[1]
             return cells[start].fg != cells[start + len("local ")].fg
 
         # The initial frame and syntax-ready frame are separate checkpoints.
-        styled = startup if keyword_styled() else den.observe(keyword_styled, "Lua keyword and identifier colors")
-        syntax_ms = ms(den.started, styled)
+        styled = startup if keyword_styled() else marrow.observe(keyword_styled, "Lua keyword and identifier colors")
+        syntax_ms = ms(marrow.started, styled)
 
     anchor, col = fixture.anchor, fixture.column
     column_motion = f"{col}l".encode() if col else b""
     jump = position(anchor) if col else f"{anchor + 1}G".encode()
-    den.step(jump + column_motion + b"i", lambda: den.frame(lines[anchor], "INSERT", False, col),
+    marrow.step(jump + column_motion + b"i", lambda: marrow.frame(lines[anchor], "INSERT", False, col),
              "Insert at the edit anchor")
     latency = []
     for i, key in enumerate(keys, 1):
         line = fixture.inserted(anchor, keys[:i])
-        start, end = den.step(key.encode(), lambda: den.frame(line, "INSERT", True, col + i),
+        start, end = marrow.step(key.encode(), lambda: marrow.frame(line, "INSERT", True, col + i),
                               f"visible Insert key {i}")
         latency.append(ms(start, end))
-    rss["after_latency"] = bench.peak_rss_kib(den.child.pid)
-    den.step(b"\x1b", lambda: den.frame(line, "NORMAL", True), "leave Insert")
-    den.step(b"0" + column_motion + b"yll", lambda: den.frame(line, "NORMAL", True, col + 1),
+    rss["after_latency"] = bench.peak_rss_kib(marrow.child.pid)
+    marrow.step(b"\x1b", lambda: marrow.frame(line, "NORMAL", True), "leave Insert")
+    marrow.step(b"0" + column_motion + b"yll", lambda: marrow.frame(line, "NORMAL", True, col + 1),
              "yank first inserted character and move right")
 
     puts = fixture.transactions - 1
     down = b"j" if fixture.stride == 1 else f"{fixture.stride}j".encode()
     put = down + b"0" + column_motion + b"P"
-    before_output = den.bytes_read
+    before_output = marrow.bytes_read
     batch_times = []
     for offset in range(0, puts, batch_size):
         count = min(batch_size, puts - offset)
         row = fixture.row_at(offset + count)
         line = fixture.inserted(row, keys[0])
-        start, end = den.step(put * count, lambda: den.frame(line, "NORMAL", True, col),
+        start, end = marrow.step(put * count, lambda: marrow.frame(line, "NORMAL", True, col),
                               f"visible edit on row {row + 1}")
         if offset == 0:
             edit_start = start
         batch_times.append(ms(start, end))
     edit_s = end - edit_start
-    edit_output = den.bytes_read - before_output
-    rss["after_throughput"] = bench.peak_rss_kib(den.child.pid)
+    edit_output = marrow.bytes_read - before_output
+    rss["after_throughput"] = bench.peak_rss_kib(marrow.child.pid)
 
-    start, end = den.step(b":w\r", lambda: den.frame(line, "NORMAL", False), "saved document frame")
-    rss["after_save"] = bench.peak_rss_kib(den.child.pid)
-    warning = den.history_write_warning()
+    start, end = marrow.step(b":w\r", lambda: marrow.frame(line, "NORMAL", False), "saved document frame")
+    rss["after_save"] = bench.peak_rss_kib(marrow.child.pid)
+    warning = marrow.history_write_warning()
     bench.verify_bytes(path, expected)
-    quit_ms = den.finish()
-    usage = den.usage
-    return {"startup_ms": ms(den.started, startup), "first_lua_syntax_ms": syntax_ms, "key_latency_ms": latency,
+    quit_ms = marrow.finish()
+    usage = marrow.usage
+    return {"startup_ms": ms(marrow.started, startup), "first_lua_syntax_ms": syntax_ms, "key_latency_ms": latency,
             "edit_elapsed_ms": edit_s * 1000, "batch_ms": batch_times, "edit_ops_per_s": puts / edit_s,
             "edit_pty_output_bytes": edit_output, "save_ms": ms(start, end), "quit_ms": quit_ms,
             "cpu_user_ms": usage.ru_utime * 1000, "cpu_system_ms": usage.ru_stime * 1000,
@@ -187,36 +187,36 @@ def measure_edit(den, path, fixture, batch_size, expected):
             "vmhwm_samples_kib": rss, "saved_bytes_verified": len(expected), "history_write_warning_visible": warning}
 
 
-def check_reopened_undo(den, path, fixture, saved, undone):
+def check_reopened_undo(marrow, path, fixture, saved, undone):
     last = fixture.row_at(fixture.transactions - 1)
     edited_line = fixture.inserted(last, fixture.keys[0])
     old_line = fixture.lines[last]
-    startup = den.observe(lambda: den.ready(fixture.lines[0], edited_line), "reopened saved file in raw alternate screen")
-    den.close_slave()
-    if not den.frame(edited_line, "NORMAL", False, 1):
-        den.step(position(last) + b"l", lambda: den.frame(edited_line, "NORMAL", False, 1),
+    startup = marrow.observe(lambda: marrow.ready(fixture.lines[0], edited_line), "reopened saved file in raw alternate screen")
+    marrow.close_slave()
+    if not marrow.frame(edited_line, "NORMAL", False, 1):
+        marrow.step(position(last) + b"l", lambda: marrow.frame(edited_line, "NORMAL", False, 1),
                  "saved final edit and distinct caret before undo")
 
     # The column-zero command comes after undo and changes the visible caret
     # even if undo did nothing. Neither a stale frame nor timeout is a miss.
-    den.step(b"u0", lambda: den.frame(old_line, "NORMAL", True, 0) or den.frame(edited_line, "NORMAL", False, 0),
+    marrow.step(b"u0", lambda: marrow.frame(old_line, "NORMAL", True, 0) or marrow.frame(edited_line, "NORMAL", False, 0),
              "post-undo caret (restored edit or confirmed no-op)")
-    restored = den.frame(old_line, "NORMAL", True, 0)
+    restored = marrow.frame(old_line, "NORMAL", True, 0)
     bench.verify_bytes(path, saved)  # Undo itself must not write the file.
     result = undone if restored else saved
     result_line = old_line if restored else edited_line
     # Observe the command prompt before Enter so even a clean no-op save has a
     # distinct completion frame. Verify the entire file both now and after exit.
-    den.step(b":w", lambda: any(":w" in den.row(y) for y in range(bench.ROWS)), "reopened write prompt")
-    den.step(b"\r", lambda: den.frame(result_line, "NORMAL", False), "clean frame after reopened save")
+    marrow.step(b":w", lambda: any(":w" in marrow.row(y) for y in range(bench.ROWS)), "reopened write prompt")
+    marrow.step(b"\r", lambda: marrow.frame(result_line, "NORMAL", False), "clean frame after reopened save")
     bench.verify_bytes(path, result)
-    den.finish()
-    return {"outcome": "restored" if restored else "no-op", "reopen_startup_ms": ms(den.started, startup),
+    marrow.finish()
+    return {"outcome": "restored" if restored else "no-op", "reopen_startup_ms": ms(marrow.started, startup),
             "after_undo_save_bytes_verified": len(result), "after_undo_save_sha256": hashlib.sha256(result).hexdigest()}
 
 
 def run_trial(binary, fixture, timeout, batch_size):
-    with tempfile.TemporaryDirectory(prefix="den-workflow-") as directory:
+    with tempfile.TemporaryDirectory(prefix="marrow-workflow-") as directory:
         root = Path(directory)
         env = bench.isolated_env(root)
         work = root / "work"
@@ -226,12 +226,12 @@ def run_trial(binary, fixture, timeout, batch_size):
         if fixture.filename != bench.FILE:
             (work / bench.FILE).symlink_to(fixture.filename)
         saved = fixture.bytes_after(fixture.transactions)
-        with WorkflowPty(binary, work, env, timeout, fixture.filename) as den:
-            result = measure_edit(den, path, fixture, batch_size, saved)
+        with WorkflowPty(binary, work, env, timeout, fixture.filename) as marrow:
+            result = measure_edit(marrow, path, fixture, batch_size, saved)
         bench.verify_bytes(path, saved)
         undone = fixture.bytes_after(fixture.transactions - 1)
-        with WorkflowPty(binary, work, env, timeout, fixture.filename) as den:
-            result["reopened_undo"] = check_reopened_undo(den, path, fixture, saved, undone)
+        with WorkflowPty(binary, work, env, timeout, fixture.filename) as marrow:
+            result["reopened_undo"] = check_reopened_undo(marrow, path, fixture, saved, undone)
         bench.verify_bytes(path, undone if result["reopened_undo"]["outcome"] == "restored" else saved)
         return result
 

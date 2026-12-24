@@ -1,54 +1,54 @@
-namespace den.frontend
+namespace marrow.frontend
 
 @derive(Copy, Eq)
 enum ExplorerConsent { Drain, Paint, Shown, Approved }
 
 struct ExplorerReview {
     intent: ExplorerIntent,
-    changes: Vec<den.explorer.Change>,
+    changes: Vec<marrow.explorer.Change>,
     root: str,
     captions: Vec<str>,
     rename_unavailable: bool,
-    lines: Vec<den.view.InspectionRow> = [],
-    header: Vec<den.view.InspectionRow> = [],
+    lines: Vec<marrow.view.InspectionRow> = [],
+    header: Vec<marrow.view.InspectionRow> = [],
     width: u64 = 0,
     method: Option<ui.tokens.WidthMethod> = .None,
     top: u64 = 0,
     consent: ExplorerConsent = .Drain,
 }
 
-fn explorer_plan(tree: ExplorerTree, text: den.text_store.Text) -> Vec<den.explorer.Change> fails { den.explorer.Error } {
+fn explorer_plan(tree: ExplorerTree, text: marrow.text_store.Text) -> Vec<marrow.explorer.Change> fails { marrow.explorer.Error } {
     let rows = tree.edited.items()
-    if rows.len() > den.explorer.PLAN_LIMIT { fail den.explorer.Error { message: "Explorer plan exceeds 128 operations" } }
+    if rows.len() > marrow.explorer.PLAN_LIMIT { fail marrow.explorer.Error { message: "Explorer plan exceeds 128 operations" } }
     rows.sort_by(|a, b| if a < b { .Less } else if a == b { .Equal } else { .Greater })
-    let changes = Vec.with_capacity<den.explorer.Change>(rows.len())
+    let changes = Vec.with_capacity<marrow.explorer.Change>(rows.len())
     for i in rows {
         let entry = tree.list.rows[i].entry
-        let .Some(line) = text.line(i) else { fail den.explorer.path_error() }
+        let .Some(line) = text.line(i) else { fail marrow.explorer.path_error() }
         let name = text.slice(line.start, line.end)
-        let op: den.explorer.Operation = if entry.creation is .Some(kind) { .Create(kind) }
-            else if name == den.editing.EXPLORER_TRASH { .Trash } else { .Rename }
-        if !(op is .Trash) && !den.explorer.safe_component(name) {
-            fail den.explorer.Error { message: "Invalid Explorer name on row ${i + 1}; enter one safe filename" }
+        let op: marrow.explorer.Operation = if entry.creation is .Some(kind) { .Create(kind) }
+            else if name == marrow.editing.EXPLORER_TRASH { .Trash } else { .Rename }
+        if !(op is .Trash) && !marrow.explorer.safe_component(name) {
+            fail marrow.explorer.Error { message: "Invalid Explorer name on row ${i + 1}; enter one safe filename" }
         }
-        if !(op is .Create(_)) && (entry.directory || entry.observed.is_none()) { fail den.explorer.path_error() }
+        if !(op is .Create(_)) && (entry.directory || entry.observed.is_none()) { fail marrow.explorer.path_error() }
         let parent = entry.parent_path()
-        let lineage: Vec<den.explorer.Identity> = []
+        let lineage: Vec<marrow.explorer.Identity> = []
         for at in 0..parent.len() {
             if parent.byte(at) == '/' { lineage.push(explorer_folder_id(tree.list, parent[0..at])?) }
         }
         if !parent.is_empty() { lineage.push(explorer_folder_id(tree.list, parent)?) }
         let expected = if lineage.is_empty() { tree.root.identity } else { lineage[lineage.len() - 1] }
-        if expected != entry.parent { fail den.explorer.path_error() }
-        changes.push(den.explorer.Change { key: entry.path.clone(), parent: parent.to_owned(), lineage: move lineage,
+        if expected != entry.parent { fail marrow.explorer.path_error() }
+        changes.push(marrow.explorer.Change { key: entry.path.clone(), parent: parent.to_owned(), lineage: move lineage,
             leaf: entry.name().to_owned(), target: move name, operation: op, observed: entry.observed })
     }
     move changes
 }
 
-fn explorer_folder_id(list: den.explorer.Listing, path: str) -> den.explorer.Identity fails { den.explorer.Error } {
-    let .Some(i) = list.row(path) else { fail den.explorer.path_error() }
-    if !list.rows[i].entry.directory { fail den.explorer.path_error() }
+fn explorer_folder_id(list: marrow.explorer.Listing, path: str) -> marrow.explorer.Identity fails { marrow.explorer.Error } {
+    let .Some(i) = list.row(path) else { fail marrow.explorer.path_error() }
+    if !list.rows[i].entry.directory { fail marrow.explorer.path_error() }
     list.rows[i].entry.identity
 }
 
@@ -69,7 +69,7 @@ fn Session.review_explorer(mut s: Session, t: TerminalUi, now: u64) {
     let focus = s.explorer_focus(document_body(t))
     let intent = ExplorerIntent { serial: 0, focus, origin: s.picker_origin(), action: .Apply(s.active.id) }
     s.cancel_explorer(now)
-    let rename_unavailable = !den.explorer.rename_supported() && plan.any(|c| c.operation == .Rename)
+    let rename_unavailable = !marrow.explorer.rename_supported() && plan.any(|c| c.operation == .Rename)
     s.explorer.review = .Some(ExplorerReview { intent, root: tree.root.path().to_owned(), changes: move plan,
         captions: move rows, rename_unavailable })
 }
@@ -138,7 +138,7 @@ fn Session.explorer_review_idle(mut s: Session, t: TerminalUi, now: u64) -> bool
         if s.explorer.index(s.active.id) is .Some(i) {
             let root = s.explorer.trees[i].root.clone()
             let blocked = s.buffers.explorer_blockers()
-            let job = den.explorer.Apply { root: move root, blocked: move blocked, changes: move review.changes }
+            let job = marrow.explorer.Apply { root: move root, blocked: move blocked, changes: move review.changes }
             s.queue_explorer(.Apply(move job), review.intent.action, document_body(t), now)
         }
         return true
@@ -149,12 +149,12 @@ fn Session.explorer_review_idle(mut s: Session, t: TerminalUi, now: u64) -> bool
     changed
 }
 
-fn Session.paint_explorer_review(mut s: Session, mut g: terminal.Grid, body: den.layout.Area) {
+fn Session.paint_explorer_review(mut s: Session, mut g: terminal.Grid, body: marrow.layout.Area) {
     let .Some(review) = move s.explorer.review.take() else { return }
     let width = std.num.min(body.width, 118)
     let x = body.x + (body.width - width) / 2
     let rows = std.num.min(body.height, 19)
-    let box = den.layout.Area { x, y: body.y, width, height: rows }
+    let box = marrow.layout.Area { x, y: body.y, width, height: rows }
     let cancel = "Esc Cancel"
     let choice = if review.rename_unavailable { "Esc Cancel · Enter Check plan · j/k Scroll · g Visit" }
         else { "Esc Cancel · Enter Apply all · j/k Scroll · g Visit" }
@@ -166,8 +166,8 @@ fn Session.paint_explorer_review(mut s: Session, mut g: terminal.Grid, body: den
             review.method = .Some(g.width_method)
             review.lines.clear()
             review.header.clear()
-            den.view.inspection_rows(g, review.root, room, 0, mut review.header)
-            for i in 0..review.captions.len() { den.view.inspection_rows(g, review.captions[i], room, i, mut review.lines) }
+            marrow.view.inspection_rows(g, review.root, room, 0, mut review.header)
+            for i in 0..review.captions.len() { marrow.view.inspection_rows(g, review.captions[i], room, i, mut review.lines) }
             review.top = for i in 0..review.lines.len() { if review.lines[i].section == keep { break i } } else { 0 }
         }
         let total = review.changes.len()
@@ -176,27 +176,27 @@ fn Session.paint_explorer_review(mut s: Session, mut g: terminal.Grid, body: den
             (review.consent is .Paint | .Shown)
         let title = if review.rename_unavailable { "Explorer plan · $total operation(s) · rename unavailable" }
             else { "Explorer plan · $total operation(s)" }
-        den.view.inspection_border(mut g, box, title, .None, false, s.theme)
+        marrow.view.inspection_border(mut g, box, title, .None, false, s.theme)
         if listed > 0 {
             for i in 0..review.header.len() {
-                den.view.inspection_row(mut g, box, box.y + 1 + i, review.root, review.header[i], .None, s.theme)
+                marrow.view.inspection_row(mut g, box, box.y + 1 + i, review.root, review.header[i], .None, s.theme)
             }
             let from = review.top
             let to = std.num.min(from + listed, review.lines.len())
             for i in from..to {
                 let line = review.lines[i]
-                den.view.inspection_row(mut g, box, box.y + 1 + review.header.len() + i - from,
+                marrow.view.inspection_row(mut g, box, box.y + 1 + review.header.len() + i - from,
                     review.captions[line.section], line, .None, s.theme)
             }
         }
         let text = if shown { choice } else if review.consent == .Approved { "Checking approval… · Esc Cancel" } else { cancel }
         let _ = terminal.put_str_clipped(mut g, x + 1, box.y + rows - 2, width - 2, text,
-            den.view.style(s.theme.overlay_foreground, s.theme.overlay_background))
+            marrow.view.style(s.theme.overlay_foreground, s.theme.overlay_background))
         if shown { review.consent = .Shown }
         else if review.consent == .Shown { review.consent = .Paint }
     } else {
         let _ = terminal.put_str_clipped(mut g, x, body.y, width, cancel,
-            den.view.style(s.theme.overlay_foreground, s.theme.overlay_background))
+            marrow.view.style(s.theme.overlay_foreground, s.theme.overlay_background))
         if review.consent == .Shown { review.consent = .Paint }
     }
     s.explorer.review = .Some(move review)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify Den; the Rust binary is only used when explicitly supplied.
+# Verify Marrow; the Rust binary is only used when explicitly supplied.
 set -euo pipefail
 
 usage() {
@@ -61,7 +61,7 @@ run() {
 
 run "$blood" check
 printf '\n==> %q lint --frozen --json\n' "$blood"
-# Blood lint exits 1 for warnings. Allow only Den's known unwired exports;
+# Blood lint exits 1 for warnings. Allow only Marrow's known unwired exports;
 # do not mask compiler/linter failures.
 "$python" - "$blood" <<'PY'
 import json
@@ -82,16 +82,16 @@ try:
         raise ValueError("unexpected lint diagnostics or exit status")
     for f in findings:
         print(f'{f["def_name"]}: {f["severity"]} [{f["rule"]}]: {f["message"]}')
-    if any(f["rule"] != "unwired_export" or not f["def_name"].startswith("den.") for f in warnings):
+    if any(f["rule"] != "unwired_export" or not f["def_name"].startswith("marrow.") for f in warnings):
         sys.exit(1)
 except (ValueError, KeyError, TypeError) as error:
     sys.exit(f"verify: Blood lint failed (exit {result.returncode}): {error}\n{result.stdout[:2000]}")
 if warnings:
-    print(f"verify: {len(warnings)} Den unwired_export warning(s) are advisory")
+    print(f"verify: {len(warnings)} Marrow unwired_export warning(s) are advisory")
 PY
 # Tests and Python suites each inherit disposable user directories and no host
 # terminal, editor, Git, or agent settings.
-fixture=$(mktemp -d "${TMPDIR:-/tmp}/den-blood-verify.XXXXXXXX")
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/marrow-blood-verify.XXXXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
 system_path=$(getconf PATH)
 run_isolated() {
@@ -109,7 +109,7 @@ run_isolated() {
 # Blood tests use real project tools and other tools on PATH, such as Node.
 run_isolated blood-test "$PATH" env BLOOD_PKG_CACHE="$blood_pkg_cache" "$blood" test --frozen
 mkdir -p .blood
-run "$blood" build --frozen -o .blood/den
+run "$blood" build --frozen -o .blood/marrow
 
 # Pass only the resolved project tools to the picker PTY's clean PATH, not
 # their whole directories (e.g. Homebrew or a user-specific install). Create
@@ -131,16 +131,16 @@ run_python_script_on_path() {
 run_python_script() {
     run_python_script_on_path "$system_path" "$@"
 }
-run_python_script lsp-pty.py .blood/den
-run_python_script completion-pty.py .blood/den
-run_python_script refactor-pty.py .blood/den
+run_python_script lsp-pty.py .blood/marrow
+run_python_script completion-pty.py .blood/marrow
+run_python_script refactor-pty.py .blood/marrow
 
 # The dedicated LSP PTY supplies its own private PATH. Other PTYs exercise
 # unrelated workflows, some with their own clean environment, so disable LSP
 # in the launcher rather than relying on a variable surviving those harnesses.
-without_lsp="$fixture/den-without-lsp"
-ln -s -- "$PWD/.blood/den" "$without_lsp.den"
-printf '%s\n' '#!/bin/sh' 'export DEN_LSP=off' 'exec "$0.den" "$@"' > "$without_lsp"
+without_lsp="$fixture/marrow-without-lsp"
+ln -s -- "$PWD/.blood/marrow" "$without_lsp.marrow"
+printf '%s\n' '#!/bin/sh' 'export MARROW_LSP=off' 'exec "$0.marrow" "$@"' > "$without_lsp"
 chmod +x -- "$without_lsp"
 run_python_script interactive-pty.py "$without_lsp"
 run_python_script clipboard-pty.py "$without_lsp"
@@ -155,10 +155,10 @@ run_python_script_on_path "$picker_path" wrap-pty.py "$without_lsp"
 run_python_script markdown-pty.py "$without_lsp"
 run_python_script follow-pty.py "$without_lsp"
 # The Pi test supplies its own offline node double and absolute bridge override.
-UV_OFFLINE=1 run_python_script pi-pty.py "$PWD/.blood/den"
-UV_OFFLINE=1 run_python_script_on_path "$picker_path" path-pty.py "$PWD/.blood/den"
+UV_OFFLINE=1 run_python_script pi-pty.py "$PWD/.blood/marrow"
+UV_OFFLINE=1 run_python_script_on_path "$picker_path" path-pty.py "$PWD/.blood/marrow"
 # This suite supplies only its fake curl (and tripwires) on the child's PATH.
-run_python_script web-pty.py "$PWD/.blood/den"
+run_python_script web-pty.py "$PWD/.blood/marrow"
 run_python_script navigation-pty.py "$without_lsp"
 run_python_script_on_path "$picker_path" picker-pty.py "$without_lsp"
 # Explorer isolates the child PATH further and never runs the system gio.
@@ -188,4 +188,4 @@ if [[ -n $rust_binary ]]; then
     run_isolated parity-pty "$system_path" "$python" scripts/parity-pty.py \
         --rust-binary "$rust_binary" --blood-binary "$without_lsp"
 fi
-printf '\nBlood Den verification passed.\n'
+printf '\nBlood Marrow verification passed.\n'

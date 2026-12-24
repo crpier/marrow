@@ -1,4 +1,4 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const WARM_SERVERS: u64 = 4
 const LSP_POLL_NS: u64 = 12_000_000
@@ -7,17 +7,17 @@ const INDEX_WAIT_NS: u64 = 12_000_000_000
 const COMPLETION_READY_NS: u64 = 8_000_000_000
 
 @derive(Copy, Eq)
-struct LspRevision { id: den.buffers.Id, revision: u64 }
+struct LspRevision { id: marrow.buffers.Id, revision: u64 }
 
 struct LspStamp { path: str, source: LspRevision }
 struct LspSnapshot { stamp: LspStamp, text: str, clean: bool }
 struct LspWorkspace {
-    epoch: u64, root: str, language: den.lsp.Language, sent: Vec<LspStamp>,
+    epoch: u64, root: str, language: marrow.lsp.Language, sent: Vec<LspStamp>,
     completion: bool, triggers: Vec<str>,
 }
 
 @derive(Copy, Eq)
-enum LspCommand { Navigate(den.lsp.Navigation), Hover, Rename, Actions, Complete { start: u64, trigger: CompletionReason }, Choose { batch: u64, item: u64 } }
+enum LspCommand { Navigate(marrow.lsp.Navigation), Hover, Rename, Actions, Complete { start: u64, trigger: CompletionReason }, Choose { batch: u64, item: u64 } }
 
 @derive(Copy, Eq)
 enum CompletionReason { Invoked, Character(u32), Incomplete }
@@ -26,7 +26,7 @@ enum CompletionReason { Invoked, Character(u32), Incomplete }
 struct LspQuery {
     generation: u64,
     command: LspCommand,
-    origin: den.picker_ui.Origin,
+    origin: marrow.picker_ui.Origin,
 }
 
 struct LspUpdate {
@@ -43,20 +43,20 @@ enum LspReply {
     Ready(LspWorkspace),
     Applied(u64),
     Failed(u64, str),
-    Result { query: LspQuery, rows: Vec<LspRow>, files: Vec<den.buffers.LspFile> = [], problem: str = "" },
+    Result { query: LspQuery, rows: Vec<LspRow>, files: Vec<marrow.buffers.LspFile> = [], problem: str = "" },
     Help { query: LspQuery, text: str },
     Suggestions { query: LspQuery, epoch: u64, rows: Vec<ServerSuggestion>, incomplete: bool },
-    Accepted { query: LspQuery, epoch: u64, edit: Option<den.editing.InsertCompletion>, signature: str = "" },
+    Accepted { query: LspQuery, epoch: u64, edit: Option<marrow.editing.InsertCompletion>, signature: str = "" },
     EditReview { query: LspQuery, epoch: u64, proposals: Vec<EditProposal> },
     CheckedEdits { query: LspQuery, epoch: u64, result: Result<Vec<CheckedEdit>, str> },
-    Findings { source: LspRevision, items: Vec<den.lsp.Diagnostic>, workspace: Vec<LspRevision> },
+    Findings { source: LspRevision, items: Vec<marrow.lsp.Diagnostic>, workspace: Vec<LspRevision> },
 }
 
 struct Server {
-    session: den.lsp.Session,
+    session: marrow.lsp.Session,
     sent: Vec<LspStamp> = [],
     excluded: Set<str> = Set.new(),
-    fixes: Map<str, den.lsp.Diagnostics> = Map.new(),
+    fixes: Map<str, marrow.lsp.Diagnostics> = Map.new(),
     indexing: bool = false,
     /// A session remains warm when unfocused; only the last selected one receives updates.
     used: u64,
@@ -136,7 +136,7 @@ fn LspWorker.focus(mut w: LspWorker, epoch: u64, move path: str,
     w.completion_retry = .None
     if w.path.is_empty() { w.published = true; return }
     try {
-        let .Some(language) = den.lsp.Language.for_path(w.path) else { return }
+        let .Some(language) = marrow.lsp.Language.for_path(w.path) else { return }
         let .Some(root) = language.workspace_root(w.path)? else {
             let _ = replies.send(.Failed(epoch, ""))
             return
@@ -154,7 +154,7 @@ fn LspWorker.focus(mut w: LspWorker, epoch: u64, move path: str,
             if move w.servers.try_remove(oldest) is .Some(evicted) { shutdown_servers([move evicted]) }
         }
         if work.is_closed() { return }
-        let session = den.lsp.Session.start(language, root)?
+        let session = marrow.lsp.Session.start(language, root)?
         w.servers.push(Server { session: move session, used: epoch })
     } catch { e => { let _ = replies.send(.Failed(epoch, lsp_problem(e))) } }
 }
@@ -198,7 +198,7 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
                                 w.servers[i].fixes.insert(batch.path.clone(), batch.clone())
                             }
                             let _ = replies.send(.Findings { source, workspace: move workspace,
-                                items: den.lsp.Diagnostics.into_entries(move batch) })
+                                items: marrow.lsp.Diagnostics.into_entries(move batch) })
                         }
                     },
                     .Reply { ticket, result } => {
@@ -298,17 +298,17 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
             },
             .Rename => w.servers[active].session.rename_for_review(w.path, origin.revision, origin.cursor, w.rename, LOOKUP_NS)?,
             .Actions => {
-                let batch: Option<den.lsp.Diagnostics> = server.fixes.get_cloned(w.path)
+                let batch: Option<marrow.lsp.Diagnostics> = server.fixes.get_cloned(w.path)
                 w.servers[active].session.actions_for_review(w.path, origin.revision, origin.cursor, batch, LOOKUP_NS)?
             },
             .Complete { start, trigger } => {
-                let request: den.lsp.CompletionTrigger = match trigger {
+                let request: marrow.lsp.CompletionTrigger = match trigger {
                     .Character(code) => .Character(std.text.from_scalar(code)),
-                    .Invoked => den.lsp.CompletionTrigger.Invoked,
+                    .Invoked => marrow.lsp.CompletionTrigger.Invoked,
                     .Incomplete => .Incomplete,
                 }
                 w.servers[active].session.request_synced_completion(w.path, origin.revision,
-                    den.lsp.ByteSpan { start, end: origin.cursor }, request, LOOKUP_NS)?
+                    marrow.lsp.ByteSpan { start, end: origin.cursor }, request, LOOKUP_NS)?
             },
             .Choose { .. } => 0, // dispatched before entering the request path
         })
@@ -328,7 +328,7 @@ fn apply_lsp_update(mut server: Server, update: LspUpdate, focus: str, work: std
         let _ = server.fixes.remove(path)
     }
     let language = server.session.language()
-    let member = if language == .Rust { den.lsp.cargo_member(focus) } else { Option<str>.None }
+    let member = if language == .Rust { marrow.lsp.cargo_member(focus) } else { Option<str>.None }
     let metadata_deadline = std.sys.Clock.now() + 180_000_000
     for snap in update.snapshots {
         if work.is_closed() { return }
@@ -352,11 +352,11 @@ fn apply_lsp_update(mut server: Server, update: LspUpdate, focus: str, work: std
 }
 
 fn shares_cargo_member(path: str, focus: Option<str>, root: str) -> bool needs { std.sys.Fs } {
-    let .Some(member) = den.lsp.cargo_member(path) else { return false }
+    let .Some(member) = marrow.lsp.cargo_member(path) else { return false }
     member == root || (focus is .Some(known) && member == known)
 }
 
-fn lsp_companion(language: den.lsp.Language, path: str, member: Option<str>, root: str, deadline: u64) -> Option<bool>
+fn lsp_companion(language: marrow.lsp.Language, path: str, member: Option<str>, root: str, deadline: u64) -> Option<bool>
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if language == .Rust {
         if shares_cargo_member(path, member, root) { return .Some(true) }
@@ -390,7 +390,7 @@ fn abort_lsp_server(move entry: Option<Server>) needs { std.sys.Process } {
     match move entry {
         .Some(server) => {
             let Server { session, .. } = move server
-            den.lsp.Session.abort(move session)
+            marrow.lsp.Session.abort(move session)
         },
         .None => (),
     }

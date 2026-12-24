@@ -1,9 +1,9 @@
-namespace den.frontend
+namespace marrow.frontend
 
 struct QuickfixUi {
-    search: Option<den.prompt.Prompt> = .None,
+    search: Option<marrow.prompt.Prompt> = .None,
     visit: Option<QuickfixVisit> = .None,
-    handoff: Option<den.picker_ui.Handoff> = .None,
+    handoff: Option<marrow.picker_ui.Handoff> = .None,
     selection: Vec<QuickfixSelection> = [],
     batch: Option<QuickfixBatch> = .None,
     offer: Option<QuickfixOffer> = .None,
@@ -16,11 +16,11 @@ struct QuickfixUi {
     count: u64 = 1,
 }
 
-fn Session.pin_quickfix(mut s: Session, plan: den.picker.PinPlan, body: den.layout.Area, launch: str,
-    now: u64) needs { std.sys.Fs } fails { den.picker.Error }
+fn Session.pin_quickfix(mut s: Session, plan: marrow.picker.PinPlan, body: marrow.layout.Area, launch: str,
+    now: u64) needs { std.sys.Fs } fails { marrow.picker.Error }
 {
     if s.pi_tab() || s.diff_list_focused() { fail picker_open_error("Focus a source editor before pinning Quickfix") }
-    let entries = Vec.with_capacity<den.quickfix.Entry>(std.num.min(plan.count, den.quickfix.MAX_ENTRIES))
+    let entries = Vec.with_capacity<marrow.quickfix.Entry>(std.num.min(plan.count, marrow.quickfix.MAX_ENTRIES))
     let base = if launch.ends_with("/") { launch.clone() } else { "$launch/" }
     for i in 0..plan.count {
         let .Some(candidate) = s.picker.control.picker().pin_row(i) else { continue }
@@ -45,7 +45,7 @@ fn Session.pin_quickfix(mut s: Session, plan: den.picker.PinPlan, body: den.layo
             },
             _ => continue,
         }
-        if !den.files.safe_local_path(path) { continue }
+        if !marrow.files.safe_local_path(path) { continue }
         // A dirty-overlay hit is not eligible once its displayed source line
         // changes or disappears. Disk hits retain their captured evidence.
         if candidate.status == "modified" && target is .Location(loc) {
@@ -53,8 +53,8 @@ fn Session.pin_quickfix(mut s: Session, plan: den.picker.PinPlan, body: den.layo
             let .Some(buffer) = s.buffers.get(id) else { continue }
             if loc.offset_in(buffer.editor().source()).is_none() { continue }
         }
-        if entries.len() == den.quickfix.MAX_ENTRIES { fail picker_open_error("Quickfix is limited to 4,096 local locations") }
-        let escaped = den.project.path_label(std.path.OsPath.from_str(if path.starts_with(base) {
+        if entries.len() == marrow.quickfix.MAX_ENTRIES { fail picker_open_error("Quickfix is limited to 4,096 local locations") }
+        let escaped = marrow.project.path_label(std.path.OsPath.from_str(if path.starts_with(base) {
             path[base.len()..path.len()]
         } else { path }))
         let label = if terminal.has_term_hazard(escaped) { terminal.sanitize_visible(escaped) } else { move escaped }
@@ -62,9 +62,9 @@ fn Session.pin_quickfix(mut s: Session, plan: den.picker.PinPlan, body: den.layo
             let excerpt = if target is .Diagnostic(_) || !loc.complete { candidate.detail.clone() } else { "" }
             let captured: Option<str> = if target is .Diagnostic(hit) { s.diagnostic_picker_line(hit) }
                 else if loc.complete { .Some(loc.expected.clone()) } else { .None }
-            den.quickfix.Entry { path: move path, label: move label, line: loc.line, column: loc.column,
+            marrow.quickfix.Entry { path: move path, label: move label, line: loc.line, column: loc.column,
                 captured: move captured, excerpt: move excerpt }
-        } else { den.quickfix.Entry { path: move path, label: move label } }
+        } else { marrow.quickfix.Entry { path: move path, label: move label } }
         entries.push(move entry)
     }
     if entries.is_empty() { fail picker_open_error("No eligible local file locations to pin") }
@@ -76,13 +76,13 @@ fn Session.pin_quickfix(mut s: Session, plan: den.picker.PinPlan, body: den.layo
     if s.show_quickfix(body, now) { s.notify("Pinned $count Quickfix entries", now) }
 }
 
-fn Session.quickfix_pane(s: Session, pane: den.layout.PaneId) -> bool {
+fn Session.quickfix_pane(s: Session, pane: marrow.layout.PaneId) -> bool {
     let .Some(window) = s.workspace.window(pane) else { return false }
     let .Some(buffer) = s.buffers.get(window.current.item) else { return false }
     !buffer.read_only() && !buffer.pi_private()
 }
 
-fn Session.quickfix_editor(s: Session) -> Option<den.layout.PaneId> {
+fn Session.quickfix_editor(s: Session) -> Option<marrow.layout.PaneId> {
     let q = s.workspace.quickfix()
     if q.last_editor is .Some(pane) && s.quickfix_pane(pane) { return .Some(pane) }
     if s.quickfix_pane(s.active.pane) { return .Some(s.active.pane) }
@@ -90,7 +90,7 @@ fn Session.quickfix_editor(s: Session) -> Option<den.layout.PaneId> {
     .None
 }
 
-fn Session.show_quickfix(mut s: Session, body: den.layout.Area, now: u64) -> bool {
+fn Session.show_quickfix(mut s: Session, body: marrow.layout.Area, now: u64) -> bool {
     if !(s.workspace.quickfix().list is .Some(list) && !list.entries.is_empty()) {
         s.notify("No Quickfix entries in this tab", now)
         return false
@@ -102,7 +102,7 @@ fn Session.show_quickfix(mut s: Session, body: den.layout.Area, now: u64) -> boo
     s.cancel_search()
     s.completion.menu = .None
     let editor = s.quickfix_editor()
-    let pane: Option<den.layout.PaneId> = if s.quickfix_pane(s.active.pane) { .Some(s.active.pane) } else { editor }
+    let pane: Option<marrow.layout.PaneId> = if s.quickfix_pane(s.active.pane) { .Some(s.active.pane) } else { editor }
     let q = s.workspace.take_quickfix()
     q.visible = true
     q.focused = true
@@ -126,7 +126,7 @@ fn Session.leave_quickfix(mut s: Session, hide: bool) {
     s.quickfix.offer = .None
 }
 
-fn Session.quickfix_toggle(mut s: Session, body: den.layout.Area, now: u64) {
+fn Session.quickfix_toggle(mut s: Session, body: marrow.layout.Area, now: u64) {
     if s.workspace.quickfix().visible { s.leave_quickfix(true) }
     else { let _ = s.show_quickfix(body, now) }
     s.quickfix.draining = true
@@ -158,10 +158,10 @@ fn Session.quickfix_delete(mut s: Session, row: u64) {
 }
 
 fn Session.quickfix_ex(mut s: Session, draft: str, name: str, arg: str,
-    body: den.layout.Area, now: u64) -> bool needs { std.sys.Fs }
+    body: marrow.layout.Area, now: u64) -> bool needs { std.sys.Fs }
 {
     if arg.is_empty() && name is "qolder" | "qnewer" | "qswap" {
-        let how: den.quickfix.History = match name { "qolder" => .Older, "qnewer" => .Newer, _ => .Swap }
+        let how: marrow.quickfix.History = match name { "qolder" => .Older, "qnewer" => .Newer, _ => .Swap }
         let q = s.workspace.take_quickfix()
         let changed = q.history(how)
         s.workspace.put_quickfix(move q)
@@ -175,7 +175,7 @@ fn Session.quickfix_ex(mut s: Session, draft: str, name: str, arg: str,
         let q = s.workspace.take_quickfix()
         if move q.list.take() is .Some(list) { list.search.hide(); q.list = .Some(move list) }
         s.workspace.put_quickfix(move q)
-    } else if den.windows.parse_command(draft) is .Some(command) {
+    } else if marrow.windows.parse_command(draft) is .Some(command) {
         match command {
             .Close | .Quit { all: false, .. } => { s.leave_quickfix(true); s.quickfix.draining = true },
             .Quit { all: true, .. } | .CycleTab { .. } | .CloseTab => {

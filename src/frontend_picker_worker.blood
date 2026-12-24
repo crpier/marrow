@@ -1,16 +1,16 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const INPUT_WORK_POLL_NS: u64 = 8_000_000
 
 struct PickerResolve {
     serial: u64,
-    facts: den.project.Facts,
+    facts: marrow.project.Facts,
 }
 
 struct PickerDiscovery {
-    ticket: den.picker.Ticket,
-    source: den.picker.Source,
-    overlays: Vec<den.project.Overlay> = [],
+    ticket: marrow.picker.Ticket,
+    source: marrow.picker.Source,
+    overlays: Vec<marrow.project.Overlay> = [],
 }
 
 enum PickerWork { Resolve(PickerResolve), Discover(PickerDiscovery) }
@@ -18,14 +18,14 @@ enum PickerWork { Resolve(PickerResolve), Discover(PickerDiscovery) }
 // Picker discovery and local search cannot both own the input. Reuse the
 // bounded mailbox, but keep their separate notions of a current request.
 enum InputWork { Picker(PickerWork), Search(SearchWork), CommandHistory(str),
-    InsertPath(InsertPathWork), CommandPath(den.prompt.PathRequest), Quickfix(QuickfixWork), QuickfixPreview(QuickfixPreviewWork) }
+    InsertPath(InsertPathWork), CommandPath(marrow.prompt.PathRequest), Quickfix(QuickfixWork), QuickfixPreview(QuickfixPreviewWork) }
 enum InputReply {
-    Scope(u64, Result<den.project.Scope, den.project.Error>),
-    Rows(den.picker.Ticket, Result<Vec<den.picker.Candidate>, den.picker.Error>),
+    Scope(u64, Result<marrow.project.Scope, marrow.project.Error>),
+    Rows(marrow.picker.Ticket, Result<Vec<marrow.picker.Candidate>, marrow.picker.Error>),
     Search(SearchReply),
-    CommandHistory(Result<den.prompt.Commands, str>),
-    InsertPath(u64, Vec<den.prompt.PathMatch>),
-    CommandPath(den.prompt.PathReply),
+    CommandHistory(Result<marrow.prompt.Commands, str>),
+    InsertPath(u64, Vec<marrow.prompt.PathMatch>),
+    CommandPath(marrow.prompt.PathReply),
     Quickfix(QuickfixReply),
     QuickfixPreview(QuickfixPreviewReply),
 }
@@ -43,16 +43,16 @@ fn input_worker(requests: std.sync.Channel<InputWork>, replies: std.sync.Channel
             .Quickfix(job) => InputReply.Quickfix(job.run()),
             .QuickfixPreview(job) => InputReply.QuickfixPreview(job.run()),
             .CommandHistory(root) => InputReply.CommandHistory(load_commands(root)),
-            .InsertPath(job) => InputReply.InsertPath(job.ticket, den.prompt.scan_paths(job.directory, job.query, job.spelling)),
+            .InsertPath(job) => InputReply.InsertPath(job.ticket, marrow.prompt.scan_paths(job.directory, job.query, job.spelling)),
             .CommandPath(job) => InputReply.CommandPath(job.run()),
         }
         if replies.send(move reply) is .Err(_) { return }
     }
 }
 
-fn drive_with_input_worker(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, wall: u64) -> bool
+fn drive_with_input_worker(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, wall: u64) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks,
-        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, den.explorer.RenameSys }
+        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, marrow.explorer.RenameSys }
 {
     let requests = std.sync.Channel.new<InputWork>(1)
     let replies = std.sync.Channel.new<InputReply>(1)
@@ -76,7 +76,7 @@ fn drive_with_input_worker(mut host: terminal.Host, mut s: Session, mut t: Termi
 }
 
 fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>,
-    replies: std.sync.Channel<InputReply>, t: TerminalUi, roam: den.roam.Client, now: u64) -> bool
+    replies: std.sync.Channel<InputReply>, t: TerminalUi, roam: marrow.roam.Client, now: u64) -> bool
 {
     let changed = false
     if move replies.try_recv() is .Ok(reply) {
@@ -150,7 +150,7 @@ fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>
             let ready = match move job {
                 .Discover(discover) => {
                     if discover.source is .Grep(req) && !req.disk_only {
-                        discover.overlays = den.picker.dirty_overlays(s.buffers, s.picker.ids.view_of())
+                        discover.overlays = marrow.picker.dirty_overlays(s.buffers, s.picker.ids.view_of())
                     }
                     PickerWork.Discover(move discover)
                 },

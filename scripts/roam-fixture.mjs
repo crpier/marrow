@@ -7,13 +7,13 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const home = process.env.HOME;
-assert(home && isAbsolute(home) && /^\.den-roam-\.blood-tmp-\d+-\d+$/.test(basename(home)));
+assert(home && isAbsolute(home) && /^\.marrow-roam-\.blood-tmp-\d+-\d+$/.test(basename(home)));
 for (const variable of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'TMPDIR']) {
   assert(process.env[variable]?.startsWith(`${home}/`));
 }
-assert(!process.env.DEN_ROAM_BRIDGE && !process.env.NODE_OPTIONS);
-const scenario = process.env.DEN_FAKE_SCENARIO;
-const person = process.env.DEN_FAKE_PERSON;
+assert(!process.env.MARROW_ROAM_BRIDGE && !process.env.NODE_OPTIONS);
+const scenario = process.env.MARROW_FAKE_SCENARIO;
+const person = process.env.MARROW_FAKE_PERSON;
 const mode = process.argv[2];
 const log = (value) => appendFileSync(join(home, 'actions'), `${JSON.stringify(value)}\n`);
 const line = (event) => `${JSON.stringify(event)}\n`;

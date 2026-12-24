@@ -1,6 +1,6 @@
 /// Embedded terminal buffer lifecycle and input routing. The frontend owns pane
 /// geometry, document focus, guard prompts, and painting the shared status row.
-namespace den.terminals
+namespace marrow.terminals
 
 pub const MAX_TERMINALS: u64 = 16
 priv const BUSY_NS: u64 = 4_000_000
@@ -26,7 +26,7 @@ pub enum Error {
     IdsExhausted,
     BottomExists,
     Missing,
-    Config(den.config.Error),
+    Config(marrow.config.Error),
     Io(std.sys.IoError),
 }
 
@@ -71,7 +71,7 @@ pub struct Turn {
 priv struct Job {
     id: TerminalId,
     placement: Placement,
-    session: den.shell.Session,
+    session: marrow.shell.Session,
     in_input: bool = true,
     escape_prefix: bool = false,
     g_prefix: bool = false,
@@ -165,9 +165,9 @@ pub fn Terminals.hide(mut t: Terminals, placement: Placement) -> bool {
     true
 }
 
-/// Resolve configured shell paths from Den's absolute launch directory; `cwd`
+/// Resolve configured shell paths from Marrow's absolute launch directory; `cwd`
 /// is where the child runs. Fork/exec may wait. No buffer is installed on error.
-pub fn Terminals.open_shell(mut t: Terminals, config: den.config.Config, launch_dir: str,
+pub fn Terminals.open_shell(mut t: Terminals, config: marrow.config.Config, launch_dir: str,
     cwd: str, size: vt.GridSize, placement: Placement) -> TerminalId
     needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
     let program = try { config.resolve_shell(launch_dir)? } catch { e => fail .Config(move e) }
@@ -180,7 +180,7 @@ pub fn Terminals.open_program(mut t: Terminals, program: str, args: [str], cwd: 
     size: vt.GridSize, placement: Placement) -> TerminalId
     needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { Error } {
     let id = t.next_id(placement)?
-    let session = try { den.shell.Session.spawn(program, args, cwd, size)? }
+    let session = try { marrow.shell.Session.spawn(program, args, cwd, size)? }
         catch { e => fail .Io(move e) }
     t.install(id, placement, move session)
     id
@@ -195,8 +195,8 @@ priv fn Terminals.next_id(t: Terminals, placement: Placement) -> TerminalId fail
 
 /// Install a freshly spawned Session returned by a worker. If the editor filled
 /// the slot in the meantime, the rejected session is returned for explicit reap.
-pub fn Terminals.attach(mut t: Terminals, placement: Placement, move session: den.shell.Session)
-    -> Result<TerminalId, (Error, den.shell.Session)> {
+pub fn Terminals.attach(mut t: Terminals, placement: Placement, move session: marrow.shell.Session)
+    -> Result<TerminalId, (Error, marrow.shell.Session)> {
     let available = try t.next_id(placement)
     match move available {
         .Ok(id) => { t.install(id, placement, move session); .Ok(id) },
@@ -204,7 +204,7 @@ pub fn Terminals.attach(mut t: Terminals, placement: Placement, move session: de
     }
 }
 
-priv fn Terminals.install(mut t: Terminals, id: TerminalId, placement: Placement, move session: den.shell.Session) {
+priv fn Terminals.install(mut t: Terminals, id: TerminalId, placement: Placement, move session: marrow.shell.Session) {
     let in_input = session.accepts_input()
     t.jobs.push_linear(Job { id, placement, session: move session, in_input })
     t.next = if id.serial == u64.MAX { .None } else { .Some(id.serial + 1) }
@@ -214,7 +214,7 @@ priv fn Terminals.install(mut t: Terminals, id: TerminalId, placement: Placement
 
 /// Hide, reveal, or lazily launch the bottom shell. `size` is only used for new
 /// jobs: the frontend resizes existing visible jobs after laying out its panes.
-pub fn Terminals.toggle_bottom(mut t: Terminals, config: den.config.Config, launch_dir: str,
+pub fn Terminals.toggle_bottom(mut t: Terminals, config: marrow.config.Config, launch_dir: str,
     size: vt.GridSize) -> Option<TerminalId>
     needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
     if t.hide(.Bottom) { return .None }
@@ -227,14 +227,14 @@ pub fn Terminals.toggle_bottom(mut t: Terminals, config: den.config.Config, laun
 pub fn Terminals.close(mut t: Terminals, id: TerminalId) -> bool needs { pty.PtySys, std.os.Libc } {
     let old = t.detach(id)
     if move old is .Some(session) {
-        let _ = den.shell.Session.shutdown(move session)
+        let _ = marrow.shell.Session.shutdown(move session)
         true
     } else { false }
 }
 
 /// Remove a buffer without reaping: transfer the session to a shutdown worker
-/// or consume it inline with `den.shell.Session.shutdown(move session)`.
-pub fn Terminals.detach(mut t: Terminals, id: TerminalId) -> Option<den.shell.Session> {
+/// or consume it inline with `marrow.shell.Session.shutdown(move session)`.
+pub fn Terminals.detach(mut t: Terminals, id: TerminalId) -> Option<marrow.shell.Session> {
     let .Some(at) = t.index(id) else { return .None }
     if t.full == .Some(id) { let _ = t.hide(.Full) }
     if t.bottom == .Some(id) { let _ = t.hide(.Bottom); t.bottom = .None }
@@ -247,7 +247,7 @@ pub fn Terminals.detach(mut t: Terminals, id: TerminalId) -> Option<den.shell.Se
 
 priv fn stop(move j: Job) needs { pty.PtySys, std.os.Libc } {
     let Job { session, .. } = move j
-    let _ = den.shell.Session.shutdown(move session)
+    let _ = marrow.shell.Session.shutdown(move session)
 }
 
 /// Consume the manager on every exit path. Restore the outer Host before waiting
@@ -319,15 +319,15 @@ pub fn Terminals.resize(mut t: Terminals, id: TerminalId, size: vt.GridSize) -> 
 /// Compose cells only, in the supplied body rectangle. Paint other panes and
 /// the status row separately; apply only the focused caret after composing.
 pub fn Terminals.paint(mut t: Terminals, id: TerminalId, mut screen: terminal.Screen,
-    area: ui.tokens.Area, colors: den.terminal_view.Colors) -> Option<den.terminal_view.ScreenCaret> {
+    area: ui.tokens.Area, colors: marrow.terminal_view.Colors) -> Option<marrow.terminal_view.ScreenCaret> {
     if t.visible(.Full) != .Some(id) && t.visible(.Bottom) != .Some(id) { return .None }
     let .Some(at) = t.index(id) else { return .None }
     t.jobs[at].session.snapshot_into(mut t.frame)
     let job = t.jobs[at]
-    let caret: den.terminal_view.Caret = if t.focus != .Some(id) { .Hidden }
+    let caret: marrow.terminal_view.Caret = if t.focus != .Some(id) { .Hidden }
         else if job.in_input { .Program }
         else { .Inspection { row: job.row, col: job.caret_col(), shape: .Block } }
-    den.terminal_view.paint(mut screen, area, job.session.terminal(), t.frame, colors, caret, [])
+    marrow.terminal_view.paint(mut screen, area, job.session.terminal(), t.frame, colors, caret, [])
 }
 
 /// Read an individual viewport row, including retained scrollback when scrolled.
@@ -419,7 +419,7 @@ priv fn Job.handle(mut j: Job, event: terminal.Event, input: [u8]) -> Route fail
         j.escape_prefix = false
         if event is .Key { code, mods, key, .. } && prefix_key(mods, code, key) { return .Handled }
     }
-    let _ = den.terminal_view.forward(mut j.session, event, input)?
+    let _ = marrow.terminal_view.forward(mut j.session, event, input)?
     .Handled
 }
 

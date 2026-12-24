@@ -1,7 +1,7 @@
-namespace den.frontend
+namespace marrow.frontend
 
 struct LspRow {
-    location: den.picker.Location,
+    location: marrow.picker.Location,
     label: str,
     source: Option<LspRevision> = .None,
     disk: Option<std.sys.Stat> = .None,
@@ -32,13 +32,13 @@ fn LspLines.end(lines: LspLines, text: str) -> u64 {
     if end > lines.start && text.byte(end - 1) == '\r' { end - 1 } else { end }
 }
 
-struct LspPoint { path: str, position: den.lsp.Position }
+struct LspPoint { path: str, position: marrow.lsp.Position }
 
-fn inspection_reply(server: Server, query: LspQuery, ticket: den.lsp.Ticket, move result: den.lsp.LookupResult,
+fn inspection_reply(server: Server, query: LspQuery, ticket: marrow.lsp.Ticket, move result: marrow.lsp.LookupResult,
     generation: std.sync.Atomic<u64>, state: Option<str>) -> LspReply needs { std.sys.Fs } {
     let (rows, files) = match move result {
         .Locations(locations) => lsp_location_rows(server, locations.view_of(), ticket.encoding, query.generation, generation, state),
-        .Symbols(symbols) => (lsp_symbol_rows(server, ticket.path, symbols.view_of()), Vec.new<den.buffers.LspFile>()),
+        .Symbols(symbols) => (lsp_symbol_rows(server, ticket.path, symbols.view_of()), Vec.new<marrow.buffers.LspFile>()),
         .Hover(help) => return .Help { query, text: if move help is .Some(hover) { hover_text(move hover) } else { "" } },
         .TimedOut => return .Result { query, rows: [], problem: "Language server lookup timed out" },
         .ServerError(_) => return .Result { query, rows: [], problem: "Language server rejected the lookup" },
@@ -47,8 +47,8 @@ fn inspection_reply(server: Server, query: LspQuery, ticket: den.lsp.Ticket, mov
     .Result { query, rows: move rows, files: move files }
 }
 
-fn lsp_location_rows(server: Server, locations: [den.lsp.Location], encoding: den.lsp.Encoding, token: u64,
-    generation: std.sync.Atomic<u64>, state: Option<str>) -> (Vec<LspRow>, Vec<den.buffers.LspFile>) needs { std.sys.Fs } {
+fn lsp_location_rows(server: Server, locations: [marrow.lsp.Location], encoding: marrow.lsp.Encoding, token: u64,
+    generation: std.sync.Atomic<u64>, state: Option<str>) -> (Vec<LspRow>, Vec<marrow.buffers.LspFile>) needs { std.sys.Fs } {
     let points: Vec<LspPoint> = []
     for loc in locations {
         if token != generation.load(.Acquire) { return ([], []) }
@@ -70,7 +70,7 @@ fn lsp_location_rows(server: Server, locations: [den.lsp.Location], encoding: de
         else { a.position.character.cmp(b.position.character) }
     })
     let rows: Vec<LspRow> = []
-    let files: Vec<den.buffers.LspFile> = []
+    let files: Vec<marrow.buffers.LspFile> = []
     let remaining = LSP_DESTINATION_BYTES
     let undo_budget = LSP_UNDO_BYTES
     let i = 0u64
@@ -85,8 +85,8 @@ fn lsp_location_rows(server: Server, locations: [den.lsp.Location], encoding: de
             add_location_rows(mut rows, path, text, group, encoding, lsp_stamp(server, path), .None)
         } else {
             let .Some(stat) = regular_entry(path) else { continue }
-            if files.len() == 64 || stat.len > remaining || stat.len > den.lsp.MAX_SOURCE_BYTES { continue }
-            let undo_bytes = den.history.lsp_undo_size(state, path)
+            if files.len() == 64 || stat.len > remaining || stat.len > marrow.lsp.MAX_SOURCE_BYTES { continue }
+            let undo_bytes = marrow.history.lsp_undo_size(state, path)
             if undo_bytes > undo_budget { continue }
             undo_budget -= undo_bytes
             remaining -= stat.len
@@ -94,7 +94,7 @@ fn lsp_location_rows(server: Server, locations: [den.lsp.Location], encoding: de
                 let count = rows.len()
                 add_location_rows(mut rows, path, text, group, encoding, .None, .Some(stat))
                 if rows.len() != count && token == generation.load(.Acquire) {
-                    files.push(den.buffers.prepare_lsp_file(path, move text, stat, state))
+                    files.push(marrow.buffers.prepare_lsp_file(path, move text, stat, state))
                 }
             }
         }
@@ -119,9 +119,9 @@ fn lsp_stamp(server: Server, path: str) -> Option<LspRevision> {
     .None
 }
 
-fn add_location_rows(mut rows: Vec<LspRow>, path: str, text: str, points: [LspPoint], encoding: den.lsp.Encoding,
+fn add_location_rows(mut rows: Vec<LspRow>, path: str, text: str, points: [LspPoint], encoding: marrow.lsp.Encoding,
     source: Option<LspRevision>, disk: Option<std.sys.Stat>) {
-    // Den rows follow LF/CRLF. Do not silently interpret lone CR as LF, or
+    // Marrow rows follow LF/CRLF. Do not silently interpret lone CR as LF, or
     // map the subsequent LSP rows to the wrong lines in the editor.
     if lone_cr(text) { return }
     let lines = LspLines {}
@@ -132,7 +132,7 @@ fn add_location_rows(mut rows: Vec<LspRow>, path: str, text: str, points: [LspPo
         if !lines.seek(text, row) { break }
         let end = lines.end(text)
         let expected: view str = text[lines.start..end]
-        let .Some(column) = encoding.byte_offset(expected, den.lsp.Position { line: 0, character: point.position.character }, true) else { continue }
+        let .Some(column) = encoding.byte_offset(expected, marrow.lsp.Position { line: 0, character: point.position.character }, true) else { continue }
         if previous == .Some((row, column)) { continue }
         previous = .Some((row, column))
         rows.push(LspRow { location: lsp_picker_location(path, row, column, expected),
@@ -140,9 +140,9 @@ fn add_location_rows(mut rows: Vec<LspRow>, path: str, text: str, points: [LspPo
     }
 }
 
-priv fn lsp_picker_location(path: str, row: u64, column: u64, text: str) -> den.picker.Location {
+priv fn lsp_picker_location(path: str, row: u64, column: u64, text: str) -> marrow.picker.Location {
     let end = text.floor_char_boundary(std.num.min(text.len(), LSP_LINE_BYTES))
-    den.picker.Location { path: std.path.OsPath.from_str(path), line: row, column,
+    marrow.picker.Location { path: std.path.OsPath.from_str(path), line: row, column,
         expected: text[..end].clone(), complete: end == text.len() }
 }
 
@@ -158,7 +158,7 @@ fn lone_cr(text: str) -> bool {
 
 struct LspSymbol { label: str, offset: u64 }
 
-fn flatten_lsp_symbols(mut out: Vec<LspSymbol>, symbols: [den.lsp.Symbol], scope: str) {
+fn flatten_lsp_symbols(mut out: Vec<LspSymbol>, symbols: [marrow.lsp.Symbol], scope: str) {
     for symbol in symbols {
         let container = symbol.container ?? scope
         let label = if container.is_empty() { symbol.name.clone() } else { "$container::${symbol.name}" }
@@ -167,7 +167,7 @@ fn flatten_lsp_symbols(mut out: Vec<LspSymbol>, symbols: [den.lsp.Symbol], scope
     }
 }
 
-fn lsp_symbol_rows(server: Server, path: str, symbols: [den.lsp.Symbol]) -> Vec<LspRow> {
+fn lsp_symbol_rows(server: Server, path: str, symbols: [marrow.lsp.Symbol]) -> Vec<LspRow> {
     let .Some(text) = server.session.synced_text(path) else { return [] }
     let .Some(stamp) = lsp_stamp(server, path) else { return [] }
     if lone_cr(text) || terminal.has_term_hazard(path) { return [] }

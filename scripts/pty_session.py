@@ -1,4 +1,4 @@
-"""Drive Den from a controlling PTY without third-party Python packages."""
+"""Drive Marrow from a controlling PTY without third-party Python packages."""
 
 import errno
 import fcntl

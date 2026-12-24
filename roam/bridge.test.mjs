@@ -22,7 +22,7 @@ async function signIn(server, person) {
   }, context);
   assert.equal(new URL(url).origin, origin);
   const device = await redeemLink(url);
-  const folder = join(server.home, 'den/roam');
+  const folder = join(server.home, 'marrow/roam');
   await mkdir(folder, { recursive: true, mode: 0o700 });
   await writeFile(join(folder, 'device.json'), JSON.stringify(device), { mode: 0o600 });
   return workspace;
@@ -74,7 +74,7 @@ test('bridge creates, chats, lists and reopens across processes', { timeout: 120
   t.after(() => server.close(context));
   const by = await owner(server, context);
   const workspace = await signIn(server, by);
-  const provider = await testModelProvider(server, { workspace, by, script: ['HELLO_ROAM', 'DEN_RECEIVED'] }, context);
+  const provider = await testModelProvider(server, { workspace, by, script: ['HELLO_ROAM', 'MARROW_RECEIVED'] }, context);
   const directory = join(server.home, 'checkout');
   await mkdir(directory);
 
@@ -108,11 +108,11 @@ test('bridge creates, chats, lists and reopens across processes', { timeout: 120
 
 // Optional: run the Rust editor itself in a controlling terminal.
 async function editorTest(t, server, directory, session, ...args) {
-  if (!process.env.DEN_BINARY) return;
+  if (!process.env.MARROW_BINARY) return;
   const editor = spawn('python3', [join(import.meta.dirname, '../scripts/roam-pty.py'),
-    process.env.DEN_BINARY, directory, session, ...args], {
+    process.env.MARROW_BINARY, directory, session, ...args], {
     stdio: 'inherit', env: { HOME: server.home, PATH: process.env.PATH,
-      DEN_ROAM_BRIDGE: join(import.meta.dirname, 'bridge.mjs') },
+      MARROW_ROAM_BRIDGE: join(import.meta.dirname, 'bridge.mjs') },
   });
   t.after(() => editor.kill());
   assert.deepEqual(await once(editor, 'close'), [0, null]);
@@ -246,10 +246,10 @@ test('bridge follows a reviewer comment, drafts a reply, resolves and reopens', 
   assert.equal(drafted.threads[0].draft, false);
   assert.match(drafted.threads[0].body, /Agent: REVIEW_NOTE\s+You \(draft\): REVIEW_DRAFT/);
   await editorTest(t, server, directory, session, 'reviews');
-  if (process.env.DEN_BINARY) {
+  if (process.env.MARROW_BINARY) {
     // Observe the editor's draft from a separate signed-in client.
-    const reply = await client.reviews(event => event.threads[0]?.body.includes('DEN_DRAFT'));
-    assert.match(reply.threads[0].body, /You \(draft\): DEN_DRAFT/);
+    const reply = await client.reviews(event => event.threads[0]?.body.includes('MARROW_DRAFT'));
+    assert.match(reply.threads[0].body, /You \(draft\): MARROW_DRAFT/);
     assert.match(reply.threads[0].body, /You \(draft\): REVIEW_DRAFT/);
   }
 

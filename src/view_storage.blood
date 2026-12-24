@@ -1,7 +1,7 @@
-namespace den.view
+namespace marrow.view
 
 @derive(Copy)
-struct DocumentText { flat: view str = "", storage: view den.text_store.Text, indexed: bool = false }
+struct DocumentText { flat: view str = "", storage: view marrow.text_store.Text, indexed: bool = false }
 
 fn DocumentText.len(doc: DocumentText) -> u64 { if doc.indexed { doc.storage.len() } else { doc.flat.len() } }
 fn DocumentText.byte(doc: DocumentText, at: u64) -> u8 { if doc.indexed { doc.storage.byte(at) } else { doc.flat.byte(at) } }
@@ -21,25 +21,25 @@ fn DocumentText.start_of(doc: DocumentText, row: u64, info: LineInfo, lines: Opt
     at
 }
 
-fn DocumentText.line(doc: DocumentText, row: u64, start: u64) -> den.text_store.Line {
+fn DocumentText.line(doc: DocumentText, row: u64, start: u64) -> marrow.text_store.Line {
     if doc.indexed {
         let text = doc.storage
-        return text.line(row) ?? den.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
+        return text.line(row) ?? marrow.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
     }
     let lf = line_feed(doc.flat, start)
-    den.text_store.Line { start, end: line_content_end(doc.flat, start, lf), next: if lf == doc.flat.len() { lf } else { lf + 1 } }
+    marrow.text_store.Line { start, end: line_content_end(doc.flat, start, lf), next: if lf == doc.flat.len() { lf } else { lf + 1 } }
 }
 
 // A projection fragment ends on a real grapheme boundary. Most fragments
 // borrow bytes directly; if a cluster straddles the cut, the next iteration
 // either borrows a new fragment or assembles just the indivisible cluster.
-fn fragment_end(text: den.text_store.Text, at: u64, chunk_len: u64, end: u64) -> u64 {
+fn fragment_end(text: marrow.text_store.Text, at: u64, chunk_len: u64, end: u64) -> u64 {
     let cut = at + chunk_len
     if cut == end { return cut }
     text.caret(cut, false)
 }
 
-fn storage_metrics(g: terminal.Grid, text: den.text_store.Text, line: den.text_store.Line, caret: u64,
+fn storage_metrics(g: terminal.Grid, text: marrow.text_store.Text, line: marrow.text_store.Line, caret: u64,
     mut scratch: str) -> (u64, u64)
 {
     let at = line.start
@@ -54,7 +54,7 @@ fn storage_metrics(g: terminal.Grid, text: den.text_store.Text, line: den.text_s
             at = cut
         } else {
             let next = text.next_from(at, mut scratch)
-            let ok = text.read_into(den.text_store.Span { start: at, end: next }, mut scratch)
+            let ok = text.read_into(marrow.text_store.Span { start: at, end: next }, mut scratch)
             assert ok
             let (column, width) = caret_metrics(g, scratch, 0, scratch.len(), caret - at, col)
             if caret < next { return (column, width) }
@@ -65,17 +65,17 @@ fn storage_metrics(g: terminal.Grid, text: den.text_store.Text, line: den.text_s
     (col, 1)
 }
 
-fn paint_storage_row(mut g: terminal.Grid, row: Row, text: den.text_store.Text, line: den.text_store.Line,
+fn paint_storage_row(mut g: terminal.Grid, row: Row, text: marrow.text_store.Text, line: marrow.text_store.Line,
     ink: DocumentInk, selection: SelectionPaint, search: Option<SearchPaint>, preview: Option<u64>,
-    source: Option<SourcePaint>, syntax: den.theme.SyntaxTheme, mut scratch: str)
+    source: Option<SourcePaint>, syntax: marrow.theme.SyntaxTheme, mut scratch: str)
 {
     paint_storage_fragment(mut g, row, text, line, line.start, line.end, true, false,
         ink, selection, search, preview, source, syntax, mut scratch)
 }
 
-fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: den.text_store.Text, line: den.text_store.Line,
+fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: marrow.text_store.Text, line: marrow.text_store.Line,
     from: u64, to: u64, last: bool, wrapped: bool, ink: DocumentInk, selection: SelectionPaint,
-    search: Option<SearchPaint>, preview: Option<u64>, source: Option<SourcePaint>, syntax: den.theme.SyntaxTheme,
+    search: Option<SearchPaint>, preview: Option<u64>, source: Option<SourcePaint>, syntax: marrow.theme.SyntaxTheme,
     mut scratch: str)
 {
     let clip = terminal.clip_rect(g)
@@ -117,7 +117,7 @@ fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: den.text_store.T
             at = cut
         } else {
             let next = text.next_from(at, mut scratch)
-            let ok = text.read_into(den.text_store.Span { start: at, end: next }, mut scratch)
+            let ok = text.read_into(marrow.text_store.Span { start: at, end: next }, mut scratch)
             assert ok
             let fragment = RowFragment { origin: at, to: scratch.len(), next: line.next, row_start: line.start,
                 column, last: last && next == to, wrapped }
@@ -129,8 +129,8 @@ fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: den.text_store.T
 }
 
 /// Indexed document with the pane's parked caret (no active selection).
-pub fn draw_storage_with_syntax(mut g: terminal.Grid, area: den.layout.Area, mut viewport: Viewport,
-    text: den.text_store.Text, cursor: u64, theme: den.theme.Theme, source: SourcePaint) -> DocumentCaret
+pub fn draw_storage_with_syntax(mut g: terminal.Grid, area: marrow.layout.Area, mut viewport: Viewport,
+    text: marrow.text_store.Text, cursor: u64, theme: marrow.theme.Theme, source: SourcePaint) -> DocumentCaret
 {
     let doc = DocumentText { flat: "", storage: text, indexed: true }
     paint_document(mut g, area, mut viewport, doc, cursor,
@@ -138,18 +138,18 @@ pub fn draw_storage_with_syntax(mut g: terminal.Grid, area: den.layout.Area, mut
 }
 
 /// Layout counterpart for directional focus before another frame is drawn.
-pub fn Viewport.storage_caret(v: Viewport, text: den.text_store.Text, cursor: u64, area: den.layout.Area) -> den.layout.Caret {
-    if area.width == 0 || area.height == 0 { return den.layout.Caret {} }
+pub fn Viewport.storage_caret(v: Viewport, text: marrow.text_store.Text, cursor: u64, area: marrow.layout.Area) -> marrow.layout.Caret {
+    if area.width == 0 || area.height == 0 { return marrow.layout.Caret {} }
     let row = text.line_of(cursor)
     let lines = text.line_count()
     let numbers = std.num.min(7, digits(lines))
     let gutter = if area.width > numbers + 1 { numbers + 1 } else { 0 }
     let width = area.width - gutter
     let top = std.num.min(keep_visible(v.top, area.height, row, 1), lines - std.num.min(area.height, lines))
-    let .Some(line) = text.line(row) else { return den.layout.Caret {} }
+    let .Some(line) = text.line(row) else { return marrow.layout.Caret {} }
     let col = text.column_at(line.start, std.num.min(cursor, line.end))
     let span = if cursor < line.end { text.cell_width(cursor, text.next(cursor), col) } else { 1u64 }
     let left = if width > v.width { v.left - std.num.min(v.left, width - v.width) } else { v.left }
     let first = keep_visible(left, width, col, std.num.min(span, width))
-    den.layout.Caret { column: gutter + col - first, row: row - top }
+    marrow.layout.Caret { column: gutter + col - first, row: row - top }
 }

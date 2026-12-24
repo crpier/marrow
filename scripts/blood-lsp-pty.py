@@ -3,9 +3,9 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
 # ///
-"""Opt-in Linux smoke with the installed Blood 0.0.22 server and a built Den:
+"""Opt-in Linux smoke with the installed Blood 0.0.22 server and a built Marrow:
 
-    python3 -B scripts/blood-lsp-pty.py .blood/den-release
+    python3 -B scripts/blood-lsp-pty.py .blood/marrow-release
 
 Requires the Python PTY dependencies already available, /usr/bin/bwrap with
 namespaces, and ~/.blood/bin/blood with its packaged std-store. No builds,
@@ -36,7 +36,7 @@ ESC = b"\x1b"
 def sandbox(root, binary, compiler):
     args = ["--unshare-all", "--unshare-user", "--die-with-parent", "--clearenv",
             "--ro-bind", "/usr", "/usr", "--tmpfs", "/tmp", "--dev", "/dev", "--proc", "/proc",
-            "--bind", str(root), "/smoke", "--ro-bind", str(binary), "/den",
+            "--bind", str(root), "/smoke", "--ro-bind", str(binary), "/marrow",
             "--ro-bind", str(compiler), COMPILER,
             "--ro-bind", str(compiler.parent / "std-store"), "/blood-release/std-store",
             "--chdir", "/smoke/project"]
@@ -57,88 +57,88 @@ def sandbox(root, binary, compiler):
     return [*args, "--"]
 
 
-def absent(den, text):
-    den.wait(lambda: all(text not in row for row in den.screen.display), f"{text!r} no longer visible")
+def absent(marrow, text):
+    marrow.wait(lambda: all(text not in row for row in marrow.screen.display), f"{text!r} no longer visible")
 
 
 def smoke(Pty, root, args):
     # bwrap inherits the harness's controlling PTY. Do not start a new session.
     with patch.dict(os.environ, HOST_ENV, clear=True), \
-            Pty(BWRAP, root, *args, "/den", "usage.blood", columns=112, rows=20) as den:
-        den.status("NORMAL", dirty=False, buffer="usage.blood")
-        den.send(b":e helper.blood\r")
-        den.status("NORMAL", dirty=False, buffer="helper.blood")
-        den.send(b"3G:s/helper/live_helper/\r")
-        den.see("pub fn live_helper() -> i64 { 1 }")
-        den.send(b"ggO// shift the unsaved definition" + ESC)
-        den.see("shift the unsaved definition")
-        den.status("NORMAL", dirty=True, buffer="helper.blood")
-        den.send(b":e usage.blood\r")
-        den.status("NORMAL", dirty=False, buffer="usage.blood")
-        den.send(b"2G:s/helper/live_helper/\r")
-        den.see("smoke.live_helper()")
-        den.send(b"/live_helper\r")
-        den.cursor_on("l")  # The use site follows an emoji on the same line.
-        den.send(b"K")
-        den.see("pub fn live_helper() -> i64")
-        den.see("Helper docs from the tiny package.")
-        den.send(ESC)
-        absent(den, "Helper docs from the tiny package.")
-        den.send(b"gd")
-        den.status("NORMAL", dirty=True, buffer="helper.blood", position="4:8")
-        den.send(b"\x14")  # Ctrl-t returns to the unsaved call site.
-        den.status("NORMAL", dirty=True, buffer="usage.blood")
-        den.cursor_on("l")
-        den.send(b"gd")
-        den.status("NORMAL", dirty=True, buffer="helper.blood", position="4:8")
-        den.send(b"grs")
-        den.see("Document Symbols")
-        den.see("live_helper")
-        den.send(b"\r")
-        den.status("NORMAL", dirty=True, buffer="helper.blood", position="4:8")
+            Pty(BWRAP, root, *args, "/marrow", "usage.blood", columns=112, rows=20) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer="usage.blood")
+        marrow.send(b":e helper.blood\r")
+        marrow.status("NORMAL", dirty=False, buffer="helper.blood")
+        marrow.send(b"3G:s/helper/live_helper/\r")
+        marrow.see("pub fn live_helper() -> i64 { 1 }")
+        marrow.send(b"ggO// shift the unsaved definition" + ESC)
+        marrow.see("shift the unsaved definition")
+        marrow.status("NORMAL", dirty=True, buffer="helper.blood")
+        marrow.send(b":e usage.blood\r")
+        marrow.status("NORMAL", dirty=False, buffer="usage.blood")
+        marrow.send(b"2G:s/helper/live_helper/\r")
+        marrow.see("smoke.live_helper()")
+        marrow.send(b"/live_helper\r")
+        marrow.cursor_on("l")  # The use site follows an emoji on the same line.
+        marrow.send(b"K")
+        marrow.see("pub fn live_helper() -> i64")
+        marrow.see("Helper docs from the tiny package.")
+        marrow.send(ESC)
+        absent(marrow, "Helper docs from the tiny package.")
+        marrow.send(b"gd")
+        marrow.status("NORMAL", dirty=True, buffer="helper.blood", position="4:8")
+        marrow.send(b"\x14")  # Ctrl-t returns to the unsaved call site.
+        marrow.status("NORMAL", dirty=True, buffer="usage.blood")
+        marrow.cursor_on("l")
+        marrow.send(b"gd")
+        marrow.status("NORMAL", dirty=True, buffer="helper.blood", position="4:8")
+        marrow.send(b"grs")
+        marrow.see("Document Symbols")
+        marrow.see("live_helper")
+        marrow.send(b"\r")
+        marrow.status("NORMAL", dirty=True, buffer="helper.blood", position="4:8")
         print("Unsaved cross-file hover, definition, definition return and document outline passed.", flush=True)
 
-        den.send(b"4G:s/{ 1 }/{ missing_value }/\r")
-        den.see(DIAGNOSTIC)
-        den.send(b"g;")
-        den.see("Error (blood): " + DIAGNOSTIC)
-        den.send(ESC)
-        absent(den, "Error (blood):")
-        den.send(b"u")
-        absent(den, DIAGNOSTIC)
-        den.send(b"g;")
-        den.see("No diagnostics on this line")
-        den.send(b":qa!\r")
-        den.finish()
+        marrow.send(b"4G:s/{ 1 }/{ missing_value }/\r")
+        marrow.see(DIAGNOSTIC)
+        marrow.send(b"g;")
+        marrow.see("Error (blood): " + DIAGNOSTIC)
+        marrow.send(ESC)
+        absent(marrow, "Error (blood):")
+        marrow.send(b"u")
+        absent(marrow, DIAGNOSTIC)
+        marrow.send(b"g;")
+        marrow.see("No diagnostics on this line")
+        marrow.send(b":qa!\r")
+        marrow.finish()
         print("Versioned unsaved diagnostics and empty clear passed; terminal state restored.", flush=True)
 
 
 def standalone(Pty, root, args):
-    # The package sibling has no package.blood ancestor, even though Den's cwd
+    # The package sibling has no package.blood ancestor, even though Marrow's cwd
     # is the synthetic package. LSP root discovery must follow the file.
     (root / "standalone.blood").write_bytes(SOURCE)
     with patch.dict(os.environ, HOST_ENV, clear=True), \
-            Pty(BWRAP, root, *args, "/den", "/smoke/standalone.blood", columns=112, rows=20) as den:
-        den.status("NORMAL", dirty=False, buffer="standalone.blood")
-        den.send(b"gd")
-        den.see("Blood language server requires package.blood")
-        den.send(b":qa\r")
-        den.finish()
+            Pty(BWRAP, root, *args, "/marrow", "/smoke/standalone.blood", columns=112, rows=20) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer="standalone.blood")
+        marrow.send(b"gd")
+        marrow.see("Blood language server requires package.blood")
+        marrow.send(b":qa\r")
+        marrow.finish()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("binary", type=Path, help="built Den executable, preferably the release build")
+    parser.add_argument("binary", type=Path, help="built Marrow executable, preferably the release build")
     binary = parser.parse_args().binary.resolve(strict=True)
     if sys.platform != "linux":
         raise SystemExit("This smoke test requires Linux and bubblewrap namespaces.")
     compiler = (Path.home() / ".blood/bin/blood").resolve(strict=True)
     sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("den_pty", Path(__file__).with_name("interactive-pty.py"))
+    spec = importlib.util.spec_from_file_location("marrow_pty", Path(__file__).with_name("interactive-pty.py"))
     harness = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(harness)
 
-    with tempfile.TemporaryDirectory(prefix="den-blood-lsp-smoke-", dir=Path.home() / ".cache") as temporary:
+    with tempfile.TemporaryDirectory(prefix="marrow-blood-lsp-smoke-", dir=Path.home() / ".cache") as temporary:
         root = Path(temporary).resolve()
         project = root / "project"
         project.mkdir(mode=0o700)

@@ -1,21 +1,21 @@
-namespace den.frontend
+namespace marrow.frontend
 
 struct PiSessions {
-    ticket: den.picker.Ticket,
+    ticket: marrow.picker.Ticket,
     directory: str,
     epoch: Option<u64>,
     all: bool = false,
-    rows: Vec<den.roam.SessionRow> = [],
-    check: Option<den.roam.SessionRow> = .None,
+    rows: Vec<marrow.roam.SessionRow> = [],
+    check: Option<marrow.roam.SessionRow> = .None,
     due: u64,
     started: bool = false,
     loaded: bool = false,
 }
 
 struct PiAgents {
-    ticket: den.picker.Ticket,
+    ticket: marrow.picker.Ticket,
     epoch: u64,
-    rows: Vec<den.roam.Agent> = [],
+    rows: Vec<marrow.roam.Agent> = [],
 }
 
 fn Session.pi_sessions(mut s: Session, t: TerminalUi, now: u64) needs { std.sys.Env, std.sys.Fs } {
@@ -34,8 +34,8 @@ fn Session.pi_sessions(mut s: Session, t: TerminalUi, now: u64) needs { std.sys.
 
 // Live transcript refreshes can move its revision and tail without
 // moving input ownership. Only the original pane and item own this choice.
-fn Session.pi_picker_origin(s: Session) -> den.picker_ui.Origin {
-    den.picker_ui.Origin { pane: s.active.pane, item: .Some(s.active.id) }
+fn Session.pi_picker_origin(s: Session) -> marrow.picker_ui.Origin {
+    marrow.picker_ui.Origin { pane: s.active.pane, item: .Some(s.active.id) }
 }
 
 fn Session.pi_begin_sessions(mut s: Session, directory: str, now: u64) {
@@ -60,14 +60,14 @@ fn Session.pi_toggle_scope(mut s: Session, height: u64) {
 }
 
 fn Session.pi_session_rows(mut s: Session, list: PiSessions) {
-    let rows: Vec<den.picker.Candidate> = []
+    let rows: Vec<marrow.picker.Candidate> = []
     for row in list.rows {
         if !list.all && row.directory != list.directory { continue }
         let name = safe_inspection_text(row.name, false)
         let explicit = !name.trim_view().is_empty() && name != "New session"
         let label = if explicit { move name } else { "Unnamed session" }
         let detail = "${safe_inspection_text(row.directory, false)} · ${safe_inspection_text(row.id, false)}"
-        rows.push(den.picker.Candidate { target: .PiChoice { key: row.id.clone(), accent: explicit }, label: move label, detail })
+        rows.push(marrow.picker.Candidate { target: .PiChoice { key: row.id.clone(), accent: explicit }, label: move label, detail })
     }
     let empty = rows.is_empty()
     let _ = s.picker.control.install(list.ticket, move rows)
@@ -77,7 +77,7 @@ fn Session.pi_session_rows(mut s: Session, list: PiSessions) {
     }
 }
 
-fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) -> bool
+fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
 {
     let .Some(list) = move s.pi.sessions.take() else { return false }
@@ -89,7 +89,7 @@ fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: den.roa
         s.pi.sessions = .Some(move list)
         return false
     }
-    let reply: den.roam.ListUpdate = if !list.started {
+    let reply: marrow.roam.ListUpdate = if !list.started {
         try {
             roam.list_sessions(pi_config()?)?
             list.started = true
@@ -141,7 +141,7 @@ fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: den.roa
     redraw
 }
 
-fn Session.pi_agents(mut s: Session, roam: den.roam.Client, now: u64) {
+fn Session.pi_agents(mut s: Session, roam: marrow.roam.Client, now: u64) {
     let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
     s.begin_picker_input(now)
     let pick = s.picker.control.begin(.PiAgents, s.pi_picker_origin())
@@ -149,14 +149,14 @@ fn Session.pi_agents(mut s: Session, roam: den.roam.Client, now: u64) {
     let _ = s.pi_install_agents(roam)
 }
 
-fn Session.pi_install_agents(mut s: Session, roam: den.roam.Client) -> bool {
+fn Session.pi_install_agents(mut s: Session, roam: marrow.roam.Client) -> bool {
     if !(s.picker.control.picker().source() is .Some(.PiAgents)) || !s.picker.control.picker().pending() { return false }
     let .Some(pick) = move s.pi.agent_picker.take() else { return false }
     let roster = roam.agents()
     let current = roam.attachment()
     let changed = false
     if current is .Some(a) && a.epoch == pick.epoch && !roster.is_empty() {
-        let rows: Vec<den.picker.Candidate> = []
+        let rows: Vec<marrow.picker.Candidate> = []
         // Main does not depend on the ordering of the wire roster.
         for main in [true, false] {
             for agent in roster {
@@ -166,7 +166,7 @@ fn Session.pi_install_agents(mut s: Session, roam: den.roam.Client) -> bool {
                     else if !agent.local { "Remote (unsupported)" }
                     else if selected { "Current" } else { "" }
                 let label = if main { "@main" } else { "@${safe_inspection_text(agent.name, false)}" }
-                rows.push(den.picker.Candidate { target: .PiChoice { key: agent.key.clone(), accent: selected },
+                rows.push(marrow.picker.Candidate { target: .PiChoice { key: agent.key.clone(), accent: selected },
                     label, detail: "${safe_inspection_text(agent.status, false)} · ${safe_inspection_text(agent.key, false)}", status })
                 pick.rows.push(agent.clone())
             }
@@ -177,7 +177,7 @@ fn Session.pi_install_agents(mut s: Session, roam: den.roam.Client) -> bool {
     changed
 }
 
-fn Session.pi_roster_status(mut s: Session, roam: den.roam.Client) {
+fn Session.pi_roster_status(mut s: Session, roam: marrow.roam.Client) {
     s.pi.subagents = 0
     s.pi.agents_working = 0
     for agent in roam.agents() {
@@ -190,7 +190,7 @@ fn Session.pi_roster_status(mut s: Session, roam: den.roam.Client) {
     }
 }
 
-fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, event: terminal.Event, now: u64) -> bool
+fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, event: terminal.Event, now: u64) -> bool
     needs { std.sys.Clock }
 {
     let .Some(source) = s.picker.control.picker().source() else { return false }
@@ -224,9 +224,9 @@ fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: den.roam
         s.pi.sessions = .Some(move list)
     } else if s.pi.agent_picker is .Some(pick) {
         let epoch = pick.epoch
-        let expected: Option<den.roam.Agent> = for row in pick.rows { if row.key == key { break .Some(row.clone()) } } else { .None }
+        let expected: Option<marrow.roam.Agent> = for row in pick.rows { if row.key == key { break .Some(row.clone()) } } else { .None }
         if expected is .Some(row) && !row.local {
-            s.picker.feedback = "Remote agents are unsupported in Den; open this agent in Pi Roam"
+            s.picker.feedback = "Remote agents are unsupported in Marrow; open this agent in Pi Roam"
             return true
         }
         if !(roam.attachment() is .Some(a) && a.epoch == epoch && s.pi.epoch == .Some(epoch)) ||
@@ -246,7 +246,7 @@ fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: den.roam
     true
 }
 
-fn Session.pi_control_started(mut s: Session, mut t: TerminalUi, roam: den.roam.Client, now: u64) {
+fn Session.pi_control_started(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) {
     s.pi.phase = roam.phase()
     s.pi.poll_at = now
     if s.pi.attaching() {
@@ -255,7 +255,7 @@ fn Session.pi_control_started(mut s: Session, mut t: TerminalUi, roam: den.roam.
     s.pi_fence()
 }
 
-fn Session.pi_main(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) needs { std.sys.Clock } {
+fn Session.pi_main(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
     let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
     try {
         s.pi_sync(mut roam)?
@@ -264,7 +264,7 @@ fn Session.pi_main(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client,
     s.pi_control_started(mut t, roam, now)
 }
 
-fn Session.pi_new(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) needs { std.sys.Clock } {
+fn Session.pi_new(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
     let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
     try {
         s.pi_sync(mut roam)?

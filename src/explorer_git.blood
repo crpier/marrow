@@ -1,4 +1,4 @@
-namespace den.explorer
+namespace marrow.explorer
 
 const GIT_LIMIT: u64 = 4 * 1024 * 1024
 const GIT_ROWS: u64 = 65536
@@ -48,7 +48,7 @@ fn GitSnapshot.parse(mut git: GitSnapshot, input: [u8], prefix: str, cached: boo
     while at < input.len {
         if count == GIT_ROWS { fail Error { message: "Explorer Git snapshot row limit reached" } }
         count += 1
-        let end = den.project.delimiter(input, at, 0) ?? { fail bad_status() }
+        let end = marrow.project.delimiter(input, at, 0) ?? { fail bad_status() }
         let from = if cached { at } else { at + 3 }
         if from >= end || (!cached && input[at + 2] != ' ') { fail bad_status() }
         if status_path(input[from..end]) is .Some(name) && name.starts_with(prefix) && name.len() > prefix.len() {
@@ -88,19 +88,19 @@ fn GitSnapshot.remember_mark(mut git: GitSnapshot, move path: str, mark: Mark) {
 // and shadow each driver setting on this read-only invocation. With external
 // transformations disabled, a filter-managed path may look modified.
 fn status_command(base: str, spec: str) -> std.sys.Command from {}
-    needs { std.sys.Env, std.sys.Process } fails { den.project.Error, Error }
+    needs { std.sys.Env, std.sys.Process } fails { marrow.project.Error, Error }
 {
-    let read = den.project.git_command(base, ["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"])
-    let config = den.project.capture(read, 64 * 1024)?
-    if !(den.project.exit_code(config, 0) || den.project.exit_code(config, 1)) {
-        fail den.project.command_error("Explorer Git filter names", config)
+    let read = marrow.project.git_command(base, ["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"])
+    let config = marrow.project.capture(read, 64 * 1024)?
+    if !(marrow.project.exit_code(config, 0) || marrow.project.exit_code(config, 1)) {
+        fail marrow.project.command_error("Explorer Git filter names", config)
     }
-    let command = den.project.git_command(base, [])
+    let command = marrow.project.git_command(base, [])
     let seen = Set.new<str>()
     let input = config.stdout.view_of()
     let at = 0u64
     while at < input.len {
-        let end = den.project.delimiter(input, at, 0) ?? { fail bad_status() }
+        let end = marrow.project.delimiter(input, at, 0) ?? { fail bad_status() }
         let name = try { std.bytes.to_str(input[at..end])? } catch { std.Malformed { .. } => fail bad_status() }
         at = end + 1
         if name.contains("=") || terminal.has_term_hazard(name) { fail bad_status() }
@@ -125,17 +125,17 @@ fn git_snapshot(root: Root) -> GitSnapshot needs { std.sys.Env, std.sys.Process 
             "$sub/"
         }
         let spec = if prefix.is_empty() { "." } else { ":(literal)$prefix" }
-        let status = den.project.capture(status_command(base, spec)?, GIT_LIMIT)?
-        if !den.project.exit_code(status, 0) { fail den.project.command_error("Explorer Git status", status) }
+        let status = marrow.project.capture(status_command(base, spec)?, GIT_LIMIT)?
+        if !marrow.project.exit_code(status, 0) { fail marrow.project.command_error("Explorer Git status", status) }
         git.parse(status.stdout.view_of(), prefix, false)?
         if git.ignored.len() != 0 {
-            let cached = den.project.capture(den.project.git_command(base, ["ls-files", "--cached", "--deduplicate", "-z", "--", spec]), GIT_LIMIT)?
-            if !den.project.exit_code(cached, 0) { fail den.project.command_error("Explorer Git index", cached) }
+            let cached = marrow.project.capture(marrow.project.git_command(base, ["ls-files", "--cached", "--deduplicate", "-z", "--", spec]), GIT_LIMIT)?
+            if !marrow.project.exit_code(cached, 0) { fail marrow.project.command_error("Explorer Git index", cached) }
             git.parse(cached.stdout.view_of(), prefix, true)?
         }
         move git
     } catch {
-        den.project.Error { message } => fail Error { message: message.clone() },
+        marrow.project.Error { message } => fail Error { message: message.clone() },
         std.Malformed { .. } => fail path_error(),
         _ => ?,
     }

@@ -1,4 +1,4 @@
-namespace den.frontend
+namespace marrow.frontend
 
 // Deliberate allowlist: operands may contain API keys, review prose, URLs,
 // replacement text or private paths. None is needed for command-name recall.
@@ -13,7 +13,7 @@ const TERMINAL_COMMANDS: [str; 2] = ["hide", "stop"]
 @derive(Copy, Eq)
 enum CommandRecall { Unrequested, Loading, Ready }
 
-fn remember_command(mut commands: den.prompt.Commands, draft: str) {
+fn remember_command(mut commands: marrow.prompt.Commands, draft: str) {
     let name = draft.trim_view()
     if safe_command(name) {
         commands.record(name, .Accepted)
@@ -29,14 +29,14 @@ fn has_command(commands: [str], name: str) -> bool {
     false
 }
 
-fn load_commands(root: str) -> Result<den.prompt.Commands, str> needs { std.sys.Fs } {
-    try { .Ok(den.prompt.Commands.load(root)?) } catch {
+fn load_commands(root: str) -> Result<marrow.prompt.Commands, str> needs { std.sys.Fs } {
+    try { .Ok(marrow.prompt.Commands.load(root)?) } catch {
         std.sys.IoError { kind, .. } => .Err(kind.message()),
         e => .Err(e.message()),
     }
 }
 
-fn Session.install_commands(mut s: Session, move result: Result<den.prompt.Commands, str>, terminal_focused: bool, now: u64) {
+fn Session.install_commands(mut s: Session, move result: Result<marrow.prompt.Commands, str>, terminal_focused: bool, now: u64) {
     s.command_recall = .Ready
     match move result {
         .Ok(saved) => {
@@ -53,13 +53,13 @@ fn Session.install_commands(mut s: Session, move result: Result<den.prompt.Comma
 fn Session.persist_commands(s: Session) needs { std.sys.Fs, std.sys.Stdio } {
     if s.navigation.root is .Some(root) {
         try { s.commands.save(root)? } catch {
-            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("den: command history: ${kind.message()}"),
-            e => std.sys.Stdio.eprintln("den: command history: ${e.message()}"),
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("marrow: command history: ${kind.message()}"),
+            e => std.sys.Stdio.eprintln("marrow: command history: ${e.message()}"),
         }
     }
 }
 
-fn Session.repeat_command(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64)
+fn Session.repeat_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     let .Some(last) = s.commands.last() else { s.notify("No previous colon command", now); return }
@@ -67,19 +67,19 @@ fn Session.repeat_command(mut s: Session, mut t: TerminalUi, mut roam: den.roam.
     let _ = s.submit(mut t, mut roam, command, now)
 }
 
-fn Session.attach_prompt(mut s: Session, mut p: den.prompt.Prompt) {
+fn Session.attach_prompt(mut s: Session, mut p: marrow.prompt.Prompt) {
     let bank = s.buffers.take_prompt_bank()
     let _ = p.swap_bank(move bank)
 }
 
-fn Session.detach_prompt(mut s: Session, mut p: den.prompt.Prompt) {
-    let bank = p.swap_bank(den.editing.Bank.new())
+fn Session.detach_prompt(mut s: Session, mut p: marrow.prompt.Prompt) {
+    let bank = p.swap_bank(marrow.editing.Bank.new())
     s.buffers.return_prompt_bank(move bank)
 }
 
 fn Session.begin_command(mut s: Session, seed: str) {
     s.close_command()
-    let p = den.prompt.Prompt.new(.Command, seed)
+    let p = marrow.prompt.Prompt.new(.Command, seed)
     s.attach_prompt(mut p)
     if s.workspace.quickfix().focused { s.refresh_commands(mut p, false) }
     else { p.refresh_suggestions(s.commands.entries(), []) }
@@ -90,13 +90,13 @@ fn Session.close_command(mut s: Session) {
     if move s.command.take() is .Some(p) { s.detach_prompt(mut p) }
 }
 
-fn Session.command_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, code: u32, mods: u8, now: u64)
+fn Session.command_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     let .Some(p) = move s.command.take() else { return }
     let before = p.mode()
     let .Some(key) = document_key(code, mods, before) else { s.command = .Some(move p); return }
-    p.set_suggestions_visible(den.view.prompt_suggestion_capacity(den.view.body_area(t.frame)) > 0)
+    p.set_suggestions_visible(marrow.view.prompt_suggestion_capacity(marrow.view.body_area(t.frame)) > 0)
     let action = p.handle(key)
     match move action {
         .Dismiss => { s.detach_prompt(mut p); return },
@@ -119,7 +119,7 @@ fn Session.command_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Cli
     s.command = .Some(move p)
 }
 
-fn Session.refresh_commands(s: Session, mut p: den.prompt.Prompt, terminal_focused: bool) {
+fn Session.refresh_commands(s: Session, mut p: marrow.prompt.Prompt, terminal_focused: bool) {
     if s.workspace.quickfix().focused {
         p.refresh_suggestions([], ["q", "close", "qa", "qa!", "qolder", "qnewer", "qswap", "noh",
             "pireview", "pithread", "piask", "pireply", "piresolve", "pireopen"])

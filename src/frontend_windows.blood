@@ -1,15 +1,15 @@
-namespace den.frontend
+namespace marrow.frontend
 
-fn Session.new(move buffers: den.buffers.Store, id: den.buffers.Id) -> Session {
+fn Session.new(move buffers: marrow.buffers.Store, id: marrow.buffers.Id) -> Session {
     let buffer = buffers.get(id)
     let cursor = if buffer is .Some(entry) { entry.editor().cursor() } else { 0 }
-    let workspace = den.windows.Workspace.new(den.windows.Visit { item: id,
-        position: den.windows.Position { cursor } })
+    let workspace = marrow.windows.Workspace.new(marrow.windows.Visit { item: id,
+        position: marrow.windows.Position { cursor } })
     let active = active_document(workspace.active())
     Session { buffers: move buffers, workspace: move workspace, active }
 }
 
-fn active_document(window: den.windows.Window) -> ActiveDocument {
+fn active_document(window: marrow.windows.Window) -> ActiveDocument {
     ActiveDocument { pane: window.id, id: window.current.item, viewport: window.current.position.viewport }
 }
 
@@ -17,13 +17,13 @@ fn Session.document_cursor(s: Session) -> u64 {
     if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().cursor() } else { 0 }
 }
 
-fn Session.document_mode(s: Session) -> den.editing.Mode {
+fn Session.document_mode(s: Session) -> marrow.editing.Mode {
     if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().mode() } else { .Normal }
 }
 
 fn Session.park_document(mut s: Session) {
     let cursor = s.document_cursor()
-    let _ = s.workspace.set_position(s.active.pane, den.windows.Position { cursor, viewport: s.active.viewport })
+    let _ = s.workspace.set_position(s.active.pane, marrow.windows.Position { cursor, viewport: s.active.viewport })
 }
 
 fn Session.prepare_workspace(mut s: Session) {
@@ -50,11 +50,11 @@ fn Session.activate_document(mut s: Session) {
     s.prune_diffs()
 }
 
-fn Session.select(mut s: Session, id: den.buffers.Id) {
+fn Session.select(mut s: Session, id: marrow.buffers.Id) {
     if s.active.id == id { return }
     let old = s.active.id
     let origin = s.here()
-    let visit = if s.workspace.has_item(id) { den.windows.Visit { item: id } } else { s.resumed_visit(id) }
+    let visit = if s.workspace.has_item(id) { marrow.windows.Visit { item: id } } else { s.resumed_visit(id) }
     s.select_visit(visit)
     // Only retire the initial empty placeholder, not a deliberately opened
     // scratch or a startup buffer that occupies a different window.
@@ -66,15 +66,15 @@ fn Session.select(mut s: Session, id: den.buffers.Id) {
     } else { s.record_jump(origin) }
 }
 
-fn Session.select_visit(mut s: Session, visit: den.windows.Visit) {
+fn Session.select_visit(mut s: Session, visit: marrow.windows.Visit) {
     if s.active.id == visit.item { return }
     s.prepare_workspace()
     s.workspace.select(visit)
     s.activate_document()
 }
 
-fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<den.buffers.Id> needs { std.sys.Fs } {
-    if den.web.looks_like_url(path) {
+fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
+    if marrow.web.looks_like_url(path) {
         s.notify("Open URLs with :edit, then split the buffer", now)
         return .None
     }
@@ -91,7 +91,7 @@ fn Session.open(mut s: Session, path: str, now: u64) -> bool needs { std.sys.Fs 
     true
 }
 
-fn Session.release_buffer(mut s: Session, id: den.buffers.Id, discard: bool) {
+fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bool) {
     s.markdown.forget(id)
     s.explorer.forget(id)
     s.unload_navigation(id)
@@ -115,9 +115,9 @@ fn Session.close_buffer(mut s: Session, discard: bool, now: u64) needs { std.sys
     }
     let items = s.workspace.open_items(s.workspace.active_tab())
     let reusable = for item in items { if item != id && s.workspace.reusable(item) { break true } } else { false }
-    let fallback: Option<den.windows.Visit> = if !reusable {
+    let fallback: Option<marrow.windows.Visit> = if !reusable {
         let .Some(scratch) = s.load_document("", now) else { return }
-        .Some(den.windows.Visit { item: scratch })
+        .Some(marrow.windows.Visit { item: scratch })
     } else { .None }
     match s.workspace.close_item(id, fallback) {
         .Ok(release) => {
@@ -141,7 +141,7 @@ fn Session.close_tab(mut s: Session, discard: bool, now: u64) {
         }
     }
     let panes = s.workspace.window_ids()
-    let return_tab: Option<den.windows.TabId> = for view in s.diff.views {
+    let return_tab: Option<marrow.windows.TabId> = for view in s.diff.views {
         if view.return_tab.is_some() && panes.contains(view.pane) { break view.return_tab }
     } else { .None }
     match move s.workspace.close_tab() {
@@ -155,13 +155,13 @@ fn Session.close_tab(mut s: Session, discard: bool, now: u64) {
     }
 }
 
-fn Session.split_document(mut s: Session, path: str, axis: den.layout.Axis, body: den.layout.Area, now: u64)
+fn Session.split_document(mut s: Session, path: str, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64)
     needs { std.sys.Fs }
 {
     // Before reading, require room for at least a split of this item. Once
     // resolved, split() accounts for a new buffer row only if membership grows.
     if !s.workspace.can_split(axis, false, body) {
-        s.notify(den.windows.Error.Layout(.NoRoom).message(), now)
+        s.notify(marrow.windows.Error.Layout(.NoRoom).message(), now)
         return
     }
     let .Some(id) = s.load_document(path, now) else { return }
@@ -192,7 +192,7 @@ fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
     }
 }
 
-fn Session.window_command(mut s: Session, command: den.windows.Command, body: den.layout.Area, now: u64)
+fn Session.window_command(mut s: Session, command: marrow.windows.Command, body: marrow.layout.Area, now: u64)
     needs { std.sys.Fs }
 {
     if s.pi_tab() && !(command is .Focus { .. } | .CycleWindow { .. } | .Edge(_) | .Previous |
@@ -223,10 +223,10 @@ fn Session.window_command(mut s: Session, command: den.windows.Command, body: de
     }
     let old = s.active
     let origin = s.here()
-    let panes: Vec<den.layout.PaneId> = if command is .Close | .Only | .Quit { .. } {
+    let panes: Vec<marrow.layout.PaneId> = if command is .Close | .Only | .Quit { .. } {
         s.workspace.window_ids()
     } else { [] }
-    let caret = if command is .Focus { .. } { s.focus_caret(body) } else { den.layout.Caret {} }
+    let caret = if command is .Focus { .. } { s.focus_caret(body) } else { marrow.layout.Caret {} }
     let dispatched = s.workspace.apply(command, body, caret)
     match move dispatched {
         .Err(reason) => s.notify(reason.message(), now),
@@ -249,7 +249,7 @@ fn Session.window_command(mut s: Session, command: den.windows.Command, body: de
     }
 }
 
-fn Session.focus_caret(s: Session, body: den.layout.Area) -> den.layout.Caret {
+fn Session.focus_caret(s: Session, body: marrow.layout.Area) -> marrow.layout.Caret {
     if s.buffers.get(s.active.id) is .Some(buffer) {
         let geometry = s.workspace.geometry(body)
         if pane_area(geometry, s.active.pane) is .Some(area) {
@@ -260,14 +260,14 @@ fn Session.focus_caret(s: Session, body: den.layout.Area) -> den.layout.Caret {
             return s.active.viewport.storage_caret(editor.source(), editor.cursor(), area)
         }
     }
-    den.layout.Caret {}
+    marrow.layout.Caret {}
 }
 
-fn document_body(t: TerminalUi) -> den.layout.Area {
+fn document_body(t: TerminalUi) -> marrow.layout.Area {
     let bottom = t.jobs.visible(.Bottom)
     let focused = if bottom.is_some() && bottom == t.jobs.focused() { BOTTOM_PANE } else { TOP_PANE }
     let geometry = terminal_geometry(t.frame, bottom.is_some(), focused)
-    pane_area(geometry, TOP_PANE) ?? den.layout.Area { width: 0, height: 0 }
+    pane_area(geometry, TOP_PANE) ?? marrow.layout.Area { width: 0, height: 0 }
 }
 
 fn suffix_byte(code: u32, mods: u8) -> u8 {
@@ -287,7 +287,7 @@ fn optional_count(pending: str) -> Option<u64> {
     if pending.is_empty() { .None } else { modal_count(pending) }
 }
 
-fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, code: u32, mods: u8, kind: u8, pending: str,
+fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, pending: str,
     now: u64) -> bool needs { std.sys.Fs, std.sys.Process }
 {
     if s.window_keys.pending() {
@@ -322,7 +322,7 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.C
                 s.wrap_prefix = prefix
                 s.item_count = count
             } else if code is 'q' | 'Q' && (prefix == '[' || prefix == ']') {
-                s.quickfix_step(den.quickfix.motion(prefix, code), count ?? 1, document_body(t), now)
+                s.quickfix_step(marrow.quickfix.motion(prefix, code), count ?? 1, document_body(t), now)
             } else if s.heading_key(prefix, code, count ?? 1, now) {
                 // The heading motion owns this exact suffix.
             } else if prefix == 'm' || prefix == '`' {
@@ -332,10 +332,10 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.C
             } else if !s.web_active() && code == 'c' && (prefix == '[' || prefix == ']') {
                 if !s.jump_staged_hunk(prefix == '[', count ?? 1, now) { s.jump_git(prefix == '[', count ?? 1, now) }
             } else if !s.web_active() && code == 'd' && (prefix == '[' || prefix == ']') {
-                if (count ?? 1) > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
+                if (count ?? 1) > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now) }
                 else { s.jump_diagnostic(prefix == '[', count ?? 1, now) }
-            } else if move den.windows.navigation_key(prefix, code.to_u8(), count) is .Some(command) {
-                if (count ?? 1) > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
+            } else if move marrow.windows.navigation_key(prefix, code.to_u8(), count) is .Some(command) {
+                if (count ?? 1) > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now) }
                 else { s.window_command(command, document_body(t), now) }
             }
         }
@@ -362,8 +362,8 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.C
         if modal_count(digits) is .Some(count) {
             if kind == terminal.KEY_PRESS {
                 let _ = s.buffers.handle(s.active.id, .Escape)
-                if count > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
-                else if move den.windows.navigation_key('g', code.to_u8(), optional_count(digits)) is .Some(command) {
+                if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now) }
+                else if move marrow.windows.navigation_key('g', code.to_u8(), optional_count(digits)) is .Some(command) {
                     s.window_command(command, document_body(t), now)
                 }
             }
@@ -416,10 +416,10 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.C
         return true
     }
     if mods == terminal.MOD_CTRL && code < 128 {
-        if move den.windows.control_key(code.to_u8(), count) is .Some(command) {
+        if move marrow.windows.control_key(code.to_u8(), count) is .Some(command) {
             if kind == terminal.KEY_PRESS {
                 let _ = s.buffers.handle(s.active.id, .Escape)
-                if count > 10_000 { s.notify(den.windows.Error.CountLimit.message(), now) }
+                if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now) }
                 else { s.window_command(command, document_body(t), now) }
             }
             return true

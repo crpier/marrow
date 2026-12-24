@@ -19,7 +19,7 @@ import time
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location("den_pty", Path(__file__).with_name("interactive-pty.py"))
+spec = importlib.util.spec_from_file_location("marrow_pty", Path(__file__).with_name("interactive-pty.py"))
 pty_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pty_module)
 Pty = pty_module.Pty
@@ -45,7 +45,7 @@ def case_environment(root, git, rg):
     env = {key: str(root / directory) for key, directory in dirs.items()}
     env.update(PATH=f"{root / 'bin'}{os.pathsep}{os.defpath}", LANG="C.UTF-8",
                XDG_CONFIG_DIRS=env["XDG_CONFIG_HOME"], XDG_DATA_DIRS=env["XDG_DATA_HOME"])
-    # Den strips inherited GIT_* overrides. Reapply these for fixture commands
+    # Marrow strips inherited GIT_* overrides. Reapply these for fixture commands
     # at the exec boundary so even the real Git sees no host config/transports.
     executable(root / "bin/git", "#!/bin/sh\n"
                "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=''\n"
@@ -72,172 +72,172 @@ def bracket(text):
     return b"\x1b[200~" + text.encode() + b"\x1b[201~"
 
 
-def status(den, mode, path, position=None):
-    den.status(mode, dirty=False, buffer=path, position=position)
+def status(marrow, mode, path, position=None):
+    marrow.status(mode, dirty=False, buffer=path, position=position)
 
 
-def quit(den):
-    den.send(b":qa\r")
-    den.finish()
+def quit(marrow):
+    marrow.send(b":qa\r")
+    marrow.finish()
 
 
 def git_and_modal(binary, root):
-    with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(b"jl:files\r")
-        den.see("Git Files")
-        den.see("5/5")  # Tracked and untracked paths, never the ignored hit.
-        assert not any("ignored.txt" in row[:66] for row in den.screen.display)
-        den.send(bracket("alpha.txt"))
-        den.see("ALPHA PREVIEW")
-        den.see("1/5")
-        assert "Fuzzy · INSERT" in den.screen.display[-1]
-        den.send(b"\x14alpha.*txt")
-        den.wait(lambda: "Regex · INSERT" in den.screen.display[-1], "Regex insert mode")
-        den.send(b"\x14beta.txt")
-        den.see("BETA PREVIEW")
-        den.send(b"\x14")
-        den.see("ALPHA PREVIEW")
-        den.send(ESC)
-        den.wait(lambda: "Fuzzy · NORMAL" in den.screen.display[-1], "picker normal mode")
-        den.send(ESC)
-        status(den, "NORMAL", "origin.txt", "2:2")
-        den.send(b"sr")
-        den.see("ALPHA PREVIEW")
-        den.see("1/5")
-        den.resize(78, 26)
-        den.wait(lambda: den.screen.columns == 78 and len(den.screen.display) == 26 and
-                 any("ALPHA PREVIEW" in row for row in den.screen.display), "stacked preview")
+    with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(b"jl:files\r")
+        marrow.see("Git Files")
+        marrow.see("5/5")  # Tracked and untracked paths, never the ignored hit.
+        assert not any("ignored.txt" in row[:66] for row in marrow.screen.display)
+        marrow.send(bracket("alpha.txt"))
+        marrow.see("ALPHA PREVIEW")
+        marrow.see("1/5")
+        assert "Fuzzy · INSERT" in marrow.screen.display[-1]
+        marrow.send(b"\x14alpha.*txt")
+        marrow.wait(lambda: "Regex · INSERT" in marrow.screen.display[-1], "Regex insert mode")
+        marrow.send(b"\x14beta.txt")
+        marrow.see("BETA PREVIEW")
+        marrow.send(b"\x14")
+        marrow.see("ALPHA PREVIEW")
+        marrow.send(ESC)
+        marrow.wait(lambda: "Fuzzy · NORMAL" in marrow.screen.display[-1], "picker normal mode")
+        marrow.send(ESC)
+        status(marrow, "NORMAL", "origin.txt", "2:2")
+        marrow.send(b"sr")
+        marrow.see("ALPHA PREVIEW")
+        marrow.see("1/5")
+        marrow.resize(78, 26)
+        marrow.wait(lambda: marrow.screen.columns == 78 and len(marrow.screen.display) == 26 and
+                 any("ALPHA PREVIEW" in row for row in marrow.screen.display), "stacked preview")
         # Destructive same-burst tail must not edit either file or quit.
-        den.send(b"\rdd:wq\r" + b"x" * 10_000)
-        status(den, "NORMAL", "alpha.txt", "1:1")
+        marrow.send(b"\rdd:wq\r" + b"x" * 10_000)
+        status(marrow, "NORMAL", "alpha.txt", "1:1")
         assert (root / "alpha.txt").read_text().startswith("ALPHA PREVIEW")
-        den.send(b"sf" + bracket("beta.txt"))
-        den.see("BETA PREVIEW")
-        den.send(b"\x19")
-        den.status("NORMAL", dirty=True, buffer="alpha.txt")
-        den.see("./beta.txtALPHA PREVIEW")
+        marrow.send(b"sf" + bracket("beta.txt"))
+        marrow.see("BETA PREVIEW")
+        marrow.send(b"\x19")
+        marrow.status("NORMAL", dirty=True, buffer="alpha.txt")
+        marrow.see("./beta.txtALPHA PREVIEW")
         assert (root / "alpha.txt").read_text().startswith("ALPHA PREVIEW")
-        den.send(b"u")
-        status(den, "NORMAL", "alpha.txt", "1:1")
-        quit(den)
+        marrow.send(b"u")
+        status(marrow, "NORMAL", "alpha.txt", "1:1")
+        quit(marrow)
 
 
 def marks_and_split(binary, root):
-    with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(b"sf" + bracket("alpha.txt"))
-        den.see("ALPHA PREVIEW")
-        den.send(b"\t\x15" + bracket("beta.txt"))
-        den.see("1 marked · 1 hidden")
-        den.see("BETA PREVIEW")
-        den.send(b"\t")
-        den.see("2 marked")
+    with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(b"sf" + bracket("alpha.txt"))
+        marrow.see("ALPHA PREVIEW")
+        marrow.send(b"\t\x15" + bracket("beta.txt"))
+        marrow.see("1 marked · 1 hidden")
+        marrow.see("BETA PREVIEW")
+        marrow.send(b"\t")
+        marrow.see("2 marked")
         # Removing one mark's target must fail the ENTIRE batch, including alpha.
         renamed = root / "beta.away"
         (root / "beta.txt").rename(renamed)
         try:
-            den.send(b"\x16dd")
-            den.see("Picker file:")
-            den.see("2 marked")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
-            den.send(b"s ")
-            den.see("Open Buffers")
-            den.see("1/1")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"\x16dd")
+            marrow.see("Picker file:")
+            marrow.see("2 marked")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"s ")
+            marrow.see("Open Buffers")
+            marrow.see("1/1")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
         finally:
             renamed.rename(root / "beta.txt")
-        den.send(b"sf" + bracket("alpha.txt"))
-        den.see("ALPHA PREVIEW")
-        den.send(b"\t\x15" + bracket("beta.txt") + b"\t\x16")
-        status(den, "NORMAL", "alpha.txt", "1:1")
-        assert any("ORIGIN STAYS" in row and "│" in row for row in den.screen.display)
-        den.send(b"]b")
-        status(den, "NORMAL", "beta.txt", "1:1")
-        quit(den)
+        marrow.send(b"sf" + bracket("alpha.txt"))
+        marrow.see("ALPHA PREVIEW")
+        marrow.send(b"\t\x15" + bracket("beta.txt") + b"\t\x16")
+        status(marrow, "NORMAL", "alpha.txt", "1:1")
+        assert any("ORIGIN STAYS" in row and "│" in row for row in marrow.screen.display)
+        marrow.send(b"]b")
+        status(marrow, "NORMAL", "beta.txt", "1:1")
+        quit(marrow)
 
 
 def invalid_name_atomic(binary, root):
-    # The raw path is a valid Git candidate and bounded preview, but Den's
+    # The raw path is a valid Git candidate and bounded preview, but Marrow's
     # current Store only opens UTF-8 paths. This failure occurs after staging
     # the different, valid first file, not just during read preflight.
     raw_name = os.fsencode(root) + b"/bad-\xff.txt"
     with open(raw_name, "wb") as raw:
         raw.write(b"RAW PATH PREVIEW\n")
-    with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(b"sf" + bracket("alpha.txt"))
-        den.see("ALPHA PREVIEW")
-        den.send(b"\t\x15" + bracket("bad-"))
-        den.see("RAW PATH PREVIEW")
-        den.send(b"\t\r")
-        den.see("File names must be UTF-8")
-        den.see("2 marked")
-        den.send(CANCEL)
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(b"s ")
-        den.see("1/1")
-        den.send(CANCEL)
-        status(den, "NORMAL", "origin.txt", "1:1")
-        quit(den)
+    with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(b"sf" + bracket("alpha.txt"))
+        marrow.see("ALPHA PREVIEW")
+        marrow.send(b"\t\x15" + bracket("bad-"))
+        marrow.see("RAW PATH PREVIEW")
+        marrow.send(b"\t\r")
+        marrow.see("File names must be UTF-8")
+        marrow.see("2 marked")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(b"s ")
+        marrow.see("1/1")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        quit(marrow)
 
 
 def grep_and_tabs(binary, root):
-    with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(b"s?" + bracket("needle") + b"\r")
-        den.see("3/3")
-        den.send(bracket("beta.txt"))
-        den.see("1/3")
-        den.send(b"\x13")
-        status(den, "NORMAL", "beta.txt", "3:1")
-        den.send(b":tabnew alpha.txt\r")
-        status(den, "NORMAL", "alpha.txt", "1:1")
-        den.send(b":buffers\r" + bracket("beta.txt"))
-        den.see("1/3")
-        den.send(b"\x0f")
-        status(den, "NORMAL", "beta.txt", "3:1")
-        assert "[2]" in den.screen.display[0] or "[1]" in den.screen.display[0]
-        den.send(b"sl" + bracket("need.e"))
-        den.see("Live Grep · Regex")
-        den.see("Smart · 5")  # The suffix line and uppercase match are also eligible.
-        den.send(CANCEL)
-        status(den, "NORMAL", "beta.txt", "3:1")
-        den.send(b"sW" + bracket("need.e"))
-        den.see("Live Grep · Whole Word")
-        den.see("Smart · 4")
-        den.send(CANCEL)
-        status(den, "NORMAL", "beta.txt", "3:1")
-        den.send(b"sr")
-        den.see("Live Grep · Whole Word")
-        den.see("Smart · 4")
-        den.send(CANCEL)
-        status(den, "NORMAL", "beta.txt", "3:1")
-        den.send(b"s/" + bracket("needle_suffix") + b"\r")
-        den.see("1/1")
-        den.see("needle_suffix")
-        den.send(b"\r")
-        status(den, "NORMAL", "needles.txt", "1:1")
+    with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(b"s?" + bracket("needle") + b"\r")
+        marrow.see("3/3")
+        marrow.send(bracket("beta.txt"))
+        marrow.see("1/3")
+        marrow.send(b"\x13")
+        status(marrow, "NORMAL", "beta.txt", "3:1")
+        marrow.send(b":tabnew alpha.txt\r")
+        status(marrow, "NORMAL", "alpha.txt", "1:1")
+        marrow.send(b":buffers\r" + bracket("beta.txt"))
+        marrow.see("1/3")
+        marrow.send(b"\x0f")
+        status(marrow, "NORMAL", "beta.txt", "3:1")
+        assert "[2]" in marrow.screen.display[0] or "[1]" in marrow.screen.display[0]
+        marrow.send(b"sl" + bracket("need.e"))
+        marrow.see("Live Grep · Regex")
+        marrow.see("Smart · 5")  # The suffix line and uppercase match are also eligible.
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "beta.txt", "3:1")
+        marrow.send(b"sW" + bracket("need.e"))
+        marrow.see("Live Grep · Whole Word")
+        marrow.see("Smart · 4")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "beta.txt", "3:1")
+        marrow.send(b"sr")
+        marrow.see("Live Grep · Whole Word")
+        marrow.see("Smart · 4")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "beta.txt", "3:1")
+        marrow.send(b"s/" + bracket("needle_suffix") + b"\r")
+        marrow.see("1/1")
+        marrow.see("needle_suffix")
+        marrow.send(b"\r")
+        status(marrow, "NORMAL", "needles.txt", "1:1")
         # Whole-word at the caret finds only the suffix word, not substrings.
-        den.send(b"sw")
-        den.see("1/1")
-        den.send(CANCEL)
-        status(den, "NORMAL", "needles.txt", "1:1")
-        den.send(b"ciwLIVE_OVERLAY\x1b")
-        den.status("NORMAL", dirty=True, buffer="needles.txt")
-        den.send(b"s/" + bracket("LIVE_OVERLAY") + b"\r")
-        den.see("1/1")
-        den.see("LIVE_OVERLAY")
-        den.send(b"\x04")  # Disk-only re-run cannot see the unsaved line.
-        den.see("0/0")
-        den.send(CANCEL)
-        den.status("NORMAL", dirty=True, buffer="needles.txt")
-        den.send(b"u")
-        status(den, "NORMAL", "needles.txt", "1:1")
+        marrow.send(b"sw")
+        marrow.see("1/1")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "needles.txt", "1:1")
+        marrow.send(b"ciwLIVE_OVERLAY\x1b")
+        marrow.status("NORMAL", dirty=True, buffer="needles.txt")
+        marrow.send(b"s/" + bracket("LIVE_OVERLAY") + b"\r")
+        marrow.see("1/1")
+        marrow.see("LIVE_OVERLAY")
+        marrow.send(b"\x04")  # Disk-only re-run cannot see the unsaved line.
+        marrow.see("0/0")
+        marrow.send(CANCEL)
+        marrow.status("NORMAL", dirty=True, buffer="needles.txt")
+        marrow.send(b"u")
+        status(marrow, "NORMAL", "needles.txt", "1:1")
         assert (root / "needles.txt").read_text().startswith("needle_suffix")
-        quit(den)
+        quit(marrow)
 
 
 def fallback_and_root(binary, root):
@@ -245,33 +245,33 @@ def fallback_and_root(binary, root):
     outside.mkdir()
     (outside / "outside.txt").write_text("OUTSIDE\n")
     (outside / ".hidden.txt").write_text("FALLBACK PREVIEW\n")
-    with Pty(binary, outside, "outside.txt", columns=132, rows=32) as den:
-        status(den, "NORMAL", "outside.txt", "1:1")
-        den.send(b"sf")
-        den.see("Ctrl-f filesystem")
-        den.see("No Git worktree")
-        assert not any(".hidden.txt" in row for row in den.screen.display)
-        den.send(bracket(".hidden") + b"\x06")
-        den.see("Filesystem")
-        den.see("FALLBACK PREVIEW")
-        den.send(CANCEL)
-        status(den, "NORMAL", "outside.txt", "1:1")
+    with Pty(binary, outside, "outside.txt", columns=132, rows=32) as marrow:
+        status(marrow, "NORMAL", "outside.txt", "1:1")
+        marrow.send(b"sf")
+        marrow.see("Ctrl-f filesystem")
+        marrow.see("No Git worktree")
+        assert not any(".hidden.txt" in row for row in marrow.screen.display)
+        marrow.send(bracket(".hidden") + b"\x06")
+        marrow.see("Filesystem")
+        marrow.see("FALLBACK PREVIEW")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "outside.txt", "1:1")
         # Running from a different directory must follow the now-focused file.
-        den.send(f":e {root / 'origin.txt'}\r".encode())
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(b"sf" + bracket("beta.txt"))
-        den.see("BETA PREVIEW")
-        den.send(CANCEL)
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(f":project {outside}\r".encode())
-        den.see("[pin:")
-        den.send(b"sF" + bracket(".hidden"))
-        den.see("FALLBACK PREVIEW")
-        den.send(CANCEL)
-        status(den, "NORMAL", "origin.txt", "1:1")
-        den.send(b":project!\r")
-        den.see("Project scope follows")
-        quit(den)
+        marrow.send(f":e {root / 'origin.txt'}\r".encode())
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(b"sf" + bracket("beta.txt"))
+        marrow.see("BETA PREVIEW")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(f":project {outside}\r".encode())
+        marrow.see("[pin:")
+        marrow.send(b"sF" + bracket(".hidden"))
+        marrow.see("FALLBACK PREVIEW")
+        marrow.send(CANCEL)
+        status(marrow, "NORMAL", "origin.txt", "1:1")
+        marrow.send(b":project!\r")
+        marrow.see("Project scope follows")
+        quit(marrow)
 
 
 @contextmanager
@@ -308,47 +308,47 @@ def blocked_tool(root, tool, arg, *, output=None, close_output=False):
 
 def discovered_after_resize(binary, root):
     with blocked_tool(root, "git", "ls-files") as (gate, started):
-        with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-            status(den, "NORMAL", "origin.txt", "1:1")
-            den.send(b"sf" + bracket("alpha.txt") + b"\x13")
-            den.wait(started.exists, "held Git discovery")
-            den.see("Opening when ready")
+        with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"sf" + bracket("alpha.txt") + b"\x13")
+            marrow.wait(started.exists, "held Git discovery")
+            marrow.see("Opening when ready")
             # Resize before releasing the real git command. Rows still fit, a
             # new below split (with an extra buffer row) does not.
-            den.resize(78, 4)
-            den.wait(lambda: "Fuzzy" in den.screen.display[-1], "picker after resize")
+            marrow.resize(78, 4)
+            marrow.wait(lambda: "Fuzzy" in marrow.screen.display[-1], "picker after resize")
             gate.touch()
-            den.see("Not enough room")
-            den.resize(132, 32)
-            den.see("ALPHA PREVIEW")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
-            den.send(b"s ")
-            den.see("1/1")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
+            marrow.see("Not enough room")
+            marrow.resize(132, 32)
+            marrow.see("ALPHA PREVIEW")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"s ")
+            marrow.see("1/1")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
             gate.unlink()
             started.unlink()
-            den.send(b"sf" + bracket("beta.txt"))
-            den.wait(started.exists, "second held Git discovery")
+            marrow.send(b"sf" + bracket("beta.txt"))
+            marrow.wait(started.exists, "second held Git discovery")
             # Escape/Ctrl-c must not wait for Git or let its late reply reopen UI.
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
             gate.touch()
-            den.send(b"s ")
-            den.see("Open Buffers")
-            den.see("1/1")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
-            quit(den)
+            marrow.send(b"s ")
+            marrow.see("Open Buffers")
+            marrow.see("1/1")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            quit(marrow)
 
 
-def see_bounded(den, text):
+def see_bounded(marrow, text):
     deadline = time.monotonic() + TOOL_WAIT
-    while not any(text in row for row in den.screen.display):
-        assert den.child.poll() is None and time.monotonic() < deadline, (
-            f"no {text!r} before deadline: {den.screen.display!r}", den.output[-512:])
-        den.read()
+    while not any(text in row for row in marrow.screen.display):
+        assert marrow.child.poll() is None and time.monotonic() < deadline, (
+            f"no {text!r} before deadline: {marrow.screen.display!r}", marrow.output[-512:])
+        marrow.read()
 
 
 def assert_reaped(pid):
@@ -361,60 +361,60 @@ def assert_reaped(pid):
 
 def scope_rejected(binary, root):
     with blocked_tool(root, "git", "rev-parse", output=b"not-an-absolute-root\n") as (gate, started):
-        with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-            status(den, "NORMAL", "origin.txt", "1:1")
-            den.send(b"sf\rdd:wq\r")
-            den.wait(started.exists, "held Git root discovery")
-            den.see("Resolving project")
+        with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"sf\rdd:wq\r")
+            marrow.wait(started.exists, "held Git root discovery")
+            marrow.see("Resolving project")
             gate.touch()
-            den.see("Malformed Git root output")
-            status(den, "NORMAL", "origin.txt", "1:1")
+            marrow.see("Malformed Git root output")
+            status(marrow, "NORMAL", "origin.txt", "1:1")
             assert (root / "origin.txt").read_text().startswith("needle start\n")
-            den.send(b"s ")
-            den.see("Open Buffers")
-            den.see("1/1")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
-            den.send(b"sf" + bracket("alpha.txt"))
-            den.see("ALPHA PREVIEW")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
-            quit(den)
+            marrow.send(b"s ")
+            marrow.see("Open Buffers")
+            marrow.see("1/1")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"sf" + bracket("alpha.txt"))
+            marrow.see("ALPHA PREVIEW")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            quit(marrow)
 
 
 def scope_timeout(binary, root):
     with blocked_tool(root, "git", "rev-parse") as (_, started):
-        with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-            status(den, "NORMAL", "origin.txt", "1:1")
-            den.send(b"sf\r")
-            den.wait(started.exists, "held Git root discovery")
+        with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"sf\r")
+            marrow.wait(started.exists, "held Git root discovery")
             pid = int(started.read_text())
-            see_bounded(den, "git: Operation timed out")
+            see_bounded(marrow, "git: Operation timed out")
             assert_reaped(pid)
-            status(den, "NORMAL", "origin.txt", "1:1")
-            quit(den)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            quit(marrow)
 
 
 def discovery_timeout(binary, root):
     with blocked_tool(root, "rg", "--files") as (gate, started):
-        with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-            status(den, "NORMAL", "origin.txt", "1:1")
-            den.send(b"sF" + bracket("alpha.txt") + b"\r")
-            den.wait(started.exists, "held ripgrep discovery")
+        with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            marrow.send(b"sF" + bracket("alpha.txt") + b"\r")
+            marrow.wait(started.exists, "held ripgrep discovery")
             pid = int(started.read_text())
-            den.see("Opening when ready")
-            see_bounded(den, "rg: Operation timed out")
+            marrow.see("Opening when ready")
+            see_bounded(marrow, "rg: Operation timed out")
             assert_reaped(pid)
-            assert not any("Opening when ready" in row for row in den.screen.display)
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
+            assert not any("Opening when ready" in row for row in marrow.screen.display)
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
             # A fresh source can recover; no pending open from the timeout.
             gate.touch()
-            den.send(b"sF" + bracket("alpha.txt"))
-            den.see("ALPHA PREVIEW")
-            den.send(CANCEL)
-            status(den, "NORMAL", "origin.txt", "1:1")
-            quit(den)
+            marrow.send(b"sF" + bracket("alpha.txt"))
+            marrow.see("ALPHA PREVIEW")
+            marrow.send(CANCEL)
+            status(marrow, "NORMAL", "origin.txt", "1:1")
+            quit(marrow)
 
 
 def shutdown_with_child(binary, root):
@@ -422,18 +422,18 @@ def shutdown_with_child(binary, root):
         # Exercise both a process holding its output pipes open and one
         # that closes them early but still has not exited.
         with blocked_tool(root, tool, arg, close_output=(tool == "rg")) as (_, started):
-            with Pty(binary, root, "origin.txt", columns=132, rows=32) as den:
-                status(den, "NORMAL", "origin.txt", "1:1")
-                den.send(key)
-                den.wait(started.exists, f"held {tool} child before shutdown")
+            with Pty(binary, root, "origin.txt", columns=132, rows=32) as marrow:
+                status(marrow, "NORMAL", "origin.txt", "1:1")
+                marrow.send(key)
+                marrow.wait(started.exists, f"held {tool} child before shutdown")
                 pid = int(started.read_text())
-                den.send(CANCEL)
-                status(den, "NORMAL", "origin.txt", "1:1")
+                marrow.send(CANCEL)
+                status(marrow, "NORMAL", "origin.txt", "1:1")
                 # Never release the child. Quit must join the worker and
                 # restore the tty even if the command has to be timed out.
-                den.send(b":qa\r")
-                den.child.wait(timeout=TOOL_WAIT)
-                den.finish()
+                marrow.send(b":qa\r")
+                marrow.child.wait(timeout=TOOL_WAIT)
+                marrow.finish()
                 assert_reaped(pid)
 
 
@@ -446,7 +446,7 @@ def main():
         if path is None:
             parser.error(f"required executable not found on PATH: {tool}")
     git, rg = os.path.abspath(git), os.path.abspath(rg)
-    with tempfile.TemporaryDirectory(prefix="den-picker-pty-") as temp:
+    with tempfile.TemporaryDirectory(prefix="marrow-picker-pty-") as temp:
         parent = Path(temp).resolve()
         for case in (git_and_modal, marks_and_split, invalid_name_atomic, grep_and_tabs,
                      fallback_and_root, discovered_after_resize, scope_rejected, scope_timeout,
@@ -456,7 +456,7 @@ def main():
                 project = root / "repo"
                 init(project)
                 case(args.binary, project)
-    print("Blood Den picker PTY checks passed")
+    print("Blood Marrow picker PTY checks passed")
 
 
 if __name__ == "__main__":

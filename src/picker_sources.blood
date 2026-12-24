@@ -1,33 +1,33 @@
-namespace den.picker;
+namespace marrow.picker;
 
 /// Resolve the captured project source with optional current dirty snapshots.
 /// Buffers, Recent, Quickfix and Locations are supplied by the workspace.
-pub fn Source.discover(source: Source, overlays: [den.project.Overlay]) -> Vec<Candidate>
+pub fn Source.discover(source: Source, overlays: [marrow.project.Overlay]) -> Vec<Candidate>
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     try {
         match source {
-            .Files(scope) => file_rows(den.project.files(scope)?),
-            .Filesystem(scope) => file_rows(den.project.filesystem(scope)?),
-            .Changed(scope) => file_rows(den.project.changed(scope)?),
+            .Files(scope) => file_rows(marrow.project.files(scope)?),
+            .Filesystem(scope) => file_rows(marrow.project.filesystem(scope)?),
+            .Changed(scope) => file_rows(marrow.project.changed(scope)?),
             .Grep(request) => grep_rows(request.run(overlays)?),
             _ => fail Error { message: "Picker source needs workspace rows" },
         }
-    } catch { den.project.Error { message } => fail Error { message: message.clone() }, _ => ? }
+    } catch { marrow.project.Error { message } => fail Error { message: message.clone() }, _ => ? }
 }
 
-pub fn file_rows(move entries: Vec<den.project.Entry>) -> Vec<Candidate> {
+pub fn file_rows(move entries: Vec<marrow.project.Entry>) -> Vec<Candidate> {
     let rows = Vec.with_capacity<Candidate>(entries.len())
     for entry in move entries {
-        let label = den.project.path_label(entry.relative)
+        let label = marrow.project.path_label(entry.relative)
         rows.push(Candidate { target: .File(move entry.path), label: move label, status: move entry.status })
     }
     move rows
 }
 
-pub fn grep_rows(move hits: Vec<den.project.Hit>) -> Vec<Candidate> {
+pub fn grep_rows(move hits: Vec<marrow.project.Hit>) -> Vec<Candidate> {
     let rows = Vec.with_capacity<Candidate>(hits.len())
     for hit in move hits {
-        let label = den.project.path_label(hit.relative)
+        let label = marrow.project.path_label(hit.relative)
         let target = Target.Location(Location { path: move hit.path, line: hit.line, column: hit.column,
             expected: hit.text.clone() })
         rows.push(Candidate { target: move target, label: move label, detail: move hit.text,
@@ -42,7 +42,7 @@ pub fn recent_rows(paths: [std.path.OsPath]) -> Vec<Candidate> {
     let seen = Set.new<std.path.OsPath>()
     for path in paths {
         if path.is_absolute() && !path.has_nul() && seen.insert(path.clone()) {
-            rows.push(Candidate { target: .File(path.clone()), label: den.project.path_label(path) })
+            rows.push(Candidate { target: .File(path.clone()), label: marrow.project.path_label(path) })
         }
     }
     move rows
@@ -50,13 +50,13 @@ pub fn recent_rows(paths: [std.path.OsPath]) -> Vec<Candidate> {
 
 /// Stable Buffer IDs (not paths) distinguish unnamed and hidden buffers. Use
 /// caller order, e.g. active first plus tab/workspace order, dropping stale IDs.
-pub fn buffer_rows(store: den.buffers.Store, ids: [den.buffers.Id]) -> Vec<Candidate> {
+pub fn buffer_rows(store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Vec<Candidate> {
     let rows: Vec<Candidate> = []
     for id in ids {
         if store.get(id) is .Some(buffer) {
             let label = if buffer.read_only() { buffer.snapshot_label().to_owned() }
                 else if buffer.path().is_empty() { "[No Name]" }
-                else { den.project.path_label(std.path.OsPath.from_str(buffer.path())) }
+                else { marrow.project.path_label(std.path.OsPath.from_str(buffer.path())) }
             rows.push(Candidate { target: .Buffer(id), label: move label, status: if buffer.dirty() { "modified" } else { "" } })
         }
     }
@@ -66,8 +66,8 @@ pub fn buffer_rows(store: den.buffers.Store, ids: [den.buffers.Id]) -> Vec<Candi
 /// Where the frontend has only one known document ID, walk its Store's public
 /// adjacency ring. An unavailable anchor returns no IDs; terminals/widgets do
 /// not have document IDs in the current Blood buffer store.
-pub fn buffer_ids(store: den.buffers.Store, anchor: den.buffers.Id) -> Vec<den.buffers.Id> {
-    let ids: Vec<den.buffers.Id> = []
+pub fn buffer_ids(store: marrow.buffers.Store, anchor: marrow.buffers.Id) -> Vec<marrow.buffers.Id> {
+    let ids: Vec<marrow.buffers.Id> = []
     if store.get(anchor).is_none() { return move ids }
     ids.push(anchor)
     let at = anchor
@@ -78,11 +78,11 @@ pub fn buffer_ids(store: den.buffers.Store, anchor: den.buffers.Id) -> Vec<den.b
     move ids
 }
 
-pub fn dirty_overlays(store: den.buffers.Store, ids: [den.buffers.Id]) -> Vec<den.project.Overlay> {
-    let overlays: Vec<den.project.Overlay> = []
+pub fn dirty_overlays(store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Vec<marrow.project.Overlay> {
+    let overlays: Vec<marrow.project.Overlay> = []
     for id in ids {
         if store.get(id) is .Some(buffer) && buffer.dirty() && !buffer.path().is_empty() {
-            overlays.push(den.project.Overlay { path: std.path.OsPath.from_str(buffer.path()),
+            overlays.push(marrow.project.Overlay { path: std.path.OsPath.from_str(buffer.path()),
                 text: buffer.editor().text() })
         }
     }

@@ -1,18 +1,18 @@
 /// Terminal picker input ownership and typed effects. This module never opens
 /// buffers, changes focus, writes paths, or changes the origin's editor.
-namespace den.picker_ui;
+namespace marrow.picker_ui;
 
 @derive(Copy, Eq)
 pub struct Origin {
     /// A stable, non-reused pane identity, not a screen coordinate.
-    pub pane: den.layout.PaneId,
-    pub item: Option<den.buffers.Id> = .None,
+    pub pane: marrow.layout.PaneId,
+    pub item: Option<marrow.buffers.Id> = .None,
     pub revision: u64 = 0,
     pub cursor: u64 = 0,
 }
 
 @derive(Copy, Eq)
-pub enum Launch { Files, Buffers, Registers, Recent, Resume, Quickfix, Diagnostics, Grep(den.project.GrepPattern), WordAtCaret }
+pub enum Launch { Files, Buffers, Registers, Recent, Resume, Quickfix, Diagnostics, Grep(marrow.project.GrepPattern), WordAtCaret }
 
 /// The frontend owns prefix detection: call only for an unmodified suffix
 /// after a bare Normal-mode `s`, not an editor operator's pending command.
@@ -32,18 +32,18 @@ pub fn command(draft: str) -> Option<Launch> {
 }
 
 pub struct Discovery {
-    pub ticket: den.picker.Ticket,
-    pub source: den.picker.Source,
+    pub ticket: marrow.picker.Ticket,
+    pub source: marrow.picker.Source,
 }
 
 /// For the buffer list, `ids` are the current tab's open items (active first).
 /// For grep, pass all open document IDs, including hidden/other-tab ones.
 /// Callers can instead supply rows with `install` (e.g. location sources).
-pub fn Discovery.run(work: Discovery, store: den.buffers.Store, ids: [den.buffers.Id]) -> Vec<den.picker.Candidate>
-    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { den.picker.Error } {
-    if work.source is .Buffers { return den.picker.buffer_rows(store, ids) }
-    let overlays: Vec<den.project.Overlay> = if work.source is .Grep(req) && !req.disk_only {
-        den.picker.dirty_overlays(store, ids)
+pub fn Discovery.run(work: Discovery, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Vec<marrow.picker.Candidate>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.picker.Error } {
+    if work.source is .Buffers { return marrow.picker.buffer_rows(store, ids) }
+    let overlays: Vec<marrow.project.Overlay> = if work.source is .Grep(req) && !req.disk_only {
+        marrow.picker.dirty_overlays(store, ids)
     } else { [] }
     work.source.discover(overlays.view_of())?
 }
@@ -60,11 +60,11 @@ pub enum Action {
 }
 
 pub struct Controller {
-    priv core: den.picker.Picker = den.picker.Picker.new(),
-    priv editors: [den.editing.Editor; 3] = [query_editor(""), query_editor(""), query_editor("")],
-    priv grep: Option<den.project.Grep> = .None,
-    priv grep_input: den.editing.Editor = query_editor(""),
-    priv origin: Origin = Origin { pane: den.layout.PaneId { value: 0 } },
+    priv core: marrow.picker.Picker = marrow.picker.Picker.new(),
+    priv editors: [marrow.editing.Editor; 3] = [query_editor(""), query_editor(""), query_editor("")],
+    priv grep: Option<marrow.project.Grep> = .None,
+    priv grep_input: marrow.editing.Editor = query_editor(""),
+    priv origin: Origin = Origin { pane: marrow.layout.PaneId { value: 0 } },
     priv total: u64 = 0,
     priv feedback: str = "",
     priv pending: Option<u64> = .None,
@@ -74,12 +74,12 @@ pub struct Controller {
 
 pub fn Controller.new() -> Controller { Controller {} }
 pub fn Controller.active(c: Controller) -> bool { c.grep.is_some() || c.core.source().is_some() }
-pub fn Controller.picker(c: Controller) -> view den.picker.Picker { c.core }
+pub fn Controller.picker(c: Controller) -> view marrow.picker.Picker { c.core }
 pub fn Controller.total(c: Controller) -> u64 { c.total }
 @derive(Copy)
 pub struct GrepControls {
-    pub pattern: den.project.GrepPattern,
-    pub casing: den.project.GrepCase,
+    pub pattern: marrow.project.GrepPattern,
+    pub casing: marrow.project.GrepCase,
     pub disk_only: bool,
 }
 
@@ -88,7 +88,7 @@ pub fn Controller.grep_prompt(c: Controller) -> Option<GrepControls> {
     .Some(GrepControls { pattern: prompt.pattern, casing: prompt.casing, disk_only: prompt.disk_only })
 }
 
-pub fn Controller.editor(c: Controller) -> view den.editing.Editor {
+pub fn Controller.editor(c: Controller) -> view marrow.editing.Editor {
     if c.grep.is_some() { c.grep_input } else { c.editors[slot(c.core.mode())] }
 }
 
@@ -99,38 +99,38 @@ pub fn Controller.problem(c: Controller) -> view str {
     else { c.core.problem() }
 }
 
-pub fn Controller.status(c: Controller) -> den.view.InputStatus {
-    let status = den.view.InputStatus.from_editor(c.editor())
+pub fn Controller.status(c: Controller) -> marrow.view.InputStatus {
+    let status = marrow.view.InputStatus.from_editor(c.editor())
     let name = if c.grep is .Some(prompt) { grep_name(prompt.pattern) } else { filter_name(c.core.mode()) }
     let mode = status.mode
     status.mode = "$name · $mode"
     move status
 }
 
-pub fn filter_name(mode: den.search.Mode) -> str {
+pub fn filter_name(mode: marrow.search.Mode) -> str {
     match mode { .Fuzzy => "Fuzzy", .Regex => "Regex", .Exact => "Exact" }
 }
 
-pub fn grep_name(pattern: den.project.GrepPattern) -> str {
+pub fn grep_name(pattern: marrow.project.GrepPattern) -> str {
     match pattern { .Literal => "Grep", .Word => "Grep Word", .Regex => "Grep Regex", .RegexWord => "Grep Regex Word" }
 }
 
-pub fn case_name(casing: den.project.GrepCase) -> str {
+pub fn case_name(casing: marrow.project.GrepCase) -> str {
     match casing { .Sensitive => "Aa", .Insensitive => "aa", .Smart => "Smart" }
 }
 
-fn slot(mode: den.search.Mode) -> u64 { match mode { .Fuzzy => 0, .Regex => 1, .Exact => 2 } }
+fn slot(mode: marrow.search.Mode) -> u64 { match mode { .Fuzzy => 0, .Regex => 1, .Exact => 2 } }
 
-fn query_editor(text: str) -> den.editing.Editor {
-    let editor = den.editing.Editor.new(text.clone())
+fn query_editor(text: str) -> marrow.editing.Editor {
+    let editor = marrow.editing.Editor.new(text.clone())
     let _ = editor.handle(.Text("A"))
     move editor
 }
 
 /// For `:files`, `s` shortcuts and the initial grep draft. Grep's resolved
 /// scope is frozen here; `sr` does not consult the newly focused project.
-pub fn Controller.launch(mut c: Controller, launch: Launch, facts: den.project.Facts, origin: Origin,
-    store: den.buffers.Store) -> Action needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn Controller.launch(mut c: Controller, launch: Launch, facts: marrow.project.Facts, origin: Origin,
+    store: marrow.buffers.Store) -> Action needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if c.active() { return .Stay }
     if launch is .Resume { return c.resume(origin) }
     if launch is .Buffers { return .Discover(c.begin(.Buffers, origin)) }
@@ -138,25 +138,25 @@ pub fn Controller.launch(mut c: Controller, launch: Launch, facts: den.project.F
     if launch is .Quickfix { return .Discover(c.begin(.Quickfix, origin)) }
     if launch is .Diagnostics { return .Discover(c.begin(.Diagnostics, origin)) }
     if launch is .Registers { return .Discover(c.begin(.Registers, origin)) }
-    let scope = try { facts.resolve()? } catch { den.project.Error { message } => return .Notice(message.clone()) }
+    let scope = try { facts.resolve()? } catch { marrow.project.Error { message } => return .Notice(message.clone()) }
     if launch is .Files { return .Discover(c.begin(.Files(move scope), origin)) }
     if launch is .Grep(pattern) {
         c.origin = origin
         c.feedback = ""
-        let casing: den.project.GrepCase = if pattern is .Regex | .RegexWord { .Smart } else { .Sensitive }
-        c.grep = .Some(den.project.Grep { scope: move scope, query: "", pattern, casing })
+        let casing: marrow.project.GrepCase = if pattern is .Regex | .RegexWord { .Smart } else { .Sensitive }
+        c.grep = .Some(marrow.project.Grep { scope: move scope, query: "", pattern, casing })
         c.grep_input = query_editor("")
         return .Stay
     }
     let .Some(id) = origin.item else { return .Notice("No word under the caret") }
     let .Some(buffer) = store.get(id) else { return .Notice("No word under the caret") }
-    let .Some(query) = den.picker.word_under(buffer.editor().source(), origin.cursor) else { return .Notice("No word under the caret") }
-    .Discover(c.begin(.Grep(den.project.Grep { scope: move scope, query: move query, pattern: .Word }), origin))
+    let .Some(query) = marrow.picker.word_under(buffer.editor().source(), origin.cursor) else { return .Notice("No word under the caret") }
+    .Discover(c.begin(.Grep(marrow.project.Grep { scope: move scope, query: move query, pattern: .Word }), origin))
 }
 
 /// Start a source directly, e.g. a submitted project search or an explicit
 /// location list. Always reuse this controller across picker invocations.
-pub fn Controller.begin(mut c: Controller, move source: den.picker.Source, origin: Origin) -> Discovery {
+pub fn Controller.begin(mut c: Controller, move source: marrow.picker.Source, origin: Origin) -> Discovery {
     c.reset_input(origin)
     let work = Discovery { ticket: c.core.begin(source.clone()), source: move source }
     move work
@@ -185,14 +185,14 @@ priv fn Controller.reset_input(mut c: Controller, origin: Origin) {
     c.blocked = false
 }
 
-pub fn Controller.install(mut c: Controller, ticket: den.picker.Ticket, move rows: Vec<den.picker.Candidate>) -> bool {
+pub fn Controller.install(mut c: Controller, ticket: marrow.picker.Ticket, move rows: Vec<marrow.picker.Candidate>) -> bool {
     let size = rows.len()
     if !c.core.install(ticket, move rows) { return false }
     c.total = if size <= 250000 { size } else { 0 }
     true
 }
 
-pub fn Controller.pi_scope(mut c: Controller, ticket: den.picker.Ticket, all: bool) {
+pub fn Controller.pi_scope(mut c: Controller, ticket: marrow.picker.Ticket, all: bool) {
     c.core.pi_scope(ticket, all)
 }
 
@@ -217,7 +217,7 @@ pub fn Controller.pi_choice(c: Controller, rows: u64, origin: Origin) -> Option<
     .None
 }
 
-pub fn Controller.reject(mut c: Controller, ticket: den.picker.Ticket, problem: str) -> bool {
+pub fn Controller.reject(mut c: Controller, ticket: marrow.picker.Ticket, problem: str) -> bool {
     c.core.reject(ticket, problem)
 }
 
@@ -236,26 +236,26 @@ pub fn Controller.close(mut c: Controller) {
     c.reset_input(origin)
 }
 
-pub fn Controller.preview_request(c: Controller, rows: u64) -> Option<den.picker.PreviewRequest> {
+pub fn Controller.preview_request(c: Controller, rows: u64) -> Option<marrow.picker.PreviewRequest> {
     if !c.has_visible_selection(rows) { return .None }
     c.core.preview_request()
 }
 
-pub fn Controller.preview_is_current(c: Controller, reply: den.picker.PreviewReply,
-    store: den.buffers.Store, ids: [den.buffers.Id]) -> bool needs { std.sys.Fs } {
+pub fn Controller.preview_is_current(c: Controller, reply: marrow.picker.PreviewReply,
+    store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> bool needs { std.sys.Fs } {
     c.grep.is_none() && c.core.preview_is_current(reply, store, ids)
 }
 
 /// Synchronous convenience. A worker frontend should use the request/stamp
 /// pair instead and repeat the check before painting a reply.
-pub fn Controller.preview(c: Controller, list_rows: u64, preview_rows: u64, store: den.buffers.Store,
-    ids: [den.buffers.Id]) -> Option<den.picker.Preview> needs { std.sys.Fs } {
+pub fn Controller.preview(c: Controller, list_rows: u64, preview_rows: u64, store: marrow.buffers.Store,
+    ids: [marrow.buffers.Id]) -> Option<marrow.picker.Preview> needs { std.sys.Fs } {
     if preview_rows == 0 { return .None }
     let .Some(request) = c.preview_request(list_rows) else { return .None }
     try {
         let reply = request.read(store, ids, preview_rows)?
         if c.preview_is_current(reply, store, ids) { .Some(move reply.preview) } else { .None }
-    } catch { den.picker.Error { .. } => .None }
+    } catch { marrow.picker.Error { .. } => .None }
 }
 
 fn Controller.has_visible_selection(c: Controller, rows: u64) -> bool {
@@ -263,11 +263,11 @@ fn Controller.has_visible_selection(c: Controller, rows: u64) -> bool {
     if c.core.selection() is .Some(index) { index >= c.core.first() && index - c.core.first() < rows } else { false }
 }
 
-namespace den.picker
+namespace marrow.picker
 
 priv fn word_char(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
 
-fn word_under(text: den.text_store.Text, cursor: u64) -> Option<str> {
+fn word_under(text: marrow.text_store.Text, cursor: u64) -> Option<str> {
     if cursor >= text.len() || !text.is_boundary(cursor) || !word_char(text.decode(cursor).c) { return .None }
     let start = cursor
     while start > 0 {

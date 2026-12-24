@@ -121,205 +121,205 @@ def peer():
             raise AssertionError(request)
 
 
-def visible(den, value):
-    return any(value in row for row in den.screen.display)
+def visible(marrow, value):
+    return any(value in row for row in marrow.screen.display)
 
 
-def whole_line(den, text):
-    return any(row.rstrip().endswith(" " + text) for row in den.screen.display)
+def whole_line(marrow, text):
+    return any(row.rstrip().endswith(" " + text) for row in marrow.screen.display)
 
 
-def no_menu(den):
-    den.wait(lambda: not visible(den, " Completion "), "dismissed completion menu")
+def no_menu(marrow):
+    marrow.wait(lambda: not visible(marrow, " Completion "), "dismissed completion menu")
 
 
-def selected(den, name):
+def selected(marrow, name):
     def seen():
-        for y, row in enumerate(den.screen.display):
+        for y, row in enumerate(marrow.screen.display):
             for match in re.finditer(r"(?<= )" + re.escape(name) + r"(?= |│)", row):
-                if den.screen.buffer[y][match.start()].bg == "494d64":
+                if marrow.screen.buffer[y][match.start()].bg == "494d64":
                     return True
         return False
-    den.wait(seen, f"selected suggestion {name!r}")
+    marrow.wait(seen, f"selected suggestion {name!r}")
 
 
-def source_row(den, expected):
-    den.wait(lambda: whole_line(den, expected), f"source line {expected!r}")
+def source_row(marrow, expected):
+    marrow.wait(lambda: whole_line(marrow, expected), f"source line {expected!r}")
 
 
-def save(den, path, expected):
-    den.send(b":w\r")
-    den.wait(lambda: path.read_bytes() == expected.encode(), f"saved exact bytes {expected!r}")
-    den.status("NORMAL", dirty=False)
+def save(marrow, path, expected):
+    marrow.send(b":w\r")
+    marrow.wait(lambda: path.read_bytes() == expected.encode(), f"saved exact bytes {expected!r}")
+    marrow.status("NORMAL", dirty=False)
 
 
-def pause(den):
+def pause(marrow):
     until = time.monotonic() + 0.2
     while time.monotonic() < until:
-        den.read(0.02)
+        marrow.read(0.02)
 
 
 def local(h, binary, root):
     path = root / "notes.py"
     before = "top\n界😀 \nplain row\ncaféine\ncafé\n"
     path.write_bytes(before.encode())
-    with h.Pty(binary, root, path.name, columns=78, rows=15) as den:
-        den.status("NORMAL", dirty=False)
-        den.send(b"2GAca")
-        den.see(" Completion ")
-        den.see("caféine")
-        source_row(den, "界😀 ca")
-        den.status("INSERT", dirty=True, position="2:8")
-        y = den.screen.cursor.y
-        assert "界😀 ca" in den.screen.display[y]
-        assert den.screen.cursor.x == 9, (den.screen.cursor.x, den.screen.display)
-        den.send(b"\x0e")  # Ctrl-n, not an edit
-        selected(den, "café")
-        den.send(b"\x1b[A")
-        selected(den, "caféine")
-        den.send(b"\x1b[B")
-        selected(den, "café")
-        den.send(b"\x10")  # Ctrl-p
-        selected(den, "caféine")
-        source_row(den, "界😀 ca")
-        den.send(b"\x05")
-        no_menu(den)
-        den.send(b"f")
-        source_row(den, "界😀 caf")
-        pause(den)
-        assert not visible(den, " Completion ")
-        den.send(b"\x00")  # legacy Ctrl-Space
-        den.see(" Completion ")
-        den.send(TAB)
-        source_row(den, "界😀 caféine")
-        den.wait(lambda: not visible(den, " Completion "), "accepted local menu")
+    with h.Pty(binary, root, path.name, columns=78, rows=15) as marrow:
+        marrow.status("NORMAL", dirty=False)
+        marrow.send(b"2GAca")
+        marrow.see(" Completion ")
+        marrow.see("caféine")
+        source_row(marrow, "界😀 ca")
+        marrow.status("INSERT", dirty=True, position="2:8")
+        y = marrow.screen.cursor.y
+        assert "界😀 ca" in marrow.screen.display[y]
+        assert marrow.screen.cursor.x == 9, (marrow.screen.cursor.x, marrow.screen.display)
+        marrow.send(b"\x0e")  # Ctrl-n, not an edit
+        selected(marrow, "café")
+        marrow.send(b"\x1b[A")
+        selected(marrow, "caféine")
+        marrow.send(b"\x1b[B")
+        selected(marrow, "café")
+        marrow.send(b"\x10")  # Ctrl-p
+        selected(marrow, "caféine")
+        source_row(marrow, "界😀 ca")
+        marrow.send(b"\x05")
+        no_menu(marrow)
+        marrow.send(b"f")
+        source_row(marrow, "界😀 caf")
+        pause(marrow)
+        assert not visible(marrow, " Completion ")
+        marrow.send(b"\x00")  # legacy Ctrl-Space
+        marrow.see(" Completion ")
+        marrow.send(TAB)
+        source_row(marrow, "界😀 caféine")
+        marrow.wait(lambda: not visible(marrow, " Completion "), "accepted local menu")
         assert path.read_bytes() == before.encode()
-        den.send(NORMAL)
-        den.status("NORMAL", dirty=True)
-        save(den, path, before.replace("界😀 ", "界😀 caféine"))
-        den.send(b"u")
-        den.status("NORMAL", dirty=True)
-        save(den, path, before)
+        marrow.send(NORMAL)
+        marrow.status("NORMAL", dirty=True)
+        save(marrow, path, before.replace("界😀 ", "界😀 caféine"))
+        marrow.send(b"u")
+        marrow.status("NORMAL", dirty=True)
+        save(marrow, path, before)
 
         # Tab after a word-ending key in the same unread burst cannot accept
         # an unseen menu; punctuation and Tab outside it remain literal editing.
-        den.send(b"2GAca\t?!" + NORMAL)
-        source_row(den, "界😀 ca    ?!")
-        save(den, path, before.replace("界😀 ", "界😀 ca    ?!"))
-        den.send(b"u")
-        den.status("NORMAL", dirty=True)
-        save(den, path, before)
+        marrow.send(b"2GAca\t?!" + NORMAL)
+        source_row(marrow, "界😀 ca    ?!")
+        save(marrow, path, before.replace("界😀 ", "界😀 ca    ?!"))
+        marrow.send(b"u")
+        marrow.status("NORMAL", dirty=True)
+        save(marrow, path, before)
         # Ctrl-Space in the Ex input must not target the parked document.
-        den.send(b":" + SPACE + b"w")
-        den.see(":w")
-        assert not visible(den, " Completion ")
-        den.send(NORMAL)
-        den.status("NORMAL", dirty=False)
-        wire.finish(den)
+        marrow.send(b":" + SPACE + b"w")
+        marrow.see(":w")
+        assert not visible(marrow, " Completion ")
+        marrow.send(NORMAL)
+        marrow.status("NORMAL", dirty=False)
+        wire.finish(marrow)
 
 
 def language(h, binary, root):
     path = root / "main.py"
     path.write_bytes(SOURCE.encode())
-    with h.Pty(binary, root, path.name, columns=88, rows=18) as den:
-        den.status("NORMAL", dirty=False)
-        wire.await_event(den, root, "synced")
-        den.send(b"2GA.")
-        selected(den, "make")
-        source_row(den, "value = '界😀'; thing.")
-        assert not visible(den, "malicious") and not visible(den, "Explicit docs")
-        den.send(b"me")
-        selected(den, "measure")
-        assert not visible(den, "make")
-        wire.await_event(den, root, "completion", 2)  # refresh intentionally held
-        den.send(TAB)
-        source_row(den, "value = '界😀'; thing.measure")
-        wire.await_event(den, root, "cancel", 1)
-        assert not visible(den, "measureSTALEResponse")
-        den.send(NORMAL + b"u")
-        den.status("NORMAL", dirty=False)
+    with h.Pty(binary, root, path.name, columns=88, rows=18) as marrow:
+        marrow.status("NORMAL", dirty=False)
+        wire.await_event(marrow, root, "synced")
+        marrow.send(b"2GA.")
+        selected(marrow, "make")
+        source_row(marrow, "value = '界😀'; thing.")
+        assert not visible(marrow, "malicious") and not visible(marrow, "Explicit docs")
+        marrow.send(b"me")
+        selected(marrow, "measure")
+        assert not visible(marrow, "make")
+        wire.await_event(marrow, root, "completion", 2)  # refresh intentionally held
+        marrow.send(TAB)
+        source_row(marrow, "value = '界😀'; thing.measure")
+        wire.await_event(marrow, root, "cancel", 1)
+        assert not visible(marrow, "measureSTALEResponse")
+        marrow.send(NORMAL + b"u")
+        marrow.status("NORMAL", dirty=False)
 
-        den.send(b"2GA.")
-        selected(den, "make")
-        den.send(TAB)
-        source_row(den, "value = '界😀'; thing.make")
-        den.send(NORMAL + b"u")
-        den.status("NORMAL", dirty=False)
+        marrow.send(b"2GA.")
+        selected(marrow, "make")
+        marrow.send(TAB)
+        source_row(marrow, "value = '界😀'; thing.make")
+        marrow.send(NORMAL + b"u")
+        marrow.status("NORMAL", dirty=False)
 
-        den.send(b"2GA.pu")
-        selected(den, "push")
-        assert visible(den, "Method") and visible(den, "push(first, next)")
-        assert not visible(den, "Explicit docs")
-        den.send(SPACE)
-        den.see("Explicit docs")
-        assert b"\x1b]52;c;DANGEROUS" not in den.output
-        den.send(SPACE)
-        den.wait(lambda: not visible(den, "Explicit docs"), "toggled docs off")
-        den.send(TAB)
-        source_row(den, "value = '界😀'; thing.push(界, value)")
-        den.cursor_on("界")
-        assert den.screen.buffer[den.screen.cursor.y][den.screen.cursor.x].bg == "494d64"
-        den.send("é".encode() + TAB)
-        den.cursor_on("v")
-        den.send(b"7" + TAB)
-        source_row(den, "value = '界😀'; thing.push(é, 7)")
-        den.cursor_on(" ")
+        marrow.send(b"2GA.pu")
+        selected(marrow, "push")
+        assert visible(marrow, "Method") and visible(marrow, "push(first, next)")
+        assert not visible(marrow, "Explicit docs")
+        marrow.send(SPACE)
+        marrow.see("Explicit docs")
+        assert b"\x1b]52;c;DANGEROUS" not in marrow.output
+        marrow.send(SPACE)
+        marrow.wait(lambda: not visible(marrow, "Explicit docs"), "toggled docs off")
+        marrow.send(TAB)
+        source_row(marrow, "value = '界😀'; thing.push(界, value)")
+        marrow.cursor_on("界")
+        assert marrow.screen.buffer[marrow.screen.cursor.y][marrow.screen.cursor.x].bg == "494d64"
+        marrow.send("é".encode() + TAB)
+        marrow.cursor_on("v")
+        marrow.send(b"7" + TAB)
+        source_row(marrow, "value = '界😀'; thing.push(é, 7)")
+        marrow.cursor_on(" ")
         assert path.read_bytes() == SOURCE.encode()
-        den.send(NORMAL)
-        den.status("NORMAL", dirty=True)
-        save(den, path, SOURCE.replace("; thing", "; thing.push(é, 7)"))
-        den.send(b"u")
-        den.status("NORMAL", dirty=True)
-        save(den, path, SOURCE)
+        marrow.send(NORMAL)
+        marrow.status("NORMAL", dirty=True)
+        save(marrow, path, SOURCE.replace("; thing", "; thing.push(é, 7)"))
+        marrow.send(b"u")
+        marrow.status("NORMAL", dirty=True)
+        save(marrow, path, SOURCE)
 
-        den.send(b"2GA.Ha")
-        selected(den, "HashMap")
-        den.see("(import stock)")
-        den.send(TAB)
-        wire.await_event(den, root, "resolve", 1)
-        den.send(SPACE)
-        den.see("Documentation · Ctrl-u/d")
+        marrow.send(b"2GA.Ha")
+        selected(marrow, "HashMap")
+        marrow.see("(import stock)")
+        marrow.send(TAB)
+        wire.await_event(marrow, root, "resolve", 1)
+        marrow.send(SPACE)
+        marrow.see("Documentation · Ctrl-u/d")
         assert len(wire.events(root, "cancel")) == 1, "documentation unexpectedly canceled resolve"
-        den.send(b"X")
-        wire.await_event(den, root, "cancel", 2)
-        source_row(den, "value = '界😀'; thing.HaX")
-        pause(den)
-        assert not visible(den, "from stock")
-        den.send(NORMAL + b"u")
-        den.status("NORMAL", dirty=False)
-        den.send(b"2GA.Ha")
-        selected(den, "HashMap")
-        den.send(TAB)
-        source_row(den, "from stock import HashMap")
-        source_row(den, "value = '界😀'; thing.HashMap")
+        marrow.send(b"X")
+        wire.await_event(marrow, root, "cancel", 2)
+        source_row(marrow, "value = '界😀'; thing.HaX")
+        pause(marrow)
+        assert not visible(marrow, "from stock")
+        marrow.send(NORMAL + b"u")
+        marrow.status("NORMAL", dirty=False)
+        marrow.send(b"2GA.Ha")
+        selected(marrow, "HashMap")
+        marrow.send(TAB)
+        source_row(marrow, "from stock import HashMap")
+        source_row(marrow, "value = '界😀'; thing.HashMap")
         assert path.read_bytes() == SOURCE.encode()
-        den.send(NORMAL)
-        den.status("NORMAL", dirty=True)
-        save(den, path, "from stock import HashMap\r\n" + SOURCE.replace("; thing", "; thing.HashMap"))
-        den.send(b"u")
-        den.status("NORMAL", dirty=True)
-        save(den, path, SOURCE)
+        marrow.send(NORMAL)
+        marrow.status("NORMAL", dirty=True)
+        save(marrow, path, "from stock import HashMap\r\n" + SOURCE.replace("; thing", "; thing.HashMap"))
+        marrow.send(b"u")
+        marrow.status("NORMAL", dirty=True)
+        save(marrow, path, SOURCE)
 
-        den.send(b"2GA.la")
-        den.wait(lambda: sum(e["suffix"] == ".la" for e in wire.events(root, "completion")) == 1, "held completion")
-        den.send(b"\x1b[D")  # moving the caret cancels rather than rebasing a late result
-        wire.await_event(den, root, "cancel", 3)
-        assert not visible(den, "lateReplyMustNotShow")
-        den.send(NORMAL + b"u")
-        den.status("NORMAL", dirty=False)
-        den.send(b"2GA.la")
-        den.wait(lambda: sum(e["suffix"] == ".la" for e in wire.events(root, "completion")) == 2, "second held completion")
-        den.send(b"\x1b[O")  # terminal focus lost while completion is pending
-        wire.await_event(den, root, "cancel", 4)
-        den.send(b"\x1b[I" + NORMAL + b"K")
-        den.see("Fixture hover help")
-        assert not visible(den, "lateReplyMustNotShow")
-        den.send(b"gd")
-        den.status("NORMAL", dirty=True, position="3:1")
-        den.send(b"ggg;")
-        den.see("Fixture diagnosis")
+        marrow.send(b"2GA.la")
+        marrow.wait(lambda: sum(e["suffix"] == ".la" for e in wire.events(root, "completion")) == 1, "held completion")
+        marrow.send(b"\x1b[D")  # moving the caret cancels rather than rebasing a late result
+        wire.await_event(marrow, root, "cancel", 3)
+        assert not visible(marrow, "lateReplyMustNotShow")
+        marrow.send(NORMAL + b"u")
+        marrow.status("NORMAL", dirty=False)
+        marrow.send(b"2GA.la")
+        marrow.wait(lambda: sum(e["suffix"] == ".la" for e in wire.events(root, "completion")) == 2, "second held completion")
+        marrow.send(b"\x1b[O")  # terminal focus lost while completion is pending
+        wire.await_event(marrow, root, "cancel", 4)
+        marrow.send(b"\x1b[I" + NORMAL + b"K")
+        marrow.see("Fixture hover help")
+        assert not visible(marrow, "lateReplyMustNotShow")
+        marrow.send(b"gd")
+        marrow.status("NORMAL", dirty=True, position="3:1")
+        marrow.send(b"ggg;")
+        marrow.see("Fixture diagnosis")
         assert path.read_bytes() == SOURCE.encode()
-        wire.finish(den)
+        wire.finish(marrow)
     assert wire.events(root, "exit"), "fake server did not shut down"
 
 

@@ -1,4 +1,4 @@
-namespace den.terminals
+namespace marrow.terminals
 
 priv fn sh(mut terms: Terminals, script: str, size: vt.GridSize, placement: Placement) -> TerminalId
     needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { Error } {
@@ -38,15 +38,15 @@ priv fn wait_notice(mut terms: Terminals) -> Turn
 
 test "terminals: configured bottom shell, hide/reopen, retained state and clean retirement" {
     provide { std.sys.SystemFs, std.sys.Env.Test, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
-        let root = std.r#test.TempDir.with_prefix("den terminal config ")?
+        let root = std.r#test.TempDir.with_prefix("marrow terminal config ")?
         defer std.r#test.TempDir.close_quiet(move root)
         let cwd = std.sys.Fs.resolve(root.path())?
-        let config_dir = root.join("den")?
+        let config_dir = root.join("marrow")?
         std.sys.Fs.make_dir_all(config_dir)?
-        std.sys.write_text(root.join("den/config.toml")?, "shell = '/bin/sh'\n")?
+        std.sys.write_text(root.join("marrow/config.toml")?, "shell = '/bin/sh'\n")?
         std.sys.Env.Test.set("XDG_CONFIG_HOME", cwd)
-        std.sys.Env.Test.set("PS1", "DEN-READY> ")
-        let config = den.config.Config.load()?
+        std.sys.Env.Test.set("PS1", "MARROW-READY> ")
+        let config = marrow.config.Config.load()?
         let size = vt.GridSize.new(8, 200)
         let terms = Terminals.new()
         defer Terminals.shutdown(move terms)
@@ -56,7 +56,7 @@ test "terminals: configured bottom shell, hide/reopen, retained state and clean 
             fail std.sys.io(.Invalid, "expected bottom shell")
         }
         assert terms.mode() == .Some(.Input)
-        wait_row(mut terms, id, 0, "DEN-READY>")?
+        wait_row(mut terms, id, 0, "MARROW-READY>")?
         let command = r#"VAR=preserved; printf 'cwd=%s\n' "$PWD""#
         assert terms.handle(.Paste { span: std.bytes.Span { off: 2, len: command.len().to_u32() } }, "!!$command")? == .Handled
         assert terms.handle(key(terminal.KEY_ENTER), "")? == .Handled
@@ -96,8 +96,8 @@ test "terminals: inspection and guarded quit reserve keys without losing ordinar
         wait_row(mut terms, id, 0, "ready")?
         let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 40, 10)
         let area = terminal.rect(3, 5, size.cols, size.rows)
-        let colors = den.terminal_view.Colors {}
-        assert terms.paint(id, mut screen, area, colors) == .Some(den.terminal_view.ScreenCaret { col: 8, row: 5, shape: .Bar })
+        let colors = marrow.terminal_view.Colors {}
+        assert terms.paint(id, mut screen, area, colors) == .Some(marrow.terminal_view.ScreenCaret { col: 8, row: 5, shape: .Bar })
         let ctrl = terminal.MOD_CTRL
         let prefix = key('\\', ctrl)
         assert terms.handle(key('Z', terminal.MOD_SHIFT), "")? == .Handled
@@ -105,7 +105,7 @@ test "terminals: inspection and guarded quit reserve keys without losing ordinar
         assert terms.handle(key('n', ctrl), "")? == .Redraw
         assert terms.mode() == .Some(.Normal)
         assert terms.handle(key('h'), "")? == .Redraw
-        assert terms.paint(id, mut screen, area, colors) == .Some(den.terminal_view.ScreenCaret { col: 7, row: 5, shape: .Block })
+        assert terms.paint(id, mut screen, area, colors) == .Some(marrow.terminal_view.ScreenCaret { col: 7, row: 5, shape: .Block })
         assert terms.handle(key(':'), "")? == .Pass
         assert terms.handle(key('i'), "")? == .Redraw
         assert terms.handle(key('4', ctrl), "")? == .Handled
@@ -181,12 +181,12 @@ test "terminals: resize reaches child and scrollback retains failed output and s
         assert turn.notices[0] is .Failed(ended, .Exited(9u32)) && ended == id
         let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 40, 8)
         let area = terminal.rect(3, 2, 32, 4)
-        let colors = den.terminal_view.Colors {}
+        let colors = marrow.terminal_view.Colors {}
         assert terms.handle(key('g'), "")? == .Handled
         assert terms.handle(key('g'), "")? == .Redraw
         assert terms.row_text(id, 1) == .Some("geometry=4 32")
         let caret = terms.paint(id, mut screen, area, colors)
-        assert caret == .Some(den.terminal_view.ScreenCaret { col: 3, row: 2, shape: .Block })
+        assert caret == .Some(marrow.terminal_view.ScreenCaret { col: 3, row: 2, shape: .Block })
         assert terminal.cell_text(screen.grid, 3, 3) == "g"
         assert terminal.cell_style(screen.grid, 3, 3).fg == terminal.rgb(1, 2, 3)
         assert terms.handle(key(terminal.KEY_PAGE_DOWN), "")? == .Redraw
@@ -203,16 +203,16 @@ test "terminals: capacity, rejected spawn, stale IDs, and explicit ownership tra
         let size = vt.GridSize.new(2, 20)
         let first = sh(mut terms, "exec /bin/sleep 30", size, .Bottom)?
         let spawn_failed = try {
-            let _ = terms.open_program("/no-den-terminal-fixture", [], "", size, .Full)?
+            let _ = terms.open_program("/no-marrow-terminal-fixture", [], "", size, .Full)?
             false
         } catch { e => e is .Io(_) }
         assert spawn_failed && terms.focused() == .Some(first) && terms.ids().len() == 1
-        let duplicate = den.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
+        let duplicate = marrow.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
         let attempted = terms.attach(.Bottom, move duplicate)
         match move attempted {
             .Ok(_) => fail std.sys.io(.Invalid, "accepted a second bottom terminal"),
             .Err((error, rejected)) => {
-                let status = den.shell.Session.shutdown(move rejected)
+                let status = marrow.shell.Session.shutdown(move rejected)
                 assert status == .Signaled(std.sys.SIGKILL.to_u32())
                 assert error is .BottomExists
             },
@@ -222,19 +222,19 @@ test "terminals: capacity, rejected spawn, stale IDs, and explicit ownership tra
         let hit_limit = try { let _ = sh(mut terms, "exit 0", size, .Full)?; false } catch { e => e is .Limit }
         assert hit_limit && terms.ids().len() == MAX_TERMINALS
         assert terms.close(first) && terms.visible(.Bottom).is_none()
-        let session = den.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
+        let session = marrow.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
         let result = terms.attach(.Bottom, move session)
         let id = match move result {
             .Ok(id) => id,
             .Err((error, rejected)) => {
-                let _ = den.shell.Session.shutdown(move rejected)
+                let _ = marrow.shell.Session.shutdown(move rejected)
                 fail move error
             },
         }
         assert id != first && !terms.close(first) && terms.visible(.Bottom) == .Some(id)
         let detached = terms.detach(id)
         let .Some(session) = move detached else { fail std.sys.io(.Invalid, "expected detached session") }
-        assert den.shell.Session.shutdown(move session) == .Signaled(std.sys.SIGKILL.to_u32())
+        assert marrow.shell.Session.shutdown(move session) == .Signaled(std.sys.SIGKILL.to_u32())
         assert terms.state(id).is_none()
     }
 }

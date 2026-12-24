@@ -1,11 +1,11 @@
-namespace den.frontend
+namespace marrow.frontend
 
 @derive(Copy, Eq)
-enum GitAction { Preview(u64), Blame(u64), Reset(den.git.Selection), Stage(den.git.Selection) }
+enum GitAction { Preview(u64), Blame(u64), Reset(marrow.git.Selection), Stage(marrow.git.Selection) }
 
 @derive(Copy)
 struct GitRequest {
-    origin: den.picker_ui.Origin,
+    origin: marrow.picker_ui.Origin,
     version: u64,
     epoch: u64,
     action: GitAction,
@@ -18,7 +18,7 @@ enum GitJob {
     Compare { version: u64, update: Option<GitUpdate>, review: bool },
     OpenDiff(DiffOpen),
     ScanStaged { request: DiffScan, start: str, root: str, current: str },
-    OpenStaged { request: StagedRequest, path: str, stamp: den.git.StagedStamp },
+    OpenStaged { request: StagedRequest, path: str, stamp: marrow.git.StagedStamp },
     StagedWorking(WorkingTarget),
     ScanDiff { request: DiffScan, start: str, root: str, live: Map<str, str> },
     Act(GitRequest),
@@ -27,22 +27,22 @@ enum GitJob {
 enum GitReply {
     Discovered(bool),
     Unchanged,
-    Compared { version: u64, revision: u64, tracked: bool, hunks: Vec<den.git.Hunk>,
-        review: bool, patch: Option<den.git.ReviewPatch> },
-    DiffOpened(DiffOpen, Result<den.git.ReviewFile, den.git.Error>),
-    StagedScanned(DiffScan, Result<StagedScan, den.git.Error>),
-    StagedOpened(StagedRequest, str, den.git.StagedStamp, Result<StagedProjection, den.git.Error>),
-    StagedWorkingOpened(WorkingTarget, Result<WorkingRead, den.git.Error>),
-    DiffScanned(DiffScan, Result<den.git.ReviewPaths, den.git.Error>),
-    Acted(GitRequest, Result<GitOutput, den.git.Error>),
+    Compared { version: u64, revision: u64, tracked: bool, hunks: Vec<marrow.git.Hunk>,
+        review: bool, patch: Option<marrow.git.ReviewPatch> },
+    DiffOpened(DiffOpen, Result<marrow.git.ReviewFile, marrow.git.Error>),
+    StagedScanned(DiffScan, Result<StagedScan, marrow.git.Error>),
+    StagedOpened(StagedRequest, str, marrow.git.StagedStamp, Result<StagedProjection, marrow.git.Error>),
+    StagedWorkingOpened(WorkingTarget, Result<WorkingRead, marrow.git.Error>),
+    DiffScanned(DiffScan, Result<marrow.git.ReviewPaths, marrow.git.Error>),
+    Acted(GitRequest, Result<GitOutput, marrow.git.Error>),
 }
 
-enum GitOutput { Preview(den.git.Preview), Blame(den.git.BlameRow), Reset(Vec<den.editing.RangeEdit>), Staged }
+enum GitOutput { Preview(marrow.git.Preview), Blame(marrow.git.BlameRow), Reset(Vec<marrow.editing.RangeEdit>), Staged }
 
 struct GitWorker {
-    file: Option<den.git.LiveFile> = .None,
+    file: Option<marrow.git.LiveFile> = .None,
     snapshot: Option<GitUpdate> = .None,
-    comparison: Option<den.git.Comparison> = .None,
+    comparison: Option<marrow.git.Comparison> = .None,
     version: u64 = 0,
 }
 
@@ -56,25 +56,25 @@ fn git_worker(work: std.sync.Channel<GitJob>, replies: std.sync.Channel<GitReply
         let reply = match move job {
             .Discover(path) => {
                 state = GitWorker {}
-                state.file = try { den.git.LiveFile.open(path)? } catch { den.git.Error { .. } => .None }
+                state.file = try { marrow.git.LiveFile.open(path)? } catch { marrow.git.Error { .. } => .None }
                 GitReply.Discovered(state.file.is_some())
             },
             .Compare { version, update, review } => state.compare(version, move update, review),
             .OpenDiff(request) => {
-                let result = try den.git.review_file(request.path, request.root, request.live)
+                let result = try marrow.git.review_file(request.path, request.root, request.live)
                 request.live = .None
                 GitReply.DiffOpened(move request, move result)
             },
             .ScanStaged { request, start, root, current } => GitReply.StagedScanned(request, try scan_staged(start, root, current)),
             .OpenStaged { request, path, stamp } => {
-                let result = try { staged_projection(den.git.open_staged_patch(stamp, path)?) }
+                let result = try { staged_projection(marrow.git.open_staged_patch(stamp, path)?) }
                 GitReply.StagedOpened(request, move path, move stamp, move result)
             },
             .StagedWorking(target) => {
                 let result = try target.read()
                 GitReply.StagedWorkingOpened(move target, move result)
             },
-            .ScanDiff { request, start, root, live } => GitReply.DiffScanned(request, try den.git.review_paths(start, root, live)),
+            .ScanDiff { request, start, root, live } => GitReply.DiffScanned(request, try marrow.git.review_paths(start, root, live)),
             .Act(request) => {
                 let result = try state.act(request)
                 if request.action is .Stage(_) { state.version = 0 }
@@ -95,11 +95,11 @@ fn GitWorker.compare(mut w: GitWorker, version: u64, move update: Option<GitUpda
     let answer = GitReply.Unchanged
     if w.snapshot is .Some(snapshot) && (force || file.changed()) {
         let previous = w.comparison.take()
-        w.comparison = try { file.compare(snapshot.text, move previous)? } catch { den.git.Error { .. } => .None }
+        w.comparison = try { file.compare(snapshot.text, move previous)? } catch { marrow.git.Error { .. } => .None }
         w.version = version
-        let hunks: Vec<den.git.Hunk> = []
+        let hunks: Vec<marrow.git.Hunk> = []
         if w.comparison is .Some(diff) { for h in diff.hunks() { hunks.push(h) } }
-        let patch: Option<den.git.ReviewPatch> = if review && w.comparison is .Some(diff) { .Some(diff.review_patch()) } else { .None }
+        let patch: Option<marrow.git.ReviewPatch> = if review && w.comparison is .Some(diff) { .Some(diff.review_patch()) } else { .None }
         answer = .Compared { version, revision: snapshot.revision, tracked: w.comparison.is_some(), hunks, review, patch }
     }
     w.file = .Some(move file)
@@ -107,15 +107,15 @@ fn GitWorker.compare(mut w: GitWorker, version: u64, move update: Option<GitUpda
 }
 
 fn GitWorker.act(w: GitWorker, req: GitRequest) -> GitOutput
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { den.git.Error }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.git.Error }
 {
-    let .Some(diff) = w.comparison else { fail den.git.Error { message: "No current Git comparison" } }
+    let .Some(diff) = w.comparison else { fail marrow.git.Error { message: "No current Git comparison" } }
     if req.version != w.version || !(w.snapshot is .Some(source) && source.revision == req.origin.revision) {
-        fail den.git.Error { message: "Git comparison changed; try again" }
+        fail marrow.git.Error { message: "Git comparison changed; try again" }
     }
     match req.action {
         .Preview(index) => {
-            let .Some(patch) = diff.preview(index) else { fail den.git.Error { message: "No Git hunk on this line" } }
+            let .Some(patch) = diff.preview(index) else { fail marrow.git.Error { message: "No Git hunk on this line" } }
             .Preview(move patch)
         },
         .Blame(row) => .Blame(diff.blame_live(row)?),

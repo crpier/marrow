@@ -1,8 +1,8 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const LSP_SYNC_IDLE_NS: u64 = 180_000_000
 const LSP_SYNC_DOCUMENTS: u64 = 24
-const LSP_SYNC_BYTES: u64 = den.lsp.MAX_SOURCE_BYTES
+const LSP_SYNC_BYTES: u64 = marrow.lsp.MAX_SOURCE_BYTES
 
 struct LspUi {
     enabled: bool = true,
@@ -22,8 +22,8 @@ struct LspUi {
     sync_at: u64 = 0,
     poll_at: u64 = 0,
     choices: Vec<LspRow> = [],
-    files: Vec<Option<den.buffers.LspFile>> = [],
-    preview: Option<den.picker.Preview> = .None,
+    files: Vec<Option<marrow.buffers.LspFile>> = [],
+    preview: Option<marrow.picker.Preview> = .None,
     inspection: Option<Inspection> = .None,
     diagnostics: Vec<DocumentFindings> = [],
     finding_serial: u64 = 0,
@@ -46,7 +46,7 @@ fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pendi
         s.lsp.prefix = false
         if !no_modifier(mods) { return true }
         if code == 'n' || code == 'a' { s.start_refactor(code == 'n', now); return true }
-        let kind: den.lsp.Navigation = match code {
+        let kind: marrow.lsp.Navigation = match code {
             'r' => .References, 'i' => .Implementation, 's' => .Symbols,
             _ => return true,
         }
@@ -83,11 +83,11 @@ fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pendi
 
 fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    if !s.lsp.enabled || den.lsp.Language.for_path(buffer.path()).is_none() {
+    if !s.lsp.enabled || marrow.lsp.Language.for_path(buffer.path()).is_none() {
         s.notify("No language server for this file", now)
         return
     }
-    if buffer.editor().source().len() > den.lsp.MAX_SOURCE_BYTES {
+    if buffer.editor().source().len() > marrow.lsp.MAX_SOURCE_BYTES {
         s.notify("Source exceeds language server sync limit", now)
         return
     }
@@ -116,12 +116,12 @@ fn Session.return_definition(mut s: Session, now: u64) needs { std.sys.Fs } {
 
 fn Session.lsp_can_start(s: Session, t: TerminalUi) -> bool {
     s.lsp.enabled && t.jobs.focused().is_none() && s.buffers.get(s.active.id) is .Some(buffer)
-        && den.lsp.Language.for_path(buffer.path()).is_some()
+        && marrow.lsp.Language.for_path(buffer.path()).is_some()
 }
 
 fn Session.lsp_focus(mut s: Session, terminal_focused: bool, work: std.sync.Channel<LspWork>) {
     let buffer = s.buffers.get(s.active.id)
-    let wanted: view str = if !terminal_focused && buffer is .Some(b) && den.lsp.Language.for_path(b.path()).is_some() {
+    let wanted: view str = if !terminal_focused && buffer is .Some(b) && marrow.lsp.Language.for_path(b.path()).is_some() {
         b.path()
     } else { "" }
     if wanted != s.lsp.path || s.lsp.retry {
@@ -227,7 +227,7 @@ fn Session.pump_lsp(mut s: Session, t: TerminalUi, now: u64, idle: bool, work: s
                     }
                     if !completing && (requested || !problem.is_empty()) {
                         let message = if !problem.is_empty() { move problem }
-                            else if den.lsp.Language.for_path(s.lsp.path) == .Some(.Blood) { "Blood language server requires package.blood" }
+                            else if marrow.lsp.Language.for_path(s.lsp.path) == .Some(.Blood) { "Blood language server requires package.blood" }
                             else { "No language workspace for this file" }
                         s.notify(message, now)
                         changed = true
@@ -350,8 +350,8 @@ fn Session.finish_inspection(mut s: Session, query: LspQuery, shell: bool) -> bo
         && s.document_mode() == .Normal && s.picker_origin() == query.origin
 }
 
-fn Session.install_lsp_rows(mut s: Session, kind: den.lsp.Navigation, move rows: Vec<LspRow>,
-    move files: Vec<den.buffers.LspFile>, problem: str, now: u64) needs { std.sys.Fs } {
+fn Session.install_lsp_rows(mut s: Session, kind: marrow.lsp.Navigation, move rows: Vec<LspRow>,
+    move files: Vec<marrow.buffers.LspFile>, problem: str, now: u64) needs { std.sys.Fs } {
     if !problem.is_empty() { s.notify(problem.clone(), now); return }
     if rows.is_empty() { s.notify("No usable language server results", now); return }
     s.notice = ""
@@ -363,7 +363,7 @@ fn Session.install_lsp_rows(mut s: Session, kind: den.lsp.Navigation, move rows:
         try {
             let (target, cursor) = s.lsp_destination(rows[0])?
             let id = s.adopt_lsp_destination(target)?
-            s.land_navigation(den.windows.Visit { item: id, position: den.windows.Position { cursor } })
+            s.land_navigation(marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor } })
             s.bind_navigation(id)
             s.record_jump(origin)
             if origin != s.here() { s.navigation.jumps.push_definition(s.active.pane, origin.clone()) }
@@ -372,22 +372,22 @@ fn Session.install_lsp_rows(mut s: Session, kind: den.lsp.Navigation, move rows:
         return
     }
     s.begin_picker_input(now)
-    let picker_rows = [den.picker.Candidate { target: .Location(row.location.clone()),
+    let picker_rows = [marrow.picker.Candidate { target: .Location(row.location.clone()),
         label: row.label.clone(), detail: lsp_row_detail(row, kind) } for row in rows]
     let work = s.picker.control.begin(.LanguageLocations(kind), s.picker_origin())
     s.lsp.choices = move rows
     assert s.picker.control.install(work.ticket, move picker_rows)
 }
 
-fn lsp_row_detail(row: LspRow, kind: den.lsp.Navigation) -> str {
+fn lsp_row_detail(row: LspRow, kind: marrow.lsp.Navigation) -> str {
     let ellipsis = if row.location.complete { "" } else { "…" }
     if kind == .Symbols { return "${row.location.expected}$ellipsis" }
-    let path = den.project.path_label(row.location.path)
+    let path = marrow.project.path_label(row.location.path)
     "$path · ${row.location.expected}$ellipsis"
 }
 
 @derive(Copy, Eq)
-enum LspDestination { Live(den.buffers.Id), Disk(u64) }
+enum LspDestination { Live(marrow.buffers.Id), Disk(u64) }
 
 fn LspUi.disk_index(ui: LspUi, path: std.path.OsPath) -> Option<u64> {
     for i in 0..ui.files.len() {
@@ -397,7 +397,7 @@ fn LspUi.disk_index(ui: LspUi, path: std.path.OsPath) -> Option<u64> {
 }
 
 fn Session.lsp_destination(s: Session, row: LspRow) -> (LspDestination, u64)
-    needs { std.sys.Fs } fails { den.picker.Error } {
+    needs { std.sys.Fs } fails { marrow.picker.Error } {
     let path = try { row.location.path.to_str()? } catch { _ => fail picker_open_error("Invalid language server destination") }
     for entry in s.navigation.loaded {
         if s.buffers.get(entry.id) is .Some(buffer) && buffer.path() == path {
@@ -415,7 +415,7 @@ fn Session.lsp_destination(s: Session, row: LspRow) -> (LspDestination, u64)
     fail picker_open_error("Language server destination changed")
 }
 
-fn Session.adopt_lsp_destination(mut s: Session, destination: LspDestination) -> den.buffers.Id fails { den.picker.Error } {
+fn Session.adopt_lsp_destination(mut s: Session, destination: LspDestination) -> marrow.buffers.Id fails { marrow.picker.Error } {
     match destination {
         .Live(id) => id,
         .Disk(index) => {
@@ -425,8 +425,8 @@ fn Session.adopt_lsp_destination(mut s: Session, destination: LspDestination) ->
     }
 }
 
-fn Session.open_lsp_pick(mut s: Session, kind: den.lsp.Navigation, plan: den.picker.OpenPlan, body: den.layout.Area)
-    needs { std.sys.Fs } fails { den.picker.Error } {
+fn Session.open_lsp_pick(mut s: Session, kind: marrow.lsp.Navigation, plan: marrow.picker.OpenPlan, body: marrow.layout.Area)
+    needs { std.sys.Fs } fails { marrow.picker.Error } {
     let selected: Vec<LspDestination> = []
     let first: Option<u64> = .None
     // Marks are in displayed rank order. Check every position, even when
@@ -441,13 +441,13 @@ fn Session.open_lsp_pick(mut s: Session, kind: den.lsp.Navigation, plan: den.pic
         if !selected.contains(destination) { selected.push(destination) }
     }
     let .Some(cursor) = first else { fail picker_open_error("No language server locations selected") }
-    let axis: Option<den.layout.Axis> = match plan.mode { .Below => .Some(.Rows), .Right => .Some(.Columns), _ => .None }
+    let axis: Option<marrow.layout.Axis> = match plan.mode { .Below => .Some(.Rows), .Right => .Some(.Columns), _ => .None }
     let adds = selected.any(|target| !(target is .Live(id) && s.workspace.has_item(id)))
     if !s.workspace.fits_picker_batch(axis, adds, body) { fail picker_open_error("Not enough room for the pane layout") }
 
     let origin = s.here()
     let old_warning = s.buffers.take_history_warning()
-    let staged = Vec.with_capacity<den.buffers.Id>(selected.len())
+    let staged = Vec.with_capacity<marrow.buffers.Id>(selected.len())
     try {
         for target in selected { staged.push(s.adopt_lsp_destination(target)?) }
         s.publish_picker_batch(staged.view_of(), .Some(cursor), axis, adds, body)?
@@ -462,7 +462,7 @@ fn Session.open_lsp_pick(mut s: Session, kind: den.lsp.Navigation, plan: den.pic
     if kind == .Definition && origin != s.here() { s.navigation.jumps.push_definition(s.active.pane, origin.clone()) }
 }
 
-fn lsp_choice(choices: [LspRow], location: den.picker.Location) -> Option<view LspRow> from choices {
+fn lsp_choice(choices: [LspRow], location: marrow.picker.Location) -> Option<view LspRow> from choices {
     for row in choices { if row.location == location { return .Some(row) } }
     .None
 }

@@ -44,7 +44,7 @@ async function safePath(root, path) {
 function threadsOf({ rows, moreAfter }, { person, machine }) {
   const roots = [];
   const replies = new Map();
-  const tooLarge = () => new Error('Review exceeds Den’s size limit; open it in Pi Roam');
+  const tooLarge = () => new Error('Review exceeds Marrow’s size limit; open it in Pi Roam');
   if (moreAfter || rows.length > 4096) throw tooLarge();
   let remaining = 4 * 1024 * 1024;
   for (const row of rows) {

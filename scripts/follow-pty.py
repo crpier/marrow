@@ -13,7 +13,7 @@ import socket
 import sys
 import tempfile
 
-spec = importlib.util.spec_from_file_location("den_markdown_pty", Path(__file__).with_name("markdown-pty.py"))
+spec = importlib.util.spec_from_file_location("marrow_markdown_pty", Path(__file__).with_name("markdown-pty.py"))
 markdown = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(markdown)
 
@@ -29,13 +29,13 @@ screen = markdown.screen
 points_at = markdown.points_at
 
 
-def caret(den, file, position=None, *, dirty=False, side=None):
-    markdown.windows.caret(den, buffer=file, position=position, dirty=dirty, side=side)
+def caret(marrow, file, position=None, *, dirty=False, side=None):
+    markdown.windows.caret(marrow, buffer=file, position=position, dirty=dirty, side=side)
 
 
-def seek(den, text, *, side=None):
-    den.send(b"/" + text.encode() + b"\r")
-    points_at(den, text, side=side)
+def seek(marrow, text, *, side=None):
+    marrow.send(b"/" + text.encode() + b"\r")
+    points_at(marrow, text, side=side)
 
 
 def manifest(root):
@@ -59,48 +59,48 @@ def coordinates(binary, root):
     (root / "near.txt").write_text("WRONG launch version")
     (root / "loose.txt").write_text("fallback top\nfallback second")
     before = manifest(root)
-    with Pty(binary, root, str(source), columns=200, rows=18) as den:
-        caret(den, source.name, "1:1")
-        den.send(b"gF")
-        caret(den, "loose.txt", "2:1")
-        points_at(den, "fallback second")
-        den.send(CTRL_O)
-        caret(den, source.name, "1:1")
-        den.send(b"2G4l")
-        caret(den, source.name, "2:5")
-        den.send(b"gF")
-        caret(den, target.name, "2:3")
-        den.see("File reference clamped to 2:3")
-        assert "WRONG launch version" not in screen(den)
-        den.send(CTRL_O)
-        caret(den, source.name, "2:5")
-        den.send(b"gf")  # The same token without its explicit position.
-        caret(den, target.name, "2:3")
-        assert "clamped" not in screen(den)
-        den.send(CTRL_O)
-        caret(den, source.name, "2:5")
+    with Pty(binary, root, str(source), columns=200, rows=18) as marrow:
+        caret(marrow, source.name, "1:1")
+        marrow.send(b"gF")
+        caret(marrow, "loose.txt", "2:1")
+        points_at(marrow, "fallback second")
+        marrow.send(CTRL_O)
+        caret(marrow, source.name, "1:1")
+        marrow.send(b"2G4l")
+        caret(marrow, source.name, "2:5")
+        marrow.send(b"gF")
+        caret(marrow, target.name, "2:3")
+        marrow.see("File reference clamped to 2:3")
+        assert "WRONG launch version" not in screen(marrow)
+        marrow.send(CTRL_O)
+        caret(marrow, source.name, "2:5")
+        marrow.send(b"gf")  # The same token without its explicit position.
+        caret(marrow, target.name, "2:3")
+        assert "clamped" not in screen(marrow)
+        marrow.send(CTRL_O)
+        caret(marrow, source.name, "2:5")
         for row, landed, clamped in [(3, "2:6", True), (4, "3:5", True),
                                      (5, "2:1", False), (6, "2:1", True), (7, "2:8", False)]:
-            den.send(f"{row}G".encode())
-            caret(den, source.name, f"{row}:1")
-            den.send(b"gF")
-            caret(den, target.name, landed)
+            marrow.send(f"{row}G".encode())
+            caret(marrow, source.name, f"{row}:1")
+            marrow.send(b"gF")
+            caret(marrow, target.name, landed)
             if clamped:
-                den.see(f"File reference clamped to {landed}")
+                marrow.see(f"File reference clamped to {landed}")
             else:
-                assert "clamped" not in screen(den)
-            den.send(CTRL_O)
-            caret(den, source.name, f"{row}:1")
-        den.send(b"ggA!" + ESC + b"0")
-        caret(den, source.name, "1:1", dirty=True)
-        den.send(b"gF")
-        caret(den, "loose.txt", "2:1")
-        den.send(CTRL_O)
-        caret(den, source.name, "1:1", dirty=True)
-        points_at(den, "loose.txt @ 2!")
-        den.send(b"u")
-        caret(den, source.name, "1:1")
-        markdown.quit(den)
+                assert "clamped" not in screen(marrow)
+            marrow.send(CTRL_O)
+            caret(marrow, source.name, f"{row}:1")
+        marrow.send(b"ggA!" + ESC + b"0")
+        caret(marrow, source.name, "1:1", dirty=True)
+        marrow.send(b"gF")
+        caret(marrow, "loose.txt", "2:1")
+        marrow.send(CTRL_O)
+        caret(marrow, source.name, "1:1", dirty=True)
+        points_at(marrow, "loose.txt @ 2!")
+        marrow.send(b"u")
+        caret(marrow, source.name, "1:1")
+        markdown.quit(marrow)
     assert manifest(root) == before
 
 
@@ -150,50 +150,50 @@ def refusal_and_cancellation(binary, root):
         finally:
             os.chdir(prior)
         before = manifest(root)
-        with Pty(binary, root, "previous.txt", columns=200, rows=20) as den:
-            caret(den, "previous.txt", "1:1")
-            command(den, "e source/failures.txt")
-            caret(den, source.name, "1:1")
-            den.send(b"2gf")
-            den.see("File references do not take a count")
+        with Pty(binary, root, "previous.txt", columns=200, rows=20) as marrow:
+            caret(marrow, "previous.txt", "1:1")
+            command(marrow, "e source/failures.txt")
+            caret(marrow, source.name, "1:1")
+            marrow.send(b"2gf")
+            marrow.see("File references do not take a count")
             for cancel in (ESC, CTRL_C):
                 # An edit, a save and a paste in the same input burst must
                 # not escape to either the old or the destination buffer.
-                den.send(b"gfx:write unexpected\r\x1b[200~PASTE\x1b[201~" + cancel + b"x")
-                den.see("File follow canceled")
-                caret(den, source.name, "1:1")
-                points_at(den, "real.txt")
-                assert "Legitimate target" not in screen(den)
-                den.send(ALT)
-                caret(den, "previous.txt", "1:1")
-                den.send(ALT)
-                caret(den, source.name, "1:1")
+                marrow.send(b"gfx:write unexpected\r\x1b[200~PASTE\x1b[201~" + cancel + b"x")
+                marrow.see("File follow canceled")
+                caret(marrow, source.name, "1:1")
+                points_at(marrow, "real.txt")
+                assert "Legitimate target" not in screen(marrow)
+                marrow.send(ALT)
+                caret(marrow, "previous.txt", "1:1")
+                marrow.send(ALT)
+                caret(marrow, source.name, "1:1")
             # UI owners other than a Normal file must not start a follow.
-            den.send(b":real.txt" + ESC + b"0gf")
-            den.see(":real.txt")
-            den.send(CTRL_C)
-            caret(den, source.name, "1:1")
+            marrow.send(b":real.txt" + ESC + b"0gf")
+            marrow.see(":real.txt")
+            marrow.send(CTRL_C)
+            caret(marrow, source.name, "1:1")
             for row, (_, expected) in enumerate(references, 1):
                 if expected is None:
                     continue
-                den.send(f"{row}G".encode())
-                caret(den, source.name, f"{row}:1")
-                den.send(b"gF")
-                den.see(expected)
-                caret(den, source.name, f"{row}:1")
-                assert "DECOY CONTENT" not in screen(den)
-                assert "Legitimate next" not in screen(den)
-            den.send(ALT)
-            caret(den, "previous.txt", "1:1")
-            den.send(ALT)
+                marrow.send(f"{row}G".encode())
+                caret(marrow, source.name, f"{row}:1")
+                marrow.send(b"gF")
+                marrow.see(expected)
+                caret(marrow, source.name, f"{row}:1")
+                assert "DECOY CONTENT" not in screen(marrow)
+                assert "Legitimate next" not in screen(marrow)
+            marrow.send(ALT)
+            caret(marrow, "previous.txt", "1:1")
+            marrow.send(ALT)
             row = len(references)
-            caret(den, source.name, f"{row - 1}:1")
-            den.send(f"{row}GgF".encode())
-            caret(den, "real.txt", "2:1")
-            points_at(den, "Legitimate next")
-            den.send(CTRL_O)
-            caret(den, source.name, f"{row}:1")
-            markdown.quit(den)
+            caret(marrow, source.name, f"{row - 1}:1")
+            marrow.send(f"{row}GgF".encode())
+            caret(marrow, "real.txt", "2:1")
+            points_at(marrow, "Legitimate next")
+            marrow.send(CTRL_O)
+            caret(marrow, source.name, f"{row}:1")
+            markdown.quit(marrow)
         assert manifest(root) == before
 
 
@@ -214,74 +214,74 @@ def rendered(binary, root):
     (sub / "table.txt").write_bytes(b"line one\r\nline two\r\nline three")
     (root / "launch-only.txt").write_text("LAUNCH FALLBACK DECOY")
     before = manifest(root)
-    with Pty(binary, root, str(target), columns=212, rows=23) as den:
-        caret(den, target.name, "1:1")
-        den.send(b"3G3lCLive New" + ESC)
+    with Pty(binary, root, str(target), columns=212, rows=23) as marrow:
+        caret(marrow, target.name, "1:1")
+        marrow.send(b"3G3lCLive New" + ESC)
         # The second-level heading was edited only in memory.
-        den.see("Live New")
-        caret(den, target.name, dirty=True)
-        command(den, "e docs/guide.md")
-        caret(den, guide.name, "1:1")
-        command(den, "vsplit")
-        caret(den, guide.name, "1:1", side="right")
-        den.send(b"gm")
-        caret(den, "guide.md [Rendered]", "1:1", side="right")
-        seek(den, "decoy.txt", side="right")
-        origin_pos = screen(den).splitlines()[-1].split()[-1]
-        den.send(b"K")
-        den.see("Link destination")
-        den.see("other%20notes.markdown#live-new")
-        den.send(b"gf")
-        points_at(den, "Live New", side="right")
-        caret(den, "other notes.markdown [Rendered]", side="right")
-        assert "DISPLAY LABEL IS NOT THE PATH" not in screen(den)
-        markdown.windows.see_in_half(den, "# Guide source", 0)
-        den.send(CTRL_O)
-        caret(den, "guide.md [Rendered]", origin_pos, side="right")
-        points_at(den, "decoy.txt", side="right")
-        den.send(b"gF")
-        points_at(den, "Live New", side="right")
-        den.send(b"gm")
-        caret(den, target.name, dirty=True, side="right")
-        assert "[Rendered]" not in den.screen.display[-1]
-        den.send(b"u")
-        den.see("## Saved Old")
-        caret(den, target.name, side="right")
-        den.send(CTRL_O)
-        points_at(den, "decoy.txt", side="right")
+        marrow.see("Live New")
+        caret(marrow, target.name, dirty=True)
+        command(marrow, "e docs/guide.md")
+        caret(marrow, guide.name, "1:1")
+        command(marrow, "vsplit")
+        caret(marrow, guide.name, "1:1", side="right")
+        marrow.send(b"gm")
+        caret(marrow, "guide.md [Rendered]", "1:1", side="right")
+        seek(marrow, "decoy.txt", side="right")
+        origin_pos = screen(marrow).splitlines()[-1].split()[-1]
+        marrow.send(b"K")
+        marrow.see("Link destination")
+        marrow.see("other%20notes.markdown#live-new")
+        marrow.send(b"gf")
+        points_at(marrow, "Live New", side="right")
+        caret(marrow, "other notes.markdown [Rendered]", side="right")
+        assert "DISPLAY LABEL IS NOT THE PATH" not in screen(marrow)
+        markdown.windows.see_in_half(marrow, "# Guide source", 0)
+        marrow.send(CTRL_O)
+        caret(marrow, "guide.md [Rendered]", origin_pos, side="right")
+        points_at(marrow, "decoy.txt", side="right")
+        marrow.send(b"gF")
+        points_at(marrow, "Live New", side="right")
+        marrow.send(b"gm")
+        caret(marrow, target.name, dirty=True, side="right")
+        assert "[Rendered]" not in marrow.screen.display[-1]
+        marrow.send(b"u")
+        marrow.see("## Saved Old")
+        caret(marrow, target.name, side="right")
+        marrow.send(CTRL_O)
+        points_at(marrow, "decoy.txt", side="right")
         for text, error in [("missing anchor", "Markdown heading link not found"),
                             ("remote link", "Cannot start curl"),
                             ("fallback prohibited", "File reference not found"),
                             ("escaped control", "Invalid local file reference"),
                             ("unsafe link", "No link under the caret")]:
-            seek(den, text, side="right")
-            den.send(b"gf")
-            den.see(error)
-            points_at(den, text, side="right")
-            assert "LAUNCH FALLBACK DECOY" not in screen(den) and "should not publish" not in screen(den)
-        seek(den, "line destination", side="right")
-        den.send(b"gF")
-        caret(den, "table.txt", "2:1", side="right")
-        points_at(den, "line two", side="right")
-        den.send(CTRL_O)
-        points_at(den, "line destination", side="right")
-        seek(den, "jump locally", side="right")
-        den.send(b"gf")
-        points_at(den, "Last heading", side="right")
-        den.send(CTRL_O)
-        points_at(den, "jump locally", side="right")
-        seek(den, "fresh destination", side="right")
-        den.send(b"gf")
-        points_at(den, "Actual Anchor", side="right")
-        caret(den, "fresh.md [Rendered]", side="right")
-        assert "not-yet.md" not in den.screen.display[0]
-        den.send(CTRL_H)
-        caret(den, "guide.md", "1:1", side="left")
-        points_at(den, "# Guide source", side="left")
-        den.send(CTRL_L + CTRL_O)
-        caret(den, "guide.md [Rendered]", side="right")
-        points_at(den, "fresh destination", side="right")
-        markdown.quit(den)
+            seek(marrow, text, side="right")
+            marrow.send(b"gf")
+            marrow.see(error)
+            points_at(marrow, text, side="right")
+            assert "LAUNCH FALLBACK DECOY" not in screen(marrow) and "should not publish" not in screen(marrow)
+        seek(marrow, "line destination", side="right")
+        marrow.send(b"gF")
+        caret(marrow, "table.txt", "2:1", side="right")
+        points_at(marrow, "line two", side="right")
+        marrow.send(CTRL_O)
+        points_at(marrow, "line destination", side="right")
+        seek(marrow, "jump locally", side="right")
+        marrow.send(b"gf")
+        points_at(marrow, "Last heading", side="right")
+        marrow.send(CTRL_O)
+        points_at(marrow, "jump locally", side="right")
+        seek(marrow, "fresh destination", side="right")
+        marrow.send(b"gf")
+        points_at(marrow, "Actual Anchor", side="right")
+        caret(marrow, "fresh.md [Rendered]", side="right")
+        assert "not-yet.md" not in marrow.screen.display[0]
+        marrow.send(CTRL_H)
+        caret(marrow, "guide.md", "1:1", side="left")
+        points_at(marrow, "# Guide source", side="left")
+        marrow.send(CTRL_L + CTRL_O)
+        caret(marrow, "guide.md [Rendered]", side="right")
+        points_at(marrow, "fresh destination", side="right")
+        markdown.quit(marrow)
     assert manifest(root) == before
 
 
@@ -292,24 +292,24 @@ def changed_loaded_destination(binary, root):
     source.write_text("target.txt:1")
     target.write_bytes(saved)
     original_id = target.stat().st_ino
-    with Pty(binary, root, target.name, columns=200, rows=15) as den:
-        caret(den, target.name, "1:1")
-        den.send(b"A dirty" + ESC)
-        caret(den, target.name, dirty=True)
-        command(den, f"e {source.name}")
-        caret(den, source.name, "1:1")
+    with Pty(binary, root, target.name, columns=200, rows=15) as marrow:
+        caret(marrow, target.name, "1:1")
+        marrow.send(b"A dirty" + ESC)
+        caret(marrow, target.name, dirty=True)
+        command(marrow, f"e {source.name}")
+        caret(marrow, source.name, "1:1")
         swapped = root / "replacement"
         swapped.write_bytes(saved)
         swapped.replace(target)
         assert target.stat().st_ino != original_id
         before = manifest(root)
-        den.send(b"gF")
-        den.see("File follow canceled: destination changed")
-        caret(den, source.name, "1:1")
-        den.send(ALT)
-        caret(den, target.name, dirty=True)
-        den.see("Old disk baseline dirty")
-        markdown.quit(den)
+        marrow.send(b"gF")
+        marrow.see("File follow canceled: destination changed")
+        caret(marrow, source.name, "1:1")
+        marrow.send(ALT)
+        caret(marrow, target.name, dirty=True)
+        marrow.see("Old disk baseline dirty")
+        markdown.quit(marrow)
     assert manifest(root) == before
 
 
@@ -317,13 +317,13 @@ def unsupported_platform(binary, root):
     (root / "source.txt").write_text("target.txt")
     (root / "target.txt").write_text("Must not open without a safe read")
     before = manifest(root)
-    with Pty(binary, root, "source.txt", columns=200, rows=15) as den:
-        caret(den, "source.txt", "1:1")
-        den.send(b"gf")
-        den.see("Safe local file follow requires Linux procfs")
-        caret(den, "source.txt", "1:1")
-        assert "Must not open" not in screen(den)
-        markdown.quit(den)
+    with Pty(binary, root, "source.txt", columns=200, rows=15) as marrow:
+        caret(marrow, "source.txt", "1:1")
+        marrow.send(b"gf")
+        marrow.see("Safe local file follow requires Linux procfs")
+        caret(marrow, "source.txt", "1:1")
+        assert "Must not open" not in screen(marrow)
+        markdown.quit(marrow)
     assert manifest(root) == before
 
 
@@ -331,17 +331,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.absolute()
-    os.environ["DEN_LSP"] = "off"
+    os.environ["MARROW_LSP"] = "off"
     suites = ((coordinates, refusal_and_cancellation, rendered, changed_loaded_destination)
               if sys.platform.startswith("linux") else (unsupported_platform,))
-    with tempfile.TemporaryDirectory(prefix="den-local-follow-") as temp:
+    with tempfile.TemporaryDirectory(prefix="marrow-local-follow-") as temp:
         private = Path(temp)
         # The remote-refusal cases verify an unavailable transport. Never
         # allow this fixture to resolve the system curl or another PATH tool.
         empty_path = private / "empty-path"
         empty_path.mkdir(mode=0o700)
         os.environ.clear()
-        os.environ.update(PATH=str(empty_path), LANG="C.UTF-8", DEN_LSP="off")
+        os.environ.update(PATH=str(empty_path), LANG="C.UTF-8", MARROW_LSP="off")
         for env, subdir in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"),
                             ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "runtime"),
                             ("TMPDIR", "tmp")]:

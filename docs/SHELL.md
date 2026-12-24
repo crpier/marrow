@@ -1,12 +1,12 @@
 # Embedded terminal backend in Blood
 
-`den.shell` owns one program's PTY and VT screen/scrollback. It does not own windows, buffers, key routing, workspace commands, or the outer terminal.
+`marrow.shell` owns one program's PTY and VT screen/scrollback. It does not own windows, buffers, key routing, workspace commands, or the outer terminal.
 
 ## Frontend integration
 
 `terminals.blood` manages jobs. `frontend_terminal.blood` routes input and polls visible and hidden sessions. `frontend_terminal_view.blood` composes their cells with the rest of the editor. The following describes the lower-level contract.
 
-1. Start `Session.spawn(program, args, cwd, size)` with an executable and argument slice, not a command line. `size` is `vt.GridSize.new(rows, cols)`. Use an absolute executable path to keep resolution independent of the child's cwd; an empty cwd inherits. For background startup, capture `std.sys.Env.vars()` on the caller, then use `Session.spawn_with_env(program, args, cwd, size, move env)` on the worker. Den supplies `TERM=xterm-256color`, `COLORTERM=truecolor`, discards common outer terminal identity variables, and enables Fish's vi cursor reporting unless overridden. The launcher still owns the Fish → Bash selection, configured shell resolution, and buffer lifecycle policy.
+1. Start `Session.spawn(program, args, cwd, size)` with an executable and argument slice, not a command line. `size` is `vt.GridSize.new(rows, cols)`. Use an absolute executable path to keep resolution independent of the child's cwd; an empty cwd inherits. For background startup, capture `std.sys.Env.vars()` on the caller, then use `Session.spawn_with_env(program, args, cwd, size, move env)` on the worker. Marrow supplies `TERM=xterm-256color`, `COLORTERM=truecolor`, discards common outer terminal identity variables, and enables Fish's vi cursor reporting unless overridden. The launcher still owns the Fish → Bash selection, configured shell resolution, and buffer lifecycle policy.
 2. Call `session.pump()` on a timer while the session is live (including while hidden). It does a nonblocking wait probe plus at most one read and one write; it returns true if bytes moved or the exit status became available. Use bounded turns, not a loop until idle: a busy child may never go idle. Keep a single owner of the session. Spawn may wait for fork/exec, and stopping a live session may wait for termination/reaping. If the editor stays open, do these operations on a worker; don't synchronously join it on the UI thread.
 3. Route unreserved input with `session.send_key(vt.KeyEvent { ... })` or `session.paste(text)` so the embedded program's active keyboard and paste modes apply. `session.send_bytes(bytes)` is for already encoded, trusted input. An enqueue is all or nothing: `WouldBlock` means retry later with the same bytes/event or report busy; oversized input is `Invalid`, not retryable as-is. The frontend owns multiline paste confirmation. `session.accepts_input()` goes false on PTY hangup or observed child exit; send attempts then fail with `BrokenPipe`.
 4. On geometry changes call `session.resize(size)`; while live this updates the PTY first, then the emulator. `session.snapshot_into(mut frame)` reuses a `vt.Snapshot` and acknowledges dirty rows. Use its styled runs, background spans, cursor shape/blink/visibility, and scroll metadata. `session.terminal()` lends `vt.Terminal` for grid, palette, cursor, or plain retained text access. `session.scroll(vt.ScrollTarget)` moves the emulator viewport. Do not copy raw child escapes into the outer terminal or treat OSC titles, CWD hints, and hyperlinks as trusted host actions.
@@ -20,7 +20,7 @@ The [editor manifest](../package.blood) pins Blood 0.0.22. The following standal
 
 ```blood
 Package {
-    name: "den"
+    name: "marrow"
     caps: [.Env]
     test_caps: [.Fs]
     ffi: Ffi { symbols: ["fcntl", "usleep"] }

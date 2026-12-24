@@ -1,27 +1,27 @@
-namespace den.frontend
+namespace marrow.frontend
 
-fn fixture(path: str) -> Session needs { std.sys.Fs } fails { den.buffers.Error } {
-    let buffers = den.buffers.Store.new()
+fn fixture(path: str) -> Session needs { std.sys.Fs } fails { marrow.buffers.Error } {
+    let buffers = marrow.buffers.Store.new()
     let id = buffers.open(path)?
     Session.new(move buffers, id)
 }
 
-fn text_at(s: Session, id: den.buffers.Id) -> str {
+fn text_at(s: Session, id: marrow.buffers.Id) -> str {
     match s.buffers.get(id) { .Some(buffer) => buffer.editor().text(), .None => "" }
 }
 
 // Create a batch in source coordinates the same way a normal :%s submission does.
-fn plan(s: Session, origin: SearchOrigin) -> den.search.SubstituteBatch fails { den.search.SearchError } {
-    let draft = den.search.preview_substitute(text_at(s, origin.id), origin.revision,
+fn plan(s: Session, origin: SearchOrigin) -> marrow.search.SubstituteBatch fails { marrow.search.SearchError } {
+    let draft = marrow.search.preview_substitute(text_at(s, origin.id), origin.revision,
         "%s/foo/bar/g", origin.cursor, .None, s.search.repeat_state)?
-    let submitted = den.search.SubstitutePlan.accept(move draft, origin.revision)?
+    let submitted = marrow.search.SubstitutePlan.accept(move draft, origin.revision)?
     if move submitted is .Apply(batch) { return move batch }
-    fail den.search.SearchError { message: "expected a direct batch" }
+    fail marrow.search.SearchError { message: "expected a direct batch" }
 }
 
 test "frontend substitutes refuse the same revision in another open buffer or a reopened file" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-search-identity")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-search-identity")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let first = dir.join("first.txt")?
         let other = dir.join("other.txt")?
@@ -57,7 +57,7 @@ test "frontend substitute origin cannot jump or edit in a different pane of the 
         s.document_input(.Escape, 3)
         let .Some(origin) = s.search_origin() else { assert false; return }
         let batch = plan(s, origin)?
-        s.window_command(.Split(.Columns), den.layout.Area { width: 80, height: 24 }, 4)
+        s.window_command(.Split(.Columns), marrow.layout.Area { width: 80, height: 24 }, 4)
         let .Some(current) = s.search_origin() else { assert false; return }
         assert current.id == origin.id && current.revision == origin.revision && current.pane != origin.pane
         assert s.buffers.jump_to(current.id, 0)
@@ -71,7 +71,7 @@ test "frontend substitute origin cannot jump or edit in a different pane of the 
 
 test "frontend review refuses after reload or edit plus undo at the same path" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-search-review")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-search-review")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("text.txt")?
         std.sys.Fs.write(path, std.bytes.of_str("foo foo"))?
@@ -80,7 +80,7 @@ test "frontend review refuses after reload or edit plus undo at the same path" {
         let batch = plan(s, origin)?
         assert s.submit_substitute("%s/foo/bar/gc", 1)
         s.review_key('y', 0, 2)
-        assert s.substitute_hit() == .Some(den.search.Span { start: 4, end: 7 })
+        assert s.substitute_hit() == .Some(marrow.search.Span { start: 4, end: 7 })
         s.buffers.reload(origin.id, false)?  // same bytes, but a new generation
         assert s.substitute_hit().is_none()
         s.review_key('a', 0, 3)

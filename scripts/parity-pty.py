@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare saved bytes from the real Rust and Blood Den editors in separate PTYs.
+"""Compare saved bytes from archived Rust Den (0ad1f57) and Marrow in separate PTYs.
 
 From the repo root on POSIX with Python 3.10+:
-    python3 scripts/parity-pty.py --rust-binary /path/to/rust-den --blood-binary .blood/den
+    python3 scripts/parity-pty.py --rust-binary /path/to/rust-den --blood-binary .blood/marrow
 """
 
 import argparse
@@ -267,7 +267,7 @@ CASES = (
 
 def fixture_env(root):
     # Start from an allow-list, not os.environ: no user's Git, editor, shell,
-    # display, agent, or Den configuration is needed by these .txt workflows.
+    # display, agent, or editor configuration is needed by these .txt workflows.
     env = {
         "PATH": os.defpath,
         "LANG": "C.UTF-8",
@@ -389,32 +389,32 @@ def run_case(case, binary, root, flavor):
     # Restart fixtures intentionally reuse only this case's private state.
     if case.prior_visit is not None:
         path, motion = case.prior_visit
-        with Pty(binary, work, path, env) as den:
-            den.ready()
-            den.send(motion + b":qa\r")
-            den.finish()
+        with Pty(binary, work, path, env) as marrow:
+            marrow.ready()
+            marrow.send(motion + b":qa\r")
+            marrow.finish()
         if (actual := disk_bytes(work)) != case.initial:
             raise AssertionError(f"prior visit changed the fixture: {actual!r}")
-    with Pty(binary, work, case.path, env) as den:
-        den.ready()
+    with Pty(binary, work, case.path, env) as marrow:
+        marrow.ready()
         for step in case.steps:
-            since = len(den.output)
-            den.send(step.keys)
+            since = len(marrow.output)
+            marrow.send(step.keys)
             marker = step.notice[flavor] if isinstance(step.notice, tuple) else step.notice
             if marker is not None:
                 # An asynchronous save can publish bytes before the editor
                 # processes its completion. Wait for the receipt first.
-                den.see(marker, since)
+                marrow.see(marker, since)
                 if step.disk is not None and (actual := disk_bytes(work)) != step.disk:
                     raise AssertionError(f"after {step.keys!r}: expected {step.disk!r}, got {actual!r}")
             elif step.disk is not None:
-                den.wait(lambda: disk_matches(work, step.disk), f"disk snapshot {step.disk!r} after {step.keys!r}")
+                marrow.wait(lambda: disk_matches(work, step.disk), f"disk snapshot {step.disk!r} after {step.keys!r}")
             else:
                 raise AssertionError(f"missing checkpoint for {step.keys!r}")
             if step.other_writer is not None:
                 (work / FILE).write_bytes(step.other_writer)
-        den.send(case.quit_keys)
-        den.finish()
+        marrow.send(case.quit_keys)
+        marrow.finish()
     return disk_bytes(work)
 
 
@@ -446,7 +446,7 @@ def main():
         parser.error(f"unknown fixture(s): {', '.join(sorted(unknown))}; see --list")
     cases = [case for case in CASES if args.case is None or case.name in args.case]
     failures = 0
-    with tempfile.TemporaryDirectory(prefix="den-parity-") as temp:
+    with tempfile.TemporaryDirectory(prefix="marrow-parity-") as temp:
         root = Path(temp).resolve()
         for case in cases:
             results = {}

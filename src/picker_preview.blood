@@ -1,4 +1,4 @@
-namespace den.picker;
+namespace marrow.picker;
 
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 const MAX_OPEN_BYTES: u64 = 16 * 1024 * 1024;
@@ -21,9 +21,9 @@ pub fn Location.offset(loc: Location, text: str) -> Option<u64> {
     .Some(start + loc.column)
 }
 
-fn Location.offset_in(loc: Location, text: den.text_store.Text) -> Option<u64> {
+fn Location.offset_in(loc: Location, text: marrow.text_store.Text) -> Option<u64> {
     let line = text.line(loc.line)?
-    let span = den.text_store.Span { start: line.start, end: line.end }
+    let span = marrow.text_store.Span { start: line.start, end: line.end }
     if loc.column > line.end - line.start || !text.is_boundary(line.start + loc.column)
         || (loc.complete && !text.range_equals(span, loc.expected)) { return .None }
     .Some(line.start + loc.column)
@@ -31,7 +31,7 @@ fn Location.offset_in(loc: Location, text: den.text_store.Text) -> Option<u64> {
 
 /// Headless preview from a live buffer when present, otherwise a read-only
 /// bounded disk snapshot. It never adds an open buffer or changes a caret.
-pub fn Target.preview(target: Target, store: den.buffers.Store, ids: [den.buffers.Id], rows: u64) -> Preview
+pub fn Target.preview(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id], rows: u64) -> Preview
     needs { std.sys.Fs } fails { Error } {
     if target is .Pinned(hit) && hit.review { fail Error { message: "Pi review pins have no file preview" } }
     if target is .Heading(heading) { return heading.preview_in(store, rows)? }
@@ -50,7 +50,7 @@ pub fn Picker.preview_request(p: Picker) -> Option<PreviewRequest> {
     .Some(PreviewRequest { target: row.target.clone(), generation: p.generation })
 }
 
-pub fn PreviewRequest.read(req: PreviewRequest, store: den.buffers.Store, ids: [den.buffers.Id], rows: u64)
+pub fn PreviewRequest.read(req: PreviewRequest, store: marrow.buffers.Store, ids: [marrow.buffers.Id], rows: u64)
     -> PreviewReply needs { std.sys.Fs } fails { Error } {
     if req.target.location() is .Some(loc) && live_id(req.target, store, ids) is .Some(id) && store.get(id) is .Some(buffer) {
         let preview = loc.preview_source(buffer.editor().source(), rows, buffer.dirty())?
@@ -70,17 +70,17 @@ pub fn PreviewRequest.read(req: PreviewRequest, store: den.buffers.Store, ids: [
     PreviewReply { preview: move preview, stamp: move stamp, generation: req.generation }
 }
 
-pub fn Picker.preview_is_current(p: Picker, reply: PreviewReply, store: den.buffers.Store, ids: [den.buffers.Id])
+pub fn Picker.preview_is_current(p: Picker, reply: PreviewReply, store: marrow.buffers.Store, ids: [marrow.buffers.Id])
     -> bool needs { std.sys.Fs } {
     p.active.is_some() && p.generation == reply.generation && reply.stamp.is_current(store, ids)
 }
 
-pub fn Location.preview_source(loc: Location, source: den.text_store.Text, rows: u64, modified: bool) -> Preview fails { Error } {
+pub fn Location.preview_source(loc: Location, source: marrow.text_store.Text, rows: u64, modified: bool) -> Preview fails { Error } {
     let _ = loc.offset_in(source) ?? fail Error { message: "Location changed; refresh the results" }
     preview_source_row(source, loc.line, rows, modified, !loc.complete)?
 }
 
-priv fn HeadingTarget.preview_in(h: HeadingTarget, store: den.buffers.Store, rows: u64) -> Preview fails { Error } {
+priv fn HeadingTarget.preview_in(h: HeadingTarget, store: marrow.buffers.Store, rows: u64) -> Preview fails { Error } {
     let .Some(buffer) = store.get(h.item) else { fail Error { message: "Markdown buffer closed" } }
     let source = buffer.editor().source()
     if buffer.revision() != h.revision || !source.is_boundary(h.offset) {
@@ -89,7 +89,7 @@ priv fn HeadingTarget.preview_in(h: HeadingTarget, store: den.buffers.Store, row
     preview_source_row(source, source.line_of(h.offset), rows, buffer.dirty(), true)?
 }
 
-fn preview_source_row(source: den.text_store.Text, focus: u64, rows: u64, modified: bool,
+fn preview_source_row(source: marrow.text_store.Text, focus: u64, rows: u64, modified: bool,
     clip: bool = false) -> Preview fails { Error } {
     let count = std.num.min(rows, MAX_PREVIEW_ROWS)
     let first = focus.saturating_sub(count / 2)
@@ -103,7 +103,7 @@ fn preview_source_row(source: den.text_store.Text, focus: u64, rows: u64, modifi
         if bytes > limit { fail snapshot_limit() }
         limit -= bytes
         let text = ""
-        assert source.read_into(den.text_store.Span { start: line.start, end }, mut text)
+        assert source.read_into(marrow.text_store.Span { start: line.start, end }, mut text)
         if end < line.end { text.push("…") }
         lines.push(move text)
     }
@@ -133,7 +133,7 @@ fn render_preview(target: Target, snapshot: Snapshot, rows: u64) -> Preview fail
 /// precedence over disk bytes, including an unsaved location from project grep.
 pub struct Landing {
     pub target: Target,
-    pub buffer: Option<den.buffers.Id>,
+    pub buffer: Option<marrow.buffers.Id>,
     pub offset: Option<u64>,
     priv revision: Option<u64>,
     priv disk: Option<std.sys.Stat>,
@@ -141,7 +141,7 @@ pub struct Landing {
 
 /// Validate the entire batch before layout changes. Treat returned landings as
 /// transient: recheck the picker generation and the landing stamps at commit.
-pub fn OpenPlan.prepare(plan: OpenPlan, store: den.buffers.Store, ids: [den.buffers.Id]) -> Vec<Landing>
+pub fn OpenPlan.prepare(plan: OpenPlan, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Vec<Landing>
     needs { std.sys.Fs } fails { Error } {
     let ready = Vec.with_capacity<Landing>(plan.targets.len())
     let budget = 32u64 * 1024 * 1024
@@ -158,7 +158,7 @@ pub fn OpenPlan.prepare(plan: OpenPlan, store: den.buffers.Store, ids: [den.buff
     move ready
 }
 
-pub fn Landing.is_current(landing: Landing, store: den.buffers.Store, ids: [den.buffers.Id]) -> bool needs { std.sys.Fs } {
+pub fn Landing.is_current(landing: Landing, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> bool needs { std.sys.Fs } {
     if landing.buffer is .Some(id) {
         let .Some(buffer) = store.get(id) else { return false }
         if landing.target is .Heading(heading) { return heading.item == id && heading.revision == buffer.revision() }
@@ -179,7 +179,7 @@ fn checked_offset(loc: Location, text: str) -> u64 fails { Error } {
 struct Snapshot {
     text: str,
     modified: bool = false,
-    buffer: Option<den.buffers.Id> = .None,
+    buffer: Option<marrow.buffers.Id> = .None,
     revision: Option<u64> = .None,
     disk: Option<std.sys.Stat> = .None,
 }
@@ -190,7 +190,7 @@ fn target_path(target: Target) -> Option<view std.path.OsPath> {
     .None
 }
 
-fn live_id(target: Target, store: den.buffers.Store, ids: [den.buffers.Id]) -> Option<den.buffers.Id> needs { std.sys.Fs } {
+fn live_id(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
     if target is .Buffer(id) { return if store.get(id).is_some() { .Some(id) } else { .None } }
     for id in ids {
         if store.get(id) is .Some(buffer) && exact_buffer_path(target, buffer) { return .Some(id) }
@@ -203,7 +203,7 @@ fn live_id(target: Target, store: den.buffers.Store, ids: [den.buffers.Id]) -> O
     .None
 }
 
-fn exact_buffer_path(target: Target, buffer: den.buffers.Buffer) -> bool {
+fn exact_buffer_path(target: Target, buffer: marrow.buffers.Buffer) -> bool {
     if target is .Buffer(_) { return true }
     let .Some(path) = target_path(target) else { return false }
     path.eq_bytes(buffer.path())
@@ -218,7 +218,7 @@ fn canonical_target(target: Target) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-fn snapshot(target: Target, store: den.buffers.Store, ids: [den.buffers.Id], limit: u64) -> Snapshot
+fn snapshot(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id], limit: u64) -> Snapshot
     needs { std.sys.Fs } fails { Error } {
     if target_path(target) is .Some(path) && (!path.is_absolute() || path.has_nul()) {
         fail Error { message: "Invalid picker target path" }

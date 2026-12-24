@@ -157,142 +157,142 @@ def disk_bytes(paths, *expected):
     assert tuple(path.read_bytes() for path in paths) == expected
 
 
-def visible(den, text):
-    return any(text in row for row in den.screen.display)
+def visible(marrow, text):
+    return any(text in row for row in marrow.screen.display)
 
 
-def hide(den, title="Rename review"):
-    den.send(ESC)
-    den.wait(lambda: not visible(den, title), f"{title} dismissed")
+def hide(marrow, title="Rename review"):
+    marrow.send(ESC)
+    marrow.wait(lambda: not visible(marrow, title), f"{title} dismissed")
 
 
-def rename(den, name, *, tail=b""):
-    den.send(b"0fogrn")
-    den.see("Rename: old")
-    den.send(b"\x15" + name.encode() + b"\r" + tail)
+def rename(marrow, name, *, tail=b""):
+    marrow.send(b"0fogrn")
+    marrow.see("Rename: old")
+    marrow.send(b"\x15" + name.encode() + b"\r" + tail)
 
 
-def apply(den, *, tail=b""):
-    den.see("Rename preview · 5 edits")
-    den.see("− old")
-    den.send(b"\r" + tail)
-    den.see("Rename review · 3 buffers")
+def apply(marrow, *, tail=b""):
+    marrow.see("Rename preview · 5 edits")
+    marrow.see("− old")
+    marrow.send(b"\r" + tail)
+    marrow.see("Rename review · 3 buffers")
 
 
-def reopen(den):
-    den.send(b":renamereview\r")
-    den.see("Rename review · 3 buffers")
+def reopen(marrow):
+    marrow.send(b":renamereview\r")
+    marrow.see("Rename review · 3 buffers")
 
 
-def selected(den, text):
-    den.wait(lambda: any(text in row and any(cell.bg == "494d64" for cell in den.screen.buffer[i].values())
-                         for i, row in enumerate(den.screen.display)), f"selected {text!r}")
+def selected(marrow, text):
+    marrow.wait(lambda: any(text in row and any(cell.bg == "494d64" for cell in marrow.screen.buffer[i].values())
+                         for i, row in enumerate(marrow.screen.display)), f"selected {text!r}")
 
 
-def finish(den, root):
-    den.send(QUIT)
-    den.finish()
+def finish(marrow, root):
+    marrow.send(QUIT)
+    marrow.finish()
     assert not wire.events(root, "unexpected")
     assert wire.events(root, "exit"), "stdio peer did not shut down cleanly"
 
 
 def group_roundtrip(Pty, binary, root):
     paths = main, companion, unopened = fixture(root)
-    with Pty(binary, root, main.name, columns=112, rows=20) as den:
-        den.status("NORMAL", dirty=False, buffer=main.name)
-        den.send(b":vsplit " + companion.name.encode() + b"\r")
-        den.status("NORMAL", dirty=False, buffer=companion.name)
-        den.send(b"A prior" + ESC)
-        den.status("NORMAL", dirty=True, buffer=companion.name)
-        den.send(b"\x17h")
-        den.status("NORMAL", dirty=False, buffer=main.name)
+    with Pty(binary, root, main.name, columns=112, rows=20) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
+        marrow.send(b":vsplit " + companion.name.encode() + b"\r")
+        marrow.status("NORMAL", dirty=False, buffer=companion.name)
+        marrow.send(b"A prior" + ESC)
+        marrow.status("NORMAL", dirty=True, buffer=companion.name)
+        marrow.send(b"\x17h")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
         # Enter and edits queued with the name must not apply or edit a buffer.
-        rename(den, "long_name", tail=b"\r\rx")
-        den.see("Rename preview · 5 edits")
-        den.status("NORMAL", dirty=False, buffer=main.name)
+        rename(marrow, "long_name", tail=b"\r\rx")
+        marrow.see("Rename preview · 5 edits")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
         disk_bytes(paths, MAIN, PEER, DISK)
         # Kitty's repeated Enter cannot confirm a displayed review either.
-        den.send(b"\x1b[13;1:2u")
-        den.read(0.1)
-        assert visible(den, "Rename preview · 5 edits")
-        apply(den, tail=b"su")
-        den.see("Earlier unsaved edits · b-peer.py")
+        marrow.send(b"\x1b[13;1:2u")
+        marrow.read(0.1)
+        assert visible(marrow, "Rename preview · 5 edits")
+        apply(marrow, tail=b"su")
+        marrow.see("Earlier unsaved edits · b-peer.py")
         disk_bytes(paths, MAIN, PEER, DISK)
-        den.send(b"s")
-        den.see("Earlier edits; review and :w separately")
+        marrow.send(b"s")
+        marrow.see("Earlier edits; review and :w separately")
         disk_bytes(paths, MAIN, PEER, DISK)
-        den.send(b"\r")
-        den.status("NORMAL", dirty=True, buffer=companion.name, position="1:20")
-        den.see("long_name peer prior")
-        den.send(b":w\r")
-        den.status("NORMAL", dirty=False, buffer=companion.name)
+        marrow.send(b"\r")
+        marrow.status("NORMAL", dirty=True, buffer=companion.name, position="1:20")
+        marrow.see("long_name peer prior")
+        marrow.send(b":w\r")
+        marrow.status("NORMAL", dirty=False, buffer=companion.name)
         disk_bytes(paths, MAIN, b"long_name peer prior\r\n", DISK)
-        reopen(den)
-        den.send(b"s")
-        den.see("Saved rename (2 written)")
+        reopen(marrow)
+        marrow.send(b"s")
+        marrow.see("Saved rename (2 written)")
         disk_bytes(paths, MAIN.replace(b"old", b"long_name"), b"long_name peer prior\r\n", b"long_name on disk\r\n")
-        reopen(den)
-        den.send(b"u")
-        den.see("Undid rename in buffers; disk unchanged")
-        den.status("NORMAL", dirty=True, buffer=companion.name)
-        den.see("old peer prior")
+        reopen(marrow)
+        marrow.send(b"u")
+        marrow.see("Undid rename in buffers; disk unchanged")
+        marrow.status("NORMAL", dirty=True, buffer=companion.name)
+        marrow.see("old peer prior")
         disk_bytes(paths, MAIN.replace(b"old", b"long_name"), b"long_name peer prior\r\n", b"long_name on disk\r\n")
-        den.send(b":wa\r")
-        den.status("NORMAL", dirty=False, buffer=companion.name)
+        marrow.send(b":wa\r")
+        marrow.status("NORMAL", dirty=False, buffer=companion.name)
         disk_bytes(paths, MAIN, b"old peer prior\r\n", DISK)
-        finish(den, root)
+        finish(marrow, root)
 
 
 def cancellation(Pty, binary, root):
     paths = main, _, _ = fixture(root)
-    with Pty(binary, root, main.name, columns=100, rows=16) as den:
-        den.send(b"0fogrn")
-        den.see("Rename: old")
-        hide(den, "Rename: old")
+    with Pty(binary, root, main.name, columns=100, rows=16) as marrow:
+        marrow.send(b"0fogrn")
+        marrow.see("Rename: old")
+        hide(marrow, "Rename: old")
         assert not wire.events(root, "rename")
-        rename(den, "held")
-        wire.await_event(den, root, "rename")
+        rename(marrow, "held")
+        wire.await_event(marrow, root, "rename")
         # The burst exceeds one frontend read; none may leak into Normal.
-        den.send(b"\x03" + b"x" * 9000 + b"\r")
-        den.see("Refactor canceled")
-        wire.await_event(den, root, "cancel")
-        rename(den, "second")
-        den.see("Rename preview · 5 edits")
-        before = len(den.output)
-        den.resize(15, 3)
-        den.wait(lambda: len(den.output) > before and visible(den, "old + old"),
+        marrow.send(b"\x03" + b"x" * 9000 + b"\r")
+        marrow.see("Refactor canceled")
+        wire.await_event(marrow, root, "cancel")
+        rename(marrow, "second")
+        marrow.see("Rename preview · 5 edits")
+        before = len(marrow.output)
+        marrow.resize(15, 3)
+        marrow.wait(lambda: len(marrow.output) > before and visible(marrow, "old + old"),
                  "document redraw under an unfittable preview")
-        den.send(b"\r")
-        den.resize(100, 16)
-        den.see("Rename preview · 5 edits")
-        hide(den, "Rename preview")
-        den.status("NORMAL", dirty=False, buffer=main.name)
-        rename(den, "blurred")
-        den.see("Rename preview · 5 edits")
-        den.send(b"\x1b[O\r")  # focus lost with an Enter queued
-        den.wait(lambda: not visible(den, "Rename preview"), "review canceled on focus loss")
-        den.send(b"\x1b[I")
-        den.status("NORMAL", dirty=False, buffer=main.name)
-        den.send(b":wa\r")
-        den.see("Wrote 0 buffer(s)")
+        marrow.send(b"\r")
+        marrow.resize(100, 16)
+        marrow.see("Rename preview · 5 edits")
+        hide(marrow, "Rename preview")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
+        rename(marrow, "blurred")
+        marrow.see("Rename preview · 5 edits")
+        marrow.send(b"\x1b[O\r")  # focus lost with an Enter queued
+        marrow.wait(lambda: not visible(marrow, "Rename preview"), "review canceled on focus loss")
+        marrow.send(b"\x1b[I")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
+        marrow.send(b":wa\r")
+        marrow.see("Wrote 0 buffer(s)")
         disk_bytes(paths, MAIN, PEER, DISK)
-        finish(den, root)
+        finish(marrow, root)
 
 
 def refusal(Pty, binary, root, reason):
     if reason == "workspace":
         (root / "subdir").mkdir()
     paths = main, companion, unopened = fixture(root)
-    with Pty(binary, root, main.name, columns=112, rows=18) as den:
+    with Pty(binary, root, main.name, columns=112, rows=18) as marrow:
         if reason == "live-disk":
-            den.send(b":e " + companion.name.encode() + b"\r")
-            den.status("NORMAL", dirty=False, buffer=companion.name)
-            den.send(b"A prior" + ESC)
-            den.status("NORMAL", dirty=True, buffer=companion.name)
-            den.send(b":e " + main.name.encode() + b"\r")
-            den.status("NORMAL", dirty=False, buffer=main.name)
-        rename(den, "renamed")
-        den.see("Rename preview · 5 edits")
+            marrow.send(b":e " + companion.name.encode() + b"\r")
+            marrow.status("NORMAL", dirty=False, buffer=companion.name)
+            marrow.send(b"A prior" + ESC)
+            marrow.status("NORMAL", dirty=True, buffer=companion.name)
+            marrow.send(b":e " + main.name.encode() + b"\r")
+            marrow.status("NORMAL", dirty=False, buffer=main.name)
+        rename(marrow, "renamed")
+        marrow.see("Rename preview · 5 edits")
         if reason in ("preview-disk", "live-disk", "workspace"):
             changed = b"outside change\r\n"
             if reason in ("preview-disk", "live-disk"):
@@ -301,88 +301,88 @@ def refusal(Pty, binary, root, reason):
             else:
                 (unopened.parent / "pyproject.toml").touch()
                 problem = "edit target belongs to another workspace"
-            den.send(b"\r")
-            den.see(problem)
-            den.status("NORMAL", dirty=False, buffer=main.name)
+            marrow.send(b"\r")
+            marrow.see(problem)
+            marrow.status("NORMAL", dirty=False, buffer=main.name)
             disk_bytes(paths, MAIN, changed if reason == "live-disk" else PEER,
                        changed if reason == "preview-disk" else DISK)
             if reason == "live-disk":
-                den.send(b":e " + companion.name.encode() + b"\r")
-                den.status("NORMAL", dirty=True, buffer=companion.name)
-                den.see("old peer prior")
+                marrow.send(b":e " + companion.name.encode() + b"\r")
+                marrow.status("NORMAL", dirty=True, buffer=companion.name)
+                marrow.see("old peer prior")
         else:
-            apply(den)
+            apply(marrow)
             if reason == "group-disk":
                 # Even a clean, individually saved member stays in preflight.
-                hide(den)
-                den.send(b":w\r")
-                den.status("NORMAL", dirty=False, buffer=main.name)
+                hide(marrow)
+                marrow.send(b":w\r")
+                marrow.status("NORMAL", dirty=False, buffer=main.name)
                 main.write_bytes(b"outside change\r\n")
-                reopen(den)
-                den.send(b"s")
-                den.see("Disk changed; save refused")
+                reopen(marrow)
+                marrow.send(b"s")
+                marrow.see("Disk changed; save refused")
                 disk_bytes(paths, b"outside change\r\n", PEER, DISK)
-                den.send(b"j")
-                selected(den, "b-peer.py")
-                den.send(b"u")
-                den.see("Disk changed; save refused")
-                hide(den)
-                den.see("renamed + renamed")
+                marrow.send(b"j")
+                selected(marrow, "b-peer.py")
+                marrow.send(b"u")
+                marrow.see("Disk changed; save refused")
+                hide(marrow)
+                marrow.see("renamed + renamed")
             else:
                 # j/k and a separate Enter visit the selected hidden buffer.
-                den.send(b"j")
-                selected(den, "b-peer.py")
-                den.send(b"\r")
-                den.status("NORMAL", dirty=True, buffer=companion.name)
+                marrow.send(b"j")
+                selected(marrow, "b-peer.py")
+                marrow.send(b"\r")
+                marrow.status("NORMAL", dirty=True, buffer=companion.name)
                 if reason == "edit":
                     # Even editing and then undoing back to the same head is stale.
-                    den.send(b"xu")
-                    den.see("renamed peer")
+                    marrow.send(b"xu")
+                    marrow.see("renamed peer")
                     expected = "Changed since rename"
                 elif reason == "reload":
-                    den.send(b":e!\r")
-                    den.status("NORMAL", dirty=False, buffer=companion.name)
+                    marrow.send(b":e!\r")
+                    marrow.status("NORMAL", dirty=False, buffer=companion.name)
                     expected = "Changed since rename"
                 else:
-                    den.send(b":bd!\r")
-                    den.status("NORMAL", dirty=True, buffer=main.name)
+                    marrow.send(b":bd!\r")
+                    marrow.status("NORMAL", dirty=True, buffer=main.name)
                     expected = "Closed or reopened"
-                reopen(den)
+                reopen(marrow)
                 # The refusal appears in feedback as well as the member row.
-                den.send(b"s")
-                den.wait(lambda: expected in den.screen.display[0], expected + " save refusal")
-                den.send(b"k")
-                selected(den, main.name)
-                den.send(b"u")
-                den.wait(lambda: expected in den.screen.display[0], expected + " undo refusal")
+                marrow.send(b"s")
+                marrow.wait(lambda: expected in marrow.screen.display[0], expected + " save refusal")
+                marrow.send(b"k")
+                selected(marrow, main.name)
+                marrow.send(b"u")
+                marrow.wait(lambda: expected in marrow.screen.display[0], expected + " undo refusal")
                 disk_bytes(paths, MAIN, PEER, DISK)
-                hide(den)
-                den.send(b":e " + main.name.encode() + b"\r")
-                den.status("NORMAL", dirty=True, buffer=main.name)
-                den.see("renamed + renamed")
-        finish(den, root)
+                hide(marrow)
+                marrow.send(b":e " + main.name.encode() + b"\r")
+                marrow.status("NORMAL", dirty=True, buffer=main.name)
+                marrow.see("renamed + renamed")
+        finish(marrow, root)
 
 
 def partial_save(Pty, binary, root):
     folder = root / "subdir"  # Sorted last, readable but unable to stage a replacement.
     folder.mkdir()
     paths = main, _, _ = fixture(root)
-    with Pty(binary, root, main.name, columns=112, rows=18) as den:
-        rename(den, "renamed")
-        apply(den)
+    with Pty(binary, root, main.name, columns=112, rows=18) as marrow:
+        rename(marrow, "renamed")
+        apply(marrow)
         folder.chmod(0o500)
         try:
-            den.send(b"s")
-            den.see("Rename stopped after 2 writes")
+            marrow.send(b"s")
+            marrow.see("Rename stopped after 2 writes")
             disk_bytes(paths, MAIN.replace(b"old", b"renamed"), b"renamed peer\r\n", DISK)
         finally:
             folder.chmod(0o700)
-        reopen(den)
-        den.see("Unsaved rename · subdir/c-disk.py")
-        den.send(b"s")
-        den.see("Saved rename (1 written)")
+        reopen(marrow)
+        marrow.see("Unsaved rename · subdir/c-disk.py")
+        marrow.send(b"s")
+        marrow.see("Saved rename (1 written)")
         disk_bytes(paths, MAIN.replace(b"old", b"renamed"), b"renamed peer\r\n", b"renamed on disk\r\n")
-        finish(den, root)
+        finish(marrow, root)
 
 
 def unsafe_plans(Pty, binary, root):
@@ -391,64 +391,64 @@ def unsafe_plans(Pty, binary, root):
     (root / "nested" / "pyproject.toml").touch()
     (root / "nested" / "other.py").write_bytes(DISK)
     (root / "alias.py").symlink_to(unopened)
-    with Pty(binary, root, main.name, columns=112, rows=16) as den:
+    with Pty(binary, root, main.name, columns=112, rows=16) as marrow:
         for name, message in [("outdated", "stale rename document version"), ("nested", "another workspace"),
                               ("alias", "unsupported edit target"), ("resource", "Unsupported refactor reply"),
                               ("boundary", "unsupported rename edit"), ("control", "unsupported rename edit")]:
-            rename(den, name)
-            den.see(message)
-            den.status("NORMAL", dirty=False, buffer=main.name)
-            assert not visible(den, "Rename preview")
+            rename(marrow, name)
+            marrow.see(message)
+            marrow.status("NORMAL", dirty=False, buffer=main.name)
+            assert not visible(marrow, "Rename preview")
         disk_bytes(paths, MAIN, PEER, DISK)
         assert not (root / "created.py").exists()
-        assert b"\x1b]52;c;DANGEROUS" not in den.output
-        finish(den, root)
+        assert b"\x1b]52;c;DANGEROUS" not in marrow.output
+        finish(marrow, root)
 
 
 def code_actions(Pty, binary, root):
     paths = main, _, _ = fixture(root)
-    with Pty(binary, root, main.name, columns=102, rows=18) as den:
-        den.see("Fixture issue")
-        den.send(b"0fogra\r")
-        den.see("Code actions · 2")
-        den.see("2. Fix with text edits")
+    with Pty(binary, root, main.name, columns=102, rows=18) as marrow:
+        marrow.see("Fixture issue")
+        marrow.send(b"0fogra\r")
+        marrow.see("Code actions · 2")
+        marrow.see("2. Fix with text edits")
         for label in ("Command only", "Command plus edit", "Cross buffer", "Create a file", "DANGEROUS"):
-            assert not visible(den, label)
-        hide(den, "Code actions")
-        den.status("NORMAL", dirty=False, buffer=main.name)
-        den.send(b"gra")
-        den.see("Code actions · 2")
-        den.send(b"\x1b[B")
-        selected(den, "2. Fix with text edits")
-        den.send(b"\r")
-        den.see("Applied code action; disk unchanged")
-        den.see("old + action")
+            assert not visible(marrow, label)
+        hide(marrow, "Code actions")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
+        marrow.send(b"gra")
+        marrow.see("Code actions · 2")
+        marrow.send(b"\x1b[B")
+        selected(marrow, "2. Fix with text edits")
+        marrow.send(b"\r")
+        marrow.see("Applied code action; disk unchanged")
+        marrow.see("old + action")
         disk_bytes(paths, MAIN, PEER, DISK)
-        den.send(b":w\r")
-        den.status("NORMAL", dirty=False, buffer=main.name)
+        marrow.send(b":w\r")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
         disk_bytes(paths, "# 😀 fixed\r\nold + action\r\nnext\r\n".encode(), PEER, DISK)
-        den.send(b"u")
-        den.status("NORMAL", dirty=True, buffer=main.name)
-        den.see("old + old")
-        den.send(b":w\r")
-        den.status("NORMAL", dirty=False, buffer=main.name)
+        marrow.send(b"u")
+        marrow.status("NORMAL", dirty=True, buffer=main.name)
+        marrow.see("old + old")
+        marrow.send(b":w\r")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
         disk_bytes(paths, MAIN, PEER, DISK)
-        finish(den, root)
+        finish(marrow, root)
 
 
 def other_languages(Pty, binary, root, suffix):
     paths = main, _, _ = fixture(root, suffix)
-    with Pty(binary, root, main.name, columns=100, rows=18) as den:
-        rename(den, "other_name")
-        apply(den)
-        hide(den)
-        den.send(b"u")
-        den.status("NORMAL", dirty=False, buffer=main.name)
-        den.see("old + old")
-        den.send(b":wa\r")
-        den.see("Wrote 2 buffer(s)")
+    with Pty(binary, root, main.name, columns=100, rows=18) as marrow:
+        rename(marrow, "other_name")
+        apply(marrow)
+        hide(marrow)
+        marrow.send(b"u")
+        marrow.status("NORMAL", dirty=False, buffer=main.name)
+        marrow.see("old + old")
+        marrow.send(b":wa\r")
+        marrow.see("Wrote 2 buffer(s)")
         disk_bytes(paths, MAIN, b"other_name peer\r\n", b"other_name on disk\r\n")
-        finish(den, root)
+        finish(marrow, root)
 
 
 def main():

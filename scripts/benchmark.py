@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
 # ///
-"""Measure release Den executables in a real PTY; see BENCHMARKS.md."""
+"""Measure release Marrow executables in a real PTY; see BENCHMARKS.md."""
 
 import argparse
 from dataclasses import dataclass
@@ -250,7 +250,7 @@ def verify_bytes(path, expected):
 
 
 def run_trial(binary, fixture, timeout, batch_size):
-    with tempfile.TemporaryDirectory(prefix="den-bench-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="marrow-bench-", dir="/tmp") as directory:
         root = Path(directory)
         env = isolated_env(root)
         work = root / "work"
@@ -260,53 +260,53 @@ def run_trial(binary, fixture, timeout, batch_size):
         expected = fixture.expected()
         lines, anchor, keys = fixture.lines, fixture.anchor, fixture.keys
         rss = {}
-        with Pty(binary, work, env, timeout) as den:
+        with Pty(binary, work, env, timeout) as marrow:
             def first_frame():
-                return ((1049 << 5) in den.screen.mode and den.screen.cursor.y == 0
-                        and den.frame(lines[0], "NORMAL", False, 0) and den.document_row(1, lines[1]) is not None
-                        and not termios.tcgetattr(den.slave)[3] & termios.ICANON)
+                return ((1049 << 5) in marrow.screen.mode and marrow.screen.cursor.y == 0
+                        and marrow.frame(lines[0], "NORMAL", False, 0) and marrow.document_row(1, lines[1]) is not None
+                        and not termios.tcgetattr(marrow.slave)[3] & termios.ICANON)
 
-            startup = den.observe(first_frame, "initial file and Normal caret in raw alternate screen")
-            rss["startup"] = peak_rss_kib(den.child.pid)
-            os.close(den.slave)  # See real PTY hangup on quit, with no polling interval.
-            den.slave = None
-            den.step(f"{anchor + 1}Gi".encode(), lambda: den.frame(lines[anchor], "INSERT", False, 0),
+            startup = marrow.observe(first_frame, "initial file and Normal caret in raw alternate screen")
+            rss["startup"] = peak_rss_kib(marrow.child.pid)
+            os.close(marrow.slave)  # See real PTY hangup on quit, with no polling interval.
+            marrow.slave = None
+            marrow.step(f"{anchor + 1}Gi".encode(), lambda: marrow.frame(lines[anchor], "INSERT", False, 0),
                      "Insert at the middle of the file")
             latency = []
             col = 0
             for i, key in enumerate(keys, 1):
                 col += wcwidth(key)
                 line = keys[:i] + lines[anchor]
-                start, end = den.step(key.encode(), lambda: den.frame(line, "INSERT", True, col),
+                start, end = marrow.step(key.encode(), lambda: marrow.frame(line, "INSERT", True, col),
                                       f"visible Insert key {i}")
                 latency.append((end - start) * 1000)
-            rss["after_latency"] = peak_rss_kib(den.child.pid)
+            rss["after_latency"] = peak_rss_kib(marrow.child.pid)
 
-            den.step(b"\x1b", lambda: den.frame(line, "NORMAL", True), "leave Insert")
-            den.step(b"0yll", lambda: den.frame(line, "NORMAL", True, wcwidth(keys[0])),
+            marrow.step(b"\x1b", lambda: marrow.frame(line, "NORMAL", True), "leave Insert")
+            marrow.step(b"0yll", lambda: marrow.frame(line, "NORMAL", True, wcwidth(keys[0])),
                      "yank first grapheme and move right")
             batch_times = []
-            before_edit_output = den.bytes_read
+            before_edit_output = marrow.bytes_read
             for completed in range(batch_size, OPS + 1, batch_size):
                 line = keys[0] + lines[anchor + completed]
-                start, end = den.step(b"j0P" * batch_size, lambda: den.frame(line, "NORMAL", True, 0),
+                start, end = marrow.step(b"j0P" * batch_size, lambda: marrow.frame(line, "NORMAL", True, 0),
                                       f"visible edit on row {anchor + completed + 1}")
                 if completed == batch_size:
                     edit_start = start
                 batch_times.append((end - start) * 1000)
             edit_s = end - edit_start
-            edit_output = den.bytes_read - before_edit_output
-            rss["after_throughput"] = peak_rss_kib(den.child.pid)
+            edit_output = marrow.bytes_read - before_edit_output
+            rss["after_throughput"] = peak_rss_kib(marrow.child.pid)
 
-            start, end = den.step(b":w\r", lambda: den.frame(line, "NORMAL", False), "saved document frame")
+            start, end = marrow.step(b":w\r", lambda: marrow.frame(line, "NORMAL", False), "saved document frame")
             save_ms = (end - start) * 1000
-            rss["after_save"] = peak_rss_kib(den.child.pid)
+            rss["after_save"] = peak_rss_kib(marrow.child.pid)
             verify_bytes(path, expected)
-            quit_ms = den.finish()
+            quit_ms = marrow.finish()
 
         verify_bytes(path, expected)
-        usage = den.usage
-        return {"startup_ms": (startup - den.started) * 1000, "key_latency_ms": latency,
+        usage = marrow.usage
+        return {"startup_ms": (startup - marrow.started) * 1000, "key_latency_ms": latency,
                 "edit_elapsed_ms": edit_s * 1000, "batch_ms": batch_times, "edit_ops_per_s": OPS / edit_s,
                 "edit_pty_output_bytes": edit_output,
                 "save_ms": save_ms, "quit_ms": quit_ms, "cpu_user_ms": usage.ru_utime * 1000,

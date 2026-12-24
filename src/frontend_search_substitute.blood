@@ -1,20 +1,20 @@
-namespace den.frontend
+namespace marrow.frontend
 
 struct Review {
     origin: SearchOrigin,
-    choices: den.search.SubstituteReview,
+    choices: marrow.search.SubstituteReview,
 }
 
 fn Session.submit_substitute(mut s: Session, draft: str, now: u64) -> bool {
     let .Some(origin) = s.search_origin() else { return false }
     let .Some(buffer) = s.buffers.get(origin.id) else { return false }
     let planned = try {
-        den.search.enforce_limits(buffer.editor().source().len(), "")?
-        let plan = den.search.preview_substitute(buffer.editor().text(), origin.revision, draft,
+        marrow.search.enforce_limits(buffer.editor().source().len(), "")?
+        let plan = marrow.search.preview_substitute(buffer.editor().text(), origin.revision, draft,
             origin.cursor, .None, s.search.repeat_state)?
         if plan.matched() == 0 { s.notify("No matches", now); return true }
-        den.search.SubstitutePlan.accept(move plan, origin.revision)?
-    } catch { den.search.SearchError { message } => {
+        marrow.search.SubstitutePlan.accept(move plan, origin.revision)?
+    } catch { marrow.search.SearchError { message } => {
         s.notify(move message, now)
         return false
     } }
@@ -28,7 +28,7 @@ fn Session.submit_substitute(mut s: Session, draft: str, now: u64) -> bool {
     true
 }
 
-fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: den.search.SubstituteBatch, now: u64) {
+fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: marrow.search.SubstituteBatch, now: u64) {
     if !s.is_current(origin) || batch.revision != origin.revision {
         s.notify("Substitute canceled: document changed", now)
         return
@@ -39,10 +39,10 @@ fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: den.sea
     let .Some(buffer) = s.buffers.get(origin.id) else { return }
     let generation = buffer.editor().text_revision()
     let start = batch.edits[0].span.start
-    let edits: Vec<den.editing.RangeEdit> = Vec.with_capacity(count)
+    let edits: Vec<marrow.editing.RangeEdit> = Vec.with_capacity(count)
     for edit in batch.edits {
-        let span = den.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }
-        edits.push(den.editing.RangeEdit { span, text: edit.text.clone() })
+        let span = marrow.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }
+        edits.push(marrow.editing.RangeEdit { span, text: edit.text.clone() })
     }
     if !s.buffers.replace_ranges(origin.id, origin.revision, move edits, start) {
         s.notify("Substitute made no changes", now)
@@ -53,7 +53,7 @@ fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: den.sea
     s.notify("Replaced $count", now)
 }
 
-fn Session.substitute_hit(s: Session) -> Option<den.search.Span> {
+fn Session.substitute_hit(s: Session) -> Option<marrow.search.Span> {
     let .Some(review) = s.review else { return .None }
     if !s.is_current(review.origin) { return .None }
     let edit = review.choices.current(review.origin.revision)?
@@ -73,7 +73,7 @@ fn excerpt(text: str) -> str {
     move label
 }
 
-fn source_excerpt(text: den.text_store.Text, start: u64, end: u64) -> str {
+fn source_excerpt(text: marrow.text_store.Text, start: u64, end: u64) -> str {
     let stop = std.num.min(start + 16, end)
     while !text.is_boundary(stop) { stop -= 1 }
     let label = text.slice(start, stop)
@@ -102,17 +102,17 @@ fn Session.review_key(mut s: Session, code: u32, mods: u8, now: u64) {
         return
     }
     if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
-        let _ = den.search.SubstituteReview.cancel(move review.choices)
+        let _ = marrow.search.SubstituteReview.cancel(move review.choices)
         s.restore_origin(origin)
         s.notify("Substitute canceled", now)
         return
     }
-    let choice: Option<den.search.SubstituteChoice> = if no_modifier(mods) {
+    let choice: Option<marrow.search.SubstituteChoice> = if no_modifier(mods) {
         match code { 'y' => .Some(.Yes), 'n' => .Some(.No), 'a' => .Some(.All), _ => .None }
     } else { .None }
     if choice is .Some(answer) {
         let accepted = try { review.choices.choose(origin.revision, answer)? } catch {
-            den.search.SearchError { message } => { s.restore_origin(origin); s.notify(move message, now); return },
+            marrow.search.SearchError { message } => { s.restore_origin(origin); s.notify(move message, now); return },
         }
         if move accepted is .Some(batch) {
             s.apply_substitute(origin, batch, now)

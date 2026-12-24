@@ -1,10 +1,10 @@
-# Interactive Den benchmarks
+# Interactive Marrow benchmarks
 
-The performance target is for Blood Den to respond faster, sustain more edits per second, and use less CPU and memory than Rust Den on matched work. These are end-to-end comparisons of the supplied executables, not a language benchmark or evidence of full feature parity.
+The performance target is for Marrow to respond faster, sustain more edits per second, and use less CPU and memory than Rust Den on matched work. These are end-to-end comparisons of the supplied executables, not a language benchmark or evidence of full feature parity.
 
 ## Historical reference
 
-Den builds and runs without Rust. To reproduce a paired comparison, supply a previously built Rust release or separately build the [archived source](https://github.com/crpier/den/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/README.md#run-the-prototype). Only that historical build requires Rust and Zig 0.15.2. With those tools installed and the original revision available locally, run from the root of this repository:
+Marrow builds and runs without Rust. To reproduce a paired comparison, supply a previously built Rust release or separately build the [archived source](https://github.com/crpier/marrow/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/README.md#run-the-prototype). Only that historical build requires Rust and Zig 0.15.2. With those tools installed and the original revision available locally, run from the root of this repository:
 
 ```sh
 reference=$(mktemp -d)
@@ -24,8 +24,8 @@ From the repository root, use already-built release binaries. The harness never 
 export UV_OFFLINE=1
 uv run --no-project --no-config --no-python-downloads scripts/benchmark_tests.py
 uv run --no-project --no-config --no-python-downloads scripts/benchmark.py \
-  --rust-binary "$RUST_DEN" --blood-binary .blood/den-release \
-  --repeats 5 --output /tmp/den-blood-baseline.json
+  --rust-binary "$RUST_DEN" --blood-binary .blood/marrow-release \
+  --repeats 5 --output /tmp/marrow-blood-baseline.json
 ```
 
 Omit `--rust-binary` to run Blood alone. `--case plain-48k`, `--case plain-1m`, and `--case unicode-48k` select cases; repeat the flag to combine them. `--batch-size 1` requires a visible checkpoint after every throughput edit instead of every 24 edits; report the batch size when comparing runs. `--timeout` caps each editor process's observation time (default 30 seconds). An invalid frame, failed byte comparison, unclean quit, or timeout fails the run rather than silently dropping a sample.

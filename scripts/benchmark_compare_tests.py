@@ -17,7 +17,7 @@ SCRIPT = Path(benchmark_compare.__file__)
 
 def report(repeats=5):
     binaries = {
-        editor: {"path": f"/{editor}/den", "size_bytes": 42, "sha256": digit * 64}
+        editor: {"path": f"/{editor}/marrow", "size_bytes": 42, "sha256": digit * 64}
         for editor, digit in [("rust", "a"), ("blood", "b")]
     }
     case = {"initial_bytes": 100, "initial_sha256": "0" * 64, "lines": 10,

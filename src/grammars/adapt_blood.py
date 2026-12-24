@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adapt Anomaly's pinned v0.0.22 grammar to Den's scanner-free Blood input.
+"""Adapt Anomaly's pinned v0.0.22 grammar to Marrow's scanner-free Blood input.
 
 Upstream grammar and scanner: Copyright (c) 2026 Anomaly, MIT.
 See LICENSE.blood and README.md. Only for offline regeneration.
@@ -13,7 +13,7 @@ UPSTREAM = "bab0fbf1c46e19cad5e2f18588ee0cd6071f73b98b110fb43ad7cbdcbf41ba1a"
 
 
 def adapt(src: str) -> str:
-    # The same bytes must survive in the CST as the original delimiters. Den
+    # The same bytes must survive in the CST as the original delimiters. Marrow
     # substitutes SOH/STX/ETX only at *non*-postfix opens and detached dots.
     # The control tokens are not whitespace and are impossible in source input.
     begin = src.index("  // Scanned in src/scanner.c:")

@@ -1,4 +1,4 @@
-namespace den.buffers;
+namespace marrow.buffers;
 
 /// Stable for the lifetime of a Store; closing a buffer never reuses its ID.
 @derive(Copy, Eq)
@@ -11,8 +11,8 @@ struct WebInfo { url: std.url.Url, fetched: std.time.Timestamp }
 
 pub struct Buffer {
     priv id: Id,
-    priv file: den.files.File,
-    priv edit: den.editing.Editor,
+    priv file: marrow.files.File,
+    priv edit: marrow.editing.Editor,
     priv revision_base: u64 = 0,
     priv snapshot_label: str = "",
     priv snapshot_kind: Option<SnapshotKind> = .None,
@@ -26,7 +26,7 @@ pub struct Buffer {
 pub fn Buffer.revision(b: Buffer) -> u64 { b.revision_base + b.edit.text_revision() }
 pub fn Buffer.path(b: Buffer) -> view str { b.file.path() }
 fn Buffer.backing_identity(b: Buffer) -> Option<std.sys.FileId> { b.file.identity }
-pub fn Buffer.editor(b: Buffer) -> view den.editing.Editor { b.edit }
+pub fn Buffer.editor(b: Buffer) -> view marrow.editing.Editor { b.edit }
 fn Buffer.snapshot_label(b: Buffer) -> view str { b.snapshot_label }
 fn Buffer.read_only(b: Buffer) -> bool { b.snapshot_kind.is_some() }
 fn Buffer.explorer(b: Buffer) -> bool { b.snapshot_kind is .Some(.Explorer) }
@@ -71,10 +71,10 @@ pub struct Store {
     // While an editor owns the bank, leave it installed across keys so a
     // multi-key command or macro recording can finish in that editor.
     priv bank_owner: Option<Id> = .None,
-    priv parked_bank: den.editing.Bank = den.editing.Bank.new(),
+    priv parked_bank: marrow.editing.Bank = marrow.editing.Bank.new(),
 }
 
-pub enum Error { Gone, Dirty, Unnamed, File(den.files.Error), Path(str) }
+pub enum Error { Gone, Dirty, Unnamed, File(marrow.files.Error), Path(str) }
 
 pub fn Error.message(e: Error) -> str {
     match e {
@@ -102,7 +102,7 @@ pub fn Store.set_state_root(mut s: Store, move state: Option<str>) {
 @derive(Copy)
 pub enum HistoryOperation { Restore, Persist }
 
-pub enum HistoryIssue { History(den.history.Error), Io(std.sys.IoError) }
+pub enum HistoryIssue { History(marrow.history.Error), Io(std.sys.IoError) }
 
 /// History is best-effort: a warning does not invalidate opening or writing
 /// the document. Its path is the document's resolved backing path.
@@ -170,7 +170,7 @@ pub fn Store.dirty_ids(s: Store) -> Vec<Id> {
 priv fn bad_path(path: str, reason: str) -> Error { .Path("$reason: $path") }
 
 // Resolve the parent separately so publishing a new file never follows the
-// last component. Match den.files' distinction between an unused name and a link.
+// last component. Match marrow.files' distinction between an unused name and a link.
 priv fn entry_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
     let flavor = std.path.host_flavor()
     if path.is_empty() || std.path.OsPath.from_str(path).has_nul()
@@ -206,14 +206,14 @@ priv fn save_alias(entry: str) -> Option<str> needs { std.sys.Fs } fails { Error
     } catch { std.sys.IoError { kind, .. } => fail bad_path(entry, kind.message()), _ => ? }
 }
 
-priv fn load_file(path: str) -> den.files.File needs { std.sys.Fs } fails { Error } {
-    try { den.files.open(path)? } catch { e => fail .File(move e) }
+priv fn load_file(path: str) -> marrow.files.File needs { std.sys.Fs } fails { Error } {
+    try { marrow.files.open(path)? } catch { e => fail .File(move e) }
 }
 
 priv fn restore_history(state: view str, document: view str, text: str, digest: [u8; 32],
-    mut warning: Option<HistoryWarning>) -> Option<den.history.History> needs { std.sys.Fs } {
+    mut warning: Option<HistoryWarning>) -> Option<marrow.history.History> needs { std.sys.Fs } {
     let issue = try {
-        return den.history.restore_with_digest(state, document, text, .Some(digest))?
+        return marrow.history.restore_with_digest(state, document, text, .Some(digest))?
     } catch {
         std.sys.IoError { kind, path } => HistoryIssue.Io(std.sys.IoError { kind, path: path.clone() }),
         error => HistoryIssue.History(error),
@@ -224,28 +224,28 @@ priv fn restore_history(state: view str, document: view str, text: str, digest: 
 
 priv enum OpenTarget {
     Existing(Id),
-    Read { file: den.files.File, observed: Option<std.sys.Stat> },
+    Read { file: marrow.files.File, observed: Option<std.sys.Stat> },
 }
 
 priv fn Store.read_open(s: Store, path: str) -> OpenTarget needs { std.sys.Fs } fails { Error } {
-    let source = try { den.files.resolve_source(path)? } catch { e => fail .File(move e) }
+    let source = try { marrow.files.resolve_source(path)? } catch { e => fail .File(move e) }
     let target = source.path()
     if !target.is_empty() && s.by_path(target) is .Some(id) { return .Existing(id) }
     let observed = source.observed()
-    let file = try { den.files.Source.read(move source)? } catch { e => fail .File(move e) }
+    let file = try { marrow.files.Source.read(move source)? } catch { e => fail .File(move e) }
     .Read { file: move file, observed }
 }
 
-priv fn Store.insert_open(mut s: Store, move file: den.files.File, move storage: den.text_store.Text,
+priv fn Store.insert_open(mut s: Store, move file: marrow.files.File, move storage: marrow.text_store.Text,
     digest: [u8; 32], observed: Option<std.sys.Stat>) -> Id needs { std.sys.Fs } {
-    let restored: Option<den.history.History> = if s.state_root is .Some(state) && observed is .Some(before) {
+    let restored: Option<marrow.history.History> = if s.state_root is .Some(state) && observed is .Some(before) {
         // Missing files, including one removed while opening, must not inherit
         // a former empty file's undo history. This does not retry the open.
         let stable = try { std.sys.Fs.stat(file.path())? == before } catch { std.sys.IoError { .. } => false }
         if stable { restore_history(state, file.path(), file.text(), digest, mut s.history_warning) } else { .None }
     } else { .None }
-    let history = restored ?? den.history.History.from_root_digest(digest)
-    let edit = den.editing.Editor.from_disk_snapshot(file.text(), move storage, move history)
+    let history = restored ?? marrow.history.History.from_root_digest(digest)
+    let edit = marrow.editing.Editor.from_disk_snapshot(file.text(), move storage, move history)
     edit.set_file_path(file.path())
     let id = Id { serial: s.next }
     s.next += 1
@@ -261,14 +261,14 @@ pub fn Store.open(mut s: Store, path: str) -> Id needs { std.sys.Fs } fails { Er
         .Existing(id) => id,
         .Read { file, observed } => {
             let digest = std.crypto.sha256(file.text())
-            let storage = den.text_store.Text.copy_open_text(file.text())
+            let storage = marrow.text_store.Text.copy_open_text(file.text())
             s.insert_open(move file, move storage, digest, observed)
         },
     }
 }
 
 // Generated buffers have no backing path or undo persistence.
-fn Store.open_snapshot(mut s: Store, move label: str, move edit: den.editing.Editor,
+fn Store.open_snapshot(mut s: Store, move label: str, move edit: marrow.editing.Editor,
     kind: SnapshotKind = .Git) -> Id
     needs { std.sys.Fs } fails { Error }
 {
@@ -276,8 +276,8 @@ fn Store.open_snapshot(mut s: Store, move label: str, move edit: den.editing.Edi
     s.insert_snapshot(move file, move label, move edit, kind)
 }
 
-priv fn Store.insert_snapshot(mut s: Store, move file: den.files.File, move label: str,
-    move edit: den.editing.Editor, kind: SnapshotKind) -> Id
+priv fn Store.insert_snapshot(mut s: Store, move file: marrow.files.File, move label: str,
+    move edit: marrow.editing.Editor, kind: SnapshotKind) -> Id
 {
     let id = Id { serial: s.next }
     s.next += 1
@@ -285,8 +285,8 @@ priv fn Store.insert_snapshot(mut s: Store, move file: den.files.File, move labe
     id
 }
 
-fn Store.insert_explorer(mut s: Store, move label: str, move edit: den.editing.Editor) -> Id {
-    s.insert_snapshot(den.files.unnamed(), move label, move edit, .Explorer)
+fn Store.insert_explorer(mut s: Store, move label: str, move edit: marrow.editing.Editor) -> Id {
+    s.insert_snapshot(marrow.files.unnamed(), move label, move edit, .Explorer)
 }
 
 fn Store.by_web(s: Store, url: str) -> Option<Id> {
@@ -298,45 +298,45 @@ fn Store.by_web(s: Store, url: str) -> Option<Id> {
 
 fn Store.stamp_web(mut s: Store, id: Id, url: std.url.Url, fetched: std.time.Timestamp) {
     let .Some(i) = s.index(id) else { return }
-    let label = den.web.label(url, fetched)
+    let label = marrow.web.label(url, fetched)
     s.entries[i].snapshot_label = if s.entries[i].markdown_reader() { "$label [Rendered] [-]" } else { move label }
     s.entries[i].web = .Some(WebInfo { url: url.clone(), fetched })
 }
 
-fn Store.insert_web(mut s: Store, url: std.url.Url, fetched: std.time.Timestamp, move editor: den.editing.Editor) -> Id {
-    let id = s.insert_snapshot(den.files.unnamed(), "", move editor, .Web)
+fn Store.insert_web(mut s: Store, url: std.url.Url, fetched: std.time.Timestamp, move editor: marrow.editing.Editor) -> Id {
+    let id = s.insert_snapshot(marrow.files.unnamed(), "", move editor, .Web)
     s.stamp_web(id, url, fetched)
     id
 }
 
 fn Store.insert_pi_transcript(mut s: Store) -> Id {
-    s.insert_snapshot(den.files.unnamed(), "Pi transcript", den.editing.Editor.reader("", []), .Pi)
+    s.insert_snapshot(marrow.files.unnamed(), "Pi transcript", marrow.editing.Editor.reader("", []), .Pi)
 }
 
 fn Store.insert_pi_queue(mut s: Store) -> Id {
-    s.insert_snapshot(den.files.unnamed(), "Pi queue", den.editing.Editor.reader("", []), .PiQueue)
+    s.insert_snapshot(marrow.files.unnamed(), "Pi queue", marrow.editing.Editor.reader("", []), .PiQueue)
 }
 
 fn Store.insert_pi_prompt(mut s: Store) -> Id {
     let id = Id { serial: s.next }
     s.next += 1
-    s.entries.push(Buffer { id, file: den.files.unnamed(), edit: den.editing.Editor.draft("", [], den.roam.MAX_DRAFT_BYTES),
+    s.entries.push(Buffer { id, file: marrow.files.unnamed(), edit: marrow.editing.Editor.draft("", [], marrow.roam.MAX_DRAFT_BYTES),
         snapshot_label: "Pi prompt", pi_prompt: true })
     id
 }
 
-fn Store.replace_pi_prompt(mut s: Store, id: Id, move text: str, notes: [den.annotation.Note]) {
-    let _ = s.swap_pi_prompt(id, den.editing.Editor.draft(move text, notes, den.roam.MAX_DRAFT_BYTES))
+fn Store.replace_pi_prompt(mut s: Store, id: Id, move text: str, notes: [marrow.annotation.Note]) {
+    let _ = s.swap_pi_prompt(id, marrow.editing.Editor.draft(move text, notes, marrow.roam.MAX_DRAFT_BYTES))
 }
 
 fn Store.replace_quotes(mut s: Store, id: Id, revision: u64, start: u64, end: u64,
-    content: den.annotation.Content, caret: u64) -> bool {
+    content: marrow.annotation.Content, caret: u64) -> bool {
     let .Some(i) = s.index(id) else { return false }
     if !s.entries[i].pi_prompt || s.entries[i].revision() != revision { return false }
     s.entries[i].edit.replace_quotes(start, end, content, caret)
 }
 
-fn Store.swap_pi_prompt(mut s: Store, id: Id, move editor: den.editing.Editor) -> Option<den.editing.Editor> {
+fn Store.swap_pi_prompt(mut s: Store, id: Id, move editor: marrow.editing.Editor) -> Option<marrow.editing.Editor> {
     let .Some(i) = s.index(id) else { return .None }
     assert s.entries[i].pi_prompt
     if s.bank_owner == .Some(id) { s.park_bank() }
@@ -346,11 +346,11 @@ fn Store.swap_pi_prompt(mut s: Store, id: Id, move editor: den.editing.Editor) -
     .Some(std.mem.replace(mut s.entries[i].edit, move editor))
 }
 
-fn Store.replace_pi_reader(mut s: Store, id: Id, move editor: den.editing.Editor, reset: bool) {
+fn Store.replace_pi_reader(mut s: Store, id: Id, move editor: marrow.editing.Editor, reset: bool) {
     let .Some(i) = s.index(id) else { return }
     assert s.entries[i].snapshot_kind is .Some(.Pi | .PiQueue)
     if !reset {
-        let bank = s.entries[i].edit.swap_bank(den.editing.Bank.new())
+        let bank = s.entries[i].edit.swap_bank(marrow.editing.Bank.new())
         let _ = editor.swap_bank(move bank)
     }
     s.replace_snapshot(id, move editor)
@@ -375,7 +375,7 @@ fn Store.take_pi_clipboard(mut s: Store, id: Id) -> Option<ClipboardEvents> {
 }
 
 fn Store.finish_pi_clipboard(mut s: Store, id: Id, request: u64,
-    completion: den.clipboard.Completion, current: bool) -> Option<str> {
+    completion: marrow.clipboard.Completion, current: bool) -> Option<str> {
     let .Some(i) = s.index(id) else { return .None }
     if !s.entries[i].pi_private() { return .None }
     if !current { s.entries[i].edit.cancel_clipboard_paste() }
@@ -383,11 +383,11 @@ fn Store.finish_pi_clipboard(mut s: Store, id: Id, request: u64,
     s.entries[i].edit.take_clipboard_message()
 }
 
-fn Store.refresh_reader(mut s: Store, id: Id, move editor: den.editing.Editor) {
+fn Store.refresh_reader(mut s: Store, id: Id, move editor: marrow.editing.Editor) {
     s.replace_snapshot(id, move editor)
 }
 
-fn Store.replace_snapshot(mut s: Store, id: Id, move editor: den.editing.Editor) {
+fn Store.replace_snapshot(mut s: Store, id: Id, move editor: marrow.editing.Editor) {
     let .Some(i) = s.index(id) else { return }
     assert s.entries[i].read_only()
     if s.bank_owner == .Some(id) { s.park_bank() }
@@ -403,18 +403,18 @@ fn Store.open_review(mut s: Store, path: str, expected: std.sys.Stat) -> Id need
     s.insert_review(read_review(move source, expected)?)
 }
 
-struct ReviewRead { file: den.files.File, storage: den.text_store.Text, digest: [u8; 32], observed: std.sys.Stat }
+struct ReviewRead { file: marrow.files.File, storage: marrow.text_store.Text, digest: [u8; 32], observed: std.sys.Stat }
 
-fn review_source(path: str, expected: std.sys.Stat) -> den.files.Source needs { std.sys.Fs } fails { Error } {
-    let source = try { den.files.resolve_source(path)? } catch { e => fail .File(move e) }
+fn review_source(path: str, expected: std.sys.Stat) -> marrow.files.Source needs { std.sys.Fs } fails { Error } {
+    let source = try { marrow.files.resolve_source(path)? } catch { e => fail .File(move e) }
     if source.path() != path || source.observed() != .Some(expected) { fail bad_path(path, "Git review target changed") }
     move source
 }
 
-fn read_review(move source: den.files.Source, observed: std.sys.Stat) -> ReviewRead needs { std.sys.Fs } fails { Error } {
-    let file = try { den.files.Source.read(move source)? } catch { e => fail .File(move e) }
+fn read_review(move source: marrow.files.Source, observed: std.sys.Stat) -> ReviewRead needs { std.sys.Fs } fails { Error } {
+    let file = try { marrow.files.Source.read(move source)? } catch { e => fail .File(move e) }
     let digest = std.crypto.sha256(file.text())
-    let storage = den.text_store.Text.copy_open_text(file.text())
+    let storage = marrow.text_store.Text.copy_open_text(file.text())
     ReviewRead { file: move file, storage: move storage, digest, observed }
 }
 
@@ -438,11 +438,11 @@ fn Store.open_startup(mut s: Store, path: str) -> Id needs { std.sys.Fs, std.tas
                 // editor's pieces. Join before checking/restoring undo.
                 scope(max_concurrency = 1) {
                     let digest = fork { std.crypto.sha256(source) }
-                    let storage = den.text_store.Text.copy_open_text(source)
+                    let storage = marrow.text_store.Text.copy_open_text(source)
                     (move storage, digest.join_ok())
                 }
             } else {
-                (den.text_store.Text.copy_open_text(source), std.crypto.sha256(source))
+                (marrow.text_store.Text.copy_open_text(source), std.crypto.sha256(source))
             }
             s.insert_open(move file, move storage, digest, observed)
         },
@@ -452,42 +452,42 @@ fn Store.open_startup(mut s: Store, path: str) -> Id needs { std.sys.Fs, std.tas
 priv fn Store.park_bank(mut s: Store) {
     let .Some(owner) = s.bank_owner else { return }
     let .Some(old) = s.index(owner) else { assert false; return }
-    s.parked_bank = s.entries[old].edit.swap_bank(den.editing.Bank.new())
+    s.parked_bank = s.entries[old].edit.swap_bank(marrow.editing.Bank.new())
     s.bank_owner = .None
 }
 
 /// Borrow a register value only for bounded previews and read-only checks.
-fn Store.registers(s: Store) -> view den.editing.Registers {
+fn Store.registers(s: Store) -> view marrow.editing.Registers {
     if s.bank_owner is .Some(owner) && s.index(owner) is .Some(i) {
         s.entries[i].edit.registers()
     } else { s.parked_bank.registers() }
 }
 
-priv fn Store.swap_registers(mut s: Store, move regs: den.editing.Registers) -> den.editing.Registers {
+priv fn Store.swap_registers(mut s: Store, move regs: marrow.editing.Registers) -> marrow.editing.Registers {
     if s.bank_owner is .Some(owner) && s.index(owner) is .Some(i) {
         s.entries[i].edit.swap_registers(move regs)
     } else { s.parked_bank.swap_registers(move regs) }
 }
 
-priv fn Store.lend_registers(mut s: Store, index: u64) -> den.editing.Registers {
-    let shared = s.swap_registers(den.editing.Registers.new())
+priv fn Store.lend_registers(mut s: Store, index: u64) -> marrow.editing.Registers {
+    let shared = s.swap_registers(marrow.editing.Registers.new())
     s.entries[index].edit.swap_registers(move shared)
 }
 
-priv fn Store.reclaim_registers(mut s: Store, index: u64, move old: den.editing.Registers) {
+priv fn Store.reclaim_registers(mut s: Store, index: u64, move old: marrow.editing.Registers) {
     let shared = s.entries[index].edit.swap_registers(move old)
     let _ = s.swap_registers(move shared)
 }
 
 fn Store.clear_register(mut s: Store, slot: u8, stamp: u64) -> bool {
     if s.registers().stamp != stamp { return false }
-    let regs = s.swap_registers(den.editing.Registers.new())
+    let regs = s.swap_registers(marrow.editing.Registers.new())
     let cleared = regs.clear(slot)
     let _ = s.swap_registers(move regs)
     cleared
 }
 
-fn Store.put_register(mut s: Store, id: Id, revision: u64, slot: u8, stamp: u64) -> den.editing.RegisterPut {
+fn Store.put_register(mut s: Store, id: Id, revision: u64, slot: u8, stamp: u64) -> marrow.editing.RegisterPut {
     let .Some(i) = s.index(id) else { return .Unavailable }
     if s.entries[i].read_only() || s.entries[i].revision() != revision || s.registers().stamp != stamp {
         return .Unavailable
@@ -508,14 +508,14 @@ fn Store.stash_pi_draft(mut s: Store, id: Id, revision: u64) -> Stash {
     if s.entries[i].edit.draft_len() == 0 { return .Empty }
     let .Some(slot) = s.registers().first_free_named() else { return .Full }
     let .Some(value) = move s.entries[i].edit.take_stashed_draft() else { return .Unavailable }
-    let regs = s.swap_registers(den.editing.Registers.new())
+    let regs = s.swap_registers(marrow.editing.Registers.new())
     regs.stash(slot, move value)
     let _ = s.swap_registers(move regs)
     .Stored(slot)
 }
 
 /// Apply one editor key. A stale ID is a no-op, not an edit to another buffer.
-pub fn Store.handle(mut s: Store, id: Id, key: den.editing.Key, rows: Option<den.editing.DisplayInput> = .None) -> bool {
+pub fn Store.handle(mut s: Store, id: Id, key: marrow.editing.Key, rows: Option<marrow.editing.DisplayInput> = .None) -> bool {
     let .Some(i) = s.index(id) else { return false }
     if s.entries[i].pi_private() {
         let old = s.lend_registers(i)
@@ -525,21 +525,21 @@ pub fn Store.handle(mut s: Store, id: Id, key: den.editing.Key, rows: Option<den
     }
     if s.bank_owner != .Some(id) {
         s.park_bank()
-        let bank = std.mem.replace(mut s.parked_bank, den.editing.Bank.new())
+        let bank = std.mem.replace(mut s.parked_bank, marrow.editing.Bank.new())
         let _ = s.entries[i].edit.swap_bank(move bank)
         s.bank_owner = .Some(id)
     }
     s.handle_key(i, key, rows)
 }
 
-priv fn Store.handle_key(mut s: Store, i: u64, key: den.editing.Key, rows: Option<den.editing.DisplayInput>) -> bool {
+priv fn Store.handle_key(mut s: Store, i: u64, key: marrow.editing.Key, rows: Option<marrow.editing.DisplayInput>) -> bool {
     if rows is .Some(input) { s.entries[i].edit.handle_in_display_rows(key, input) }
     else { s.entries[i].edit.handle(key) }
 }
 
 /// Only the text registers are shared with an auxiliary read-only reader.
-fn Store.handle_generated(mut s: Store, mut reader: den.editing.Editor, key: den.editing.Key) -> bool {
-    let shared = s.swap_registers(den.editing.Registers.new())
+fn Store.handle_generated(mut s: Store, mut reader: marrow.editing.Editor, key: marrow.editing.Key) -> bool {
+    let shared = s.swap_registers(marrow.editing.Registers.new())
     let old = reader.swap_registers(move shared)
     let handled = reader.handle(key)
     let updates = reader.swap_registers(move old)
@@ -555,12 +555,12 @@ fn Store.display_jump(mut s: Store, id: Id, at: u64) {
     if s.index(id) is .Some(i) { s.entries[i].edit.display_jump(at) }
 }
 
-fn Store.display_page(mut s: Store, id: Id, rows: den.editing.DisplayInput, down: bool, count: u64) {
+fn Store.display_page(mut s: Store, id: Id, rows: marrow.editing.DisplayInput, down: bool, count: u64) {
     if s.index(id) is .Some(i) { s.entries[i].edit.display_page(rows, down, count) }
 }
 
 /// Resolve an inner line object from a revision-matched frontend provider.
-fn Store.resolve_line_object(mut s: Store, id: Id, revision: u64, span: Option<den.editing.SelectedSpan>) -> bool {
+fn Store.resolve_line_object(mut s: Store, id: Id, revision: u64, span: Option<marrow.editing.SelectedSpan>) -> bool {
     let .Some(i) = s.index(id) else { return false }
     // The operator/Visual prefix already installed this editor's shared bank.
     if s.entries[i].revision() != revision ||
@@ -590,7 +590,7 @@ pub fn Store.replace_range(mut s: Store, id: Id, revision: u64, start: u64, end:
 
 /// Apply an external plan only to the same buffer and active snapshot.
 pub fn Store.replace_ranges(mut s: Store, id: Id, revision: u64,
-    move edits: Vec<den.editing.RangeEdit>, caret: u64) -> bool
+    move edits: Vec<marrow.editing.RangeEdit>, caret: u64) -> bool
 {
     let .Some(i) = s.index(id) else { return false }
     if s.entries[i].explorer() || s.entries[i].revision() != revision { return false }
@@ -599,7 +599,7 @@ pub fn Store.replace_ranges(mut s: Store, id: Id, revision: u64,
 }
 
 /// Apply only to the same live Insert snapshot and publish ordinary splice deltas.
-pub fn Store.complete_insert(mut s: Store, id: Id, revision: u64, move completion: den.editing.InsertCompletion) -> bool {
+pub fn Store.complete_insert(mut s: Store, id: Id, revision: u64, move completion: marrow.editing.InsertCompletion) -> bool {
     let .Some(i) = s.index(id) else { return false }
     !s.entries[i].explorer() && s.entries[i].revision() == revision && s.entries[i].edit.complete_insert(move completion)
 }
@@ -637,10 +637,10 @@ pub fn Store.reload(mut s: Store, id: Id, discard: bool) needs { std.sys.Fs } fa
     if s.bank_owner == .Some(id) { s.park_bank() }
     // Explicit reload is a reset even if disk bytes match the latest sidecar.
     s.entries[i].revision_base = s.entries[i].revision() + 1
-    let root = den.history.History.from_root_digest(std.crypto.sha256(file.text()))
+    let root = marrow.history.History.from_root_digest(std.crypto.sha256(file.text()))
     let source = file.text()
-    let storage = den.text_store.Text.copy_open_text(source)
-    let edit = den.editing.Editor.from_disk_snapshot(source, move storage, move root)
+    let storage = marrow.text_store.Text.copy_open_text(source)
+    let edit = marrow.editing.Editor.from_disk_snapshot(source, move storage, move root)
     edit.set_file_path(file.path())
     s.entries[i].edit = move edit
     s.entries[i].file = move file
@@ -712,11 +712,11 @@ fn Store.explorer_mark_trash(mut store: Store, id: Id, row: u64) -> bool {
 // Includes hidden buffers and buffers in inactive tabs. File saves and
 // reloads are synchronous in this frontend; Explorer holds exclusive input
 // ownership throughout its asynchronous publication.
-fn Store.explorer_blockers(store: Store) -> Vec<den.explorer.Blocker> {
-    let blockers: Vec<den.explorer.Blocker> = []
+fn Store.explorer_blockers(store: Store) -> Vec<marrow.explorer.Blocker> {
+    let blockers: Vec<marrow.explorer.Blocker> = []
     for b in store.entries {
         if !b.path().is_empty() && b.dirty() {
-            blockers.push(den.explorer.Blocker { path: b.path().to_owned(), identity: b.backing_identity() })
+            blockers.push(marrow.explorer.Blocker { path: b.path().to_owned(), identity: b.backing_identity() })
         }
     }
     move blockers

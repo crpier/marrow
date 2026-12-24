@@ -3,11 +3,11 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
 # ///
-"""Open, replace one character, save, and verify reopened undo in release Den.
+"""Verify edit, save, and reopened undo on large files in Marrow and an optional baseline.
 
 Use trusted, already-built release executables. For example, from the repo root:
   uv run --no-project --no-config --no-python-downloads scripts/benchmark_files.py \
-    --blood-binary .blood/den-release --rust-binary /path/to/rust-den \
+    --blood-binary .blood/marrow-release --rust-binary /path/to/rust-den \
     --repeats 5 --output /path/to/large-files.json
 Omit --rust-binary for Blood alone, or use --baseline-blood-binary instead.
 Wall timings end at receipt of the matching PTY output, not on-screen pixels.
@@ -98,9 +98,11 @@ def fingerprint(path):
 
 
 def undo_sidecars(root):
-    state = root / "den"
-    return {pattern: sorted(p.stat().st_size for p in state.glob(pattern) if p.is_file())
-            for pattern in ("undo/*.json", "undo-blood-v1/*.bin")}
+    # Keep the report keys stable. The archived Rust executable writes JSON
+    # under den; earlier Blood baselines also use den, but write binary sidecars.
+    locations = {"undo/*.json": ("den",), "undo-blood-v1/*.bin": ("marrow", "den")}
+    return {pattern: sorted(p.stat().st_size for name in names for p in (root / name).glob(pattern) if p.is_file())
+            for pattern, names in locations.items()}
 
 
 FIRST_ROW = record(0).decode("ascii").rstrip("\n")
@@ -108,52 +110,52 @@ SECOND_ROW = record(1).decode("ascii").rstrip("\n")
 EDITED_ROW = REPLACEMENT.decode("ascii") + FIRST_ROW[1:]
 
 
-def first_frame(den, text, dirty, col=None):
-    return den.screen.cursor.y == 0 and den.frame(text, "NORMAL", dirty, col)
+def first_frame(marrow, text, dirty, col=None):
+    return marrow.screen.cursor.y == 0 and marrow.frame(text, "NORMAL", dirty, col)
 
 
-def ready(den, text, col=None):
-    return ((1049 << 5) in den.screen.mode and first_frame(den, text, False, col)
-            and den.document_row(1, SECOND_ROW) is not None
-            and not termios.tcgetattr(den.slave)[3] & termios.ICANON)
+def ready(marrow, text, col=None):
+    return ((1049 << 5) in marrow.screen.mode and first_frame(marrow, text, False, col)
+            and marrow.document_row(1, SECOND_ROW) is not None
+            and not termios.tcgetattr(marrow.slave)[3] & termios.ICANON)
 
 
-def close_slave(den):
-    os.close(den.slave)  # This lets the master see hangup on quit.
-    den.slave = None
+def close_slave(marrow):
+    os.close(marrow.slave)  # This lets the master see hangup on quit.
+    marrow.slave = None
 
 
-def clean_frame(den, prefix):
+def clean_frame(marrow, prefix):
     # Save feedback may cover the remainder of row one. Require the clean
     # file status and visible document text through the same caret cell.
-    cursor = den.screen.cursor
+    cursor = marrow.screen.cursor
     return (cursor.y == 0 and not cursor.hidden and cursor.x == len(prefix) - 1
-            and den.status("NORMAL", False) and den.row(0).startswith(prefix))
+            and marrow.status("NORMAL", False) and marrow.row(0).startswith(prefix))
 
 
-def has_feedback(den, *messages, rows=bench.ROWS):
-    return any(any(message in row for message in messages) for row in map(den.row, range(rows)))
+def has_feedback(marrow, *messages, rows=bench.ROWS):
+    return any(any(message in row for message in messages) for row in map(marrow.row, range(rows)))
 
 
-def measure(den):
-    startup = den.observe(lambda: ready(den, FIRST_ROW, 0), "initial file and Normal caret in raw alternate screen")
-    rss = {"startup": bench.peak_rss_kib(den.child.pid)}
-    close_slave(den)
-    col = den.document_row(0, FIRST_ROW)
-    den.step(b"r", lambda: first_frame(den, FIRST_ROW, False, 0)
-             and "· replace" in den.row(bench.ROWS - 1), "waiting for the replacement key")
-    start, end = den.step(REPLACEMENT, lambda: first_frame(den, EDITED_ROW, True, 0),
+def measure(marrow):
+    startup = marrow.observe(lambda: ready(marrow, FIRST_ROW, 0), "initial file and Normal caret in raw alternate screen")
+    rss = {"startup": bench.peak_rss_kib(marrow.child.pid)}
+    close_slave(marrow)
+    col = marrow.document_row(0, FIRST_ROW)
+    marrow.step(b"r", lambda: first_frame(marrow, FIRST_ROW, False, 0)
+             and "· replace" in marrow.row(bench.ROWS - 1), "waiting for the replacement key")
+    start, end = marrow.step(REPLACEMENT, lambda: first_frame(marrow, EDITED_ROW, True, 0),
                           "first character visibly replaced")
     key_ms = (end - start) * 1000
-    rss["after_edit"] = bench.peak_rss_kib(den.child.pid)
+    rss["after_edit"] = bench.peak_rss_kib(marrow.child.pid)
 
-    edited_prefix = den.row(0)[:col + 1]
-    start, end = den.step(b":w\r", lambda: clean_frame(den, edited_prefix), "clean file frame after :w")
-    rss["after_save"] = bench.peak_rss_kib(den.child.pid)
-    warning = has_feedback(den, HISTORY_WRITE_WARNING)
-    quit_ms = den.finish()
-    usage = den.usage
-    return {"startup_ms": (startup - den.started) * 1000, "key_latency_ms": key_ms,
+    edited_prefix = marrow.row(0)[:col + 1]
+    start, end = marrow.step(b":w\r", lambda: clean_frame(marrow, edited_prefix), "clean file frame after :w")
+    rss["after_save"] = bench.peak_rss_kib(marrow.child.pid)
+    warning = has_feedback(marrow, HISTORY_WRITE_WARNING)
+    quit_ms = marrow.finish()
+    usage = marrow.usage
+    return {"startup_ms": (startup - marrow.started) * 1000, "key_latency_ms": key_ms,
             "save_ms": (end - start) * 1000, "quit_ms": quit_ms,
             "cpu_user_ms": usage.ru_utime * 1000, "cpu_system_ms": usage.ru_stime * 1000,
             "cpu_total_ms": (usage.ru_utime + usage.ru_stime) * 1000,
@@ -161,67 +163,67 @@ def measure(den):
             "vmhwm_samples_kib": rss, "history_warning_visible_at_save": warning}
 
 
-def command_frame(den, text):
-    caret = den.screen.cursor
+def command_frame(marrow, text):
+    caret = marrow.screen.cursor
     # Check the draft at the actual prompt caret, not in command suggestions.
-    return (not caret.hidden and den.row(bench.ROWS - 1).lstrip().startswith("COMMAND ")
-            and den.row(caret.y)[:caret.x].endswith(text))
+    return (not caret.hidden and marrow.row(bench.ROWS - 1).lstrip().startswith("COMMAND ")
+            and marrow.row(caret.y)[:caret.x].endswith(text))
 
 
-def check_reopened_undo(den, path, fixture):
-    startup = den.observe(lambda: ready(den, EDITED_ROW), "reopened saved file in raw alternate screen")
-    close_slave(den)
+def check_reopened_undo(marrow, path, fixture):
+    startup = marrow.observe(lambda: ready(marrow, EDITED_ROW), "reopened saved file in raw alternate screen")
+    close_slave(marrow)
     # The first session exits on row one. Respect a remembered column at
     # startup but use a distinct pre-undo caret to test Undo's actual landing.
-    if not first_frame(den, EDITED_ROW, False, 1):
-        den.step(b"0l", lambda: first_frame(den, EDITED_ROW, False, 1), "saved edit with caret on second character")
+    if not first_frame(marrow, EDITED_ROW, False, 1):
+        marrow.step(b"0l", lambda: first_frame(marrow, EDITED_ROW, False, 1), "saved edit with caret on second character")
 
     def restored():
-        return first_frame(den, FIRST_ROW, True, 0)
+        return first_frame(marrow, FIRST_ROW, True, 0)
 
     def no_op():
-        return first_frame(den, EDITED_ROW, False, 1)
+        return first_frame(marrow, EDITED_ROW, False, 1)
 
     # A history miss can produce no output. Open and dismiss a prompt after
     # u to require a fresh frame without moving (or masking) the document caret.
-    den.step(b"u:", lambda: command_frame(den, ":"), "command prompt after u")
-    den.step(b"\x03", lambda: restored() or no_op(), "post-undo document and caret (restored or confirmed no-op)")
+    marrow.step(b"u:", lambda: command_frame(marrow, ":"), "command prompt after u")
+    marrow.step(b"\x03", lambda: restored() or no_op(), "post-undo document and caret (restored or confirmed no-op)")
     did_restore = restored()
-    prefix = den.row(0)[:den.screen.cursor.x + 1]
+    prefix = marrow.row(0)[:marrow.screen.cursor.x + 1]
     fixture.verify_saved(path)  # Undo must not implicitly write the file.
 
-    den.step(b":w", lambda: command_frame(den, ":w"), "reopened write prompt")
+    marrow.step(b":w", lambda: command_frame(marrow, ":w"), "reopened write prompt")
     def write_completed():
         # Clean status alone can't distinguish an already-clean buffer from
         # completed I/O. Look for save feedback, not words in the status path.
-        return clean_frame(den, prefix) and has_feedback(den, "Wrote ", "Written", HISTORY_WRITE_WARNING,
+        return clean_frame(marrow, prefix) and has_feedback(marrow, "Wrote ", "Written", HISTORY_WRITE_WARNING,
                                                          rows=bench.ROWS - 1)
 
-    den.step(b"\r", write_completed, "clean document caret and write feedback after reopened :w")
-    warning = has_feedback(den, HISTORY_WRITE_WARNING)
-    den.finish()
+    marrow.step(b"\r", write_completed, "clean document caret and write feedback after reopened :w")
+    warning = has_feedback(marrow, HISTORY_WRITE_WARNING)
+    marrow.finish()
     try:
         verified = fixture.verify_saved(path, edited=not did_restore)
     except RuntimeError as exc:
         raise RuntimeError(f"after reopened save and quit: {exc}") from exc
-    return {"outcome": "restored" if did_restore else "no-op", "reopen_startup_ms": (startup - den.started) * 1000,
+    return {"outcome": "restored" if did_restore else "no-op", "reopen_startup_ms": (startup - marrow.started) * 1000,
             "after_undo_save_bytes_verified": verified, "history_warning_visible_at_save": warning}
 
 
 def run_trial(binary, fixture, timeout, temp_dir):
-    with tempfile.TemporaryDirectory(prefix="den-file-trial-", dir=temp_dir) as directory:
+    with tempfile.TemporaryDirectory(prefix="marrow-file-trial-", dir=temp_dir) as directory:
         root = Path(directory)
         env = bench.isolated_env(root)
         work = root / "work"
         work.mkdir()
         path = work / bench.FILE
         fixture.write(path)
-        with bench.Pty(binary, work, env, timeout) as den:
-            result = measure(den)
+        with bench.Pty(binary, work, env, timeout) as marrow:
+            result = measure(marrow)
         result["saved_bytes_verified"] = fixture.verify_saved(path)
         result["undo_sidecar_sizes_bytes"] = undo_sidecars(Path(env["XDG_STATE_HOME"]))
-        with bench.Pty(binary, work, env, timeout) as den:
-            result["reopened_undo"] = check_reopened_undo(den, path, fixture)
+        with bench.Pty(binary, work, env, timeout) as marrow:
+            result["reopened_undo"] = check_reopened_undo(marrow, path, fixture)
         return result
 
 

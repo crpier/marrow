@@ -1,7 +1,7 @@
-namespace den.frontend
+namespace marrow.frontend
 
 struct NavBuffer {
-    id: den.buffers.Id,
+    id: marrow.buffers.Id,
     // Eligibility is historical: a never-written named buffer isn't a visit,
     // but losing a backing file externally doesn't unvisit the old file.
     saved: bool,
@@ -14,11 +14,11 @@ struct NavBuffer {
 
 struct Navigation {
     root: Option<str>,
-    positions: den.navigation.Positions,
-    marks: den.navigation.Marks,
-    jumps: den.navigation.Jumps,
+    positions: marrow.navigation.Positions,
+    marks: marrow.navigation.Marks,
+    jumps: marrow.navigation.Jumps,
     loaded: Vec<NavBuffer> = [],
-    startup_jumps: Vec<den.navigation.SavedPosition> = [],
+    startup_jumps: Vec<marrow.navigation.SavedPosition> = [],
     saved_jump_paths: Map<str, bool> = Map.new(),
     marked_paths: Map<str, bool> = Map.new(),
     warning: str = "",
@@ -30,43 +30,43 @@ struct Navigation {
 }
 
 fn Navigation.empty() -> Navigation {
-    Navigation { root: .None, positions: den.navigation.Positions.new([]),
-        marks: den.navigation.Marks.new([], []), jumps: den.navigation.Jumps.new() }
+    Navigation { root: .None, positions: marrow.navigation.Positions.new([]),
+        marks: marrow.navigation.Marks.new([], []), jumps: marrow.navigation.Jumps.new() }
 }
 
 fn Navigation.load(move root: Option<str>) -> Navigation needs { std.sys.Fs } {
     let warning = ""
     let state = if root is .Some(path) {
-        try { den.navigation.load(path)? } catch {
+        try { marrow.navigation.load(path)? } catch {
             std.sys.IoError { kind, .. } => {
                 warning = "Navigation history ignored: ${kind.message()}"
-                den.navigation.State {}
+                marrow.navigation.State {}
             },
             e => {
                 warning = "Navigation history ignored: ${e.message()}"
-                den.navigation.State {}
+                marrow.navigation.State {}
             },
         }
-    } else { den.navigation.State {} }
-    let den.navigation.State { positions, named, exits, jumps } = move state
+    } else { marrow.navigation.State {} }
+    let marrow.navigation.State { positions, named, exits, jumps } = move state
     let marked_paths: Map<str, bool> = Map.new()
     for mark in named { marked_paths.insert(mark.position.path.clone(), true) }
     let saved_jump_paths: Map<str, bool> = Map.new()
     for jump in jumps { saved_jump_paths.insert(jump.path.clone(), true) }
-    Navigation { root: move root, positions: den.navigation.Positions.new(move positions),
-        marks: den.navigation.Marks.new(move named, move exits), jumps: den.navigation.Jumps.new(),
+    Navigation { root: move root, positions: marrow.navigation.Positions.new(move positions),
+        marks: marrow.navigation.Marks.new(move named, move exits), jumps: marrow.navigation.Jumps.new(),
         startup_jumps: move jumps, saved_jump_paths: move saved_jump_paths,
         marked_paths: move marked_paths, warning: move warning }
 }
 
-fn Navigation.index(n: Navigation, id: den.buffers.Id) -> Option<u64> {
+fn Navigation.index(n: Navigation, id: marrow.buffers.Id) -> Option<u64> {
     for i in 0..n.loaded.len() {
         if n.loaded[i].id == id { return .Some(i) }
     }
     .None
 }
 
-fn Navigation.saved(n: Navigation, id: den.buffers.Id) -> bool {
+fn Navigation.saved(n: Navigation, id: marrow.buffers.Id) -> bool {
     if n.index(id) is .Some(i) { n.loaded[i].saved } else { false }
 }
 
@@ -79,7 +79,7 @@ fn regular_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
 // Unlike :edit, a stored path must never create a new named buffer. Check
 // the canonical entry across Store.open's read (including the undo restore).
 // On failure retire any newly created, unshown buffer before returning.
-fn open_saved(mut buffers: den.buffers.Store, n: Navigation, path: str) -> Option<den.buffers.Id>
+fn open_saved(mut buffers: marrow.buffers.Store, n: Navigation, path: str) -> Option<marrow.buffers.Id>
     needs { std.sys.Fs }
 {
     let .Some(before) = regular_entry(path) else { return .None }
@@ -94,7 +94,7 @@ fn open_saved(mut buffers: den.buffers.Store, n: Navigation, path: str) -> Optio
     .None
 }
 
-fn Navigation.resume_file(n: Navigation, mut buffers: den.buffers.Store) -> Option<den.buffers.Id>
+fn Navigation.resume_file(n: Navigation, mut buffers: marrow.buffers.Store) -> Option<marrow.buffers.Id>
     needs { std.sys.Fs }
 {
     // At startup visited is empty. The same ordered visits back the recent
@@ -111,14 +111,14 @@ fn Navigation.resume_file(n: Navigation, mut buffers: den.buffers.Store) -> Opti
     .None
 }
 
-fn Session.bind_navigation(mut s: Session, id: den.buffers.Id) needs { std.sys.Fs } {
+fn Session.bind_navigation(mut s: Session, id: marrow.buffers.Id) needs { std.sys.Fs } {
     if s.navigation.index(id).is_some() { return }
     let .Some(buffer) = s.buffers.get(id) else { return }
     if !buffer.read_only() { s.navigation.bind(id, buffer) }
     if buffer.markdown_source() { s.bind_markdown_source(id) }
 }
 
-fn Navigation.bind(mut n: Navigation, id: den.buffers.Id, buffer: den.buffers.Buffer) needs { std.sys.Fs } {
+fn Navigation.bind(mut n: Navigation, id: marrow.buffers.Id, buffer: marrow.buffers.Buffer) needs { std.sys.Fs } {
     let path = buffer.path()
     let saved = regular_entry(path).is_some()
     let jumped = saved && n.saved_jump_paths.contains_str(path)
@@ -132,11 +132,11 @@ fn Navigation.bind(mut n: Navigation, id: den.buffers.Id, buffer: den.buffers.Bu
     }
 }
 
-fn Session.resumed_visit(s: Session, id: den.buffers.Id) -> den.windows.Visit {
+fn Session.resumed_visit(s: Session, id: marrow.buffers.Id) -> marrow.windows.Visit {
     let cursor = if s.navigation.saved(id) && s.buffers.get(id) is .Some(buffer) {
         s.navigation.positions.resume_in(buffer.path(), buffer.editor().source())
     } else { 0 }
-    den.windows.Visit { item: id, position: den.windows.Position { cursor } }
+    marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor } }
 }
 
 fn Session.departure(mut s: Session) {
@@ -151,29 +151,29 @@ fn Session.departure(mut s: Session) {
     else { s.navigation.marks.leave(id, path.to_owned(), editor.text(), cursor, stamp) }
 }
 
-fn Session.here(s: Session) -> den.navigation.Location {
+fn Session.here(s: Session) -> marrow.navigation.Location {
     .Loaded { buffer: s.active.id, offset: s.document_cursor() }
 }
 
-fn Session.record_jump(mut s: Session, origin: den.navigation.Location) {
+fn Session.record_jump(mut s: Session, origin: marrow.navigation.Location) {
     if origin == s.here() || s.staged_active() || s.pi_tab() { return }
     if origin is .Loaded { buffer, .. } && s.buffers.get(buffer) is .Some(b) && b.staged_comparison() { return }
     s.navigation.note_jump(origin)
     s.navigation.jumps.record(s.active.pane, origin.clone(), s.navigation.stamp)
 }
 
-fn Navigation.note_jump(mut n: Navigation, origin: den.navigation.Location) {
+fn Navigation.note_jump(mut n: Navigation, origin: marrow.navigation.Location) {
     if origin is .Loaded { buffer, .. } && n.index(buffer) is .Some(i) {
         n.loaded[i].jumped = true
     }
 }
 
-fn Session.sync_saved_marks(mut s: Session, id: den.buffers.Id) {
+fn Session.sync_saved_marks(mut s: Session, id: marrow.buffers.Id) {
     let .Some(buffer) = s.buffers.get(id) else { return }
     s.navigation.sync_saved_marks(id, buffer)
 }
 
-fn Navigation.sync_saved_marks(mut n: Navigation, id: den.buffers.Id, buffer: den.buffers.Buffer) {
+fn Navigation.sync_saved_marks(mut n: Navigation, id: marrow.buffers.Id, buffer: marrow.buffers.Buffer) {
     let .Some(i) = n.index(id) else { return }
     if buffer.dirty() || !n.loaded[i].moved_marks { return }
     if n.marked_paths.contains_str(buffer.path()) {
@@ -182,7 +182,7 @@ fn Navigation.sync_saved_marks(mut n: Navigation, id: den.buffers.Id, buffer: de
     n.loaded[i].moved_marks = false
 }
 
-fn Session.navigation_written(mut s: Session, id: den.buffers.Id) {
+fn Session.navigation_written(mut s: Session, id: marrow.buffers.Id) {
     if s.navigation.index(id) is .Some(i) { s.navigation.loaded[i].saved = true }
     if s.buffers.get(id) is .Some(buffer) && s.navigation.marked_paths.contains_str(buffer.path()) {
         s.navigation.marks.bind(id, buffer.path(), buffer.editor().text())
@@ -190,7 +190,7 @@ fn Session.navigation_written(mut s: Session, id: den.buffers.Id) {
     s.sync_saved_marks(id)
 }
 
-fn Session.unload_navigation(mut s: Session, id: den.buffers.Id) {
+fn Session.unload_navigation(mut s: Session, id: marrow.buffers.Id) {
     s.sync_saved_marks(id)
     let index = s.navigation.index(id)
     if index is .Some(i) && s.navigation.loaded[i].jumped && s.navigation.loaded[i].saved
@@ -203,21 +203,21 @@ fn Session.unload_navigation(mut s: Session, id: den.buffers.Id) {
     if index is .Some(i) { let _ = s.navigation.loaded.try_remove(i) }
 }
 
-fn Session.navigation_delta(mut s: Session, document_focused: bool) -> den.navigation.State {
+fn Session.navigation_delta(mut s: Session, document_focused: bool) -> marrow.navigation.State {
     s.departure()
     for i in 0..s.navigation.loaded.len() { s.sync_saved_marks(s.navigation.loaded[i].id) }
     let stamp = s.navigation.stamp
     let jumps = s.navigation.jumps.outgoing(.Some(s.here()), stamp, |id, cursor| {
         let buffer = s.buffers.get(id)?
         if buffer.dirty() || !s.navigation.saved(id) { return .None }
-        .Some(den.navigation.SavedPosition.from_storage(buffer.path().to_owned(), buffer.editor().source(), cursor, stamp))
+        .Some(marrow.navigation.SavedPosition.from_storage(buffer.path().to_owned(), buffer.editor().source(), cursor, stamp))
     })
-    let exits: Vec<den.navigation.SavedPosition> = []
+    let exits: Vec<marrow.navigation.SavedPosition> = []
     if document_focused && s.navigation.saved(s.active.id)
         && s.buffers.get(s.active.id) is .Some(buffer) {
-        exits.push(den.navigation.SavedPosition.from_storage(buffer.path().to_owned(), buffer.editor().source(), s.document_cursor(), stamp))
+        exits.push(marrow.navigation.SavedPosition.from_storage(buffer.path().to_owned(), buffer.editor().source(), s.document_cursor(), stamp))
     }
-    den.navigation.State { positions: s.navigation.positions.changes(), jumps: move jumps,
+    marrow.navigation.State { positions: s.navigation.positions.changes(), jumps: move jumps,
         named: s.navigation.marks.changes(), exits: move exits }
 }
 
@@ -225,14 +225,14 @@ fn Session.persist_navigation(mut s: Session, document_focused: bool) needs { st
     if s.navigation.root.is_none() { return }
     let delta = s.navigation_delta(document_focused)
     let .Some(root) = s.navigation.root else { return }
-    try { den.navigation.merge(root, move delta)? } catch {
+    try { marrow.navigation.merge(root, move delta)? } catch {
         std.sys.IoError { kind, .. } => navigation_warning(kind.message()),
         e => navigation_warning(e.message()),
     }
 }
 
 fn navigation_warning(message: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("den: navigation history not written: $message")
+    std.sys.Stdio.eprintln("marrow: navigation history not written: $message")
 }
 
 fn checkout_near(directory: str) -> str needs { std.sys.Fs } {
@@ -255,14 +255,14 @@ fn Session.mark_project(mut s: Session, launch_dir: str) -> str needs { std.sys.
     let .Some(i) = s.navigation.index(s.active.id) else { return "" }
     if s.navigation.loaded[i].project is .Some(project) { return project.clone() }
     let directory = std.path.parent_in(std.path.host_flavor(), path) ?? ""
-    let project = den.navigation.mark_scope(path, "", checkout_near(directory))
+    let project = marrow.navigation.mark_scope(path, "", checkout_near(directory))
     s.navigation.loaded[i].project = .Some(project.clone())
     move project
 }
 
 fn Session.mark_key(mut s: Session, prefix: u8, name: u8, launch_dir: str, now: u64) needs { std.sys.Fs } {
     s.navigation.jumps.end_run(s.active.pane)
-    let project = if den.navigation.named_key(name) { s.mark_project(launch_dir) } else { "" }
+    let project = if marrow.navigation.named_key(name) { s.mark_project(launch_dir) } else { "" }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let path = buffer.path()
     let editor = buffer.editor()
@@ -275,15 +275,15 @@ fn Session.mark_key(mut s: Session, prefix: u8, name: u8, launch_dir: str, now: 
             let label = std.text.from_scalar(name.to_u32())
             s.notify("Mark $label set", now)
         } catch {
-            den.navigation.MarkError.Reserved => s.notify("Not a named mark key", now),
-            den.navigation.MarkError.Unnamed => s.notify("Named marks need a file", now),
-            den.navigation.MarkError.OutsideProject => s.notify("File is outside the mark's project", now),
+            marrow.navigation.MarkError.Reserved => s.notify("Not a named mark key", now),
+            marrow.navigation.MarkError.Unnamed => s.notify("Named marks need a file", now),
+            marrow.navigation.MarkError.OutsideProject => s.notify("File is outside the mark's project", now),
         }
         return
     }
-    let here = den.navigation.MarkContext { pane: s.active.pane, buffer: s.active.id,
+    let here = marrow.navigation.MarkContext { pane: s.active.pane, buffer: s.active.id,
         project, path, text: editor.text() }
-    let target: Option<den.navigation.Location> = if name == '"' && s.navigation.saved(s.active.id)
+    let target: Option<marrow.navigation.Location> = if name == '"' && s.navigation.saved(s.active.id)
         && s.navigation.positions.last_departure(path) is .Some(visit) { .Some(visit.location()) }
         else { s.navigation.marks.target(name, here, s.navigation.jumps, s.navigation.positions) }
     let .Some(target) = move target else {
@@ -300,37 +300,37 @@ fn Session.mark_key(mut s: Session, prefix: u8, name: u8, launch_dir: str, now: 
     s.record_jump(origin)
 }
 
-fn Session.resolve_navigation(mut s: Session, target: den.navigation.Location) -> Option<den.windows.Visit>
+fn Session.resolve_navigation(mut s: Session, target: marrow.navigation.Location) -> Option<marrow.windows.Visit>
     needs { std.sys.Fs }
 {
     if target is .Loaded { buffer: id, offset } {
         let _ = s.buffers.get(id)?
         // Loaded anchors already track bytes. jump_to clamps against the
         // new grapheme boundary without searching for a logical line number.
-        return .Some(den.windows.Visit { item: id, position: den.windows.Position { cursor: offset } })
+        return .Some(marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor: offset } })
     }
     let .Saved { path, line, column } = target else { return .None }
     for entry in s.navigation.loaded {
         if s.buffers.get(entry.id) is .Some(buffer) && buffer.path() == path {
-            let at = den.navigation.offset_in(buffer.editor().source(), line, column)
-            return .Some(den.windows.Visit { item: entry.id, position: den.windows.Position { cursor: at } })
+            let at = marrow.navigation.offset_in(buffer.editor().source(), line, column)
+            return .Some(marrow.windows.Visit { item: entry.id, position: marrow.windows.Position { cursor: at } })
         }
     }
     s.navigation.fence = true
     let id = open_saved(mut s.buffers, s.navigation, path)?
     let buffer = s.buffers.get(id)?
-    let at = den.navigation.offset_in(buffer.editor().source(), line, column)
-    .Some(den.windows.Visit { item: id, position: den.windows.Position { cursor: at } })
+    let at = marrow.navigation.offset_in(buffer.editor().source(), line, column)
+    .Some(marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor: at } })
 }
 
-fn Session.land_navigation(mut s: Session, landing: den.windows.Visit) {
+fn Session.land_navigation(mut s: Session, landing: marrow.windows.Visit) {
     if landing.item != s.active.id { s.select_visit(landing) }
     let _ = s.buffers.jump_to(landing.item, landing.position.cursor)
     s.search.view_state.forget_landing()
     s.park_document()
 }
 
-fn Session.travel_jump(mut s: Session, direction: den.navigation.Direction, count: u64, now: u64)
+fn Session.travel_jump(mut s: Session, direction: marrow.navigation.Direction, count: u64, now: u64)
     needs { std.sys.Fs }
 {
     let origin = s.here()

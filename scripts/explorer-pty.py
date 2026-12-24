@@ -19,7 +19,7 @@ import tempfile
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location("den_windows_pty", Path(__file__).with_name("windows-pty.py"))
+spec = importlib.util.spec_from_file_location("marrow_windows_pty", Path(__file__).with_name("windows-pty.py"))
 windows = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(windows)
 Pty = windows.Pty
@@ -30,25 +30,25 @@ LEFT = b"\x17h"
 RIGHT = b"\x17l"
 
 
-def command(den, text):
-    den.send(b":" + text.encode() + b"\r")
+def command(marrow, text):
+    marrow.send(b":" + text.encode() + b"\r")
 
 
-def status(den, name, position=None, *, dirty=False, mode="NORMAL"):
-    den.status(mode, position=position, dirty=dirty, buffer=name)
+def status(marrow, name, position=None, *, dirty=False, mode="NORMAL"):
+    marrow.status(mode, position=position, dirty=dirty, buffer=name)
 
 
-def listing(den, width):
-    return [row[:width] for row in den.screen.display[1:-1]]
+def listing(marrow, width):
+    return [row[:width] for row in marrow.screen.display[1:-1]]
 
 
-def sees_left(den, text, width):
-    den.wait(lambda: any(text in row for row in listing(den, width)), f"{text!r} in the Explorer pane")
+def sees_left(marrow, text, width):
+    marrow.wait(lambda: any(text in row for row in listing(marrow, width)), f"{text!r} in the Explorer pane")
 
 
-def quit_den(den):
-    command(den, "qa!")
-    den.finish()
+def quit_marrow(marrow):
+    command(marrow, "qa!")
+    marrow.finish()
 
 
 def git(root, *args):
@@ -63,7 +63,7 @@ def write(path, text):
 def init(root):
     root.mkdir()
     git(root, "init", "-q")
-    git(root, "config", "user.name", "Den Explorer Fixture")
+    git(root, "config", "user.name", "Marrow Explorer Fixture")
     git(root, "config", "user.email", "fixture@invalid.example")
     git(root, "config", "core.hooksPath", "/dev/null")
     excludes = root.parent / "global-excludes"
@@ -120,86 +120,86 @@ def browse(binary, root):
     spy = root.parent / "filter-executed"
     git(root, "config", "filter.explorer-spy.clean", f": > {shlex.quote(str(spy))}; exec /bin/cat")
     before = snapshot(root)
-    with Pty(binary, root, "origin.txt", columns=120, rows=18) as den:
-        status(den, "origin.txt")
-        command(den, "split")
-        den.see("─")
-        den.send(b" e")
-        status(den, "Explorer", "1:1")
-        width = den.screen.display[1].index("│")
+    with Pty(binary, root, "origin.txt", columns=120, rows=18) as marrow:
+        status(marrow, "origin.txt")
+        command(marrow, "split")
+        marrow.see("─")
+        marrow.send(b" e")
+        status(marrow, "Explorer", "1:1")
+        width = marrow.screen.display[1].index("│")
         assert 18 <= width <= 36
-        assert all(row[width] == "│" for row in den.screen.display[1:-1])
-        assert sum("ORIGIN CONTENT" in row[width + 1:] for row in den.screen.display) == 2
-        assert [row.strip() for row in listing(den, width) if row.strip()][0].endswith("●")
-        assert any("a-dir" in row and "●" in row for row in listing(den, width))
-        assert any("top.txt" in row and "○" in row for row in listing(den, width))
-        assert any("untracked.txt" in row and "?" in row for row in listing(den, width))
+        assert all(row[width] == "│" for row in marrow.screen.display[1:-1])
+        assert sum("ORIGIN CONTENT" in row[width + 1:] for row in marrow.screen.display) == 2
+        assert [row.strip() for row in listing(marrow, width) if row.strip()][0].endswith("●")
+        assert any("a-dir" in row and "●" in row for row in listing(marrow, width))
+        assert any("top.txt" in row and "○" in row for row in listing(marrow, width))
+        assert any("untracked.txt" in row and "?" in row for row in listing(marrow, width))
         for absent in ("rule-hidden", "glob-hidden", "info-hidden", "alias.txt", "escape-dir", "fifo.txt", "UNSAFE", "byte-"):
-            assert not any(absent in row for row in listing(den, width)), den.screen.display
-        assert b"EXPLORER-POISON" not in den.output
-        sees_left(den, ".hidden", width)
-        sees_left(den, "notignored.tmp", width)
+            assert not any(absent in row for row in listing(marrow, width)), marrow.screen.display
+        assert b"EXPLORER-POISON" not in marrow.output
+        sees_left(marrow, ".hidden", width)
+        sees_left(marrow, "notignored.tmp", width)
 
-        den.send(b"j\r")
-        sees_left(den, "kept.txt", width)
-        assert not any("tohide" in row for row in listing(den, width))
-        den.send(b"gg\r")
-        sees_left(den, "deep", width)
-        assert not any("inner-hidden" in row for row in listing(den, width))
-        den.send(b"gg2l" + RIGHT)
-        status(den, "origin.txt", "1:1")
-        den.send(b" e")
-        status(den, "Explorer", "1:3")
-        assert sum("ORIGIN CONTENT" in row[width + 1:] for row in den.screen.display) == 2
+        marrow.send(b"j\r")
+        sees_left(marrow, "kept.txt", width)
+        assert not any("tohide" in row for row in listing(marrow, width))
+        marrow.send(b"gg\r")
+        sees_left(marrow, "deep", width)
+        assert not any("inner-hidden" in row for row in listing(marrow, width))
+        marrow.send(b"gg2l" + RIGHT)
+        status(marrow, "origin.txt", "1:1")
+        marrow.send(b" e")
+        status(marrow, "Explorer", "1:3")
+        assert sum("ORIGIN CONTENT" in row[width + 1:] for row in marrow.screen.display) == 2
 
         # Open the deeply nested file from a file window, not from Explorer.
         # The visible tree reveals its branch; do not move the editing caret.
-        den.send(RIGHT)
-        status(den, "origin.txt")
-        command(den, "e a-dir/deep/case.txt")
-        status(den, "case.txt", "1:1")
-        sees_left(den, "sibling.txt", width)
-        den.wait(lambda: den.screen.cursor.x > width, "typing focus remains in editor")
-        line = next(i for i, row in enumerate(den.screen.display) if "case.txt" in row[:width] and i > 0)
-        name = den.screen.display[line].index("case.txt")
-        assert den.screen.buffer[line][name].bg == "1e2030"
-        den.send(b"iDIRTY " + ESC)
-        status(den, "case.txt", dirty=True)
-        den.send(LEFT)
-        status(den, "Explorer", "1:3")
-        den.send(b"gf")
-        status(den, "Explorer", "3:1")
-        den.cursor_on("c")
-        den.send(b"\rdd:w\r")  # The accepting burst must not touch the destination.
-        status(den, "case.txt", dirty=True)
-        den.see("DIRTY NESTED CONTENT WORKING")
-        den.send(b"\x0f")
-        status(den, "Explorer", "3:1")
-        den.cursor_on("c")
+        marrow.send(RIGHT)
+        status(marrow, "origin.txt")
+        command(marrow, "e a-dir/deep/case.txt")
+        status(marrow, "case.txt", "1:1")
+        sees_left(marrow, "sibling.txt", width)
+        marrow.wait(lambda: marrow.screen.cursor.x > width, "typing focus remains in editor")
+        line = next(i for i, row in enumerate(marrow.screen.display) if "case.txt" in row[:width] and i > 0)
+        name = marrow.screen.display[line].index("case.txt")
+        assert marrow.screen.buffer[line][name].bg == "1e2030"
+        marrow.send(b"iDIRTY " + ESC)
+        status(marrow, "case.txt", dirty=True)
+        marrow.send(LEFT)
+        status(marrow, "Explorer", "1:3")
+        marrow.send(b"gf")
+        status(marrow, "Explorer", "3:1")
+        marrow.cursor_on("c")
+        marrow.send(b"\rdd:w\r")  # The accepting burst must not touch the destination.
+        status(marrow, "case.txt", dirty=True)
+        marrow.see("DIRTY NESTED CONTENT WORKING")
+        marrow.send(b"\x0f")
+        status(marrow, "Explorer", "3:1")
+        marrow.cursor_on("c")
 
         # Motion/search/Visual and ordinary registers see exact filename bytes.
-        den.send(b"/" + EXACT + b"case.txt\r")
-        den.see("1/1")
-        status(den, "Explorer", "3:1")
-        den.cursor_on("c")
-        den.send(b"0v3ly" + RIGHT)
-        status(den, "case.txt", dirty=True)
-        den.send(b"0P")
-        den.see("caseDIRTY NESTED")
-        den.send(b"u")
-        den.wait(lambda: not any("caseDIRTY" in row for row in den.screen.display), "undo filename put")
-        den.send(LEFT)
-        status(den, "Explorer")
-        command(den, "w danger.txt")
-        den.see("Explorer has no backing text file")
-        den.send(b"iTYPEAHEAD:q!\r")
-        status(den, "Explorer", mode="INSERT", dirty=True)
-        den.send(ESC)
-        status(den, "Explorer", dirty=True)
-        den.send(b"u")
-        status(den, "Explorer")
+        marrow.send(b"/" + EXACT + b"case.txt\r")
+        marrow.see("1/1")
+        status(marrow, "Explorer", "3:1")
+        marrow.cursor_on("c")
+        marrow.send(b"0v3ly" + RIGHT)
+        status(marrow, "case.txt", dirty=True)
+        marrow.send(b"0P")
+        marrow.see("caseDIRTY NESTED")
+        marrow.send(b"u")
+        marrow.wait(lambda: not any("caseDIRTY" in row for row in marrow.screen.display), "undo filename put")
+        marrow.send(LEFT)
+        status(marrow, "Explorer")
+        command(marrow, "w danger.txt")
+        marrow.see("Explorer has no backing text file")
+        marrow.send(b"iTYPEAHEAD:q!\r")
+        status(marrow, "Explorer", mode="INSERT", dirty=True)
+        marrow.send(ESC)
+        status(marrow, "Explorer", dirty=True)
+        marrow.send(b"u")
+        status(marrow, "Explorer")
         assert not (root / "danger.txt").exists()
-        quit_den(den)
+        quit_marrow(marrow)
     assert snapshot(root) == before
     assert not spy.exists(), "refresh must not run a configured clean filter"
 
@@ -210,149 +210,149 @@ def tabs_and_refresh(binary, root):
     write(plain / "ordinary.txt", "PLAIN CONTENT\n")
     write(plain / ".dot", "DOT\n")
     write(plain / "folder/tucked.txt", "TUCKED CONTENT\n")
-    with Pty(binary, root, "origin.txt", columns=120, rows=20) as den:
-        status(den, "origin.txt")
-        den.send(b" E")
-        status(den, "Explorer", "1:1")
-        den.send(b"\r")
-        den.see("deep")
-        den.send(b"j\r")
-        den.see("sibling.txt")
-        den.send(b"j\r")
-        status(den, "case.txt")
-        den.send(b"\x0f")
-        status(den, "Explorer", "3:1")
-        den.send(ALT)
-        status(den, "case.txt")
-        den.send(ALT)
-        status(den, "Explorer", "3:1")
-        den.send(b"]b")
-        status(den, "case.txt")
-        den.send(b"[b")
-        status(den, "Explorer", "3:1")
-        command(den, "buffers")
-        den.see("Open Buffers")
-        den.send(EXACT + str(root).encode())
-        den.see("Exact")
-        den.see("Explorer")
-        den.send(b"\r")
-        status(den, "Explorer", "3:1")
+    with Pty(binary, root, "origin.txt", columns=120, rows=20) as marrow:
+        status(marrow, "origin.txt")
+        marrow.send(b" E")
+        status(marrow, "Explorer", "1:1")
+        marrow.send(b"\r")
+        marrow.see("deep")
+        marrow.send(b"j\r")
+        marrow.see("sibling.txt")
+        marrow.send(b"j\r")
+        status(marrow, "case.txt")
+        marrow.send(b"\x0f")
+        status(marrow, "Explorer", "3:1")
+        marrow.send(ALT)
+        status(marrow, "case.txt")
+        marrow.send(ALT)
+        status(marrow, "Explorer", "3:1")
+        marrow.send(b"]b")
+        status(marrow, "case.txt")
+        marrow.send(b"[b")
+        status(marrow, "Explorer", "3:1")
+        command(marrow, "buffers")
+        marrow.see("Open Buffers")
+        marrow.send(EXACT + str(root).encode())
+        marrow.see("Exact")
+        marrow.see("Explorer")
+        marrow.send(b"\r")
+        status(marrow, "Explorer", "3:1")
 
-        command(den, "tabnew origin.txt")
-        status(den, "origin.txt")
-        den.send(b" e")
-        status(den, "Explorer", "1:1")
-        assert all("sibling.txt" not in row for row in den.screen.display)
-        den.send(b"gT")
-        status(den, "Explorer", "3:1")
-        den.see("sibling.txt")
-        command(den, "tabnew " + str(plain / "ordinary.txt"))
-        status(den, "ordinary.txt")
-        den.send(b" e")
-        status(den, "Explorer", "1:1")
-        width = den.screen.display[1].index("│")
-        sees_left(den, ".dot", width)
-        den.send(b"\r")
-        sees_left(den, "tucked.txt", width)
+        command(marrow, "tabnew origin.txt")
+        status(marrow, "origin.txt")
+        marrow.send(b" e")
+        status(marrow, "Explorer", "1:1")
+        assert all("sibling.txt" not in row for row in marrow.screen.display)
+        marrow.send(b"gT")
+        status(marrow, "Explorer", "3:1")
+        marrow.see("sibling.txt")
+        command(marrow, "tabnew " + str(plain / "ordinary.txt"))
+        status(marrow, "ordinary.txt")
+        marrow.send(b" e")
+        status(marrow, "Explorer", "1:1")
+        width = marrow.screen.display[1].index("│")
+        sees_left(marrow, ".dot", width)
+        marrow.send(b"\r")
+        sees_left(marrow, "tucked.txt", width)
         write(plain / "fresh.txt", "FRESH\n")
-        assert all("fresh.txt" not in row for row in listing(den, width))
-        command(den, "e")
-        sees_left(den, "fresh.txt", width)
-        sees_left(den, "tucked.txt", width)
+        assert all("fresh.txt" not in row for row in listing(marrow, width))
+        command(marrow, "e")
+        sees_left(marrow, "fresh.txt", width)
+        sees_left(marrow, "tucked.txt", width)
 
         # A pin overrides the focused file; clearing it lets the original
         # registered Explorer buffer and its expanded position be reused.
-        command(den, "project " + str(root / "a-dir"))
-        den.see("Project pinned:")
-        den.send(b" e")
-        sees_left(den, "deep", width)
-        assert all("tucked.txt" not in row for row in listing(den, width))
-        den.send(RIGHT)
-        status(den, "ordinary.txt")
-        command(den, "project!")
-        den.see("Project scope follows")
-        den.send(b" e")
-        sees_left(den, "tucked.txt", width)
-        assert den.screen.display[1].count("│") == 1
-        quit_den(den)
+        command(marrow, "project " + str(root / "a-dir"))
+        marrow.see("Project pinned:")
+        marrow.send(b" e")
+        sees_left(marrow, "deep", width)
+        assert all("tucked.txt" not in row for row in listing(marrow, width))
+        marrow.send(RIGHT)
+        status(marrow, "ordinary.txt")
+        command(marrow, "project!")
+        marrow.see("Project scope follows")
+        marrow.send(b" e")
+        sees_left(marrow, "tucked.txt", width)
+        assert marrow.screen.display[1].count("│") == 1
+        quit_marrow(marrow)
 
 
 def refusals(binary, root):
-    # The Git process wrapper can hold one status call while Den handles Escape
+    # The Git process wrapper can hold one status call while Marrow handles Escape
     # or SIGWINCH. The real invocation is offline and uses no system config.
     gate = root.parent / "gate"
     write(root / "race.txt", "ORIGINAL RACE ENTRY\n")
     with patch.dict(os.environ, {"EXPLORER_GATE": str(gate)}):
-        with Pty(binary, root, "origin.txt", columns=120, rows=15) as den:
-            status(den, "origin.txt")
+        with Pty(binary, root, "origin.txt", columns=120, rows=15) as marrow:
+            status(marrow, "origin.txt")
             gate.touch()
-            den.send(b" e")
-            den.see("Reading Explorer")
-            den.wait(lambda: gate.with_suffix(".started").exists(), "held git status")
-            den.send(b"\x03dd:q!\r")  # Escape followed by text can encode Alt.
-            den.see("Explorer request canceled")
+            marrow.send(b" e")
+            marrow.see("Reading Explorer")
+            marrow.wait(lambda: gate.with_suffix(".started").exists(), "held git status")
+            marrow.send(b"\x03dd:q!\r")  # Escape followed by text can encode Alt.
+            marrow.see("Explorer request canceled")
             gate.unlink()
-            den.wait(lambda: gate.with_suffix(".released").exists(), "old process released")
-            command(den, "buffers")
-            den.see("Open Buffers")
-            assert all("Explorer " not in row for row in den.screen.display[2:-1])
-            den.send(b"\x03")
-            status(den, "origin.txt")
-            assert all("│" not in row for row in den.screen.display)
+            marrow.wait(lambda: gate.with_suffix(".released").exists(), "old process released")
+            command(marrow, "buffers")
+            marrow.see("Open Buffers")
+            assert all("Explorer " not in row for row in marrow.screen.display[2:-1])
+            marrow.send(b"\x03")
+            status(marrow, "origin.txt")
+            assert all("│" not in row for row in marrow.screen.display)
 
             gate.with_suffix(".started").unlink()
             gate.touch()
-            den.send(b" e")
-            den.wait(lambda: gate.with_suffix(".started").exists(), "second held git status")
-            den.resize(28, 8)
-            den.see("Explorer request cance")
+            marrow.send(b" e")
+            marrow.wait(lambda: gate.with_suffix(".started").exists(), "second held git status")
+            marrow.resize(28, 8)
+            marrow.see("Explorer request cance")
             gate.unlink()
-            den.send(b" e")
-            den.see("sidebar:")
-            status(den, "gin.txt", "1:1")
-            den.resize(120, 15)
-            status(den, "origin.txt", "1:1")
-            den.send(b" E")
-            status(den, "Explorer")
-            den.send(b"/" + EXACT + b"race.txt\r")
-            den.see("1/1")
-            status(den, "Explorer")
-            den.cursor_on("r")
+            marrow.send(b" e")
+            marrow.see("sidebar:")
+            status(marrow, "gin.txt", "1:1")
+            marrow.resize(120, 15)
+            status(marrow, "origin.txt", "1:1")
+            marrow.send(b" E")
+            status(marrow, "Explorer")
+            marrow.send(b"/" + EXACT + b"race.txt\r")
+            marrow.see("1/1")
+            status(marrow, "Explorer")
+            marrow.cursor_on("r")
             (root / "race.txt").rename(root / "race-old.txt")
             (root / "race.txt").symlink_to(root / "origin.txt")
-            den.send(b"\r")
-            den.see("path changed or is unsafe")
-            status(den, "Explorer")
-            command(den, "buffers")
-            den.see("Open Buffers")
-            den.see("2/2")  # The preview still shows the stale listing, not a loaded file.
-            assert all("race.txt" not in row[:den.screen.columns // 2] for row in den.screen.display[2:-2])
-            den.send(b"\x03")
-            status(den, "Explorer")
-            command(den, "e")
-            den.see("race-old.txt")
-            assert all("race.txt" not in row for row in den.screen.display)
-            quit_den(den)
+            marrow.send(b"\r")
+            marrow.see("path changed or is unsafe")
+            status(marrow, "Explorer")
+            command(marrow, "buffers")
+            marrow.see("Open Buffers")
+            marrow.see("2/2")  # The preview still shows the stale listing, not a loaded file.
+            assert all("race.txt" not in row[:marrow.screen.columns // 2] for row in marrow.screen.display[2:-2])
+            marrow.send(b"\x03")
+            status(marrow, "Explorer")
+            command(marrow, "e")
+            marrow.see("race-old.txt")
+            assert all("race.txt" not in row for row in marrow.screen.display)
+            quit_marrow(marrow)
     assert (root / "race-old.txt").read_text() == "ORIGINAL RACE ENTRY\n"
     assert (root / "race.txt").is_symlink()
 
 
 def changes(binary, root):
     before = snapshot(root)
-    with Pty(binary, root, "top.txt", columns=152, rows=18) as den:
-        status(den, "top.txt")
-        command(den, "gitdiffall --here --tree")
-        den.see("Changes")
-        den.send(b" e")
-        status(den, "Space E Explorer", mode="CHANGES")
-        den.send(b" E")
-        status(den, "Explorer")
-        den.see("Changes")
-        den.send(b" e")
-        status(den, "Space E Explorer", mode="CHANGES")
-        den.send(b"\x1b[108;5u")  # Ctrl-l
-        status(den, "top.txt")
-        quit_den(den)
+    with Pty(binary, root, "top.txt", columns=152, rows=18) as marrow:
+        status(marrow, "top.txt")
+        command(marrow, "gitdiffall --here --tree")
+        marrow.see("Changes")
+        marrow.send(b" e")
+        status(marrow, "Space E Explorer", mode="CHANGES")
+        marrow.send(b" E")
+        status(marrow, "Explorer")
+        marrow.see("Changes")
+        marrow.send(b" e")
+        status(marrow, "Space E Explorer", mode="CHANGES")
+        marrow.send(b"\x1b[108;5u")  # Ctrl-l
+        status(marrow, "top.txt")
+        quit_marrow(marrow)
     assert snapshot(root) == before
 
 
@@ -373,20 +373,20 @@ def clean_git(root, files):
     return None
 
 
-def enter_review(den, tail=b""):
-    den.send(b":w\r" + tail)
-    den.wait(lambda: any("Enter Apply all" in row or "Enter Check plan" in row for row in den.screen.display),
+def enter_review(marrow, tail=b""):
+    marrow.send(b":w\r" + tail)
+    marrow.wait(lambda: any("Enter Apply all" in row or "Enter Check plan" in row for row in marrow.screen.display),
              "visible Explorer plan choices")
 
 
-def keep_open(den, frames=3):
+def keep_open(marrow, frames=3):
     for _ in range(frames):
-        den.read(0.055)
-    assert den.child.poll() is None
+        marrow.read(0.055)
+    assert marrow.child.poll() is None
 
 
-def normal(den, name="Explorer", *, dirty=False):
-    status(den, name, dirty=dirty)
+def normal(marrow, name="Explorer", *, dirty=False):
+    status(marrow, name, dirty=dirty)
 
 
 def rename_plans(binary, root):
@@ -397,75 +397,75 @@ def rename_plans(binary, root):
     (root / "old_b.txt").chmod(0o640)
     before = {name: (root / name).stat() for name in pending}
     supported = sys.platform.startswith("linux")
-    with Pty(binary, root, "old_b.txt", columns=112, rows=16) as den:
-        normal(den, "old_b.txt")
-        den.send(b" E")
-        normal(den)
-        den.send(b"\x16j3ld")
-        normal(den, dirty=True)
-        enter_review(den)
-        den.see("old_a.txt → a.txt")
-        den.see("old_b.txt → b.txt")
-        den.send(b"j")
-        den.wait(lambda: "old_b.txt → b.txt" in "\n".join(den.screen.display[:8]) and
-                 not any("old_a.txt → a.txt" in row for row in den.screen.display), "review scrolled to second rename")
-        den.send(b"g")
-        status(den, "Explorer", "2:1", dirty=True)
-        den.send(b"u")
-        normal(den)
-        den.see("old_b.txt")
-        den.send(b"\x12")
-        normal(den, dirty=True)
-        den.send(b"u")
-        normal(den)
-        den.send(b"ggcwrenamed" + ESC)
-        normal(den, dirty=True)
-        den.see("renamed.txt")
-        enter_review(den)
-        den.see("old_a.txt → renamed.txt")
+    with Pty(binary, root, "old_b.txt", columns=112, rows=16) as marrow:
+        normal(marrow, "old_b.txt")
+        marrow.send(b" E")
+        normal(marrow)
+        marrow.send(b"\x16j3ld")
+        normal(marrow, dirty=True)
+        enter_review(marrow)
+        marrow.see("old_a.txt → a.txt")
+        marrow.see("old_b.txt → b.txt")
+        marrow.send(b"j")
+        marrow.wait(lambda: "old_b.txt → b.txt" in "\n".join(marrow.screen.display[:8]) and
+                 not any("old_a.txt → a.txt" in row for row in marrow.screen.display), "review scrolled to second rename")
+        marrow.send(b"g")
+        status(marrow, "Explorer", "2:1", dirty=True)
+        marrow.send(b"u")
+        normal(marrow)
+        marrow.see("old_b.txt")
+        marrow.send(b"\x12")
+        normal(marrow, dirty=True)
+        marrow.send(b"u")
+        normal(marrow)
+        marrow.send(b"ggcwrenamed" + ESC)
+        normal(marrow, dirty=True)
+        marrow.see("renamed.txt")
+        enter_review(marrow)
+        marrow.see("old_a.txt → renamed.txt")
         # Introduce a destination after the review was painted. Atomic
         # no-replace is mandatory even on a backend without a rename primitive.
         (root / "renamed.txt").write_bytes(b"not ours")
-        den.send(b"\r")
-        den.see("Destination exists")
+        marrow.send(b"\r")
+        marrow.see("Destination exists")
         assert (root / "renamed.txt").read_bytes() == b"not ours"
         (root / "renamed.txt").unlink()
         if not supported:
-            enter_review(den)
-            den.send(b"\r")
-            den.see("Atomic no-replace rename unavailable")
-            normal(den, dirty=True)
-        command(den, "e")
-        den.see("pending plan")
-        den.send(b"]b")
-        normal(den, "old_b.txt")
-        command(den, "qa")
-        den.see("Unsaved changes")
-        den.send(b"[b")
-        normal(den, dirty=True)
-        command(den, "e!")
-        normal(den)
-        den.see("old_a.txt")
+            enter_review(marrow)
+            marrow.send(b"\r")
+            marrow.see("Atomic no-replace rename unavailable")
+            normal(marrow, dirty=True)
+        command(marrow, "e")
+        marrow.see("pending plan")
+        marrow.send(b"]b")
+        normal(marrow, "old_b.txt")
+        command(marrow, "qa")
+        marrow.see("Unsaved changes")
+        marrow.send(b"[b")
+        normal(marrow, dirty=True)
+        command(marrow, "e!")
+        normal(marrow)
+        marrow.see("old_a.txt")
         if supported:
-            den.send(b"gg\x16j3ld")
-            normal(den, dirty=True)
-            enter_review(den, b"\rdd")  # The review-opening burst cannot approve or add edits.
-            den.see("old_a.txt → a.txt")
-            den.see("old_b.txt → b.txt")
-            den.send(b"\r\x03")  # Cancel an approval before the input is idle.
-            normal(den, dirty=True)
+            marrow.send(b"gg\x16j3ld")
+            normal(marrow, dirty=True)
+            enter_review(marrow, b"\rdd")  # The review-opening burst cannot approve or add edits.
+            marrow.see("old_a.txt → a.txt")
+            marrow.see("old_b.txt → b.txt")
+            marrow.send(b"\r\x03")  # Cancel an approval before the input is idle.
+            normal(marrow, dirty=True)
             for old, (new, data) in pending.items():
                 assert (root / old).read_bytes() == data and not (root / new).exists()
-            enter_review(den)
-            den.send(b"\rdd")  # A separate approval works, but its tail must not edit the listing.
-            den.see("Applied 2 Explorer operation(s)")
-            normal(den)
-            den.wait(lambda: not any("old_a.txt" in row or "old_b.txt" in row
-                                    for row in den.screen.display[1:-1]), "published names replace original rows")
-            den.send(b"G\r")
-            normal(den, "b.txt")
-            den.see("B café")
-        quit_den(den)
+            enter_review(marrow)
+            marrow.send(b"\rdd")  # A separate approval works, but its tail must not edit the listing.
+            marrow.see("Applied 2 Explorer operation(s)")
+            normal(marrow)
+            marrow.wait(lambda: not any("old_a.txt" in row or "old_b.txt" in row
+                                    for row in marrow.screen.display[1:-1]), "published names replace original rows")
+            marrow.send(b"G\r")
+            normal(marrow, "b.txt")
+            marrow.see("B café")
+        quit_marrow(marrow)
     names = {".git"}
     for old, (new, data) in pending.items():
         name = new if supported else old
@@ -481,108 +481,108 @@ def rename_plans(binary, root):
 
 def creation_freshness(binary, root):
     root.mkdir()
-    with Pty(binary, root, columns=112, rows=16) as den:
-        normal(den, "[No Name]")
-        den.send(b" E")
-        den.see("(empty)")
-        den.send(b"okeep file" + ESC)
-        normal(den, dirty=True)
-        enter_review(den, b"\r\rdd")
-        den.see("Create file  keep file")
+    with Pty(binary, root, columns=112, rows=16) as marrow:
+        normal(marrow, "[No Name]")
+        marrow.send(b" E")
+        marrow.see("(empty)")
+        marrow.send(b"okeep file" + ESC)
+        normal(marrow, dirty=True)
+        enter_review(marrow, b"\r\rdd")
+        marrow.see("Create file  keep file")
         assert list(root.iterdir()) == []
-        den.send(REPEAT_ENTER)
-        keep_open(den)
+        marrow.send(REPEAT_ENTER)
+        keep_open(marrow)
         assert list(root.iterdir()) == []
-        den.resize(15, 3)
-        den.send(b"\r")  # The old visible choice cannot approve at the new size.
-        den.see("Esc Cancel")
-        den.send(b"\r")
-        keep_open(den)
+        marrow.resize(15, 3)
+        marrow.send(b"\r")  # The old visible choice cannot approve at the new size.
+        marrow.see("Esc Cancel")
+        marrow.send(b"\r")
+        keep_open(marrow)
         assert list(root.iterdir()) == []
-        den.resize(112, 16)
-        den.see("Enter Apply all")
+        marrow.resize(112, 16)
+        marrow.see("Enter Apply all")
         assert list(root.iterdir()) == []
         # Focus loss cancels a visible review, including a queued approval.
-        den.send(b"\x1b[O\r")
-        normal(den, dirty=True)
+        marrow.send(b"\x1b[O\r")
+        normal(marrow, dirty=True)
         assert list(root.iterdir()) == []
-        den.send(b"\x1b[I")
-        enter_review(den)
-        den.send(b"\r\x03")
-        normal(den, dirty=True)
+        marrow.send(b"\x1b[I")
+        enter_review(marrow)
+        marrow.send(b"\r\x03")
+        normal(marrow, dirty=True)
         assert list(root.iterdir()) == []
-        enter_review(den)
-        den.send(b"\rdd:e!\r")
-        den.see("Applied 1 Explorer operation")
-        normal(den)
+        enter_review(marrow)
+        marrow.send(b"\rdd:e!\r")
+        marrow.see("Applied 1 Explorer operation")
+        normal(marrow)
         assert (root / "keep file").read_bytes() == b""
-        den.send(b"Onew-dir" + ESC)
-        normal(den, dirty=True)
-        enter_review(den)
-        den.see("Create dir   new-dir/")
-        den.send(b"\r")
-        den.see("Applied 1 Explorer operation")
-        den.send(b"ggoinside.txt" + ESC)
-        normal(den, dirty=True)
-        enter_review(den)
-        den.see("Create file  new-dir/inside.txt")
+        marrow.send(b"Onew-dir" + ESC)
+        normal(marrow, dirty=True)
+        enter_review(marrow)
+        marrow.see("Create dir   new-dir/")
+        marrow.send(b"\r")
+        marrow.see("Applied 1 Explorer operation")
+        marrow.send(b"ggoinside.txt" + ESC)
+        normal(marrow, dirty=True)
+        enter_review(marrow)
+        marrow.see("Create file  new-dir/inside.txt")
         assert list((root / "new-dir").iterdir()) == []
-        den.send(b"\r")
-        den.see("Applied 1 Explorer operation")
+        marrow.send(b"\r")
+        marrow.see("Applied 1 Explorer operation")
         assert (root / "new-dir/inside.txt").read_bytes() == b""
         outside = root.parent / "outside-target"
         outside.write_bytes(b"not ours")
         target = root / "blocked.txt"
         target.symlink_to(outside)
-        den.send(b"G0oblocked.txt" + ESC)
-        normal(den, dirty=True)
-        enter_review(den)
-        den.send(b"\r")
-        den.see("Destination exists")
+        marrow.send(b"G0oblocked.txt" + ESC)
+        normal(marrow, dirty=True)
+        enter_review(marrow)
+        marrow.send(b"\r")
+        marrow.see("Destination exists")
         assert target.is_symlink() and outside.read_bytes() == b"not ours"
-        den.send(b"u")
-        normal(den)
-        quit_den(den)
+        marrow.send(b"u")
+        normal(marrow)
+        quit_marrow(marrow)
 
 
 def preserved_draft(binary, root):
     index = clean_git(root, {"a-dir/old_name.txt": b"SOURCE\r\n", "a-dir/sibling.txt": b"SIBLING", "z.txt": b"Z"})
     sibling = root.parent / "other"
     clean_git(sibling, {"other.txt": b"OTHER"})
-    with Pty(binary, root, "z.txt", columns=112, rows=16) as den:
-        normal(den, "z.txt")
-        den.send(b" e")
-        normal(den)
-        den.send(b"gg\r")
-        den.see("sibling.txt")
-        den.send(b"j0cwnew" + ESC)
-        normal(den, dirty=True)
-        den.send(b"gg\r")
-        den.wait(lambda: not any("sibling.txt" in line for line in den.screen.display), "collapsed clean child")
-        den.see("new.txt")
-        den.send(RIGHT)
-        normal(den, "z.txt")
-        command(den, "e " + str(sibling / "other.txt"))
-        normal(den, "other.txt")
-        den.send(b" e")
-        normal(den)
-        den.wait(lambda: not any("new.txt" in line for line in den.screen.display), "other root")
-        den.send(RIGHT)
-        command(den, "e " + str(root / "a-dir/sibling.txt"))
-        normal(den, "sibling.txt")
-        den.send(b" e")
-        normal(den, dirty=True)
-        den.see("new.txt")
-        assert not any("sibling.txt" in line[:38] for line in den.screen.display[:-1])
-        command(den, "tabnew " + str(sibling / "other.txt"))
-        normal(den, "other.txt")
-        den.send(b"gT")
-        normal(den, dirty=True)
-        den.send(b"u")
-        normal(den)
-        den.send(RIGHT)
-        den.wait(lambda: any("sibling.txt" in line[:38] for line in den.screen.display[:-1]), "deferred reveal after undo")
-        quit_den(den)
+    with Pty(binary, root, "z.txt", columns=112, rows=16) as marrow:
+        normal(marrow, "z.txt")
+        marrow.send(b" e")
+        normal(marrow)
+        marrow.send(b"gg\r")
+        marrow.see("sibling.txt")
+        marrow.send(b"j0cwnew" + ESC)
+        normal(marrow, dirty=True)
+        marrow.send(b"gg\r")
+        marrow.wait(lambda: not any("sibling.txt" in line for line in marrow.screen.display), "collapsed clean child")
+        marrow.see("new.txt")
+        marrow.send(RIGHT)
+        normal(marrow, "z.txt")
+        command(marrow, "e " + str(sibling / "other.txt"))
+        normal(marrow, "other.txt")
+        marrow.send(b" e")
+        normal(marrow)
+        marrow.wait(lambda: not any("new.txt" in line for line in marrow.screen.display), "other root")
+        marrow.send(RIGHT)
+        command(marrow, "e " + str(root / "a-dir/sibling.txt"))
+        normal(marrow, "sibling.txt")
+        marrow.send(b" e")
+        normal(marrow, dirty=True)
+        marrow.see("new.txt")
+        assert not any("sibling.txt" in line[:38] for line in marrow.screen.display[:-1])
+        command(marrow, "tabnew " + str(sibling / "other.txt"))
+        normal(marrow, "other.txt")
+        marrow.send(b"gT")
+        normal(marrow, dirty=True)
+        marrow.send(b"u")
+        normal(marrow)
+        marrow.send(RIGHT)
+        marrow.wait(lambda: any("sibling.txt" in line[:38] for line in marrow.screen.display[:-1]), "deferred reveal after undo")
+        quit_marrow(marrow)
     assert (root / "a-dir/old_name.txt").read_bytes() == b"SOURCE\r\n"
     assert (root / ".git/index").read_bytes() == index
 
@@ -595,55 +595,55 @@ def refused_plans(binary, root):
     original = root / "parent/victim.txt"
     alias = root / "alias.txt"
     os.link(original, alias)
-    with Pty(binary, root, "z.txt", columns=112, rows=16) as den:
-        normal(den, "z.txt")
-        den.send(b" E")
-        normal(den)
-        den.send(b"gg\r")
-        den.see("victim.txt")
-        den.send(b"jdd")
-        normal(den, dirty=True)
-        command(den, "tabnew alias.txt")
-        normal(den, "alias.txt")
-        den.send(b"i!" + ESC)
-        normal(den, "alias.txt", dirty=True)
-        den.send(b"gT")
-        normal(den, dirty=True)
-        enter_review(den)
-        den.see("Trash        parent/victim.txt")
-        den.send(b"\r")
-        den.see("Unsaved edits in affected buffer")
+    with Pty(binary, root, "z.txt", columns=112, rows=16) as marrow:
+        normal(marrow, "z.txt")
+        marrow.send(b" E")
+        normal(marrow)
+        marrow.send(b"gg\r")
+        marrow.see("victim.txt")
+        marrow.send(b"jdd")
+        normal(marrow, dirty=True)
+        command(marrow, "tabnew alias.txt")
+        normal(marrow, "alias.txt")
+        marrow.send(b"i!" + ESC)
+        normal(marrow, "alias.txt", dirty=True)
+        marrow.send(b"gT")
+        normal(marrow, dirty=True)
+        enter_review(marrow)
+        marrow.see("Trash        parent/victim.txt")
+        marrow.send(b"\r")
+        marrow.see("Unsaved edits in affected buffer")
         assert original.read_bytes() == b"ORIGINAL"
-        den.send(b"gtu")
-        normal(den, "alias.txt")
-        den.send(b"gT")
-        normal(den, dirty=True)
+        marrow.send(b"gtu")
+        normal(marrow, "alias.txt")
+        marrow.send(b"gT")
+        normal(marrow, dirty=True)
         saved = original.stat()
         original.write_bytes(b"CHANGED!")  # Same length and restored mtime.
         os.utime(original, ns=(saved.st_atime_ns, saved.st_mtime_ns))
-        enter_review(den)
-        den.send(b"\r")
-        den.see("Source changed")
+        enter_review(marrow)
+        marrow.send(b"\r")
+        marrow.see("Source changed")
         assert original.read_bytes() == b"CHANGED!"
-        command(den, "e!")
-        normal(den)
-        den.send(b"ggoescape.txt" + ESC)
-        normal(den, dirty=True)
-        enter_review(den)
+        command(marrow, "e!")
+        normal(marrow)
+        marrow.send(b"ggoescape.txt" + ESC)
+        normal(marrow, dirty=True)
+        enter_review(marrow)
         (root / "parent").rename(root / "parent-original")
         (root / "parent").symlink_to(outside, target_is_directory=True)
-        den.send(b"\r")
-        den.see("Explorer path changed or is unsafe")
+        marrow.send(b"\r")
+        marrow.see("Explorer path changed or is unsafe")
         assert not (outside / "escape.txt").exists()
         # Replacing the whole root must not clear the old draft even with :e!.
         moved = root.with_name("moved-repo")
         root.rename(moved)
         root.mkdir()
-        command(den, "e!")
-        keep_open(den)  # Do not mistake the preceding apply toast for the refresh reply.
-        den.see("Explorer path changed or is unsafe")
-        normal(den, dirty=True)
-        quit_den(den)
+        command(marrow, "e!")
+        keep_open(marrow)  # Do not mistake the preceding apply toast for the refresh reply.
+        marrow.see("Explorer path changed or is unsafe")
+        normal(marrow, dirty=True)
+        quit_marrow(marrow)
     assert (moved / ".git/index").read_bytes() == index
     assert (outside / "untouched.txt").read_bytes() == b"outside"
     assert (moved / "parent-original/victim.txt").read_bytes() == b"CHANGED!"
@@ -654,43 +654,43 @@ def refused_renames(binary, root):
     source = root / "parent/old.txt"
     target = source.with_name("new.txt")
     os.link(source, root / "alias.txt")
-    with Pty(binary, root, "z.txt", columns=112, rows=16) as den:
-        normal(den, "z.txt")
-        den.send(b" E")
-        normal(den)
-        den.send(b"gg\r")
-        den.see("old.txt")
-        den.send(b"j0cwnew" + ESC)
-        normal(den, dirty=True)
-        command(den, "tabnew alias.txt")
-        normal(den, "alias.txt")
-        den.send(b"i!" + ESC)
-        normal(den, "alias.txt", dirty=True)
-        den.send(b"gT")
-        normal(den, dirty=True)
-        enter_review(den)
-        den.see("parent/old.txt → parent/new.txt")
-        den.send(b"\r")
-        den.see("Unsaved edits in affected buffer")
+    with Pty(binary, root, "z.txt", columns=112, rows=16) as marrow:
+        normal(marrow, "z.txt")
+        marrow.send(b" E")
+        normal(marrow)
+        marrow.send(b"gg\r")
+        marrow.see("old.txt")
+        marrow.send(b"j0cwnew" + ESC)
+        normal(marrow, dirty=True)
+        command(marrow, "tabnew alias.txt")
+        normal(marrow, "alias.txt")
+        marrow.send(b"i!" + ESC)
+        normal(marrow, "alias.txt", dirty=True)
+        marrow.send(b"gT")
+        normal(marrow, dirty=True)
+        enter_review(marrow)
+        marrow.see("parent/old.txt → parent/new.txt")
+        marrow.send(b"\r")
+        marrow.see("Unsaved edits in affected buffer")
         assert source.read_bytes() == b"ORIGINAL" and not target.exists()
-        den.send(b"gtu")
-        normal(den, "alias.txt")
-        den.send(b"gT")
-        normal(den, dirty=True)
+        marrow.send(b"gtu")
+        normal(marrow, "alias.txt")
+        marrow.send(b"gT")
+        normal(marrow, dirty=True)
         saved = source.stat()
         source.write_bytes(b"CHANGED!")
         os.utime(source, ns=(saved.st_atime_ns, saved.st_mtime_ns))
-        enter_review(den)
-        den.send(b"\r")
-        den.see("Source changed")
+        enter_review(marrow)
+        marrow.send(b"\r")
+        marrow.see("Source changed")
         assert source.read_bytes() == b"CHANGED!" and not target.exists()
         still = source.stat()
         assert (still.st_dev, still.st_ino) == (saved.st_dev, saved.st_ino)
-        normal(den, dirty=True)
-        command(den, "e!")
-        normal(den)
-        den.see("old.txt")
-        quit_den(den)
+        normal(marrow, dirty=True)
+        command(marrow, "e!")
+        normal(marrow)
+        marrow.see("old.txt")
+        quit_marrow(marrow)
     assert (root / ".git/index").read_bytes() == index
 
 
@@ -726,43 +726,43 @@ os.rename(source, dropped / source.name)
 
 def trash_partial(binary, root):
     index = clean_git(root, {"victim.txt": b"KEEP EXACT\r\n", "z.txt": b"Z"})
-    with Pty(binary, root, "z.txt", columns=112, rows=16) as den:
-        normal(den, "z.txt")
-        den.send(b" E")
-        normal(den)
-        den.send(b"ggddolocal.txt" + ESC)
-        normal(den, dirty=True)
-        enter_review(den)
-        den.see("Trash        victim.txt")
-        den.send(b"\r")
-        den.see("gio not on PATH")
+    with Pty(binary, root, "z.txt", columns=112, rows=16) as marrow:
+        normal(marrow, "z.txt")
+        marrow.send(b" E")
+        normal(marrow)
+        marrow.send(b"ggddolocal.txt" + ESC)
+        normal(marrow, dirty=True)
+        enter_review(marrow)
+        marrow.see("Trash        victim.txt")
+        marrow.send(b"\r")
+        marrow.see("gio not on PATH")
         assert not (root / "local.txt").exists()
         assert (root / "victim.txt").read_bytes() == b"KEEP EXACT\r\n"
-        quit_den(den)
+        quit_marrow(marrow)
     env, log, _, dropped = fake_gio(Path(os.environ["PATH"]), root, "fail")
     with patch.dict(os.environ, env):
-        with Pty(binary, root, "z.txt", columns=112, rows=16) as den:
-            normal(den, "z.txt")
-            den.send(b" E")
-            normal(den)
-            den.send(b"ggddolocal.txt" + ESC)
-            normal(den, dirty=True)
-            enter_review(den)
+        with Pty(binary, root, "z.txt", columns=112, rows=16) as marrow:
+            normal(marrow, "z.txt")
+            marrow.send(b" E")
+            normal(marrow)
+            marrow.send(b"ggddolocal.txt" + ESC)
+            normal(marrow, dirty=True)
+            enter_review(marrow)
             assert not log.exists()
-            den.send(b"\r")
-            den.see("Applied 1; remaining plan kept")
-            normal(den, dirty=True)
+            marrow.send(b"\r")
+            marrow.see("Applied 1; remaining plan kept")
+            normal(marrow, dirty=True)
             assert (root / "local.txt").read_bytes() == b""
             assert (root / "victim.txt").read_bytes() == b"KEEP EXACT\r\n"
             assert list(dropped.iterdir()) == []
-            enter_review(den)
-            den.see("1 operation(s)")
-            den.see("Trash        victim.txt")
-            den.send(ESC)
-            normal(den, dirty=True)
+            enter_review(marrow)
+            marrow.see("1 operation(s)")
+            marrow.see("Trash        victim.txt")
+            marrow.send(ESC)
+            normal(marrow, dirty=True)
             assert [json.loads(line) for line in log.read_text().splitlines()] == [["help", "trash"],
                 ["trash", "--", str(root / "victim.txt")]]
-            quit_den(den)
+            quit_marrow(marrow)
     assert (root / ".git/index").read_bytes() == index
 
 
@@ -771,34 +771,34 @@ def delayed_no_replace(binary, root):
     env, log, gate, dropped = fake_gio(Path(os.environ["PATH"]), root, "succeed")
     gate.touch()
     with patch.dict(os.environ, env):
-        with Pty(binary, root, "z.txt", columns=112, rows=16) as den:
-            normal(den, "z.txt")
-            den.send(b" E")
-            normal(den)
-            den.send(b"gg\r")
-            den.see("- victim.txt")
-            den.send(b"jddGolater.txt" + ESC)
-            normal(den, dirty=True)
-            enter_review(den)
-            den.see("Create file  later.txt")
-            den.send(b"\r")
-            den.see("Applying Explorer plan")
-            den.wait(lambda: log.exists() and len(log.read_text().splitlines()) >= 2, "fake gio received explicit argv")
+        with Pty(binary, root, "z.txt", columns=112, rows=16) as marrow:
+            normal(marrow, "z.txt")
+            marrow.send(b" E")
+            normal(marrow)
+            marrow.send(b"gg\r")
+            marrow.see("- victim.txt")
+            marrow.send(b"jddGolater.txt" + ESC)
+            normal(marrow, dirty=True)
+            enter_review(marrow)
+            marrow.see("Create file  later.txt")
+            marrow.send(b"\r")
+            marrow.see("Applying Explorer plan")
+            marrow.wait(lambda: log.exists() and len(log.read_text().splitlines()) >= 2, "fake gio received explicit argv")
             (root / "later.txt").write_bytes(b"not yours")
-            den.send(b":e!\rdd:qa!\r")
-            keep_open(den)
+            marrow.send(b":e!\rdd:qa!\r")
+            keep_open(marrow)
             gate.unlink()
-            den.see("Applied 1; remaining plan kept")
-            normal(den, dirty=True)
+            marrow.see("Applied 1; remaining plan kept")
+            normal(marrow, dirty=True)
             assert not (root / "a-dir/- victim.txt").exists()
             assert (dropped / "- victim.txt").read_bytes() == b"TRASH EXACT\x00\r\n"
             assert (root / "later.txt").read_bytes() == b"not yours"
-            enter_review(den)
-            den.see("1 operation(s)")
-            den.see("Create file  later.txt")
-            den.send(ESC)
-            normal(den, dirty=True)
-            quit_den(den)
+            enter_review(marrow)
+            marrow.see("1 operation(s)")
+            marrow.see("Create file  later.txt")
+            marrow.send(ESC)
+            normal(marrow, dirty=True)
+            quit_marrow(marrow)
     assert (root / ".git/index").read_bytes() == index
 
 
@@ -810,38 +810,38 @@ def delayed_rename_collision(binary, root):
     env, log, gate, dropped = fake_gio(Path(os.environ["PATH"]), root, "succeed")
     gate.touch()
     with patch.dict(os.environ, env):
-        with Pty(binary, root, columns=112, rows=16) as den:
-            normal(den, "[No Name]")
-            den.send(b" E")
-            normal(den)
-            den.send(b"gg\r")
-            den.see("victim.txt")
-            den.send(b"jddG04x")
-            normal(den, dirty=True)
-            enter_review(den)
-            den.see("old_later.txt → later.txt")
-            den.send(b"\r")
-            den.wait(lambda: log.exists() and len(log.read_text().splitlines()) >= 2, "Trash after rename preflight")
+        with Pty(binary, root, columns=112, rows=16) as marrow:
+            normal(marrow, "[No Name]")
+            marrow.send(b" E")
+            normal(marrow)
+            marrow.send(b"gg\r")
+            marrow.see("victim.txt")
+            marrow.send(b"jddG04x")
+            normal(marrow, dirty=True)
+            enter_review(marrow)
+            marrow.see("old_later.txt → later.txt")
+            marrow.send(b"\r")
+            marrow.wait(lambda: log.exists() and len(log.read_text().splitlines()) >= 2, "Trash after rename preflight")
             target.symlink_to("missing.txt")  # Dangling still means a name is taken.
             gate.unlink()
-            den.see("Applied 1; remaining plan kept")
-            den.see("Destination exists")
-            normal(den, dirty=True)
+            marrow.see("Applied 1; remaining plan kept")
+            marrow.see("Destination exists")
+            normal(marrow, dirty=True)
             assert (dropped / "victim.txt").read_bytes() == b"TRASH"
             assert source.read_bytes() == b"RENAME\x00\r\n"
             assert target.is_symlink() and os.readlink(target) == "missing.txt"
-            enter_review(den)
-            den.see("1 operation(s)")
-            den.see("old_later.txt → later.txt")
+            enter_review(marrow)
+            marrow.see("1 operation(s)")
+            marrow.see("old_later.txt → later.txt")
             target.unlink()
-            den.send(b"\r")
-            den.see("Applied 1 Explorer operation(s)")
-            normal(den)
+            marrow.send(b"\r")
+            marrow.see("Applied 1 Explorer operation(s)")
+            normal(marrow)
             assert not source.exists() and target.read_bytes() == b"RENAME\x00\r\n"
             observed = target.stat()
             assert (observed.st_dev, observed.st_ino) == (expected.st_dev, expected.st_ino)
             assert len(log.read_text().splitlines()) == 2  # Do not retry the successful Trash.
-            quit_den(den)
+            quit_marrow(marrow)
     assert (root / ".git/index").read_bytes() == index
 
 
@@ -850,20 +850,20 @@ def trash_timeout(binary, root):
     env, log, gate, dropped = fake_gio(Path(os.environ["PATH"]), root, "succeed")
     gate.touch()
     with patch.dict(os.environ, env):
-        with Pty(binary, root, "victim.txt", columns=112, rows=16) as den:
-            normal(den, "victim.txt")
-            den.send(b" E")
-            normal(den)
-            den.send(b"dd")
-            normal(den, dirty=True)
-            enter_review(den)
-            den.send(b"\r")
-            den.see("timed out")
-            normal(den, dirty=True)
+        with Pty(binary, root, "victim.txt", columns=112, rows=16) as marrow:
+            normal(marrow, "victim.txt")
+            marrow.send(b" E")
+            normal(marrow)
+            marrow.send(b"dd")
+            normal(marrow, dirty=True)
+            enter_review(marrow)
+            marrow.send(b"\r")
+            marrow.see("timed out")
+            normal(marrow, dirty=True)
             assert (root / "victim.txt").read_bytes() == b"no permanent deletion"
             assert list(dropped.iterdir()) == []
             assert len(log.read_text().splitlines()) == 2
-            quit_den(den)
+            quit_marrow(marrow)
     assert (root / ".git/index").read_bytes() == index
 
 
@@ -896,7 +896,7 @@ def main():
             plan_cases += (refused_renames, trash_partial, delayed_no_replace, delayed_rename_collision, trash_timeout)
         for case in browse_cases + plan_cases:
             (tools / "gio").unlink(missing_ok=True)
-            env = {"PATH": str(tools), "LANG": "C.UTF-8", "DEN_LSP": "off"}
+            env = {"PATH": str(tools), "LANG": "C.UTF-8", "MARROW_LSP": "off"}
             with patch.dict(os.environ, env, clear=True):
                 with windows.pty.isolated_case(private, case.__name__) as fixture:
                     root = fixture / "repo"

@@ -1,6 +1,6 @@
-namespace den
+namespace marrow
 
-const USAGE: str = "usage: den [--theme PATH] [--] [FILE|URL]\n       den [--theme PATH] --last-file\n       den [--theme PATH] --agent\n       den --replay SCRIPT < input.txt"
+const USAGE: str = "usage: marrow [--theme PATH] [--] [FILE|URL]\n       marrow [--theme PATH] --last-file\n       marrow [--theme PATH] --agent\n       marrow --replay SCRIPT < input.txt"
 
 struct Launch {
     path: str = "",
@@ -42,13 +42,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         if args.len() != 2 { return error(USAGE) }
         return replay(args[1])
     }
-    let parsed = try { den.theme.parse_args(args.view_of())? } catch {
+    let parsed = try { marrow.theme.parse_args(args.view_of())? } catch {
         e => return error(e.message()),
     }
     let tty = std.sys.Stdio.is_tty(0)
     // Keep legacy single-argument replay, but never reinterpret an option or
     // an argument after -- as replay.
-    if !tty && args.len() == 1 && !args[0].starts_with("-") && !den.web.looks_like_url(args[0]) { return replay(args[0]) }
+    if !tty && args.len() == 1 && !args[0].starts_with("-") && !marrow.web.looks_like_url(args[0]) { return replay(args[0]) }
     let .Some(launch) = launch_options(parsed.remaining.view_of()) else { return error(USAGE) }
     if launch.help {
         return try { std.sys.Stdio.write_out("${USAGE}\n")?; 0 } catch {
@@ -57,14 +57,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     if !tty { return error(USAGE) }
     if !std.sys.Stdio.is_tty(1) { return error("interactive editing requires a terminal on stdout") }
-    provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, den.explorer.RenameSys } {
+    provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, marrow.explorer.RenameSys } {
         try {
-            let startup: den.frontend.Startup = if launch.agent { .Agent } else if launch.last_file { .LastFile } else { .Document }
-            den.frontend.run_startup(launch.path, parsed.path, startup)?
+            let startup: marrow.frontend.Startup = if launch.agent { .Agent } else if launch.last_file { .LastFile } else { .Document }
+            marrow.frontend.run_startup(launch.path, parsed.path, startup)?
             0
         } catch {
-            den.frontend.Error.Open(message) | den.frontend.Error.Config(message) => error(message),
-            den.frontend.Error.Terminal(status) => error("terminal session failed (status ${status})"),
+            marrow.frontend.Error.Open(message) | marrow.frontend.Error.Config(message) => error(message),
+            marrow.frontend.Error.Terminal(status) => error("terminal session failed (status ${status})"),
         }
     }
 }
@@ -74,7 +74,7 @@ fn error(message: str) -> u8 needs { std.sys.Stdio } {
     let safe = if message != USAGE && terminal.has_term_hazard(message) {
         terminal.sanitize_visible(message)
     } else { message.clone() }
-    std.sys.Stdio.eprintln("den: ${safe}")
+    std.sys.Stdio.eprintln("marrow: ${safe}")
     1
 }
 
@@ -82,13 +82,13 @@ fn replay(script: str) -> u8 needs { std.sys.Stdio } {
     try {
         let input = std.sys.Stdio.read_all_bytes(262144)?
         let text = input.into_str()?
-        let result = den.replay.apply(move text, script)?
+        let result = marrow.replay.apply(move text, script)?
         std.sys.Stdio.write_out(result)?
         0
     } catch {
         std.sys.IoError { .. } => error("cannot read or write replay text (input limit: 256 KiB)"),
         std.Malformed { .. } => error("replay input is not UTF-8"),
-        den.replay.Error.InvalidToken { offset } => error("invalid replay token at byte ${offset}"),
-        den.replay.Error.UnsupportedKey { offset } => error("unsupported replay key at byte ${offset}"),
+        marrow.replay.Error.InvalidToken { offset } => error("invalid replay token at byte ${offset}"),
+        marrow.replay.Error.UnsupportedKey { offset } => error("unsupported replay key at byte ${offset}"),
     }
 }

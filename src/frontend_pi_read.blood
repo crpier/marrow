@@ -1,13 +1,13 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const PI_RENDER_BYTES: u64 = 512 * 1024
 const PI_RENDER_SPANS: u64 = 32768
 
 struct PiProjection {
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
-    marks: Vec<den.markdown.StyleSpan> = [],
-    literal: Vec<den.markdown.Range> = [],
-    syntax: Vec<den.syntax.Span> = [],
+    marks: Vec<marrow.markdown.StyleSpan> = [],
+    literal: Vec<marrow.markdown.Range> = [],
+    syntax: Vec<marrow.syntax.Span> = [],
 }
 
 fn pi_message_text(message: std.json.DocNode, role: str) -> str {
@@ -49,8 +49,8 @@ fn pi_json_text(node: std.json.DocNode, key: str) -> str {
     if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
 }
 
-fn pi_offset(range: den.markdown.Range, by: u64) -> den.markdown.Range {
-    den.markdown.Range { start: range.start + by, end: range.end + by }
+fn pi_offset(range: marrow.markdown.Range, by: u64) -> marrow.markdown.Range {
+    marrow.markdown.Range { start: range.start + by, end: range.end + by }
 }
 
 fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode) -> bool {
@@ -61,7 +61,7 @@ fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode) -> bool {
     }
     let raw = pi_message_text(node, role)
     let clean = safe_inspection_text(raw, true)
-    let document: Option<den.markdown.Snapshot> = if role == "toolResult" { .None } else { (try den.markdown.render(clean)).ok() }
+    let document: Option<marrow.markdown.Snapshot> = if role == "toolResult" { .None } else { (try marrow.markdown.render(clean)).ok() }
     // Entities can decode to controls even when the Markdown input is clean.
     // In that case keep the safe literal message, not stale style offsets.
     if document is .Some(md) && !pi_safe_projection(md.text) { document = .None }
@@ -73,17 +73,17 @@ fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode) -> bool {
     let body = p.out.len()
     p.out.push_str(text)
     if p.marks.len() < PI_RENDER_SPANS {
-        p.marks.push(den.markdown.StyleSpan { range: den.markdown.Range { start, end: body - 1 },
-            marks: den.markdown.Marks { strong: true, heading: role != "user" } })
+        p.marks.push(marrow.markdown.StyleSpan { range: marrow.markdown.Range { start, end: body - 1 },
+            marks: marrow.markdown.Marks { strong: true, heading: role != "user" } })
     }
     if p.syntax.len() < PI_RENDER_SPANS {
-        let color: den.syntax.Role = if role == "user" { .Function } else { .Keyword }
-        p.syntax.push(den.syntax.Span { start, end: body - 1, role: color })
+        let color: marrow.syntax.Role = if role == "user" { .Function } else { .Keyword }
+        p.syntax.push(marrow.syntax.Span { start, end: body - 1, role: color })
     }
     if document is .Some(md) {
         for span in md.spans {
             if p.marks.len() >= PI_RENDER_SPANS { break }
-            p.marks.push(den.markdown.StyleSpan { range: pi_offset(span.range, body), marks: span.marks })
+            p.marks.push(marrow.markdown.StyleSpan { range: pi_offset(span.range, body), marks: span.marks })
         }
         for range in md.verbatim {
             if p.literal.len() >= PI_RENDER_SPANS { break }
@@ -91,10 +91,10 @@ fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode) -> bool {
         }
         for span in md.syntax {
             if p.syntax.len() >= PI_RENDER_SPANS { break }
-            p.syntax.push(den.syntax.Span { start: span.start + body, end: span.end + body, ..span })
+            p.syntax.push(marrow.syntax.Span { start: span.start + body, end: span.end + body, ..span })
         }
     } else if p.literal.len() < PI_RENDER_SPANS {
-        p.literal.push(den.markdown.Range { start: body, end: p.out.len() })
+        p.literal.push(marrow.markdown.Range { start: body, end: p.out.len() })
     }
     true
 }
@@ -114,16 +114,16 @@ fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
     let .Some(pi) = s.pi.tab else { return }
     let PiProjection { out, marks, literal, syntax } = move view
     let text = std.bytes.Bytes.into_str_lossy(move out)
-    let editor = den.editing.Editor.reader(text.clone(), move literal)
+    let editor = marrow.editing.Editor.reader(text.clone(), move literal)
     if s.active.id == pi.reader { s.park_document() }
     if s.buffers.get(pi.reader) is .Some(old) {
         let before = old.editor().source()
-        let change = den.markdown.ReaderShift.between(old.editor().text(), text)
+        let change = marrow.markdown.ReaderShift.between(old.editor().text(), text)
         s.workspace.reposition_snapshot(pi.reader, .Some(change), before, editor.source())
     }
     if reset || s.pi.follow_tail {
         let cursor = if reset { 0 } else { editor.source().len() }
-        let _ = s.workspace.set_position(pi.reader_pane, den.windows.Position { cursor })
+        let _ = s.workspace.set_position(pi.reader_pane, marrow.windows.Position { cursor })
     }
     s.buffers.replace_pi_reader(pi.reader, move editor, reset)
     s.pi.marks = move marks
@@ -135,7 +135,7 @@ fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
     }
 }
 
-fn Session.pi_project(mut s: Session, t: TerminalUi, roam: den.roam.Client) -> bool {
+fn Session.pi_project(mut s: Session, t: TerminalUi, roam: marrow.roam.Client) -> bool {
     if !s.pi.refresh || !s.pi_tab() || t.jobs.focused().is_some() { return false }
     let .Some(tab) = s.pi.tab else { return false }
     if s.active.id == tab.reader {
@@ -155,7 +155,7 @@ fn Session.pi_project(mut s: Session, t: TerminalUi, roam: den.roam.Client) -> b
     true
 }
 
-fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, now: u64) -> bool needs { std.sys.Clock, std.sys.Process, std.os.Libc } {
+fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) -> bool needs { std.sys.Clock, std.sys.Process, std.os.Libc } {
     if s.pi.draining { return false }
     let redraw = false
     if s.pi.poll_at != 0 && now >= s.pi.poll_at {
@@ -327,16 +327,16 @@ fn Session.pi_status(s: Session, name: str, width: u64) -> str {
         return label.clone()
     }
     let size = s.pi_bytes()
-    let remaining = den.roam.MAX_SEND_BYTES.saturating_sub(size)
+    let remaining = marrow.roam.MAX_SEND_BYTES.saturating_sub(size)
     if width < 65 {
         let compact = if s.pi.pending { " · pending" }
-            else if size > den.roam.MAX_SEND_BYTES { " · >8 KiB" }
+            else if size > marrow.roam.MAX_SEND_BYTES { " · >8 KiB" }
             else if size > 0 { " · $size B" } else { "" }
         let recipient = if s.pi.recipient.is_empty() { "" } else { " ${s.pi.recipient}" }
         return if width < 50 && !recipient.is_empty() { "${s.pi.recipient} · $name$compact" }
             else { "$name · $phase$recipient$compact" }
     }
-    let draft = if size > den.roam.MAX_SEND_BYTES { "$size B / 65536 B draft (>8192 B send limit)" }
+    let draft = if size > marrow.roam.MAX_SEND_BYTES { "$size B / 65536 B draft (>8192 B send limit)" }
         else if remaining <= 1024 { "$remaining B to send limit" }
         else if size > 0 { "$size B draft" }
         else if s.pi.phase is .Idle | .Running { "Ctrl-y sends" } else { "" }

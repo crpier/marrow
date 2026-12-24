@@ -1,6 +1,6 @@
-# Den
+# Marrow
 
-Shared vocabulary for Den's editing and workspace experience.
+Shared vocabulary for Marrow's editing and workspace experience.
 
 ## Language
 
@@ -30,7 +30,7 @@ A widget for choosing from a list of results. File, branch, and keybinding picke
 Content drawn above other content. Floating windows are overlays, but an overlay such as a toast does not have to be a window.
 
 **Input owner**:
-The part of Den currently receiving keystrokes, which can differ from the **Window** showing the active **Buffer**. For example, a **Picker** above a search prompt owns input until dismissed.
+The part of Marrow currently receiving keystrokes, which can differ from the **Window** showing the active **Buffer**. For example, a **Picker** above a search prompt owns input until dismissed.
 
 **Viewport**:
 The visible portion of a buffer in a window. In a soft-wrapped document buffer, the top of the viewport can be a continuation of a logical line.
@@ -58,7 +58,7 @@ A buffer containing a text document. A scratch buffer has no backing file.
 A buffer that exposes text derived from another source for ordinary text navigation, search, and copying. Quickfix derives its rows from the Quickfix list; the displayed text is not the list itself.
 
 **File buffer**:
-The single in-memory buffer for a local file in a Den session. It can be open in more than one tab without creating another editing copy.
+The single in-memory buffer for a local file in a Marrow session. It can be open in more than one tab without creating another editing copy.
 
 **Web document**:
 A read-only document buffer holding a snapshot fetched from an HTTP(S) URL, with no backing file.
@@ -81,20 +81,20 @@ Older terminal rows retained after they scroll off the terminal screen.
 _Avoid_: Shell history (the shell's record of entered commands)
 
 **Terminal Input mode**:
-The mode in which keys go to the program rather than to Den's modal commands, except for shortcuts Den reserves.
+The mode in which keys go to the program rather than to Marrow's modal commands, except for shortcuts Marrow reserves.
 _Avoid_: Insert mode (which edits a document buffer)
 
 **Terminal inspection**:
-Using Den's ordinary Normal and Visual modes on a terminal buffer. Inspection changes where keys go; it is not a separate mode, buffer, or session.
+Using Marrow's ordinary Normal and Visual modes on a terminal buffer. Inspection changes where keys go; it is not a separate mode, buffer, or session.
 _Avoid_: Terminal Normal (as a separate mode name), scrollback mode
 
 **Outer terminal**:
-The terminal application that hosts Den's terminal frontend, such as Ghostty. It is distinct from the embedded emulator that maintains each terminal session's screen and scrollback.
+The terminal application that hosts Marrow's terminal frontend, such as Ghostty. It is distinct from the embedded emulator that maintains each terminal session's screen and scrollback.
 
 ### Pi
 
 **Pi session**:
-A Pi Roam session, with a main conversation and possibly subagent conversations. Roam owns the history; Den displays one conversation at a time. Switching between the main agent and a subagent does not change sessions.
+A Pi Roam session, with a main conversation and possibly subagent conversations. Roam owns the history; Marrow displays one conversation at a time. Switching between the main agent and a subagent does not change sessions.
 
 **Turn**:
 A user prompt and Pi’s work on it, including any tool rounds. A **steer** changes the direction of work in progress; a **follow-up** requests work afterward.
@@ -106,15 +106,15 @@ An editable prompt with no scheduled delivery. It may include **annotations** an
 A line comment and its replies in a Pi Roam session’s Changes pane. A **review draft** is stored on Roam for the signed-in person, unlike the local agent **draft**. A Quickfix entry points to the thread; removing the entry does not resolve or delete the thread.
 
 **Stashed draft**:
-The contents of a **draft**, including **annotations** and images, set aside in a register for later use in the same Den instance, independent of the **Pi session**.
+The contents of a **draft**, including **annotations** and images, set aside in a register for later use in the same Marrow instance, independent of the **Pi session**.
 
 **Queued message**:
-A **steer** or **follow-up** awaiting delivery to the agent without further user action. Roam owns submitted messages. Den shows pending items; the sender can withdraw a still-queued message in Roam.
+A **steer** or **follow-up** awaiting delivery to the agent without further user action. Roam owns submitted messages. Marrow shows pending items; the sender can withdraw a still-queued message in Roam.
 
 ### Workspace and editing
 
 **Frontend**:
-The terminal or graphical interface through which a person interacts with Den.
+The terminal or graphical interface through which a person interacts with Marrow.
 _Avoid_: Client (which suggests a client–server relationship)
 
 **Project root**:

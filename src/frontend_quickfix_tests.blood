@@ -1,4 +1,4 @@
-namespace den.frontend
+namespace marrow.frontend
 
 priv fn quickfix_test_write(path: str, bytes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Truncate)?
@@ -9,19 +9,19 @@ priv fn quickfix_test_write(path: str, bytes: str) needs { std.sys.Fs } fails { 
 test "Quickfix cold split refuses at publication after a resize" {
     provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.SystemProcess, std.os.Libc, pty.PtySys } {
         if !std.os.linux() { return }
-        let root = std.r#test.TempDir.with_prefix("den-quickfix-resize")?
+        let root = std.r#test.TempDir.with_prefix("marrow-quickfix-resize")?
         defer std.r#test.TempDir.close_quiet(move root)
         let path = root.join("destination.txt")?
         quickfix_test_write(path, "first\ntarget\n")?
-        let buffers = den.buffers.Store.new()
+        let buffers = marrow.buffers.Store.new()
         let id = buffers.open("")?
         let s = Session.new(move buffers, id)
         let origin = s.picker_origin()
         let q = s.workspace.take_quickfix()
-        q.pin([den.quickfix.Entry { path: path.clone(), label: "destination.txt", line: 1, captured: .Some("target") }])
+        q.pin([marrow.quickfix.Entry { path: path.clone(), label: "destination.txt", line: 1, captured: .Some("target") }])
         s.workspace.put_quickfix(move q)
-        let t = TerminalUi { config: den.config.Config.load()?, launch_dir: "", frame: den.layout.Area { width: 100, height: 24 } }
-        defer den.terminals.Terminals.shutdown(move t.jobs)
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: "", frame: marrow.layout.Area { width: 100, height: 24 } }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
         let work = s.picker.control.begin(.Quickfix, origin)
         let rows = s.quickfix_rows()
         assert s.picker.control.install(work.ticket, move rows)
@@ -49,15 +49,15 @@ test "Quickfix cold split refuses at publication after a resize" {
 
 test "Quickfix retains its list on a cramped pin and refuses an oversized replacement atomically" {
     provide { std.sys.Host } {
-        let buffers = den.buffers.Store.new()
+        let buffers = marrow.buffers.Store.new()
         let id = buffers.open("")?
         let s = Session.new(move buffers, id)
         let origin = s.picker_origin()
-        let room = den.layout.Area { width: 80, height: 24 }
-        let cramped = den.layout.Area { width: 20, height: 1 }
+        let room = marrow.layout.Area { width: 80, height: 24 }
+        let cramped = marrow.layout.Area { width: 20, height: 1 }
         let initial = s.picker.control.begin(.Buffers, origin)
-        let scratch = den.picker.Candidate { target: .Buffer(id), label: "unnamed" }
-        let local = den.picker.Candidate { target: .File(std.path.OsPath.from_str("/checkout/one.txt")), label: "one.txt" }
+        let scratch = marrow.picker.Candidate { target: .Buffer(id), label: "unnamed" }
+        let local = marrow.picker.Candidate { target: .File(std.path.OsPath.from_str("/checkout/one.txt")), label: "one.txt" }
         assert s.picker.control.install(initial.ticket, [scratch, local])
         let .Some(plan) = s.picker.control.picker().plan_pin() else { assert false; return }
         s.pin_quickfix(plan, cramped, "/checkout", 10)?
@@ -71,10 +71,10 @@ test "Quickfix retains its list on a cramped pin and refuses an oversized replac
         assert s.workspace.open_items(s.workspace.active_tab()) == [id]
         let epoch = s.workspace.quickfix().epoch
         let oversize = s.picker.control.begin(.Buffers, origin)
-        let rows: Vec<den.picker.Candidate> = []
-        for i in 0..den.quickfix.MAX_ENTRIES + 1 {
+        let rows: Vec<marrow.picker.Candidate> = []
+        for i in 0..marrow.quickfix.MAX_ENTRIES + 1 {
             let path = "/checkout/$i.txt"
-            rows.push(den.picker.Candidate { target: .File(std.path.OsPath.from_str(path)), label: move path })
+            rows.push(marrow.picker.Candidate { target: .File(std.path.OsPath.from_str(path)), label: move path })
         }
         assert s.picker.control.install(oversize.ticket, move rows)
         let .Some(too_many) = s.picker.control.picker().plan_pin() else { assert false; return }

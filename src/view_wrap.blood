@@ -1,17 +1,17 @@
-namespace den.view
+namespace marrow.view
 
 @derive(Copy)
 struct WrapMemory {
-    space: den.display_rows.Space,
-    top: den.display_rows.Start,
-    checkpoint: den.display_rows.Start,
+    space: marrow.display_rows.Space,
+    top: marrow.display_rows.Start,
+    checkpoint: marrow.display_rows.Start,
     insert: Option<u64> = .None,
 }
 
 @derive(Copy)
 struct WrappedFrame {
-    top: den.display_rows.Start,
-    row: den.display_rows.Row,
+    top: marrow.display_rows.Start,
+    row: marrow.display_rows.Row,
     y: u64,
     visible: u64,
 }
@@ -21,13 +21,13 @@ fn document_gutter(lines: u64, width: u64) -> u64 {
     if width > gutter { gutter } else { 0 }
 }
 
-fn Viewport.wrap_hint(v: Viewport, space: den.display_rows.Space) -> Option<den.display_rows.Start> {
+fn Viewport.wrap_hint(v: Viewport, space: marrow.display_rows.Space) -> Option<marrow.display_rows.Start> {
     if v.wrap is .Some(w) && w.space == space { .Some(w.checkpoint) } else { .None }
 }
 
 /// Pick the nearest trusted checkpoint before this byte. `containing` checks
 /// the logical line, so a jump to another line starts there, not at the top.
-fn Viewport.wrap_hint_at(v: Viewport, space: den.display_rows.Space, at: u64) -> Option<den.display_rows.Start> {
+fn Viewport.wrap_hint_at(v: Viewport, space: marrow.display_rows.Space, at: u64) -> Option<marrow.display_rows.Start> {
     if v.wrap is .Some(w) && w.space == space && w.top.byte <= at { .Some(w.top) }
     else { v.wrap_hint(space) }
 }
@@ -44,11 +44,11 @@ fn Viewport.wrap_splice(mut v: Viewport, start: u64) {
 @derive(Copy)
 priv struct WrapSurvey { y: Option<u64> = .None, visible: u64 = 0 }
 
-priv fn survey(text: den.text_store.Text, space: den.display_rows.Space, top: den.display_rows.Start,
-    caret: den.display_rows.Start, height: u64, insert: Option<u64>, mut scratch: str, verbatim: Option<[den.markdown.Range]>) -> WrapSurvey
+priv fn survey(text: marrow.text_store.Text, space: marrow.display_rows.Space, top: marrow.display_rows.Start,
+    caret: marrow.display_rows.Start, height: u64, insert: Option<u64>, mut scratch: str, verbatim: Option<[marrow.markdown.Range]>) -> WrapSurvey
 {
     let result = WrapSurvey {}
-    let walk = den.display_rows.Walker.at(text, space, top, verbatim)
+    let walk = marrow.display_rows.Walker.at(text, space, top, verbatim)
     for i in 0..height {
         let .Some(start) = walk.next_start else { break }
         if start.row == caret.row && start.byte == caret.byte { result.y = .Some(i) }
@@ -58,21 +58,21 @@ priv fn survey(text: den.text_store.Text, space: den.display_rows.Space, top: de
     result
 }
 
-priv fn fit_wrap(mut v: Viewport, text: den.text_store.Text, cursor: u64, space: den.display_rows.Space,
-    height: u64, insert: Option<u64>, mut scratch: str, center: bool = false, verbatim: Option<[den.markdown.Range]> = .None) -> WrappedFrame
+priv fn fit_wrap(mut v: Viewport, text: marrow.text_store.Text, cursor: u64, space: marrow.display_rows.Space,
+    height: u64, insert: Option<u64>, mut scratch: str, center: bool = false, verbatim: Option<[marrow.markdown.Range]> = .None) -> WrappedFrame
 {
     let hint = v.wrap_hint(space)
-    let current = den.display_rows.containing(text, space, cursor, insert, v.wrap_hint_at(space, cursor), mut scratch, verbatim)
+    let current = marrow.display_rows.containing(text, space, cursor, insert, v.wrap_hint_at(space, cursor), mut scratch, verbatim)
     let (near, below) = wrap_context(height)
     let logical = std.num.min(v.top, text.line_count() - 1)
     let near_line = logical <= current.start.row && current.start.row - logical < height
-    let old_top: Option<den.display_rows.Start> = if v.wrap is .Some(w) && w.top.row == logical {
+    let old_top: Option<marrow.display_rows.Start> = if v.wrap is .Some(w) && w.top.row == logical {
         .Some(w.top)
     } else { .None }
     let start = if !near_line { current.start }
         else if old_top is .Some(old) && old.byte <= cursor {
-            den.display_rows.containing(text, space, old.byte, insert, v.wrap_hint_at(space, old.byte), mut scratch, verbatim).start
-        } else { den.display_rows.first(text, logical) }
+            marrow.display_rows.containing(text, space, old.byte, insert, v.wrap_hint_at(space, old.byte), mut scratch, verbatim).start
+        } else { marrow.display_rows.first(text, logical) }
     let visible = survey(text, space, start, current.start, height, insert, mut scratch, verbatim)
     let above = logical > current.start.row || (old_top is .Some(old) && old.row == current.start.row && old.byte > cursor)
     let offset = visible.y ?? height
@@ -80,14 +80,14 @@ priv fn fit_wrap(mut v: Viewport, text: den.text_store.Text, cursor: u64, space:
         else if above { .Some(near) }
         else if !near_line || offset >= height - below { .Some(height - 1 - below) }
         else if offset < near && start.byte != 0 { .Some(near) } else { .None }
-    let back = den.display_rows.Back { start, checkpoint: start }
+    let back = marrow.display_rows.Back { start, checkpoint: start }
     if target is .Some(rows) {
-        back = den.display_rows.before(text, space, current.start, rows, insert, hint, mut scratch, verbatim)
+        back = marrow.display_rows.before(text, space, current.start, rows, insert, hint, mut scratch, verbatim)
         if back.start != start { visible = survey(text, space, back.start, current.start, height, insert, mut scratch, verbatim) }
     }
     // Avoid exposing extra EOF filler when there are earlier display rows.
     if visible.visible < height && back.start.byte != 0 {
-        let extra = den.display_rows.before(text, space, back.start, height - visible.visible, insert,
+        let extra = marrow.display_rows.before(text, space, back.start, height - visible.visible, insert,
             .Some(back.checkpoint), mut scratch, verbatim)
         if extra.start != back.start {
             back = extra
@@ -116,19 +116,19 @@ priv fn wrap_context(height: u64) -> (u64, u64) {
 
 /// The screen-line keys use the same prepared projection as paint, even if a
 /// preceding key moved the caret without drawing a frame.
-fn Viewport.wrapped_screen_target(mut v: Viewport, text: den.text_store.Text, cursor: u64,
-    space: den.display_rows.Space, height: u64, key: u32, count: u64, verbatim: Option<[den.markdown.Range]> = .None) -> u64
+fn Viewport.wrapped_screen_target(mut v: Viewport, text: marrow.text_store.Text, cursor: u64,
+    space: marrow.display_rows.Space, height: u64, key: u32, count: u64, verbatim: Option<[marrow.markdown.Range]> = .None) -> u64
 {
     let scratch = ""
     let view = fit_wrap(mut v, text, cursor, space, height, .None, mut scratch, false, verbatim)
     let bottom = view.visible - 1
     let index = if key == 'H' { std.num.min(bottom, count - 1) }
         else if key == 'L' { bottom.saturating_sub(count - 1) } else { bottom / 2 }
-    let last = den.display_rows.forward(text, space, view.top, bottom, .None, mut scratch, verbatim)
+    let last = marrow.display_rows.forward(text, space, view.top, bottom, .None, mut scratch, verbatim)
     let (above, below) = wrap_context(height)
     let least = if view.top.byte == 0 { 0u64 } else { above }
     let most = if last.last && last.start.row + 1 == text.line_count() { bottom } else { bottom.saturating_sub(below) }
-    let row = den.display_rows.forward(text, space, view.top, std.num.clamp(index, std.num.min(least, most), most), .None, mut scratch, verbatim)
+    let row = marrow.display_rows.forward(text, space, view.top, std.num.clamp(index, std.num.min(least, most), most), .None, mut scratch, verbatim)
     if row.start.byte == row.line.start {
         let plain = text.nonblank(row.line.start, row.end)
         if plain < row.end || row.last { return plain }
@@ -136,10 +136,10 @@ fn Viewport.wrapped_screen_target(mut v: Viewport, text: den.text_store.Text, cu
     row.start.byte
 }
 
-priv fn wrap_distance(text: den.text_store.Text, space: den.display_rows.Space, start: den.display_rows.Start,
-    end: den.display_rows.Start, limit: u64, insert: Option<u64>, mut scratch: str) -> u64
+priv fn wrap_distance(text: marrow.text_store.Text, space: marrow.display_rows.Space, start: marrow.display_rows.Start,
+    end: marrow.display_rows.Start, limit: u64, insert: Option<u64>, mut scratch: str) -> u64
 {
-    let walk = den.display_rows.Walker.at(text, space, start)
+    let walk = marrow.display_rows.Walker.at(text, space, start)
     for i in 0..limit {
         let .Some(next) = walk.next_start else { break }
         if next.row == end.row && next.byte == end.byte { return i }
@@ -149,24 +149,24 @@ priv fn wrap_distance(text: den.text_store.Text, space: den.display_rows.Space, 
     limit
 }
 
-fn Viewport.wrapped_caret(v: Viewport, text: den.text_store.Text, cursor: u64, area: den.layout.Area,
-    method: ui.tokens.WidthMethod, flow: den.display_rows.Flow = .Source, verbatim: Option<[den.markdown.Range]> = .None) -> den.layout.Caret
+fn Viewport.wrapped_caret(v: Viewport, text: marrow.text_store.Text, cursor: u64, area: marrow.layout.Area,
+    method: ui.tokens.WidthMethod, flow: marrow.display_rows.Flow = .Source, verbatim: Option<[marrow.markdown.Range]> = .None) -> marrow.layout.Caret
 {
-    if area.width == 0 || area.height == 0 { return den.layout.Caret {} }
+    if area.width == 0 || area.height == 0 { return marrow.layout.Caret {} }
     let gutter = document_gutter(text.line_count(), area.width)
-    let space = den.display_rows.Space { width: area.width - gutter, method, flow }
+    let space = marrow.display_rows.Space { width: area.width - gutter, method, flow }
     let scratch = ""
     let viewport = v
     let layout = fit_wrap(mut viewport, text, cursor, space, area.height, .None, mut scratch, false, verbatim)
-    let point = den.display_rows.point(text, space, layout.row, cursor, mut scratch)
-    den.layout.Caret { column: gutter + std.num.min(space.width - 1, layout.row.cell(point.column)), row: layout.y }
+    let point = marrow.display_rows.point(text, space, layout.row, cursor, mut scratch)
+    marrow.layout.Caret { column: gutter + std.num.min(space.width - 1, layout.row.cell(point.column)), row: layout.y }
 }
 
-fn Viewport.mark_row(v: Viewport, text: den.text_store.Text, line: u64, height: u64, wrapped: bool) -> Option<u64> {
+fn Viewport.mark_row(v: Viewport, text: marrow.text_store.Text, line: u64, height: u64, wrapped: bool) -> Option<u64> {
     if line < v.top || line - v.top >= height { return .None }
     if wrapped && v.wrap is .Some(w) {
         let scratch = ""
-        let start = den.display_rows.first(text, line)
+        let start = marrow.display_rows.first(text, line)
         let y = wrap_distance(text, w.space, w.top, start, height, w.insert, mut scratch)
         if y >= height { .None } else { .Some(y) }
     } else { .Some(line - v.top) }
@@ -175,17 +175,17 @@ fn Viewport.mark_row(v: Viewport, text: den.text_store.Text, line: u64, height: 
 @derive(Copy)
 struct WrapCaret { insert: Option<u64> = .None, block_column: Option<u64> = .None }
 
-fn paint_wrapped(mut g: terminal.Grid, area: den.layout.Area, mut viewport: Viewport, text: den.text_store.Text,
-    cursor: u64, preview: Option<u64>, theme: den.theme.Theme, selection: SelectionPaint,
+fn paint_wrapped(mut g: terminal.Grid, area: marrow.layout.Area, mut viewport: Viewport, text: marrow.text_store.Text,
+    cursor: u64, preview: Option<u64>, theme: marrow.theme.Theme, selection: SelectionPaint,
     search: Option<SearchPaint>, source: SourcePaint, caret: WrapCaret) -> DocumentCaret
 {
     let info = storage_line_info(text, cursor)
     if area.height == 0 || area.width == 0 { return DocumentCaret { line: info.row, column: 0, cell: .None } }
     let gutter = document_gutter(info.count, area.width)
-    let space = den.display_rows.Space { width: area.width - gutter, method: g.width_method, flow: source.flow }
+    let space = marrow.display_rows.Space { width: area.width - gutter, method: g.width_method, flow: source.flow }
     let scratch = ""
     let layout = fit_wrap(mut viewport, text, cursor, space, area.height, caret.insert, mut scratch, source.wrap_center, source.verbatim)
-    let actual = den.display_rows.point(text, space, layout.row, cursor, mut scratch)
+    let actual = marrow.display_rows.point(text, space, layout.row, cursor, mut scratch)
     let block_col = caret.block_column ?? actual.column
     let cell = layout.row.cell(block_col)
     let x = area.x + gutter + std.num.min(space.width - 1, cell)
@@ -195,7 +195,7 @@ fn paint_wrapped(mut g: terminal.Grid, area: den.layout.Area, mut viewport: View
     terminal.push_clip(mut g, grid_rect(area))
     defer { terminal.pop_clip(mut g) }
     let ink = document_ink(theme)
-    let walk = den.display_rows.Walker.at(text, space, layout.top, source.verbatim)
+    let walk = marrow.display_rows.Walker.at(text, space, layout.top, source.verbatim)
     for i in 0..area.height {
         let at_y = area.y + i
         let clip = scissor_row(g, at_y)
@@ -208,13 +208,13 @@ fn paint_wrapped(mut g: terminal.Grid, area: den.layout.Area, mut viewport: View
         if gutter > 0 {
             let numbers = gutter - 1
             if first { gutter_number(mut g, area.x, at_y, numbers, line, info.row, theme) }
-            if source.git is .Some(hunks) && den.git.sign_at(hunks, line) is .Some(sign) {
+            if source.git is .Some(hunks) && marrow.git.sign_at(hunks, line) is .Some(sign) {
                 if first || sign is .Added | .Changed { git_sign(mut g, area.x + numbers, at_y, sign, theme) }
             }
         }
         let marks = selection
         if part.line.start == text.len() && cursor == text.len() && marks.linewise {
-            marks.span = .Some(den.editing.SelectedSpan { start: cursor, end: cursor })
+            marks.span = .Some(marrow.editing.SelectedSpan { start: cursor, end: cursor })
         }
         let row = Row { x: area.x + gutter + part.indent, y: at_y, width: space.width - part.indent, left: part.start.column }
         paint_storage_fragment(mut g, row, text, part.line, part.start.byte, part.end, part.last, true,

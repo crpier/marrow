@@ -1,4 +1,4 @@
-namespace den.frontend
+namespace marrow.frontend
 
 pub enum Error { Open(str), Config(str), Terminal(i32) }
 
@@ -9,29 +9,29 @@ const NOTICE_NS: u64 = 4_000_000_000
 
 @derive(Copy)
 struct ActiveDocument {
-    pane: den.layout.PaneId,
-    id: den.buffers.Id,
-    viewport: den.view.Viewport,
+    pane: marrow.layout.PaneId,
+    id: marrow.buffers.Id,
+    viewport: marrow.view.Viewport,
 }
 
 struct Session {
-    buffers: den.buffers.Store,
-    workspace: den.windows.Workspace,
+    buffers: marrow.buffers.Store,
+    workspace: marrow.windows.Workspace,
     // The Store's editor owns the focused caret. Park it and this viewport in
     // the workspace before changing focus; inactive panes use only their visits.
     active: ActiveDocument,
     navigation: Navigation = Navigation.empty(),
-    window_keys: den.windows.WindowKeys = den.windows.WindowKeys.new(),
+    window_keys: marrow.windows.WindowKeys = marrow.windows.WindowKeys.new(),
     item_prefix: u8 = 0,
     item_count: Option<u64> = .None,
     wrap_prefix: u8 = 0,
     width_method: ui.tokens.WidthMethod = .Unicode,
-    theme: den.theme.Theme = den.theme.Theme.macchiato(),
+    theme: marrow.theme.Theme = marrow.theme.Theme.macchiato(),
     syntax: Vec<SyntaxEntry> = [],
-    startup: Option<den.buffers.Id> = .None,
+    startup: Option<marrow.buffers.Id> = .None,
     // The command input never owns or changes the document caret.
-    command: Option<den.prompt.Prompt> = .None,
-    commands: den.prompt.Commands = den.prompt.Commands.new(),
+    command: Option<marrow.prompt.Prompt> = .None,
+    commands: marrow.prompt.Commands = marrow.prompt.Commands.new(),
     command_recall: CommandRecall = .Unrequested,
     search: FileSearch = FileSearch {},
     review: Option<Review> = .None,
@@ -89,11 +89,11 @@ fn Session.reload(mut s: Session, discard: bool, now: u64) needs { std.sys.Fs } 
             s.navigation.loaded[i].gutter = .None
         }
         s.reset_search_view()
-        s.active.viewport = den.view.Viewport.new()
+        s.active.viewport = marrow.view.Viewport.new()
         s.park_document()
         s.notify("Reloaded from disk (undo history reset)", now)
     } catch {
-        den.buffers.Error.Dirty => s.notify("Unsaved changes; use :e! to reload", now),
+        marrow.buffers.Error.Dirty => s.notify("Unsaved changes; use :e! to reload", now),
         e => { let reason = e.message(); s.notify("Reload failed: $reason", now) },
     }
 }
@@ -105,11 +105,11 @@ fn Session.quit_clean(mut s: Session, now: u64) {
     else { s.notify("Unsaved changes in $count buffer(s); use :wa or :qa!", now) }
 }
 
-fn Session.save(mut s: Session, path: str, quit_after: bool, body: den.layout.Area, now: u64)
+fn Session.save(mut s: Session, path: str, quit_after: bool, body: marrow.layout.Area, now: u64)
     needs { std.sys.Fs }
 {
     let result = try { s.buffers.save(s.active.id, path)? } catch {
-        den.buffers.Error.Unnamed => {
+        marrow.buffers.Error.Unnamed => {
             s.begin_command(if quit_after { "wq " } else { "w " })
             return
         },
@@ -143,14 +143,14 @@ fn Session.save_all(mut s: Session, now: u64) needs { std.sys.Fs } {
 }
 
 // False means a parse/validation failure: keep the exact modal draft editable.
-fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, draft: str, now: u64) -> bool
+fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, now: u64) -> bool
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
-    if t.jobs.focused().is_none() && !s.workspace.quickfix().focused && !s.diff_list_focused() && !s.pi_tab() && !s.read_only() && den.search.is_substitute(draft) {
+    if t.jobs.focused().is_none() && !s.workspace.quickfix().focused && !s.diff_list_focused() && !s.pi_tab() && !s.read_only() && marrow.search.is_substitute(draft) {
         return s.submit_substitute(draft, now)
     }
     let text: view str = draft.trim_start_view()
-    let at = den.prompt.command_name_end(text)
+    let at = marrow.prompt.command_name_end(text)
     let name: view str = text[0..at]
     let arg = text[at..text.len()].trim_start()
     let focus = t.jobs.focused()
@@ -178,13 +178,13 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, 
             else { s.notify("Explorer :e refreshes the tree; use Enter to open a file", now) }
             return true
         }
-        if name is "w" | "write" | "wq" | "x" | "recreate" || den.search.is_substitute(draft) {
+        if name is "w" | "write" | "wq" | "x" | "recreate" || marrow.search.is_substitute(draft) {
             if arg.is_empty() && name is "w" | "write" { s.review_explorer(t, now) }
             else { s.notify("Explorer has no backing text file · :w reviews the plan", now) }
             return true
         }
     }
-    if !s.diff_list_focused() && !s.staged_active() && (name == "e" || name == "edit") && den.web.looks_like_url(arg) {
+    if !s.diff_list_focused() && !s.staged_active() && (name == "e" || name == "edit") && marrow.web.looks_like_url(arg) {
         if s.edit_web(arg, focus, now) && focus.is_some() { t.show_document() }
         return true
     }
@@ -201,7 +201,7 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, 
                 s.refresh_diff_list(now)
                 return true
             }
-            if arg.is_empty() && move den.windows.parse_command(draft) is .Some(command) &&
+            if arg.is_empty() && move marrow.windows.parse_command(draft) is .Some(command) &&
                 command is .Close | .Quit { .. } | .CloseTab {
                 s.window_command(command, body, now)
             } else { s.notify("Changes is read-only; Ctrl-l returns to the buffer", now) }
@@ -219,10 +219,10 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, 
         if s.staged_active() {
             if arg.is_empty() && (name == "copy" || name == "noh" || name == "nohlsearch") {
                 if name == "copy" { s.clipboard_command(draft, now) } else { s.search.view_state.hide() }
-            } else if arg.is_empty() && den.picker_ui.command(draft) is .Some(.Buffers) {
+            } else if arg.is_empty() && marrow.picker_ui.command(draft) is .Some(.Buffers) {
                 s.launch_picker(.Buffers, t.launch_dir, now)
             } else if arg.is_empty() && line_address(name) is .Some(line) { s.address_jump(line) }
-            else if move den.windows.parse_command(draft) is .Some(command) &&
+            else if move marrow.windows.parse_command(draft) is .Some(command) &&
                 command is .Close | .CloseTab | .CloseItem(_) | .Quit { .. } | .Only | .Split(_) | .Open { .. } {
                 s.window_command(command, body, now)
             } else { s.notify("HEAD → Index is read-only · gf opens the working file", now) }
@@ -237,7 +237,7 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, 
             s.clipboard_command(draft, now)
             return true
         }
-        if den.picker_ui.command(draft) is .Some(launch) {
+        if marrow.picker_ui.command(draft) is .Some(launch) {
             s.launch_picker(launch, t.launch_dir, now)
             return true
         }
@@ -254,7 +254,7 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, 
         if (name == "e" || name == "edit") && !arg.is_empty() {
             return s.open(arg, now)
         }
-        if move den.windows.parse_command(draft) is .Some(command) {
+        if move marrow.windows.parse_command(draft) is .Some(command) {
             s.window_command(command, body, now)
             return true
         }
@@ -284,7 +284,7 @@ fn printable(code: u32) -> bool {
         !(code >= 57344 && code <= 57454) && !terminal.is_term_hazard(code)
 }
 
-fn document_key(code: u32, mods: u8, mode: den.editing.Mode) -> Option<den.editing.Key> {
+fn document_key(code: u32, mods: u8, mode: marrow.editing.Mode) -> Option<marrow.editing.Key> {
     if mods == terminal.MOD_CTRL {
         return match code {
             'r' => .Some(.Redo), 'v' => .Some(.BlockVisual), 'c' => .Some(.Cancel),
@@ -311,14 +311,14 @@ fn document_key(code: u32, mods: u8, mode: den.editing.Mode) -> Option<den.editi
     else { .None }
 }
 
-fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, code: u32, mods: u8, kind: u8, now: u64)
+fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     if s.review.is_some() {
         // A held confirmation key must not authorize unseen candidates.
         if kind == terminal.KEY_PRESS { s.review_key(code, mods, now) }
     } else if s.search.prompt.is_some() {
-        s.search_key(code, mods, den.view.body_area(t.frame), now)
+        s.search_key(code, mods, marrow.view.body_area(t.frame), now)
     } else if s.command.is_some() {
         if kind == terminal.KEY_PRESS || code != terminal.KEY_ENTER {
             s.command_key(mut t, mut roam, code, mods, now)
@@ -396,7 +396,7 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, cod
         }
         if document_key(code, mods, mode) is .Some(key) {
             if mode != .Insert {
-                let rows: Option<den.editing.DisplayInput> = if !staged && s.display_pane(t) is .Some(pane) { .Some(pane.input) } else { .None }
+                let rows: Option<marrow.editing.DisplayInput> = if !staged && s.display_pane(t) is .Some(pane) { .Some(pane.input) } else { .None }
                 s.document_input(key, now, rows)
             } else if read_only { s.document_input(key, now) }
             else { s.completion_document_key(key, mode, now, t.launch_dir) }
@@ -463,36 +463,36 @@ fn Session.paste(mut s: Session, bytes: [u8], now: u64) {
 
 pub fn run(path: str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
-        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Process, std.tasks.Tasks, den.explorer.RenameSys }
+        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Process, std.tasks.Tasks, marrow.explorer.RenameSys }
     fails { Error }
 {
     run_startup(path, .None)?
 }
 
-/// Run interactive Den with parsed launch options. --last-file and an
+/// Run interactive Marrow with parsed launch options. --last-file and an
 /// explicit path are mutually exclusive; theme errors precede raw mode.
 pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Document)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
-        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Process, std.tasks.Tasks, den.explorer.RenameSys }
+        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Process, std.tasks.Tasks, marrow.explorer.RenameSys }
     fails { Error }
 {
     if startup is .LastFile | .Agent && !path.is_empty() { fail .Config("Startup mode cannot be used with a file") }
     // Validate settings and open the file before acquiring the raw terminal.
-    let theme = try { den.theme.Theme.load_startup(theme_path)? } catch { e => fail .Config(e.message()) }
-    let config = try { den.config.Config.load()? } catch { e => fail .Config(e.message()) }
+    let theme = try { marrow.theme.Theme.load_startup(theme_path)? } catch { e => fail .Config(e.message()) }
+    let config = try { marrow.config.Config.load()? } catch { e => fail .Config(e.message()) }
     let launch_dir = try { std.sys.Fs.resolve(".")? } catch {
-        e => fail .Open("Cannot resolve Den's launch directory: ${e.kind.message()}"),
+        e => fail .Open("Cannot resolve Marrow's launch directory: ${e.kind.message()}"),
     }
-    let buffers = den.buffers.Store.new()
-    let root = den.history.state_root()
+    let buffers = marrow.buffers.Store.new()
+    let root = marrow.history.state_root()
     buffers.set_state_root(root.clone())
     let nav = Navigation.load(move root)
-    let restored: Option<den.buffers.Id> = if startup is .LastFile { nav.resume_file(mut buffers) } else { .None }
+    let restored: Option<marrow.buffers.Id> = if startup is .LastFile { nav.resume_file(mut buffers) } else { .None }
     let id = if restored is .Some(found) { found }
-        else if den.web.looks_like_url(path) { open_startup_web(mut buffers, path)? }
+        else if marrow.web.looks_like_url(path) { open_startup_web(mut buffers, path)? }
         else { try { buffers.open_startup(path)? } catch { e => fail .Open(e.message()) } }
     let s = Session.new(move buffers, id)
-    s.lsp.enabled = std.sys.Env.var("DEN_LSP") != .Some("off")
+    s.lsp.enabled = std.sys.Env.var("MARROW_LSP") != .Some("off")
     s.theme = move theme
     s.navigation = move nav
     let startup_jumps = std.mem.replace(mut s.navigation.startup_jumps, [])
@@ -507,21 +507,21 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
         let warning = std.mem.replace(mut s.navigation.warning, "")
         s.notify(move warning, host.now())
     }
-    let roam = den.roam.Client.new()
+    let roam = marrow.roam.Client.new()
     if startup is .Agent && host.is_tty() {
         let size = host.size()
-        t.frame = den.layout.Area { width: size.ws_col.to_u64(), height: size.ws_row.to_u64() }
+        t.frame = marrow.layout.Area { width: size.ws_col.to_u64(), height: size.ws_row.to_u64() }
         s.pi_open(mut t, mut roam, "", host.now())
         s.navigation.fence = false
         s.pi.draining = false
     }
-    let wall = den.navigation.timestamp()
+    let wall = marrow.navigation.timestamp()
     let completed = host.is_tty() && drive_with_input_worker(mut host, mut s, mut t, mut roam, wall)
-    s.navigation.stamp = den.navigation.timestamp()
+    s.navigation.stamp = marrow.navigation.timestamp()
     let document_focused = t.jobs.focused().is_none()
     let status = terminal.Host.close(move host)
-    den.terminals.Terminals.shutdown(move t.jobs)
-    den.roam.Client.close(move roam)
+    marrow.terminals.Terminals.shutdown(move t.jobs)
+    marrow.roam.Client.close(move roam)
     if !completed || status != 0 { fail .Terminal(status) }
     if s.quit {
         s.persist_navigation(document_focused)
@@ -529,12 +529,12 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
     }
 }
 
-fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: den.roam.Client, wall: u64,
+fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, wall: u64,
     requests: std.sync.Channel<InputWork>, replies: std.sync.Channel<InputReply>,
     lsp_work: std.sync.Channel<LspWork>, lsp_replies: std.sync.Channel<LspReply>,
     lsp_generation: std.sync.Atomic<u64>) -> bool
     needs { std.sys.Env, std.sys.Fs, terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup,
-        std.sys.Process, std.sys.Clock, std.tasks.Tasks, den.explorer.RenameSys }
+        std.sys.Process, std.sys.Clock, std.tasks.Tasks, marrow.explorer.RenameSys }
 {
     let started = host.now()
     let size = host.size()

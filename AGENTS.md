@@ -1,4 +1,4 @@
-# Working on Den
+# Working on Marrow
 
 Before changing code or architecture, read `README.md` for the current Blood editor, limitations and validation commands, and `GLOSSARY.md` for canonical terminology. Use `docs/workflows.md` for the original workflow requirements, not as evidence of implemented behavior.
 

@@ -1,21 +1,21 @@
-namespace den.frontend
+namespace marrow.frontend
 
 @derive(Copy)
-enum PickerScopeAction { Git, Filesystem, Changed, Grep(den.project.GrepPattern), CaretWord, PiSessions }
+enum PickerScopeAction { Git, Filesystem, Changed, Grep(marrow.project.GrepPattern), CaretWord, PiSessions }
 
 struct PickerLaunch {
     serial: u64,
     action: PickerScopeAction,
-    origin: den.picker_ui.Origin,
+    origin: marrow.picker_ui.Origin,
     word: str = "",
-    input: Vec<den.picker_ui.Input> = [],
+    input: Vec<marrow.picker_ui.Input> = [],
 }
 
 @derive(Copy)
 struct PickerAccept { code: u32, mods: u8 }
 
 struct PickerUi {
-    control: den.picker_ui.Controller = den.picker_ui.Controller.new(),
+    control: marrow.picker_ui.Controller = marrow.picker_ui.Controller.new(),
     prefix: u8 = 0,
     pin: str = "",
     serial: u64 = 0,
@@ -25,15 +25,15 @@ struct PickerUi {
     not_before: u64 = 0,
     live: Option<LivePicker> = .None,
     accept: Option<PickerAccept> = .None,
-    handoff: Option<den.picker_ui.Handoff> = .None,
+    handoff: Option<marrow.picker_ui.Handoff> = .None,
     path_from: Option<PathOrigin> = .None,
     draining: bool = false,
     feedback: str = "",
     preview: Option<PickerPreview> = .None,
-    preview_reply: Option<den.picker.PreviewReply> = .None,
+    preview_reply: Option<marrow.picker.PreviewReply> = .None,
     quickfix_preview: Option<QuickfixPreviewWork> = .None,
     preview_serial: u64 = 0,
-    ids: Vec<den.buffers.Id> = [],
+    ids: Vec<marrow.buffers.Id> = [],
     registers: Option<RegisterPicker> = .None,
     guard_register_repeats: bool = false,
     register_fresh: Option<(u32, u8)> = .None,
@@ -41,18 +41,18 @@ struct PickerUi {
 
 fn PickerUi.active(p: PickerUi) -> bool { p.launch.is_some() || p.control.active() }
 
-fn Session.picker_origin(s: Session) -> den.picker_ui.Origin {
+fn Session.picker_origin(s: Session) -> marrow.picker_ui.Origin {
     if s.buffers.get(s.active.id) is .Some(buffer) {
-        return den.picker_ui.Origin { pane: s.active.pane, item: .Some(s.active.id),
+        return marrow.picker_ui.Origin { pane: s.active.pane, item: .Some(s.active.id),
             revision: buffer.revision(), cursor: buffer.editor().cursor() }
     }
-    den.picker_ui.Origin { pane: s.active.pane }
+    marrow.picker_ui.Origin { pane: s.active.pane }
 }
 
-fn Session.project_facts(s: Session, launch: str) -> den.project.Facts {
+fn Session.project_facts(s: Session, launch: str) -> marrow.project.Facts {
     let source = if s.buffers.get(s.active.id) is .Some(buffer) { buffer.path().to_owned() } else { "" }
     let explorer = if s.project_explorer() is .Some(i) { s.explorer.trees[i].root.path().to_owned() } else { "" }
-    den.project.Facts { launch: launch.clone(), source: move source, explorer: move explorer, pin: s.picker.pin.clone() }
+    marrow.project.Facts { launch: launch.clone(), source: move source, explorer: move explorer, pin: s.picker.pin.clone() }
 }
 
 fn Session.project_command(mut s: Session, clear: bool, path: str, launch: str, now: u64) needs { std.sys.Fs } {
@@ -80,7 +80,7 @@ fn Session.begin_picker_input(mut s: Session, now: u64) {
     s.completion.menu = .None
     s.cancel_path_queue()
     s.picker.path_from = .None
-    s.picker.ids = den.picker.buffer_ids(s.buffers, s.active.id)
+    s.picker.ids = marrow.picker.buffer_ids(s.buffers, s.active.id)
     s.clear_picker_preview()
     s.picker.not_before = 0
     s.picker.feedback = ""
@@ -91,7 +91,7 @@ fn Session.begin_picker_input(mut s: Session, now: u64) {
     }
 }
 
-fn Session.launch_picker(mut s: Session, launch: den.picker_ui.Launch, dir: str, now: u64)
+fn Session.launch_picker(mut s: Session, launch: marrow.picker_ui.Launch, dir: str, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 {
     if launch is .Registers { s.open_registers(now); return }
@@ -101,7 +101,7 @@ fn Session.launch_picker(mut s: Session, launch: den.picker_ui.Launch, dir: str,
     s.begin_picker_input(now)
     if launch is .Resume | .Recent { s.picker.path_from = s.picker_path_origin(dir) }
     let origin = s.picker_origin()
-    let action = s.picker.control.launch(launch, den.project.Facts { launch: dir.clone() }, origin, s.buffers)
+    let action = s.picker.control.launch(launch, marrow.project.Facts { launch: dir.clone() }, origin, s.buffers)
     if action is .Discover(work) && work.source is .Grep(req) && req.pattern is .Regex | .RegexWord {
         s.live_picker_begin(req, origin)
     }
@@ -115,7 +115,7 @@ fn Session.resolve_picker(mut s: Session, action: PickerScopeAction, dir: str, n
     let word = ""
     if action is .CaretWord {
         let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-        let .Some(found) = den.picker.word_under(buffer.editor().source(), origin.cursor) else {
+        let .Some(found) = marrow.picker.word_under(buffer.editor().source(), origin.cursor) else {
             s.notify("No word under the caret", now)
             return
         }
@@ -124,13 +124,13 @@ fn Session.resolve_picker(mut s: Session, action: PickerScopeAction, dir: str, n
     s.picker.serial += 1
     let serial = s.picker.serial
     let facts = s.project_facts(dir)
-    let input: Vec<den.picker_ui.Input> = if seed.is_empty() { [] } else { [.Paste(seed.clone())] }
+    let input: Vec<marrow.picker_ui.Input> = if seed.is_empty() { [] } else { [.Paste(seed.clone())] }
     s.picker.launch = .Some(PickerLaunch { serial, action, origin, word: move word, input: move input })
     s.picker.work = .Some(.Resolve(PickerResolve { serial, facts: move facts }))
 }
 
-fn Session.picker_scope(mut s: Session, serial: u64, move result: Result<den.project.Scope, den.project.Error>,
-    body: den.layout.Area, now: u64) -> bool {
+fn Session.picker_scope(mut s: Session, serial: u64, move result: Result<marrow.project.Scope, marrow.project.Error>,
+    body: marrow.layout.Area, now: u64) -> bool {
     if !(s.picker.launch is .Some(current) && current.serial == serial) { return false }
     let .Some(launch) = move s.picker.launch.take() else { return false }
     if launch.origin != s.picker_origin() { return true }
@@ -143,9 +143,9 @@ fn Session.picker_scope(mut s: Session, serial: u64, move result: Result<den.pro
         if pattern is .Regex | .RegexWord { s.start_live_grep(move scope, pattern, launch.origin, now) }
         else { s.picker.control.start_grep(move scope, pattern, launch.origin) }
     } else {
-        let source: den.picker.Source = match launch.action {
+        let source: marrow.picker.Source = match launch.action {
             .Git => .Files(move scope), .Filesystem => .Filesystem(move scope), .Changed => .Changed(move scope),
-            .CaretWord => .Grep(den.project.Grep { scope: move scope, query: move launch.word, pattern: .Word }),
+            .CaretWord => .Grep(marrow.project.Grep { scope: move scope, query: move launch.word, pattern: .Word }),
             .Grep(_) | .PiSessions => return true,
         }
         let work = s.picker.control.begin(move source, launch.origin)
@@ -186,7 +186,7 @@ fn Session.picker_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending: 
         } else if prefix == 't' {
             let seed = match code { 'p' => "!tests .py", 'P' => "tests .py", 'l' => ".lua", _ => "" }
             if !seed.is_empty() { s.resolve_picker(.Git, dir, now, seed) }
-        } else if den.picker_ui.shortcut(code) is .Some(launch) {
+        } else if marrow.picker_ui.shortcut(code) is .Some(launch) {
             s.launch_picker(launch, dir, now)
         } else if code == 'F' { s.resolve_picker(.Filesystem, dir, now) }
         else if code == 'l' { s.resolve_picker(.Grep(.Regex), dir, now) }
@@ -201,10 +201,10 @@ fn Session.picker_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending: 
 }
 
 priv fn reader_picker_suffix(code: u32, mods: u8) -> bool {
-    no_modifier(mods) && (den.picker_ui.shortcut(code).is_some() || code is 'F' | 'l' | 'W' | 'g' | 't')
+    no_modifier(mods) && (marrow.picker_ui.shortcut(code).is_some() || code is 'F' | 'l' | 'W' | 'g' | 't')
 }
 
-fn Session.picker_action(mut s: Session, move action: den.picker_ui.Action, now: u64) {
+fn Session.picker_action(mut s: Session, move action: marrow.picker_ui.Action, now: u64) {
     match move action {
         .Stay => {},
         .Closed => {
@@ -240,7 +240,7 @@ fn Session.picker_action(mut s: Session, move action: den.picker_ui.Action, now:
                 let recent = s.navigation.positions.recent_paths()
                 let paths: Vec<std.path.OsPath> = []
                 for path in recent { paths.push(std.path.OsPath.from_str(path)) }
-                let _ = s.picker.control.install(work.ticket, den.picker.recent_rows(paths.view_of()))
+                let _ = s.picker.control.install(work.ticket, marrow.picker.recent_rows(paths.view_of()))
             } else if work.source is .Grep(req) && req.query.is_empty() {
                 let _ = s.picker.control.install(work.ticket, [])
             } else {
@@ -250,23 +250,23 @@ fn Session.picker_action(mut s: Session, move action: den.picker_ui.Action, now:
     }
 }
 
-fn Session.open_buffer_rows(s: Session) -> Vec<den.picker.Candidate> {
+fn Session.open_buffer_rows(s: Session) -> Vec<marrow.picker.Candidate> {
     let listed = [id for id in s.picker.ids if !s.workspace.hidden_markdown(id) &&
         (s.buffers.get(id) is .Some(buffer) && !buffer.pi_private())]
-    let rows = den.picker.buffer_rows(s.buffers, listed.view_of())
+    let rows = marrow.picker.buffer_rows(s.buffers, listed.view_of())
     let tabs = s.workspace.tab_ids()
     let prefix = ""
     if s.buffers.get(s.active.id) is .Some(active) && !active.path().is_empty() {
         let parent = std.path.parent(active.path()) ?? ""
         prefix = if parent.is_empty() || parent.ends_with("/") { move parent } else { "$parent/" }
     }
-    let memberships: Vec<Vec<den.buffers.Id>> = []
+    let memberships: Vec<Vec<marrow.buffers.Id>> = []
     if tabs.len() > 1 { for tab in tabs { memberships.push(s.workspace.open_items(tab)) } }
     for row in mut rows {
         let .Buffer(id) = row.target else { continue }
         if !prefix.is_empty() && s.buffers.get(id) is .Some(buffer) && buffer.path().starts_with(prefix) {
             let path = buffer.path()
-            row.label = den.project.path_label(std.path.OsPath.from_str(path[prefix.len()..path.len()]))
+            row.label = marrow.project.path_label(std.path.OsPath.from_str(path[prefix.len()..path.len()]))
         }
         if tabs.len() < 2 { continue }
         let label = "["
@@ -283,12 +283,12 @@ fn Session.open_buffer_rows(s: Session) -> Vec<den.picker.Candidate> {
     move rows
 }
 
-fn picker_rows(body: den.layout.Area, control: den.picker_ui.Controller, path_only: bool = false) -> u64 {
+fn picker_rows(body: marrow.layout.Area, control: marrow.picker_ui.Controller, path_only: bool = false) -> u64 {
     let full = path_only || control.picker().source() is .Some(source) && source.pi_choices()
-    den.picker_view.geometry(body, control.grep_prompt().is_some(), if full { .FullList } else { .Preview }).list.height
+    marrow.picker_view.geometry(body, control.grep_prompt().is_some(), if full { .FullList } else { .Preview }).list.height
 }
 
-fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body: den.layout.Area, now: u64) {
+fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body: marrow.layout.Area, now: u64) {
     match event {
         .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => {
             // Some functional Kitty keys are encoded in the private use area;
@@ -298,12 +298,12 @@ fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body:
                 || code == terminal.KEY_ESCAPE || code == 'd' && s.picker.control.picker().source() is .Some(.Quickfix)
                 || mods == terminal.MOD_CTRL && (code is 's' | 'v' | 'y' ||
                 s.picker.registers.is_some() && code == 'd')) { return }
-            if move den.picker_ui.key(code, mods) is .Some(input) { s.picker_input(move input, body, now) }
+            if move marrow.picker_ui.key(code, mods) is .Some(input) { s.picker_input(move input, body, now) }
         },
         .Paste { span } => {
             let at = span.off.to_u64()
             let end = at + span.len.to_u64()
-            if end > data.len || span.len.to_u64() > den.picker.MAX_FILTER_BYTES {
+            if end > data.len || span.len.to_u64() > marrow.picker.MAX_FILTER_BYTES {
                 s.picker.feedback = "Picker paste limited to 4 KiB"
                 return
             }
@@ -316,7 +316,7 @@ fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body:
     }
 }
 
-fn Session.picker_input(mut s: Session, move input: den.picker_ui.Input, body: den.layout.Area, now: u64) {
+fn Session.picker_input(mut s: Session, move input: marrow.picker_ui.Input, body: marrow.layout.Area, now: u64) {
     s.picker.feedback = ""
     let cancel = input is .Edit(.Escape | .Cancel) | .Control('c')
     if s.picker.launch.is_some() {
@@ -401,7 +401,7 @@ fn Session.picker_input(mut s: Session, move input: den.picker_ui.Input, body: d
     s.picker_action(move action, now)
 }
 
-fn Session.retry_picker_accept(mut s: Session, body: den.layout.Area, now: u64) {
+fn Session.retry_picker_accept(mut s: Session, body: marrow.layout.Area, now: u64) {
     let .Some(accept) = s.picker.accept.take() else { return }
-    if move den.picker_ui.key(accept.code, accept.mods) is .Some(input) { s.picker_input(move input, body, now) }
+    if move marrow.picker_ui.key(accept.code, accept.mods) is .Some(input) { s.picker_input(move input, body, now) }
 }

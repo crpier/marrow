@@ -1,6 +1,6 @@
 # Bundled Tree-sitter grammars
 
-Den embeds both tables as zlib-compressed BSTB v2 data. The executable never
+Marrow embeds both tables as zlib-compressed BSTB v2 data. The executable never
 reads grammar assets from the checkout, cwd or user configuration. Generation
 tools are for maintainers only, not dependencies of a build or a run.
 
@@ -15,14 +15,14 @@ Anomaly's MIT license is in [`LICENSE.tree-sitter-blood`](LICENSE.tree-sitter-bl
 
 The pinned first-party `tree_sitter` package dispatches the JavaScript scanner
 but not Blood's. [`adapt_blood.py`](adapt_blood.py) removes the external-token
-rules and gives call argument lists their own `arguments` node. Den's
+rules and gives call argument lists their own `arguments` node. Marrow's
 [`structural_blood_input.blood`](../structural_blood_input.blood) changes only
 the parser input: it masks literal text, normalizes arbitrary raw hash counts,
 and substitutes reserved one-byte tokens for line-leading `(`/`[` and
 non-member dots. Prefix guards for `assert`, `fail`, `try`, `defer`, and
 `errdefer` also prevent those words from absorbing literal operands as
 postfixes. Masking leaves byte offsets and CR/LF positions intact. Ordinary
-`${...}` expressions are parsed by Tree-sitter, not masked. Den applies all
+`${...}` expressions are parsed by Tree-sitter, not masked. Marrow applies all
 ranges to the original unsaved bytes. No JS fallback, native scanner, runtime
 fork, dynamic loading, or parser installation is involved.
 
@@ -47,7 +47,7 @@ fork, dynamic loading, or parser installation is involved.
 - Line commenting uses `//`, preserving `///` docs and the shebang. Brace
   indentation uses a separate bounded lexical check with the same literal and
   comment boundaries; ordinary Enter never exports the whole buffer. Syntax
-  coloring still uses Den's existing lexical path. The CST is not a compiler
+  coloring still uses Marrow's existing lexical path. The CST is not a compiler
   validator and does not model every compiler disambiguation or extension.
 
 ### Regenerate the Blood table
@@ -55,7 +55,7 @@ fork, dynamic loading, or parser installation is involved.
 From the repository root, acquire the pinned input separately:
 
 ```sh
-work=$(mktemp -d "${TMPDIR:-$HOME/.cache}/den-blood-grammar.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-$HOME/.cache}/marrow-blood-grammar.XXXXXXXX")
 gh api -H 'Accept: application/vnd.github.raw+json' \
   'repos/anomalyco/blood/contents/editors/tree-sitter/grammar.js?ref=v0.0.22' \
   > "$work/upstream.js"
@@ -79,8 +79,8 @@ cmp "$work/blood_language.blood" src/grammars/blood_language.blood
 
 ## JavaScript/JSX
 
-`javascript.blood` is generated data, compiled into Den. It contains the base64
-of a zlib-compressed BSTB v2 table (318,982 decoded bytes). Den validates and
+`javascript.blood` is generated data, compiled into Marrow. It contains the base64
+of a zlib-compressed BSTB v2 table (318,982 decoded bytes). Marrow validates and
 loads it only for `if`/`af` or `ia`/`aa` in a JavaScript/JSX document. The
 executable reads no grammar assets from disk, including the project or cwd.
 
@@ -90,7 +90,7 @@ executable reads no grammar assets from disk, including the project or cwd.
 - Wire format and pure Blood JavaScript scanner: [Anomaly Blood v0.0.22
   `pkg/tree_sitter`](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/tree_sitter),
   MIT ([upstream license](LICENSE.tree-sitter-blood)).
-  Den uses the pinned package, not the grammar's C scanner. The generator
+  Marrow uses the pinned package, not the grammar's C scanner. The generator
   verifies that the eight external tokens are in the order that scanner expects.
 - SHA-256 of `parser.c`: `67209ca7ef6e1a4f74e29e48b5928455f892fe1821a3960fbcd62f4e972f7384`.
 - SHA-256 of the inflated BSTB: `e0640cfff2608513aaca6a5daa5597e8e1462352f859d4117566e9707b9f4936`.

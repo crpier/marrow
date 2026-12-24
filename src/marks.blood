@@ -1,4 +1,4 @@
-namespace den.navigation
+namespace marrow.navigation
 
 priv const MAX_EXITS: u64 = 10
 
@@ -10,8 +10,8 @@ priv struct MarkKey { project: str, name: u8 }
 
 priv struct Named { position: SavedPosition, changed: bool }
 priv struct Anchor { key: MarkKey, offset: u64 }
-priv struct LiveMarks { buffer: den.buffers.Id, anchors: Vec<Anchor> = [] }
-priv struct BufferMarks { buffer: den.buffers.Id, marks: AutoMarks = AutoMarks {} }
+priv struct LiveMarks { buffer: marrow.buffers.Id, anchors: Vec<Anchor> = [] }
+priv struct BufferMarks { buffer: marrow.buffers.Id, marks: AutoMarks = AutoMarks {} }
 
 pub struct Marks {
     priv named: Map<MarkKey, Named>,
@@ -71,12 +71,12 @@ pub fn Marks.new(move saved: Vec<SavedMark>, move exits: Vec<SavedPosition>) -> 
     m
 }
 
-priv fn Marks.live_index(m: Marks, buffer: den.buffers.Id) -> Option<u64> {
+priv fn Marks.live_index(m: Marks, buffer: marrow.buffers.Id) -> Option<u64> {
     for i in 0..m.live.len() { if m.live[i].buffer == buffer { return .Some(i) } }
     .None
 }
 
-priv fn Marks.ensure_live(mut m: Marks, buffer: den.buffers.Id) -> u64 {
+priv fn Marks.ensure_live(mut m: Marks, buffer: marrow.buffers.Id) -> u64 {
     if m.live_index(buffer) is .Some(i) { return i }
     let i = m.live.len()
     m.live.push(LiveMarks { buffer })
@@ -85,7 +85,7 @@ priv fn Marks.ensure_live(mut m: Marks, buffer: den.buffers.Id) -> u64 {
 
 /// Bind all named marks pointing to the opened path. Idempotent for a buffer;
 /// call reload instead when replacing its text from disk.
-pub fn Marks.bind(mut m: Marks, buffer: den.buffers.Id, path: str, text: str) {
+pub fn Marks.bind(mut m: Marks, buffer: marrow.buffers.Id, path: str, text: str) {
     if !valid_path(path) || m.live_index(buffer).is_some() { return }
     let anchors: Vec<Anchor> = []
     m.named.for_each(|key, named| {
@@ -98,20 +98,20 @@ pub fn Marks.bind(mut m: Marks, buffer: den.buffers.Id, path: str, text: str) {
 
 /// Update the double-quote mark on departure, including for a named buffer
 /// that has never been saved. Unlike remembered visits, this is session-only.
-pub fn Marks.leave(mut m: Marks, buffer: den.buffers.Id, path: str, text: str, cursor: u64, time: u64) {
+pub fn Marks.leave(mut m: Marks, buffer: marrow.buffers.Id, path: str, text: str, cursor: u64, time: u64) {
     if !valid_path(path) { return }
     m.left.insert(path.clone(), SavedPosition.at(path, text, cursor, time))
     m.bind(buffer, path, text)
 }
 
-pub fn Marks.reload(mut m: Marks, buffer: den.buffers.Id, path: str, text: str) {
+pub fn Marks.reload(mut m: Marks, buffer: marrow.buffers.Id, path: str, text: str) {
     m.unload(buffer)
     m.bind(buffer, path, text)
 }
 
 /// Discard live anchors and automatic buffer marks. Call `sync_saved` first
 /// only for a clean, named buffer, so discarded edits cannot shift disk marks.
-pub fn Marks.unload(mut m: Marks, buffer: den.buffers.Id) {
+pub fn Marks.unload(mut m: Marks, buffer: marrow.buffers.Id) {
     if m.live_index(buffer) is .Some(i) { let _ = m.live.try_remove(i) }
     if m.auto_index(buffer) is .Some(i) { let _ = m.auto.try_remove(i) }
 }
@@ -119,7 +119,7 @@ pub fn Marks.unload(mut m: Marks, buffer: den.buffers.Id) {
 /// Synchronize mark coordinates from a clean buffer after save or before
 /// orderly exit/close. Keep the time of the last explicit mark setting, so a
 /// stale instance shifting its marks cannot overrule a newer explicit setting.
-pub fn Marks.sync_saved(mut m: Marks, buffer: den.buffers.Id, text: str) {
+pub fn Marks.sync_saved(mut m: Marks, buffer: marrow.buffers.Id, text: str) {
     let .Some(i) = m.live_index(buffer) else { return }
     for anchor in m.live[i].anchors {
         m.named.modify(anchor.key, |mut named| {
@@ -134,7 +134,7 @@ pub fn Marks.sync_saved(mut m: Marks, buffer: den.buffers.Id, text: str) {
 
 /// Set a named mark at an exact Normal-mode landing. Newer settings win the
 /// gutter even if the clock did not advance since a prior set in this session.
-pub fn Marks.set(mut m: Marks, buffer: den.buffers.Id, project: str, name: u8,
+pub fn Marks.set(mut m: Marks, buffer: marrow.buffers.Id, project: str, name: u8,
     path: str, text: str, cursor: u64, time: u64) -> () fails { MarkError } {
     if !named_key(name) { fail MarkError.Reserved }
     if !valid_path(path) { fail MarkError.Unnamed }
@@ -185,7 +185,7 @@ pub fn Marks.changes(m: Marks) -> Vec<SavedMark> {
 pub struct GutterMark { line: u64, name: u8, timestamp: u64 }
 
 /// One winner per logical line for the supplied project, sorted by line.
-pub fn Marks.gutter(m: Marks, buffer: den.buffers.Id, project: str, text: str) -> Vec<GutterMark> {
+pub fn Marks.gutter(m: Marks, buffer: marrow.buffers.Id, project: str, text: str) -> Vec<GutterMark> {
     let rows: Map<u64, GutterMark> = Map.new()
     let .Some(i) = m.live_index(buffer) else { return [] }
     for anchor in m.live[i].anchors {
@@ -213,12 +213,12 @@ priv struct AutoMarks {
     insert_exit: Option<u64> = .None,
 }
 
-priv fn Marks.auto_index(m: Marks, buffer: den.buffers.Id) -> Option<u64> {
+priv fn Marks.auto_index(m: Marks, buffer: marrow.buffers.Id) -> Option<u64> {
     for i in 0..m.auto.len() { if m.auto[i].buffer == buffer { return .Some(i) } }
     .None
 }
 
-priv fn Marks.ensure_auto(mut m: Marks, buffer: den.buffers.Id) -> u64 {
+priv fn Marks.ensure_auto(mut m: Marks, buffer: marrow.buffers.Id) -> u64 {
     if m.auto_index(buffer) is .Some(i) { return i }
     let i = m.auto.len()
     m.auto.push(BufferMarks { buffer })
@@ -227,7 +227,7 @@ priv fn Marks.ensure_auto(mut m: Marks, buffer: den.buffers.Id) -> u64 {
 
 /// Map named and automatic anchors through an exact splice. For an edit/undo
 /// transaction, pass `continuing=true` after the first splice of its group.
-pub fn Marks.splice(mut m: Marks, buffer: den.buffers.Id, start: u64, removed: u64, inserted: u64, continuing: bool) {
+pub fn Marks.splice(mut m: Marks, buffer: marrow.buffers.Id, start: u64, removed: u64, inserted: u64, continuing: bool) {
     if removed == 0 && inserted == 0 { return }
     if m.live_index(buffer) is .Some(i) { m.live[i].splice(start, removed, inserted) }
     let i = m.ensure_auto(buffer)
@@ -252,19 +252,19 @@ priv fn AutoMarks.splice(mut m: AutoMarks, start: u64, removed: u64, inserted: u
 }
 
 /// Save the sorted, inclusive Visual endpoints when the selection ends.
-pub fn Marks.visual(mut m: Marks, buffer: den.buffers.Id, a: u64, b: u64) {
+pub fn Marks.visual(mut m: Marks, buffer: marrow.buffers.Id, a: u64, b: u64) {
     let i = m.ensure_auto(buffer)
     m.auto[i].marks.visual = .Some(Span { start: std.num.min(a, b), end: std.num.max(a, b) })
 }
 
 /// Remember the inclusive byte endpoints of a yank, without changing `.`.
-pub fn Marks.yanked(mut m: Marks, buffer: den.buffers.Id, start: u64, end: u64) {
+pub fn Marks.yanked(mut m: Marks, buffer: marrow.buffers.Id, start: u64, end: u64) {
     let i = m.ensure_auto(buffer)
     m.auto[i].marks.operation = .Some(Span { start, end })
 }
 
 /// `o`/`O` can splice a preceding line break: the change starts on the opened row.
-pub fn Marks.open_line(mut m: Marks, buffer: den.buffers.Id, start: u64) {
+pub fn Marks.open_line(mut m: Marks, buffer: marrow.buffers.Id, start: u64) {
     let .Some(i) = m.auto_index(buffer) else { return }
     if m.auto[i].marks.change is .Some(span) {
         m.auto[i].marks.change = .Some(Span { start, end: std.num.max(start, span.end) })
@@ -273,14 +273,14 @@ pub fn Marks.open_line(mut m: Marks, buffer: den.buffers.Id, start: u64) {
 
 /// Pass the insertion point before backing up a grapheme on leaving Insert.
 /// `grouped` means this Insert changed text in the current edit group.
-pub fn Marks.insert_exit(mut m: Marks, buffer: den.buffers.Id, cursor: u64, grouped: bool) {
+pub fn Marks.insert_exit(mut m: Marks, buffer: marrow.buffers.Id, cursor: u64, grouped: bool) {
     let i = m.ensure_auto(buffer)
     m.auto[i].marks.insert_exit = .Some(cursor)
     let start = if grouped && m.auto[i].marks.change is .Some(span) { span.start } else { cursor }
     m.auto[i].marks.operation = .Some(Span { start, end: cursor })
 }
 
-pub fn Marks.automatic(m: Marks, buffer: den.buffers.Id, name: u8, text: str) -> Option<u64> {
+pub fn Marks.automatic(m: Marks, buffer: marrow.buffers.Id, name: u8, text: str) -> Option<u64> {
     let i = m.auto_index(buffer)?
     let a = m.auto[i].marks
     let at = match name {
@@ -304,8 +304,8 @@ pub fn Marks.automatic(m: Marks, buffer: den.buffers.Id, name: u8, text: str) ->
 
 @derive(Copy)
 pub struct MarkContext {
-    pane: den.layout.PaneId,
-    buffer: den.buffers.Id,
+    pane: marrow.layout.PaneId,
+    buffer: marrow.buffers.Id,
     project: view str,
     path: view str,
     text: view str,

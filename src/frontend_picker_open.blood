@@ -1,8 +1,8 @@
-namespace den.frontend
+namespace marrow.frontend
 
-fn picker_open_error(message: str) -> den.picker.Error { den.picker.Error { message: message.clone() } }
+fn picker_open_error(message: str) -> marrow.picker.Error { marrow.picker.Error { message: message.clone() } }
 
-fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: den.roam.Client, now: u64) needs { std.sys.Fs } {
+fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) needs { std.sys.Fs } {
     let .Some(handoff) = move s.picker.handoff.take() else { return }
     let body = document_body(t)
     if handoff.intent is .Open(plan) && s.picker.control.picker().source() is .Some(.Quickfix) {
@@ -38,7 +38,7 @@ fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: den.roam.Clien
             },
         }
         Option<str>.None
-    } catch { den.picker.Error { message } => .Some(message.clone()) }
+    } catch { marrow.picker.Error { message } => .Some(message.clone()) }
     let _ = s.picker.control.finish(handoff, move problem)
     if !s.picker.active() {
         s.lsp.choices.clear()
@@ -60,12 +60,12 @@ fn Session.cancel_location_picker_handoff(mut s: Session) {
     }
 }
 
-fn picker_open_axis(mode: den.picker.OpenMode) -> Option<den.layout.Axis> {
+fn picker_open_axis(mode: marrow.picker.OpenMode) -> Option<marrow.layout.Axis> {
     match mode { .Below => .Some(.Rows), .Right => .Some(.Columns), _ => .None }
 }
 
-fn Session.open_picked(mut s: Session, handoff: den.picker_ui.Handoff, plan: den.picker.OpenPlan,
-    body: den.layout.Area, rows: u64) needs { std.sys.Fs } fails { den.picker.Error }
+fn Session.open_picked(mut s: Session, handoff: marrow.picker_ui.Handoff, plan: marrow.picker.OpenPlan,
+    body: marrow.layout.Area, rows: u64) needs { std.sys.Fs } fails { marrow.picker.Error }
 {
     if plan.mode == .Existing {
         // Focusing an existing view must not read or size-limit its document.
@@ -104,8 +104,8 @@ fn Session.open_picked(mut s: Session, handoff: den.picker_ui.Handoff, plan: den
     // navigation, or active editor access points to a new entry until all
     // rows, including duplicates, revalidate. Roll back provisional entries
     // on every failure, excluding buffers that were already open.
-    let staged: Vec<den.buffers.Id> = []
-    let added: Vec<den.buffers.Id> = []
+    let staged: Vec<marrow.buffers.Id> = []
+    let added: Vec<marrow.buffers.Id> = []
     let old_warning = s.buffers.take_history_warning()
     try {
         for i in 0..prepared.count() {
@@ -136,8 +136,8 @@ fn Session.open_picked(mut s: Session, handoff: den.picker_ui.Handoff, plan: den
     s.buffers.keep_picker_history_warning(move old_warning)
 }
 
-fn Session.stage_picker_landing(mut s: Session, landing: den.picker.Landing) -> den.buffers.Id
-    needs { std.sys.Fs } fails { den.picker.Error } {
+fn Session.stage_picker_landing(mut s: Session, landing: marrow.picker.Landing) -> marrow.buffers.Id
+    needs { std.sys.Fs } fails { marrow.picker.Error } {
     if landing.buffer is .Some(id) { return id }
     let path = match landing.target {
         .File(path) => path,
@@ -147,24 +147,24 @@ fn Session.stage_picker_landing(mut s: Session, landing: den.picker.Landing) -> 
         .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) => fail picker_open_error("This choice does not open a file"),
     }
     let text = try { path.to_str()? } catch {
-        std.Malformed { .. } => fail picker_open_error("File names must be UTF-8 to open in Den"),
+        std.Malformed { .. } => fail picker_open_error("File names must be UTF-8 to open in Marrow"),
     }
     try { s.buffers.open(text)? } catch { e => fail picker_open_error(e.message()) }
 }
 
-fn Session.publish_picker_batch(mut s: Session, ids: [den.buffers.Id], offset: Option<u64>,
-    axis: Option<den.layout.Axis>, adds: bool, body: den.layout.Area) needs { std.sys.Fs } fails { den.picker.Error }
+fn Session.publish_picker_batch(mut s: Session, ids: [marrow.buffers.Id], offset: Option<u64>,
+    axis: Option<marrow.layout.Axis>, adds: bool, body: marrow.layout.Area) needs { std.sys.Fs } fails { marrow.picker.Error }
 {
     let old = s.active
     let origin = s.here()
     let first = ids[0]
     let known = s.workspace.has_item(first)
-    let proposed = if known { den.windows.Visit { item: first } }
+    let proposed = if known { marrow.windows.Visit { item: first } }
         else { s.navigation_pick_visit(first) }
     // A row caused only by a hidden member is not yet visible to split().
     if axis is .Some(direction) {
         let split_body = if adds && known && !s.workspace.show_item_row() {
-            den.layout.Area { y: body.y + 1, height: body.height.saturating_sub(1), ..body }
+            marrow.layout.Area { y: body.y + 1, height: body.height.saturating_sub(1), ..body }
         } else { body }
         s.park_document()
         let pane = match s.workspace.split(direction, .After, .Some(proposed), split_body) {
@@ -182,7 +182,7 @@ fn Session.publish_picker_batch(mut s: Session, ids: [den.buffers.Id], offset: O
         let _ = s.buffers.jump_to(first, at)
         s.park_document()
     }
-    let background = Vec.new<den.windows.Visit>()
+    let background = Vec.new<marrow.windows.Visit>()
     for i in 1..ids.len { background.push(s.resumed_visit(ids[i])) }
     s.workspace.enroll_picked(background.view_of())
     if axis.is_none() && s.startup == .Some(old.id) && !s.workspace.is_displayed(old.id)
@@ -193,16 +193,16 @@ fn Session.publish_picker_batch(mut s: Session, ids: [den.buffers.Id], offset: O
     } else { s.record_jump(origin) }
 }
 
-fn Session.navigation_pick_visit(s: Session, id: den.buffers.Id) -> den.windows.Visit {
+fn Session.navigation_pick_visit(s: Session, id: marrow.buffers.Id) -> marrow.windows.Visit {
     // Newly staged buffers are not bound yet. Seed their start position
     // without publishing marks or consuming navigation state during preflight.
-    let .Some(buffer) = s.buffers.get(id) else { return den.windows.Visit { item: id } }
+    let .Some(buffer) = s.buffers.get(id) else { return marrow.windows.Visit { item: id } }
     let cursor = if buffer.path().is_empty() { 0 }
         else { s.navigation.positions.resume_in(buffer.path(), buffer.editor().source()) }
-    den.windows.Visit { item: id, position: den.windows.Position { cursor } }
+    marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor } }
 }
 
-fn Session.focus_picked_window(mut s: Session, id: den.buffers.Id) fails { den.picker.Error } {
+fn Session.focus_picked_window(mut s: Session, id: marrow.buffers.Id) fails { marrow.picker.Error } {
     let current = s.workspace.active_tab()
     let tab = current
     let pane = s.workspace.picker_window(current, id)
@@ -223,7 +223,7 @@ fn Session.focus_picked_window(mut s: Session, id: den.buffers.Id) fails { den.p
 }
 
 fn Session.insert_picked_path(mut s: Session, path: std.path.OsPath, t: TerminalUi,
-    roam: den.roam.Client, now: u64) fails { den.picker.Error } {
+    roam: marrow.roam.Client, now: u64) fails { marrow.picker.Error } {
     let id = s.active.id
     let .Some(buffer) = s.buffers.get(id) else { fail picker_open_error("Original buffer closed") }
     if buffer.read_only() { fail picker_open_error(buffer.read_only_message()) }
@@ -238,8 +238,8 @@ fn Session.insert_picked_path(mut s: Session, path: std.path.OsPath, t: Terminal
     let generation = buffer.editor().text_revision()
     let document = buffer.editor().source()
     let start = document.row_start(at)
-    if at - start > den.prompt.PATH_CONTEXT_BYTES { fail picker_open_error("Path context is too long") }
-    let .Some(text) = den.prompt.inserted_path(absolute, origin.base, document.slice(start, at)) else {
+    if at - start > marrow.prompt.PATH_CONTEXT_BYTES { fail picker_open_error("Path context is too long") }
+    let .Some(text) = marrow.prompt.inserted_path(absolute, origin.base, document.slice(start, at)) else {
         fail picker_open_error("Path cannot be inserted as plain text in this context")
     }
     if !s.buffers.replace_range(id, origin.caret.revision, at, at, text, at + text.len()) {

@@ -1,10 +1,10 @@
-namespace den.frontend
+namespace marrow.frontend
 
 @derive(Copy)
 struct QuoteOrigin {
     epoch: u64,
-    pane: den.layout.PaneId,
-    draft: den.buffers.Id,
+    pane: marrow.layout.PaneId,
+    draft: marrow.buffers.Id,
     revision: u64,
     caret: u64,
 }
@@ -12,15 +12,15 @@ struct QuoteOrigin {
 struct QuoteOverlay {
     origin: QuoteOrigin,
     label: str,
-    editor: den.editing.Editor,
+    editor: marrow.editing.Editor,
     editing: bool = false,
-    viewport: den.view.Viewport = den.view.Viewport.new(),
-    visible: Option<den.layout.Area> = .None,
+    viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
+    visible: Option<marrow.layout.Area> = .None,
     commit: bool = false,
     problem: str = "",
 }
 
-fn Session.open_quote(mut s: Session, roam: den.roam.Client, now: u64) {
+fn Session.open_quote(mut s: Session, roam: marrow.roam.Client, now: u64) {
     let .Some(owner) = roam.attachment() else { return }
     let .Some(draft) = s.buffers.get(s.active.id) else { return }
     let editor = draft.editor()
@@ -32,14 +32,14 @@ fn Session.open_quote(mut s: Session, roam: den.roam.Client, now: u64) {
     }
     let origin = QuoteOrigin { epoch: owner.epoch, pane: s.active.pane, draft: s.active.id,
         revision: draft.revision(), caret: editor.cursor() }
-    let preview = den.editing.Editor.quote_preview(move text, den.roam.MAX_DRAFT_BYTES)
+    let preview = marrow.editing.Editor.quote_preview(move text, marrow.roam.MAX_DRAFT_BYTES)
     s.pi.quote = .Some(QuoteOverlay { origin, label: move label, editor: move preview })
     s.pi.quote_repeat_guard = true
     s.pi.quote_fresh = .None
     s.pi_fence()
 }
 
-fn Session.quote_live(s: Session, roam: den.roam.Client, origin: QuoteOrigin) -> bool {
+fn Session.quote_live(s: Session, roam: marrow.roam.Client, origin: QuoteOrigin) -> bool {
     s.active.id == origin.draft && s.active.pane == origin.pane && s.pi_tab() &&
         s.pi.tab is .Some(tab) && tab.prompt == origin.draft &&
         s.pi.epoch == .Some(origin.epoch) && roam.phase() is .Idle | .Running &&
@@ -49,7 +49,7 @@ fn Session.quote_live(s: Session, roam: den.roam.Client, origin: QuoteOrigin) ->
         draft.editor().cursor() == origin.caret && draft.editor().quote_slot(origin.caret).is_some()
 }
 
-fn Session.quote_input(mut s: Session, roam: den.roam.Client, event: terminal.Event, data: [u8], now: u64) {
+fn Session.quote_input(mut s: Session, roam: marrow.roam.Client, event: terminal.Event, data: [u8], now: u64) {
     let .Some(box) = s.pi.quote.take() else { return }
     if !s.quote_live(roam, box.origin) {
         s.pi_fence()
@@ -110,12 +110,12 @@ fn Session.quote_input(mut s: Session, roam: den.roam.Client, event: terminal.Ev
 }
 
 fn QuoteOverlay.key(mut box: QuoteOverlay, code: u32, mods: u8, method: ui.tokens.WidthMethod) {
-    let area = box.visible ?? den.layout.Area { width: 0, height: 0 }
+    let area = box.visible ?? marrow.layout.Area { width: 0, height: 0 }
     if area.width == 0 || area.height == 0 { return }
     let mode = box.editor.mode()
-    let width = area.width - den.view.document_gutter(box.editor.source().line_count(), area.width)
-    let space = den.display_rows.Space { width, method }
-    let wrap = den.editing.DisplayInput { space, hint: box.viewport.wrap_hint(space) }
+    let width = area.width - marrow.view.document_gutter(box.editor.source().line_count(), area.width)
+    let space = marrow.display_rows.Space { width, method }
+    let wrap = marrow.editing.DisplayInput { space, hint: box.viewport.wrap_hint(space) }
     let pending = box.editor.pending()
     let old = box.editor.text_revision()
     if mode != .Insert && mods == terminal.MOD_CTRL && code is 'b' | 'd' | 'f' | 'u' {
@@ -141,7 +141,7 @@ fn QuoteOverlay.edited_since(mut box: QuoteOverlay, revision: u64) {
     }
 }
 
-fn Session.finish_quote(mut s: Session, roam: den.roam.Client, now: u64) -> bool {
+fn Session.finish_quote(mut s: Session, roam: marrow.roam.Client, now: u64) -> bool {
     if !(s.pi.quote is .Some(overlay) && overlay.commit) { return false }
     let .Some(box) = s.pi.quote.take() else { return false }
     let origin = box.origin
@@ -159,7 +159,7 @@ fn Session.finish_quote(mut s: Session, roam: den.roam.Client, now: u64) -> bool
     let content = quote_content(box.label, body, fence.width, false)
     if draft.editor().quote_equals(origin.caret, content.text) { return true }
     let total = used - old + content.text.len()
-    if total > den.roam.MAX_DRAFT_BYTES || (total > den.roam.MAX_SEND_BYTES && total >= used) {
+    if total > marrow.roam.MAX_DRAFT_BYTES || (total > marrow.roam.MAX_SEND_BYTES && total >= used) {
         box.problem = "Quote edit exceeds Roam's 8 KiB send limit; shorten it or Ctrl-c cancels"
         box.commit = false
         s.pi.quote = .Some(move box)
@@ -171,8 +171,8 @@ fn Session.finish_quote(mut s: Session, roam: den.roam.Client, now: u64) -> bool
     true
 }
 
-fn Session.paint_quote(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area, parent: Option<den.view.ScreenCaret>,
-    mut status: den.view.Status, mut shape: terminal.CursorShape) -> Option<den.view.ScreenCaret>
+fn Session.paint_quote(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area, parent: Option<marrow.view.ScreenCaret>,
+    mut status: marrow.view.Status, mut shape: terminal.CursorShape) -> Option<marrow.view.ScreenCaret>
 {
     let .Some(box) = s.pi.quote.take() else { return parent }
     let mode = box.editor.mode()
@@ -183,22 +183,22 @@ fn Session.paint_quote(mut s: Session, mut grid: terminal.Grid, body: den.layout
     status.pending = pending.clone()
     status.search = .None
     status.trail = ""
-    let caret: Option<den.view.ScreenCaret> = .None
+    let caret: Option<marrow.view.ScreenCaret> = .None
     box.visible = .None
     if parent is .Some(at) {
         let want = std.num.max(5, body.height / 2)
-        if den.view.inspection_box(body, at, want) is .Some(bounds) {
-            den.view.inspection_border(mut grid, bounds, if box.editing { "Edit Pi quote" } else { "Pi quote · read-only" }, .None, false, s.theme)
-            let area = den.layout.Area { x: bounds.x + 1, y: bounds.y + 1, width: bounds.width - 2, height: bounds.height - 2 }
+        if marrow.view.inspection_box(body, at, want) is .Some(bounds) {
+            marrow.view.inspection_border(mut grid, bounds, if box.editing { "Edit Pi quote" } else { "Pi quote · read-only" }, .None, false, s.theme)
+            let area = marrow.layout.Area { x: bounds.x + 1, y: bounds.y + 1, width: bounds.width - 2, height: bounds.height - 2 }
             box.visible = .Some(area)
-            let theme = den.theme.Theme { foreground: s.theme.overlay_foreground, background: s.theme.overlay_background, ..s.theme }
-            let empty: [den.syntax.Span; 0] = []
-            let drawn = den.view.draw_editor_with_syntax(mut grid, area, mut box.viewport, box.editor, theme, .None,
-                den.view.SourcePaint { spans: empty[..], wrap: true, guides: .Off })
+            let theme = marrow.theme.Theme { foreground: s.theme.overlay_foreground, background: s.theme.overlay_background, ..s.theme }
+            let empty: [marrow.syntax.Span; 0] = []
+            let drawn = marrow.view.draw_editor_with_syntax(mut grid, area, mut box.viewport, box.editor, theme, .None,
+                marrow.view.SourcePaint { spans: empty[..], wrap: true, guides: .Off })
             caret = drawn.cell
             status.line = drawn.line
             status.column = drawn.column
-            shape = den.view.cursor_shape(mode, pending)
+            shape = marrow.view.cursor_shape(mode, pending)
         }
     }
     if box.visible.is_none() { status.path = "Resize to see Pi quote · Ctrl-c cancels"; shape = .Default }

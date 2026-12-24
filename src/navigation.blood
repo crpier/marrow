@@ -1,10 +1,10 @@
-namespace den.navigation
+namespace marrow.navigation
 
 /// Loaded locations are byte offsets on a stable buffer ID and follow splices.
 /// Saved locations reopen an existing file at explicit line/byte coordinates.
 @derive(Eq)
 pub enum Location {
-    Loaded { buffer: den.buffers.Id, offset: u64 },
+    Loaded { buffer: marrow.buffers.Id, offset: u64 },
     Saved { path: str, line: u64, column: u64 },
 }
 
@@ -25,13 +25,13 @@ priv struct Jump { target: Location, time: u64 }
 priv struct Run { motion: u64, count: u64, start: u64, end: u64 }
 
 priv struct Nearby {
-    buffer: den.buffers.Id,
+    buffer: marrow.buffers.Id,
     runs: std.VecDeque<Run>,
     last: Option<u64> = .None,
 }
 
 priv struct Trail {
-    pane: den.layout.PaneId,
+    pane: marrow.layout.PaneId,
     entries: Vec<Jump> = [],
     at: Option<u64> = .None,
     previous: Option<Location> = .None,
@@ -50,7 +50,7 @@ pub struct Jumps {
 /// this Jumps instance and become invalid after incompatible trail changes.
 pub struct Travel {
     target: Location,
-    priv pane: den.layout.PaneId,
+    priv pane: marrow.layout.PaneId,
     priv generation: u64,
     priv index: u64,
     priv tip: Option<Jump>,
@@ -58,14 +58,14 @@ pub struct Travel {
 
 pub fn Jumps.new() -> Jumps { Jumps { recorded: std.VecDeque.new() } }
 
-priv fn Jumps.index(j: Jumps, pane: den.layout.PaneId) -> Option<u64> {
+priv fn Jumps.index(j: Jumps, pane: marrow.layout.PaneId) -> Option<u64> {
     for i in 0..j.panes.len() {
         if j.panes[i].pane == pane { return .Some(i) }
     }
     .None
 }
 
-priv fn Jumps.ensure(mut j: Jumps, pane: den.layout.PaneId) -> u64 {
+priv fn Jumps.ensure(mut j: Jumps, pane: marrow.layout.PaneId) -> u64 {
     if j.index(pane) is .Some(i) { return i }
     let i = j.panes.len()
     j.panes.push(Trail { pane })
@@ -82,7 +82,7 @@ priv fn Trail.push(mut t: Trail, move jump: Jump) -> bool {
 
 /// Seed the initial pane from the newest up to 100 disk entries (oldest first).
 /// A loaded file should then be bound with `bind` before planning travel.
-pub fn Jumps.seed(mut j: Jumps, pane: den.layout.PaneId, saved: [SavedPosition]) {
+pub fn Jumps.seed(mut j: Jumps, pane: marrow.layout.PaneId, saved: [SavedPosition]) {
     let trail = Trail { pane }
     let n = saved.len
     for i in (n - std.num.min(n, PANE_JUMPS))..n {
@@ -95,7 +95,7 @@ pub fn Jumps.seed(mut j: Jumps, pane: den.layout.PaneId, saved: [SavedPosition])
 
 /// A new split inherits an independent copy, including the current position
 /// in traversal and definition origins, but not routine movement runs.
-pub fn Jumps.split(mut j: Jumps, source: den.layout.PaneId, destination: den.layout.PaneId) {
+pub fn Jumps.split(mut j: Jumps, source: marrow.layout.PaneId, destination: marrow.layout.PaneId) {
     if source == destination { return }
     let .Some(from) = j.index(source) else { return }
     let old = j.panes[from]
@@ -106,18 +106,18 @@ pub fn Jumps.split(mut j: Jumps, source: den.layout.PaneId, destination: den.lay
     j.generation += 1
 }
 
-pub fn Jumps.remove(mut j: Jumps, pane: den.layout.PaneId) {
+pub fn Jumps.remove(mut j: Jumps, pane: marrow.layout.PaneId) {
     let .Some(i) = j.index(pane) else { return }
     let _ = j.panes.try_remove(i)
     j.generation += 1
 }
 
-pub fn Jumps.previous(j: Jumps, pane: den.layout.PaneId) -> Option<Location> {
+pub fn Jumps.previous(j: Jumps, pane: marrow.layout.PaneId) -> Option<Location> {
     let i = j.index(pane)?
     j.panes[i].previous.clone()
 }
 
-pub fn Jumps.push_definition(mut j: Jumps, pane: den.layout.PaneId, move origin: Location) {
+pub fn Jumps.push_definition(mut j: Jumps, pane: marrow.layout.PaneId, move origin: Location) {
     let i = j.ensure(pane)
     j.panes[i].push_definition(move origin)
 }
@@ -127,14 +127,14 @@ priv fn Trail.push_definition(mut t: Trail, move origin: Location) {
     t.definitions.push(move origin)
 }
 
-pub fn Jumps.pop_definition(mut j: Jumps, pane: den.layout.PaneId) -> Option<Location> {
+pub fn Jumps.pop_definition(mut j: Jumps, pane: marrow.layout.PaneId) -> Option<Location> {
     let i = j.index(pane)?
     j.panes[i].definitions.try_pop()
 }
 
 /// Record only successful deliberate departures, not routine movement or
 /// travel itself. Appending after a backward trip preserves newer entries.
-pub fn Jumps.record(mut j: Jumps, pane: den.layout.PaneId, move origin: Location, time: u64) {
+pub fn Jumps.record(mut j: Jumps, pane: marrow.layout.PaneId, move origin: Location, time: u64) {
     let i = j.ensure(pane)
     let entry = Jump { target: origin.clone(), time }
     j.panes[i].previous = .Some(move origin)
@@ -146,7 +146,7 @@ pub fn Jumps.record(mut j: Jumps, pane: den.layout.PaneId, move origin: Location
     j.generation += 1
 }
 
-pub fn Jumps.plan(j: Jumps, pane: den.layout.PaneId, current: Option<Location>,
+pub fn Jumps.plan(j: Jumps, pane: marrow.layout.PaneId, current: Option<Location>,
     direction: Direction, count: u64, time: u64) -> Option<Travel> {
     if count == 0 { return .None }
     let t = j.panes[j.index(pane)?]
@@ -203,7 +203,7 @@ priv fn Trail.forget(mut t: Trail, index: u64) {
     }
 }
 
-pub fn Jumps.end_run(mut j: Jumps, pane: den.layout.PaneId) {
+pub fn Jumps.end_run(mut j: Jumps, pane: marrow.layout.PaneId) {
     let .Some(i) = j.index(pane) else { return }
     j.panes[i].end_run()
 }
@@ -216,14 +216,14 @@ priv fn Trail.end_run(mut t: Trail) {
 
 /// `motion` is a caller-defined identity (including direction) shared by
 /// identical routine moves. `time` is the current *monotonic* nanosecond time.
-pub fn Jumps.movement(mut j: Jumps, pane: den.layout.PaneId, buffer: den.buffers.Id,
+pub fn Jumps.movement(mut j: Jumps, pane: marrow.layout.PaneId, buffer: marrow.buffers.Id,
     motion: u64, count: u64, start: u64, end: u64, time: u64) {
     if start == end || count == 0 { return }
     let i = j.ensure(pane)
     j.panes[i].movement(buffer, Run { motion, count, start, end }, time)
 }
 
-priv fn Trail.movement(mut t: Trail, buffer: den.buffers.Id, run: Run, time: u64) {
+priv fn Trail.movement(mut t: Trail, buffer: marrow.buffers.Id, run: Run, time: u64) {
     if !(t.nearby is .Some(n) && n.buffer == buffer) {
         t.nearby = .Some(Nearby { buffer, runs: std.VecDeque.new() })
     }
@@ -248,12 +248,12 @@ priv fn Nearby.add(mut n: Nearby, run: Run, time: u64) {
     n.last = .Some(time)
 }
 
-pub fn Jumps.nearby_back(mut j: Jumps, pane: den.layout.PaneId, buffer: den.buffers.Id, current: u64) -> Option<u64> {
+pub fn Jumps.nearby_back(mut j: Jumps, pane: marrow.layout.PaneId, buffer: marrow.buffers.Id, current: u64) -> Option<u64> {
     let i = j.index(pane)?
     j.panes[i].nearby_back(buffer, current)
 }
 
-priv fn Trail.nearby_back(mut t: Trail, buffer: den.buffers.Id, current: u64) -> Option<u64> {
+priv fn Trail.nearby_back(mut t: Trail, buffer: marrow.buffers.Id, current: u64) -> Option<u64> {
     let .Some(n) = std.mem.take(mut t.nearby) else { return .None }
     let target: Option<u64> = .None
     if n.buffer == buffer {
@@ -285,7 +285,7 @@ priv fn Jumps.each_location(mut j: Jumps, f: |mut Location| -> ()) {
 
 /// Bind all restored locations for a resolved path, so edits or undo/redo can
 /// move them while the buffer is open. Does not add stops or persist anything.
-pub fn Jumps.bind(mut j: Jumps, buffer: den.buffers.Id, path: str, text: str) {
+pub fn Jumps.bind(mut j: Jumps, buffer: marrow.buffers.Id, path: str, text: str) {
     let changed = false
     j.each_location(|mut location| {
         if location is .Saved { path: saved, line, column } && saved == path {
@@ -298,7 +298,7 @@ pub fn Jumps.bind(mut j: Jumps, buffer: den.buffers.Id, path: str, text: str) {
 
 /// Translate an exact byte splice using the same gravity as Rust Den. Do
 /// this for edits, undo and redo; normalize the byte offset when landing.
-pub fn Jumps.splice(mut j: Jumps, buffer: den.buffers.Id, start: u64, removed: u64, inserted: u64) {
+pub fn Jumps.splice(mut j: Jumps, buffer: marrow.buffers.Id, start: u64, removed: u64, inserted: u64) {
     if removed == 0 && inserted == 0 { return }
     j.each_location(|mut location| {
         if location is .Loaded { buffer: id, offset } && id == buffer {
@@ -309,7 +309,7 @@ pub fn Jumps.splice(mut j: Jumps, buffer: den.buffers.Id, start: u64, removed: u
     j.generation += 1
 }
 
-priv fn Trail.splice_nearby(mut t: Trail, buffer: den.buffers.Id, start: u64, removed: u64, inserted: u64) {
+priv fn Trail.splice_nearby(mut t: Trail, buffer: marrow.buffers.Id, start: u64, removed: u64, inserted: u64) {
     let .Some(n) = std.mem.take(mut t.nearby) else { return }
     if n.buffer == buffer {
         n.last = .None
@@ -323,14 +323,14 @@ priv fn Trail.splice_nearby(mut t: Trail, buffer: den.buffers.Id, start: u64, re
     t.nearby = .Some(move n)
 }
 
-priv fn Location.is_loaded_at(l: Location, buffer: den.buffers.Id) -> bool {
+priv fn Location.is_loaded_at(l: Location, buffer: marrow.buffers.Id) -> bool {
     l is .Loaded { buffer: id, .. } && id == buffer
 }
 
 /// Hold clean named origins by path after close; discard scratch/dirty origins.
 /// Use empty `saved_path` unless the buffer is clean and has saved content.
 /// Definitions and routine runs for the closed buffer are always discarded.
-pub fn Jumps.unload(mut j: Jumps, buffer: den.buffers.Id, saved_path: str, text: str) {
+pub fn Jumps.unload(mut j: Jumps, buffer: marrow.buffers.Id, saved_path: str, text: str) {
     let clean = valid_path(saved_path)
     for t in mut j.panes { t.unload(buffer, clean) }
     if clean {
@@ -349,7 +349,7 @@ pub fn Jumps.unload(mut j: Jumps, buffer: den.buffers.Id, saved_path: str, text:
     j.generation += 1
 }
 
-priv fn Trail.unload(mut t: Trail, buffer: den.buffers.Id, clean: bool) {
+priv fn Trail.unload(mut t: Trail, buffer: marrow.buffers.Id, clean: bool) {
     if t.nearby is .Some(n) && n.buffer == buffer { t.nearby = .None }
     t.definitions.retain(|l| !l.is_loaded_at(buffer))
     if clean { return }
@@ -359,7 +359,7 @@ priv fn Trail.unload(mut t: Trail, buffer: den.buffers.Id, clean: bool) {
     if t.entries.len() != size { t.at = .None }
 }
 
-priv fn Jump.resolve(j: Jump, resolve_loaded: |den.buffers.Id, u64| -> Option<SavedPosition>) -> Option<SavedPosition> {
+priv fn Jump.resolve(j: Jump, resolve_loaded: |marrow.buffers.Id, u64| -> Option<SavedPosition>) -> Option<SavedPosition> {
     if j.target is .Loaded { buffer, offset } {
         let saved = resolve_loaded(buffer, offset)?
         saved.timestamp = j.time
@@ -376,7 +376,7 @@ priv fn Jump.resolve(j: Jump, resolve_loaded: |den.buffers.Id, u64| -> Option<Sa
 /// scratch, dirty, or never-saved buffers. Restored entries and temporary
 /// return tips are not re-emitted.
 pub fn Jumps.outgoing(j: Jumps, current: Option<Location>, time: u64,
-    resolve_loaded: |den.buffers.Id, u64| -> Option<SavedPosition>) -> Vec<SavedPosition> {
+    resolve_loaded: |marrow.buffers.Id, u64| -> Option<SavedPosition>) -> Vec<SavedPosition> {
     let out: Vec<SavedPosition> = []
     if j.recorded.is_empty() { return out }
     for i in 0..j.recorded.len() {

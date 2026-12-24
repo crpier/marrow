@@ -1,4 +1,4 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const FOLLOW_POLL_NS: u64 = 8_000_000
 
@@ -12,16 +12,16 @@ struct FollowUi {
 
 struct FollowIntent {
     serial: u64,
-    origin: den.picker_ui.Origin,
+    origin: marrow.picker_ui.Origin,
     from_reader: bool,
-    landing: den.follow.Landing,
+    landing: marrow.follow.Landing,
 }
 
 @derive(Copy, Eq)
-struct FollowBuffer { id: den.buffers.Id, revision: u64 }
+struct FollowBuffer { id: marrow.buffers.Id, revision: u64 }
 
 struct FollowDestination {
-    disk: den.files.FollowTarget,
+    disk: marrow.files.FollowTarget,
     live: Option<FollowBuffer>,
     reader: Option<FollowBuffer>,
     render: bool,
@@ -29,7 +29,7 @@ struct FollowDestination {
 
 struct FollowPrepared {
     destination: FollowDestination,
-    file: Option<den.buffers.LspFile> = .None,
+    file: Option<marrow.buffers.LspFile> = .None,
     projection: Option<MarkdownProjection> = .None,
 }
 
@@ -38,24 +38,24 @@ enum FollowRequest {
     Prepare { destination: FollowDestination, text: Option<str>, previous: Option<str> },
 }
 struct FollowWork { serial: u64, request: FollowRequest }
-enum FollowResult { Resolved(den.files.FollowTarget), Prepared(FollowPrepared) }
-struct FollowReply { serial: u64, result: Result<FollowResult, den.follow.Error> }
+enum FollowResult { Resolved(marrow.files.FollowTarget), Prepared(FollowPrepared) }
+struct FollowReply { serial: u64, result: Result<FollowResult, marrow.follow.Error> }
 
 fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowResult
-    needs { std.sys.Fs, std.os.Libc } fails { den.follow.Error }
+    needs { std.sys.Fs, std.os.Libc } fails { marrow.follow.Error }
 {
     try {
         match move req {
-            .Resolve { primary, fallback } => .Resolved(den.files.follow_target(primary, fallback)?),
+            .Resolve { primary, fallback } => .Resolved(marrow.files.follow_target(primary, fallback)?),
             .Prepare { destination, text, previous } => {
                 let target = destination.disk
-                let file: Option<den.buffers.LspFile> = .None
+                let file: Option<marrow.buffers.LspFile> = .None
                 let projection: Option<MarkdownProjection> = .None
                 if destination.live.is_none() {
-                    let limit = if destination.render { den.markdown.MAX_SOURCE_BYTES } else { den.files.FOLLOW_READ_BYTES }
+                    let limit = if destination.render { marrow.markdown.MAX_SOURCE_BYTES } else { marrow.files.FOLLOW_READ_BYTES }
                     let saved = target.read(limit)?
                     if destination.render { projection = .Some(project_markdown(saved.clone(), previous)?) }
-                    file = .Some(den.buffers.prepare_lsp_file(target.canonical, move saved, target.observed, state))
+                    file = .Some(marrow.buffers.prepare_lsp_file(target.canonical, move saved, target.observed, state))
                 } else if move text is .Some(snapshot) {
                     projection = .Some(project_markdown(move snapshot, previous)?)
                 }
@@ -63,8 +63,8 @@ fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowResul
             },
         }
     } catch {
-        den.markdown.TooLarge { limit } => fail den.follow.Error { message: "Markdown projection exceeds ${limit / 1024} KiB" },
-        e => fail den.follow.Error { message: e.message() },
+        marrow.markdown.TooLarge { limit } => fail marrow.follow.Error { message: "Markdown projection exceeds ${limit / 1024} KiB" },
+        e => fail marrow.follow.Error { message: e.message() },
     }
 }
 
@@ -81,22 +81,22 @@ fn follow_worker(work: std.sync.Channel<FollowWork>, replies: std.sync.Channel<F
 }
 
 fn follow_operands(path: str, source: str, launch: str, reader: bool) -> (str, str)
-    needs { std.sys.Env } fails { den.follow.Error }
+    needs { std.sys.Env } fails { marrow.follow.Error }
 {
     if std.path.is_abs(path) { return (path.clone(), "") }
     if !reader && path.starts_with("~/") {
         let home = std.sys.Env.var("HOME") ?? ""
-        if !std.path.is_abs(home) { fail den.follow.Error { message: "Cannot resolve ~ without an absolute HOME" } }
+        if !std.path.is_abs(home) { fail marrow.follow.Error { message: "Cannot resolve ~ without an absolute HOME" } }
         let at = 2u64
         while at < path.len() && path.byte(at) == '/' { at += 1 }
-        if at == path.len() { fail den.follow.invalid() }
+        if at == path.len() { fail marrow.follow.invalid() }
         let tail = path[at..].clone()
         let primary = std.path.join(home, tail)
         return (move primary, "")
     }
     let parent = std.path.parent_in(std.path.host_flavor(), source) ?? ""
     if parent.is_empty() {
-        if reader { fail den.follow.Error { message: "Markdown link has no local source directory" } }
+        if reader { fail marrow.follow.Error { message: "Markdown link has no local source directory" } }
         return (std.path.join(launch, path), "")
     }
     (std.path.join(parent, path), if reader { "" } else { std.path.join(launch, path) })
@@ -111,13 +111,13 @@ fn Session.follow_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: st
     s.buffers.cancel_pending(s.active.id)
     if count > 1 { s.notify("File references do not take a count", now); return true }
     try { s.begin_follow(code == 'F', launch, now)? } catch {
-        den.follow.Error { message } => s.notify(move message, now),
+        marrow.follow.Error { message } => s.notify(move message, now),
     }
     true
 }
 
 fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u64)
-    needs { std.sys.Env } fails { den.follow.Error }
+    needs { std.sys.Env } fails { marrow.follow.Error }
 {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let origin = s.picker_origin()
@@ -125,20 +125,20 @@ fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u64)
     let web: Option<view std.url.Url> = if buffer.web_info() is .Some(meta) { .Some(meta.url) } else { .None }
     let reference = if reader is .Some(i) {
         let .Some(link) = s.markdown.readers[i].metadata.link_at(origin.cursor) else {
-            fail den.follow.Error { message: "No link under the caret" }
+            fail marrow.follow.Error { message: "No link under the caret" }
         }
-        den.follow.link_reference(link, with_line, web)?
+        marrow.follow.link_reference(link, with_line, web)?
     } else {
         let text = buffer.editor().source()
         let .Some(row) = text.line(text.line_of(origin.cursor)) else { return }
-        if row.end - row.start > den.follow.MAX_REFERENCE_BYTES {
-            fail den.follow.Error { message: "Line is too long to follow a file reference" }
+        if row.end - row.start > marrow.follow.MAX_REFERENCE_BYTES {
+            fail marrow.follow.Error { message: "Line is too long to follow a file reference" }
         }
-        den.follow.source_reference(text.slice(row.start, row.end), origin.cursor - row.start, with_line, web)?
+        marrow.follow.source_reference(text.slice(row.start, row.end), origin.cursor - row.start, with_line, web)?
     }
-    let den.follow.Reference { path, landing, web: destination } = move reference
+    let marrow.follow.Reference { path, landing, web: destination } = move reference
     if move destination is .Some(url) {
-        let render = reader.is_some() && den.buffers.markdown_path(url.path)
+        let render = reader.is_some() && marrow.buffers.markdown_path(url.path)
         let _ = s.open_web(url, render, landing, .None, now)?
         return
     }
@@ -187,7 +187,7 @@ fn Session.pump_follow(mut s: Session, work: std.sync.Channel<FollowWork>, repli
                     .Err(error) => fail move error,
                 }
             } catch {
-                den.follow.Error { message } => {
+                marrow.follow.Error { message } => {
                     s.follow.pending = .None
                     s.notify(move message, now)
                 },
@@ -221,14 +221,14 @@ fn Session.follow_reader(s: Session, path: str, live: Option<FollowBuffer>) -> O
     .None
 }
 
-fn changed_follow() -> den.follow.Error { den.follow.Error { message: "File follow canceled: destination changed" } }
+fn changed_follow() -> marrow.follow.Error { marrow.follow.Error { message: "File follow canceled: destination changed" } }
 
-fn Session.prepare_follow(mut s: Session, move target: den.files.FollowTarget, now: u64)
-    needs { std.sys.Fs } fails { den.follow.Error }
+fn Session.prepare_follow(mut s: Session, move target: marrow.files.FollowTarget, now: u64)
+    needs { std.sys.Fs } fails { marrow.follow.Error }
 {
     let .Some(intent) = s.follow.pending else { return }
-    let render = intent.from_reader && den.buffers.markdown_path(target.canonical)
-    if !render && intent.landing is .Anchor(_) { fail den.follow.Error { message: "Heading links require a Markdown destination" } }
+    let render = intent.from_reader && marrow.buffers.markdown_path(target.canonical)
+    if !render && intent.landing is .Anchor(_) { fail marrow.follow.Error { message: "Heading links require a Markdown destination" } }
     let serial = intent.serial
     let live = s.follow_loaded(target.canonical)
     let reader: Option<FollowBuffer> = if render { s.follow_reader(target.canonical, live) } else { .None }
@@ -240,8 +240,8 @@ fn Session.prepare_follow(mut s: Session, move target: den.files.FollowTarget, n
             let current = reader.is_some() && s.markdown.by_source(source.id) is .Some(i) &&
                 s.markdown.readers[i].revision == source.revision
             if !current {
-                if buffer.editor().source().len() > den.markdown.MAX_SOURCE_BYTES {
-                    fail den.follow.Error { message: "Markdown projection exceeds ${den.markdown.MAX_SOURCE_BYTES / 1024} KiB" }
+                if buffer.editor().source().len() > marrow.markdown.MAX_SOURCE_BYTES {
+                    fail marrow.follow.Error { message: "Markdown projection exceeds ${marrow.markdown.MAX_SOURCE_BYTES / 1024} KiB" }
                 }
                 text = .Some(buffer.editor().text())
             }
@@ -259,28 +259,28 @@ fn Session.prepare_follow(mut s: Session, move target: den.files.FollowTarget, n
 }
 
 @derive(Copy)
-struct FollowPoint { offset: Option<u64> = .None, clamped: Option<den.follow.Cells> = .None }
+struct FollowPoint { offset: Option<u64> = .None, clamped: Option<marrow.follow.Cells> = .None }
 
-fn follow_point(text: den.text_store.Text, metadata: Option<view den.markdown.ReaderMetadata>, landing: den.follow.Landing,
-    width: ui.tokens.WidthMethod) -> FollowPoint fails { den.follow.Error }
+fn follow_point(text: marrow.text_store.Text, metadata: Option<view marrow.markdown.ReaderMetadata>, landing: marrow.follow.Landing,
+    width: ui.tokens.WidthMethod) -> FollowPoint fails { marrow.follow.Error }
 {
     match landing {
         .Remembered => FollowPoint {},
         .Anchor(anchor) => {
             if metadata is .Some(map) && map.anchor(anchor) is .Some(offset) { return FollowPoint { offset: .Some(offset) } }
-            fail den.follow.Error { message: "Markdown heading link not found" }
+            fail marrow.follow.Error { message: "Markdown heading link not found" }
         },
         .Position(cells) => {
             let row = std.num.min(cells.line, text.line_count()) - 1
             let line = text.line(row) ?? { fail changed_follow() }
             // No whole-file copy or display-row materialization. Explicit
             // columns use the same graphemes and widths as the terminal.
-            if cells.column > 1 && line.end - line.start > den.markdown.MAX_SOURCE_BYTES {
-                fail den.follow.Error { message: "Destination line is too long for a display column" }
+            if cells.column > 1 && line.end - line.start > marrow.markdown.MAX_SOURCE_BYTES {
+                fail marrow.follow.Error { message: "Destination line is too long for a display column" }
             }
-            let point = if cells.column == 1 { den.display_rows.Point { byte: line.start, column: 0 } }
-                else { den.display_rows.logical_destination(text, line, row, cells.column - 1, width) }
-            let actual = den.follow.Cells { line: row + 1, column: point.column + 1 }
+            let point = if cells.column == 1 { marrow.display_rows.Point { byte: line.start, column: 0 } }
+                else { marrow.display_rows.logical_destination(text, line, row, cells.column - 1, width) }
+            let actual = marrow.follow.Cells { line: row + 1, column: point.column + 1 }
             FollowPoint { offset: .Some(point.byte), clamped: if cells != actual { .Some(actual) } else { .None } }
         },
     }
@@ -291,7 +291,7 @@ fn Session.report_follow_clamp(mut s: Session, point: FollowPoint, now: u64) {
 }
 
 fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
-    needs { std.sys.Fs } fails { den.follow.Error }
+    needs { std.sys.Fs } fails { marrow.follow.Error }
 {
     let FollowPrepared { destination, file, projection } = move data
     let .Some(intent) = s.follow.pending else { return }
@@ -317,7 +317,7 @@ fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
     }
     // Last metadata-only guard. No real buffer ID, alternate, undo state or
     // jump is changed until every check, including the anchor, has succeeded.
-    try { destination.disk.check()? } catch { e => fail den.follow.Error { message: e.message() } }
+    try { destination.disk.check()? } catch { e => fail marrow.follow.Error { message: e.message() } }
     s.follow.pending = .None
     let source = if move file is .Some(prepared) { s.buffers.adopt_lsp_file(move prepared) }
         else if live is .Some(found) { found.id } else { assert false; return }
@@ -331,8 +331,8 @@ fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
     let origin = s.here()
     let visit = s.resumed_visit(source)
     if destination.render { s.workspace.enroll_reader(visit, item) }
-    s.select_visit(if destination.render { den.windows.Visit { item } } else { visit })
-    if point.offset is .Some(offset) { s.land_navigation(den.windows.Visit { item, position: den.windows.Position { cursor: offset } }) }
+    s.select_visit(if destination.render { marrow.windows.Visit { item } } else { visit })
+    if point.offset is .Some(offset) { s.land_navigation(marrow.windows.Visit { item, position: marrow.windows.Position { cursor: offset } }) }
     s.record_jump(origin)
     // Work is published only on input-idle; never fence the next burst.
     s.navigation.fence = false

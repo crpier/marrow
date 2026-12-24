@@ -1,4 +1,4 @@
-namespace den.buffers;
+namespace marrow.buffers;
 
 priv fn buffer(s: Store, id: Id) -> view Buffer fails { Error } {
     let .Some(opened) = s.get(id) else { fail .Gone }
@@ -17,14 +17,14 @@ priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys
 
 test "buffer text revisions ignore UI keys and reject stale edits across undo and reload" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-text-rev")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-text-rev")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("note.txt")?
         write_fixture(path, "foo bar\n")?
         let s = Store.new()
         let id = s.open(path)?
         let start = buffer(s, id)?.revision()
-        for key in [den.editing.Key.Right, .Text("d"), .Escape, .BlockVisual, .Escape, .Text("i"), .Escape] {
+        for key in [marrow.editing.Key.Right, .Text("d"), .Escape, .BlockVisual, .Escape, .Text("i"), .Escape] {
             assert s.handle(id, key)
             assert buffer(s, id)?.revision() == start
         }
@@ -57,7 +57,7 @@ test "buffer text revisions ignore UI keys and reject stale edits across undo an
 
 test "backing save persists both undo branches under a new state root" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-history")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-history")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("note.txt")?
         let alias = dir.join("alias.txt")?
@@ -75,7 +75,7 @@ test "backing save persists both undo branches under a new state root" {
         let saved = buffer(s, id)?.editor().current_revision()
         assert s.save(id, "")? is .Saved(actual) && actual == path
         assert s.take_history_warning().is_none()
-        let history_dir = std.path.join(state, "den/undo-blood-v1")
+        let history_dir = std.path.join(state, "marrow/undo-blood-v1")
         let history_entries = std.sys.Fs.list(history_dir)?
         assert history_entries.len() == 1 && history_entries[0].kind == .File
         let sidecar = std.path.join(history_dir, history_entries[0].name)
@@ -107,7 +107,7 @@ test "backing save persists both undo branches under a new state root" {
 
 test "first write seals live Insert but export does not split it or persist a copy's history" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-insert-save")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-insert-save")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("named.txt")?
         let copy = dir.join("export.txt")?
@@ -147,7 +147,7 @@ test "first write seals live Insert but export does not split it or persist a co
 
 test "failed backing write leaves the live Insert group and history storage untouched" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-refused-save")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-refused-save")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("note.txt")?
         let state = dir.join("state")?
@@ -175,12 +175,12 @@ test "failed backing write leaves the live Insert group and history storage unto
 
 test "unsafe state subdirectory warns on restore and write without hiding document success" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-unsafe-state")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-unsafe-state")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("note.txt")?
         let state = dir.join("state")?
         let outside = dir.join("outside")?
-        let link = std.path.join(state, "den")
+        let link = std.path.join(state, "marrow")
         std.sys.Fs.create_dir(state)?
         std.sys.Fs.create_dir(outside)?
         std.sys.Fs.symlink(outside, link)?
@@ -190,14 +190,14 @@ test "unsafe state subdirectory warns on restore and write without hiding docume
         let id = s.open(path)?
         let .Some(read) = s.take_history_warning() else { assert false; return }
         assert read.operation is .Restore && read.path == path
-        assert read.issue is .History(den.history.Error.UnsafeStorage)
+        assert read.issue is .History(marrow.history.Error.UnsafeStorage)
         assert read.message().contains("Undo history ignored") && read.message().contains(path)
         assert s.take_history_warning().is_none()
         insert(mut s, id, "+")
         assert s.save(id, "")? is .Saved(actual) && actual == path
         let .Some(write) = s.take_history_warning() else { assert false; return }
         assert write.operation is .Persist && write.path == path
-        assert write.issue is .History(den.history.Error.UnsafeStorage)
+        assert write.issue is .History(marrow.history.Error.UnsafeStorage)
         assert write.message().contains("Undo history not written")
         assert !buffer(s, id)?.dirty() && std.sys.Fs.read_text(path)? == "+base"
         assert std.sys.Fs.list(outside)?.is_empty()
@@ -216,7 +216,7 @@ test "unsafe state subdirectory warns on restore and write without hiding docume
 
 test "mismatching or missing backing files and explicit reloads do not resurrect undo" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-stale-history")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-stale-history")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("note.txt")?
         let state = dir.join("state")?
@@ -250,7 +250,7 @@ test "mismatching or missing backing files and explicit reloads do not resurrect
 
 test "open authenticates same-length disk changes and starts a new root after corrupt history" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-open-history-digest")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-open-history-digest")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("note.txt")?
         let state = dir.join("state")?
@@ -276,7 +276,7 @@ test "open authenticates same-length disk changes and starts a new root after co
         // the saved digest intact. A matching digest is not a replay check.
         let saved = "+é\r\nold"
         write_fixture(path, saved)?
-        let history_dir = std.path.join(state, "den/undo-blood-v1")
+        let history_dir = std.path.join(state, "marrow/undo-blood-v1")
         let entries = std.sys.Fs.list(history_dir)?
         assert entries.len() == 1
         let sidecar = std.path.join(history_dir, entries[0].name)
@@ -286,7 +286,7 @@ test "open authenticates same-length disk changes and starts a new root after co
 
         let reopened = s.open(path)?
         let .Some(warning) = s.take_history_warning() else { assert false; return }
-        assert warning.operation is .Restore && warning.issue is .History(den.history.Error.Invalid)
+        assert warning.operation is .Restore && warning.issue is .History(marrow.history.Error.Invalid)
         assert buffer(s, reopened)?.editor().history().len() == 1
         assert buffer(s, reopened)?.editor().text() == saved && !buffer(s, reopened)?.dirty()
         insert(mut s, reopened, "!")
@@ -305,7 +305,7 @@ test "open authenticates same-length disk changes and starts a new root after co
 
 test "large startup opens exact UTF-8 bytes and restores the saved undo tree" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("den-large-startup")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-large-startup")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("note.txt")?
         let state = dir.join("state")?
@@ -340,7 +340,7 @@ priv fn keys(mut s: Store, id: Id, ascii: str) needs { std.test.Asserts } {
 
 test "opening and reloading a Python buffer enables file-type edits" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-python")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-python")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("source.py")?
         write_fixture(path, "one")?
@@ -360,7 +360,7 @@ test "opening and reloading a Python buffer enables file-type edits" {
 
 test "first write sets the comment style without resetting undo; export leaves it unchanged" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-file-type")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-file-type")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("source.lua")?
         let copy = dir.join("export.py")?
@@ -387,7 +387,7 @@ test "first write sets the comment style without resetting undo; export leaves i
 
 test "registers and completed macros follow Store input through reload and close" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-bank")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-bank")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let first = dir.join("a.txt")?
         let second = dir.join("b.txt")?
@@ -455,7 +455,7 @@ test "buffers keep independent edits, carets and undo by ID" {
 
 test "resolved paths share one file buffer even when backing bytes change" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-identity")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-identity")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("original.txt")?
         let dot = dir.join("unused")?
@@ -482,9 +482,9 @@ test "resolved paths share one file buffer even when backing bytes change" {
     }
 }
 
-test "first write and export refuse even an absent destination already open in Den" {
+test "first write and export refuse even an absent destination already open in Marrow" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-save")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-save")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let claimed = dir.join("pending.txt")?
         let named = dir.join("new.txt")?
@@ -519,7 +519,7 @@ test "first write and export refuse even an absent destination already open in D
 
 test "unsaved edits survive failed writes and failed forced reloads" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("den-buffer-reload")?
+        let dir = std.r#test.TempDir.with_prefix("marrow-buffer-reload")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("reload.txt")?
         write_fixture(path, "old")?

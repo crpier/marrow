@@ -28,32 +28,32 @@ def refused_body(binary, root, filename, line, refuse, mode):
     original = b"prior\r\n" + line
     source.write_bytes(original)
     (root / "alternate.txt").write_bytes(b"alternate\n")
-    with HARNESS["Pty"](binary, root, filename, columns=112, rows=12) as den:
-        den.status("NORMAL", dirty=False, buffer=filename)
-        den.send(b":e alternate.txt\r")
-        den.status("NORMAL", dirty=False, buffer="alternate.txt")
-        den.send(f":e {filename}\r".encode())
-        den.status("NORMAL", dirty=False, buffer=filename)
-        den.send(b"A!" + ESC)
-        den.status("NORMAL", dirty=True, buffer=filename, position="1:6")
+    with HARNESS["Pty"](binary, root, filename, columns=112, rows=12) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer=filename)
+        marrow.send(b":e alternate.txt\r")
+        marrow.status("NORMAL", dirty=False, buffer="alternate.txt")
+        marrow.send(f":e {filename}\r".encode())
+        marrow.status("NORMAL", dirty=False, buffer=filename)
+        marrow.send(b"A!" + ESC)
+        marrow.status("NORMAL", dirty=True, buffer=filename, position="1:6")
         for cancel in (ESC, CTRL_C):
-            den.send(b"j0" + refuse)
-            den.status(mode, dirty=True, buffer=filename, position="2:1")
+            marrow.send(b"j0" + refuse)
+            marrow.status(mode, dirty=True, buffer=filename, position="2:1")
             if mode == "NORMAL":
-                den.see("Clipboard copy exceeds 64 KiB")
+                marrow.see("Clipboard copy exceeds 64 KiB")
             # k0 can move the caret only after the cancel leaves the refused
             # body. Its frame is a barrier for checking disk without a sleep.
-            den.send(BODY + cancel + b"k0")
-            den.cursor_on("p")
+            marrow.send(BODY + cancel + b"k0")
+            marrow.cursor_on("p")
             assert source.read_bytes() == original, "refused body saved previously dirty text"
-            den.status("NORMAL", dirty=True, buffer=filename, position="1:1")
-            assert sum("prior!" in row for row in den.screen.display) == 1, den.screen.display
-            assert b"Open Buffers" not in den.output and b"bottom shell" not in den.output
-        den.send(b"A?" + CTRL_S)
-        den.status("INSERT", dirty=False, buffer=filename, position="1:8")
+            marrow.status("NORMAL", dirty=True, buffer=filename, position="1:1")
+            assert sum("prior!" in row for row in marrow.screen.display) == 1, marrow.screen.display
+            assert b"Open Buffers" not in marrow.output and b"bottom shell" not in marrow.output
+        marrow.send(b"A?" + CTRL_S)
+        marrow.status("INSERT", dirty=False, buffer=filename, position="1:8")
         assert source.read_bytes() == b"prior!?\r\n" + line
-        den.send(ESC + b":q\r")
-        den.finish()
+        marrow.send(ESC + b":q\r")
+        marrow.finish()
 
 
 def main():
@@ -65,7 +65,7 @@ def main():
         ("plain-comment-insert", "plain.txt", b"no comment syntax", b"gco", "INSERT"),
         ("oversized-clipboard-change", "large.txt", b"x" * (64 * 1024 + 1), b'"+c$', "NORMAL"),
     )
-    with tempfile.TemporaryDirectory(prefix="den-refused-change-pty-") as temp:
+    with tempfile.TemporaryDirectory(prefix="marrow-refused-change-pty-") as temp:
         with patch.dict(os.environ, {"PATH": os.defpath, "LANG": "C.UTF-8"}, clear=True):
             for name, *case in cases:
                 with HARNESS["isolated_case"](Path(temp), name) as root:

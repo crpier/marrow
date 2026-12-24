@@ -23,7 +23,7 @@ function redeem(port, token) {
     const req = request({
       hostname: '127.0.0.1', port, path, method: 'POST', agent: false,
       signal: AbortSignal.timeout(10000),
-      headers: { 'content-type': 'application/json', 'user-agent': 'Den' },
+      headers: { 'content-type': 'application/json', 'user-agent': 'Marrow' },
     }, response => {
       let body = '';
       response.setEncoding('utf8');

@@ -11,15 +11,15 @@ def run(binary, directory, session_id, scenario="messages"):
     if scenario not in {"messages", "agents", "reviews"}:
         raise ValueError(f"Unknown Roam PTY scenario: {scenario}")
     root = Path(directory).resolve(strict=True)
-    home = root.parent  # The JS fixture stores its device under home/den/roam.
-    bridge = Path(os.environ["DEN_ROAM_BRIDGE"])
+    home = root.parent  # The JS fixture stores its device under home/marrow/roam.
+    bridge = Path(os.environ["MARROW_ROAM_BRIDGE"])
     if not bridge.is_absolute():
-        raise ValueError("DEN_ROAM_BRIDGE must be an absolute path")
+        raise ValueError("MARROW_ROAM_BRIDGE must be an absolute path")
     env = {
         "HOME": str(home), "XDG_STATE_HOME": str(home),
         "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
-        "XDG_CACHE_HOME": str(home / "cache"), "DEN_LSP": "off",
-        "PATH": os.environ["PATH"], "DEN_ROAM_BRIDGE": str(bridge),
+        "XDG_CACHE_HOME": str(home / "cache"), "MARROW_LSP": "off",
+        "PATH": os.environ["PATH"], "MARROW_ROAM_BRIDGE": str(bridge),
     }
     sample = root / "sample.txt"
     sample.touch(exist_ok=False)
@@ -41,7 +41,7 @@ def run(binary, directory, session_id, scenario="messages"):
                 editor.send(b"\r")
                 editor.wait_for(b"changed line", mark)
             mark = len(editor.output)
-            editor.send(b":pireply DEN_DRAFT\r")
+            editor.send(b":pireply MARROW_DRAFT\r")
             editor.wait_for(b"Review draft saved on Roam", mark)
         elif scenario == "agents":
             editor.wait_for(b"MAIN_DONE")
@@ -64,7 +64,7 @@ def run(binary, directory, session_id, scenario="messages"):
             mark = len(editor.output)
             editor.send(b"iAnother question\x1b[27u\x19")
             editor.wait_for(b"Accepted by Roam", mark)
-            editor.wait_for(b"DEN_RECEIVED", mark)
+            editor.wait_for(b"MARROW_RECEIVED", mark)
         editor.finish(b":qa!\r" if scenario == "agents" else b":qa\r")
 
 

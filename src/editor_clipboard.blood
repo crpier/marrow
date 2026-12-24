@@ -1,4 +1,4 @@
-namespace den.editing
+namespace marrow.editing
 
 const CLIPBOARD: u8 = 43 // Explicit '+' destination, never a local register.
 priv const BUSY: str = "Clipboard request already in progress"
@@ -13,7 +13,7 @@ priv struct ClipboardFlight { id: u64, job: ClipboardJob }
 struct Clipboard {
     priv next: u64 = 1,
     priv flight: Option<ClipboardFlight> = .None,
-    priv outgoing: Option<den.clipboard.Request> = .None,
+    priv outgoing: Option<marrow.clipboard.Request> = .None,
     priv last_cut: Option<Register> = .None,
     priv oversized: Option<str> = .None,
     priv notice: Option<str> = .None,
@@ -21,7 +21,7 @@ struct Clipboard {
 
 /// Take the next explicit clipboard action once. It stays busy until completed.
 /// The frontend delivers completions to the editor holding the same workspace Bank.
-pub fn Editor.take_clipboard_request(mut e: Editor) -> Option<den.clipboard.Request> {
+pub fn Editor.take_clipboard_request(mut e: Editor) -> Option<marrow.clipboard.Request> {
     std.mem.replace(mut e.clipboard.outgoing, .None)
 }
 
@@ -42,7 +42,7 @@ pub fn Editor.cancel_clipboard_paste(mut e: Editor) {
 
 /// Completes a taken request. An unmatched/duplicate completion is ignored.
 /// Paste applies one literal, undoable put at the original Normal-mode caret.
-pub fn Editor.finish_clipboard(mut e: Editor, id: u64, completion: den.clipboard.Completion) -> bool {
+pub fn Editor.finish_clipboard(mut e: Editor, id: u64, completion: marrow.clipboard.Completion) -> bool {
     let .Some(flight) = e.clipboard.flight else { return false }
     if flight.id != id || e.clipboard.outgoing.is_some() { return false }
     e.clipboard.flight = .None
@@ -59,12 +59,12 @@ pub fn Editor.finish_clipboard(mut e: Editor, id: u64, completion: den.clipboard
         (.Paste { revision, cursor }, .Text(text)) => {
             if e.text_revision() != revision || e.cursor() != cursor || !(e.mode is .Normal) {
                 e.clipboard.notice = .Some(PASTE_CANCELED)
-            } else if text.len() > den.clipboard.TEXT_LIMIT {
+            } else if text.len() > marrow.clipboard.TEXT_LIMIT {
                 e.clipboard.notice = .Some("Clipboard text exceeds 16 MiB")
             } else if !text.is_empty() {
                 let value = Register { text: text.replace("\r\n", "\n").replace("\r", "\n"), kind: .Characterwise }
                 e.begin_changes()
-                if e.put_value(PutPlacement { before: false }, 1, value, 2 * den.clipboard.TEXT_LIMIT) {
+                if e.put_value(PutPlacement { before: false }, 1, value, 2 * marrow.clipboard.TEXT_LIMIT) {
                     e.clipboard.notice = .Some("Pasted clipboard text")
                 }
             }
@@ -122,7 +122,7 @@ pub fn Editor.clipboard_command(mut e: Editor, command: str) -> bool {
                 e.clipboard.notice = .Some("No oversized copy to export")
                 return true
             }
-            let action = den.clipboard.Action.Export { path, text: saved.clone() }
+            let action = marrow.clipboard.Action.Export { path, text: saved.clone() }
             e.queue_clipboard(.Export, move action)
         },
         "paste" => {
@@ -162,9 +162,9 @@ fn Editor.unavailable_clipboard_read(mut e: Editor) -> bool {
 priv fn Editor.prepare_clipboard_copy(mut e: Editor, text: str) -> Option<str> {
     if e.clipboard.flight.is_some() { e.clipboard.notice = .Some(BUSY); return .None }
     e.clipboard.oversized = .None
-    try { .Some(den.clipboard.osc5522_text(text)?) } catch {
-        den.clipboard.EncodeError.TooLarge => {
-            if text.len() <= den.clipboard.TEXT_LIMIT {
+    try { .Some(marrow.clipboard.osc5522_text(text)?) } catch {
+        marrow.clipboard.EncodeError.TooLarge => {
+            if text.len() <= marrow.clipboard.TEXT_LIMIT {
                 e.clipboard.oversized = .Some(text.clone())
                 e.clipboard.notice = .Some("Clipboard copy exceeds 64 KiB; export with :copyfile PATH")
             } else {
@@ -175,11 +175,11 @@ priv fn Editor.prepare_clipboard_copy(mut e: Editor, text: str) -> Option<str> {
     }
 }
 
-priv fn Editor.queue_clipboard(mut e: Editor, job: ClipboardJob, move action: den.clipboard.Action) {
+priv fn Editor.queue_clipboard(mut e: Editor, job: ClipboardJob, move action: marrow.clipboard.Action) {
     let id = e.clipboard.next
     e.clipboard.next += 1
     e.clipboard.flight = .Some(ClipboardFlight { id, job })
-    e.clipboard.outgoing = .Some(den.clipboard.Request { id, action: move action })
+    e.clipboard.outgoing = .Some(marrow.clipboard.Request { id, action: move action })
 }
 
 priv fn Editor.send_clipboard_text(mut e: Editor, text: str, job: ClipboardJob) {

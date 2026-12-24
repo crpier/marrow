@@ -7,7 +7,7 @@
 
     python3 -B scripts/rename-typescript-pty.py
 
-Uses the existing .blood/den-release, /usr/bin/bwrap with namespaces,
+Uses the existing .blood/marrow-release, /usr/bin/bwrap with namespaces,
 and the installed /usr/bin/{node,tsc,typescript-language-server}. The fixture uses
 /usr/lib/node_modules/typescript. No builds, installs, Git, or network; the
 sandbox gets a fresh project, HOME and XDG directories for each case. Tests
@@ -46,10 +46,10 @@ def sandbox(root, binary):
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib", "/lib64", "--symlink", "usr/bin", "/bin",
         "--tmpfs", "/tmp", "--dev", "/dev", "--proc", "/proc",
-        "--bind", str(root), "/smoke", "--ro-bind", str(binary), "/den",
+        "--bind", str(root), "/smoke", "--ro-bind", str(binary), "/marrow",
         "--chdir", "/smoke/project",
     ]
-    # The env shebangs need node; Den needs the real server. Do not expose Git
+    # The env shebangs need node; Marrow needs the real server. Do not expose Git
     # or npm on PATH. The tool links point only into the read-only system mount.
     for tool in TOOLS:
         args += ["--symlink", f"/usr/bin/{tool}", f"/tools/{tool}"]
@@ -80,14 +80,14 @@ def check_bytes(paths, expected):
         assert actual == want, f"{path.name}: expected {want!r}, got {actual!r}"
 
 
-def preview(den, new_name, source):
-    den.send(b"0wwgrn")  # First symbol in `export function originalName`.
-    den.see("Rename: originalName")
-    den.send(b"\x15" + new_name.encode("ascii") + b"\r")
-    den.see(PREVIEW)
+def preview(marrow, new_name, source):
+    marrow.send(b"0wwgrn")  # First symbol in `export function originalName`.
+    marrow.see("Rename: originalName")
+    marrow.send(b"\x15" + new_name.encode("ascii") + b"\r")
+    marrow.see(PREVIEW)
     for location in ("source.ts:1", "use.ts:1", "use.ts:2"):
-        den.see(f"{location}   − originalName   + {new_name}")
-    den.status("NORMAL", dirty=False, buffer=source.name)
+        marrow.see(f"{location}   − originalName   + {new_name}")
+    marrow.status("NORMAL", dirty=False, buffer=source.name)
 
 
 def smoke(Pty, root, args, paths, *, open_consumer):
@@ -95,54 +95,54 @@ def smoke(Pty, root, args, paths, *, open_consumer):
     first = usage if open_consumer else source
     # bwrap inherits the harness's controlling PTY. Do not use --new-session.
     with patch.dict(os.environ, HOST_ENV, clear=True), \
-            Pty(BWRAP, root, *args, "/den", first.name, columns=112, rows=18) as den:
-        den.status("NORMAL", dirty=False, buffer=first.name)
-        assert not termios.tcgetattr(den.slave)[3] & termios.ICANON, "PTY did not enter raw mode"
+            Pty(BWRAP, root, *args, "/marrow", first.name, columns=112, rows=18) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer=first.name)
+        assert not termios.tcgetattr(marrow.slave)[3] & termios.ICANON, "PTY did not enter raw mode"
         if open_consumer:
-            den.send(b":e source.ts\r")
-            den.status("NORMAL", dirty=False, buffer=source.name)
+            marrow.send(b":e source.ts\r")
+            marrow.status("NORMAL", dirty=False, buffer=source.name)
         # In the source-only case, rename is the first tooling action. Never warm
         # the server with another lookup or open the consumer to get the edits.
 
-        preview(den, "canceledName", source)
+        preview(marrow, "canceledName", source)
         check_bytes(paths, ORIGINAL)
-        den.send(b"\x1b")
-        den.see("Refactor canceled")
-        den.wait(lambda: all(PREVIEW not in row for row in den.screen.display), "rename preview dismissed")
-        den.send(b":wa\r")
-        den.see("Wrote 0 buffer(s)")
+        marrow.send(b"\x1b")
+        marrow.see("Refactor canceled")
+        marrow.wait(lambda: all(PREVIEW not in row for row in marrow.screen.display), "rename preview dismissed")
+        marrow.send(b":wa\r")
+        marrow.see("Wrote 0 buffer(s)")
         check_bytes(paths, ORIGINAL)
         if not open_consumer:
-            den.send(b":buffers\r")
-            den.see("Open Buffers")
-            den.see("1/1")  # The preview did not leave the consumer loaded.
-            den.send(b"\x03")
-            den.wait(lambda: all("Open Buffers" not in row for row in den.screen.display), "buffer picker dismissed")
+            marrow.send(b":buffers\r")
+            marrow.see("Open Buffers")
+            marrow.see("1/1")  # The preview did not leave the consumer loaded.
+            marrow.send(b"\x03")
+            marrow.wait(lambda: all("Open Buffers" not in row for row in marrow.screen.display), "buffer picker dismissed")
         print("Canceled the three-edit server preview without changing buffers or disk.", flush=True)
 
-        preview(den, "renamedSymbol", source)
+        preview(marrow, "renamedSymbol", source)
         check_bytes(paths, ORIGINAL)
-        den.send(b"\r")
-        den.see(REVIEW)
-        den.see(f"Unsaved rename · {source.name}")
-        den.see(f"Unsaved rename · {usage.name}")
+        marrow.send(b"\r")
+        marrow.see(REVIEW)
+        marrow.see(f"Unsaved rename · {source.name}")
+        marrow.see(f"Unsaved rename · {usage.name}")
         check_bytes(paths, ORIGINAL)
-        den.send(b"s")
-        den.see("Saved rename (2 written)")
+        marrow.send(b"s")
+        marrow.see("Saved rename (2 written)")
         check_bytes(paths, RENAMED)
         run_tool(root, args, "tsc", "--project", "tsconfig.json")
         print("Applied the server rename in memory; explicit group save wrote two compiling files.", flush=True)
 
-        den.send(b":renamereview\r")
-        den.see(REVIEW)
-        den.send(b"u")
-        den.see("Undid rename in buffers; disk unchanged")
+        marrow.send(b":renamereview\r")
+        marrow.see(REVIEW)
+        marrow.send(b"u")
+        marrow.see("Undid rename in buffers; disk unchanged")
         check_bytes(paths, RENAMED)
-        den.send(b":wa\r")
-        den.see("Wrote 2 buffer(s)")
+        marrow.send(b":wa\r")
+        marrow.see("Wrote 2 buffer(s)")
         check_bytes(paths, ORIGINAL)
-        den.send(b":qa\r")
-        den.finish()  # Includes cooked termios and terminal-mode reset checks.
+        marrow.send(b":qa\r")
+        marrow.finish()  # Includes cooked termios and terminal-mode reset checks.
         check_bytes(paths, ORIGINAL)
         print("Group undo plus :wa restored both original byte strings; terminal restored.")
 
@@ -166,14 +166,14 @@ def fixture(root):
 def main():
     if sys.platform != "linux":
         raise SystemExit("This smoke test requires Linux and bubblewrap namespaces.")
-    binary = (HERE.parent / ".blood/den-release").resolve(strict=True)
+    binary = (HERE.parent / ".blood/marrow-release").resolve(strict=True)
     sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("den_pty", HERE / "interactive-pty.py")
+    spec = importlib.util.spec_from_file_location("marrow_pty", HERE / "interactive-pty.py")
     harness = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(harness)
 
     temp_parent = os.environ.get("TMPDIR") or Path.home() / ".cache"
-    with tempfile.TemporaryDirectory(prefix="den-rename-typescript-", dir=temp_parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix="marrow-rename-typescript-", dir=temp_parent) as temporary:
         for case, open_consumer in (("two-open", True), ("source-only", False)):
             root = Path(temporary).resolve() / case
             paths = fixture(root)

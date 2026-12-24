@@ -1,19 +1,19 @@
-namespace den.frontend
+namespace marrow.frontend
 
 struct DiffList {
-    paths: Vec<den.git.ReviewPath>,
+    paths: Vec<marrow.git.ReviewPath>,
     visible: bool,
     focused: bool = false,
     selected: u64 = 0,
     top: u64 = 0,
     count: u64 = 0,
-    staged: Option<den.git.StagedStamp> = .None,
+    staged: Option<marrow.git.StagedStamp> = .None,
 }
 
 @derive(Copy)
 struct DiffScan {
     epoch: u64,
-    origin: den.picker_ui.Origin,
+    origin: marrow.picker_ui.Origin,
     options: DiffOptions,
     refresh: bool,
 }
@@ -39,7 +39,7 @@ fn Session.scan_diff_list(mut s: Session, current: str, launch: str, options: Di
     // Comparison and list both prefer a loaded buffer over stale disk bytes.
     // Capture only when a scan is requested, never on a motion or edit.
     for id in s.buffers.open_ids() {
-        if s.buffers.get(id) is .Some(b) && b.editor().source().len() <= den.git.LIVE_LIMIT &&
+        if s.buffers.get(id) is .Some(b) && b.editor().source().len() <= marrow.git.LIVE_LIMIT &&
             !b.path().is_empty() && b.path().starts_with(scope) {
             bytes += b.editor().source().len()
             if bytes > 32 * 1024 * 1024 || live.len() >= 256 {
@@ -65,7 +65,7 @@ fn Session.refresh_diff_list(mut s: Session, now: u64) {
     s.scan_diff_list("", "", DiffOptions { staged }, true, now)
 }
 
-fn Session.finish_diff_scan(mut s: Session, request: DiffScan, move result: Result<den.git.ReviewPaths, den.git.Error>, now: u64)
+fn Session.finish_diff_scan(mut s: Session, request: DiffScan, move result: Result<marrow.git.ReviewPaths, marrow.git.Error>, now: u64)
     needs { std.sys.Fs }
 {
     if !s.diff.pending || request.epoch != s.diff.epoch { return }
@@ -128,12 +128,12 @@ fn DiffList.update_path(mut list: DiffList, root: str, path: str, changed: bool)
         let _ = list.paths.try_remove(at)
         if at < list.selected { list.selected -= 1 }
         list.selected = std.num.min(list.selected, list.paths.len().saturating_sub(1))
-    } else if list.paths.len() < den.git.REVIEW_PATH_LIMIT {
+    } else if list.paths.len() < marrow.git.REVIEW_PATH_LIMIT {
         let prefix = repo_prefix(root)
         if !path.starts_with(prefix) { return }
-        let label = den.project.path_label(std.path.OsPath.from_str(path[prefix.len()..path.len()]))
+        let label = marrow.project.path_label(std.path.OsPath.from_str(path[prefix.len()..path.len()]))
         if at <= list.selected && !list.paths.is_empty() { list.selected += 1 }
-        try { list.paths.insert(at, den.git.ReviewPath { path: path.clone(), label })? } catch { std.NotFound {} => { assert false } }
+        try { list.paths.insert(at, marrow.git.ReviewPath { path: path.clone(), label })? } catch { std.NotFound {} => { assert false } }
     }
 }
 
@@ -160,7 +160,7 @@ fn Session.open_diff_list_row(mut s: Session, at: u64, now: u64) {
         let path = if at < list.paths.len() { list.paths[at].path.clone() } else { "" }
         let current = path == s.diff.views[i].path
         if current { list.focused = false; list.selected = at }
-        let stamp: Option<den.git.StagedStamp> = if !current && !path.is_empty() && list.staged is .Some(v) { .Some(v.clone()) } else { .None }
+        let stamp: Option<marrow.git.StagedStamp> = if !current && !path.is_empty() && list.staged is .Some(v) { .Some(v.clone()) } else { .None }
         s.diff.views[i].list = .Some(move list)
         if !current && !path.is_empty() {
             if move stamp is .Some(v) { s.queue_staged_open(move path, DiffOptions { staged: true }, move v, .None, true, now) }
@@ -200,7 +200,7 @@ fn Session.diff_list_focused(s: Session) -> bool {
     s.active_diff() is .Some(i) && s.diff.views[i].list is .Some(list) && list.focused
 }
 
-fn Session.diff_list_input(mut s: Session, event: terminal.Event, body: den.layout.Area, launch: str, now: u64) -> bool {
+fn Session.diff_list_input(mut s: Session, event: terminal.Event, body: marrow.layout.Area, launch: str, now: u64) -> bool {
     if s.command.is_some() || !s.diff_list_focused() { return false }
     let .Some(i) = s.active_diff() else { return false }
     let .Key { code, mods, kind, .. } = event else { return true }
@@ -249,17 +249,17 @@ fn DiffList.key(mut list: DiffList, code: u32, kind: u8) -> Option<u64> {
     .None
 }
 
-fn diff_list_width(area: den.layout.Area) -> u64 { if area.width >= 56 { std.num.min(34, area.width / 3) } else { 0 } }
+fn diff_list_width(area: marrow.layout.Area) -> u64 { if area.width >= 56 { std.num.min(34, area.width / 3) } else { 0 } }
 
-fn paint_diff_list(mut grid: terminal.Grid, area: den.layout.Area, mut list: DiffList,
-    path: str, focused: bool, theme: den.theme.Theme) -> Option<den.view.ScreenCaret>
+fn paint_diff_list(mut grid: terminal.Grid, area: marrow.layout.Area, mut list: DiffList,
+    path: str, focused: bool, theme: marrow.theme.Theme) -> Option<marrow.view.ScreenCaret>
 {
     if area.height == 0 || area.width == 0 { return .None }
     let rect = terminal.rect(area.x, area.y, area.width, area.height)
     terminal.push_clip(mut grid, rect)
     defer { terminal.pop_clip(mut grid) }
-    let plain = den.view.style(theme.overlay_foreground, theme.overlay_background)
-    let title = den.view.style(theme.status_foreground, theme.status_background)
+    let plain = marrow.view.style(theme.overlay_foreground, theme.overlay_background)
+    let title = marrow.view.style(theme.status_foreground, theme.status_background)
     terminal.clear_rect(mut grid, rect, plain)
     terminal.clear_rect(mut grid, terminal.rect(area.x, area.y, area.width, 1), title)
     let _ = terminal.put_str_clipped(mut grid, area.x, area.y, area.width,
@@ -273,21 +273,21 @@ fn paint_diff_list(mut grid: terminal.Grid, area: den.layout.Area, mut list: Dif
     list.top = std.num.min(list.top, list.selected)
     if list.selected >= list.top + height { list.top = list.selected - height + 1 }
     list.top = std.num.min(list.top, list.paths.len().saturating_sub(height))
-    let caret: Option<den.view.ScreenCaret> = .None
+    let caret: Option<marrow.view.ScreenCaret> = .None
     for i in list.top..std.num.min(list.paths.len(), list.top + height) {
         let row = list.paths[i]
         let y = area.y + 1 + i - list.top
         let current = row.path == path
         let active = focused && i == list.selected
-        let ink = if active { den.view.style(theme.overlay_foreground, theme.picker_selection) }
-            else if current { den.view.style(theme.overlay_foreground, theme.status_background) } else { plain }
+        let ink = if active { marrow.view.style(theme.overlay_foreground, theme.picker_selection) }
+            else if current { marrow.view.style(theme.overlay_foreground, theme.status_background) } else { plain }
         terminal.clear_rect(mut grid, terminal.rect(area.x, y, area.width, 1), ink)
         let _ = terminal.put_str(mut grid, area.x, y, if current { "› " } else { "  " }, ink)
         if terminal.has_term_hazard(row.label) {
             let safe = terminal.sanitize_visible(row.label)
             let _ = terminal.put_str_fit(mut grid, area.x + 2, y, area.width - 2, safe, ink, .Left)
         } else { let _ = terminal.put_str_fit(mut grid, area.x + 2, y, area.width - 2, row.label, ink, .Left) }
-        if active { caret = .Some(den.view.ScreenCaret { x: area.x + 2, y }) }
+        if active { caret = .Some(marrow.view.ScreenCaret { x: area.x + 2, y }) }
     }
     caret
 }

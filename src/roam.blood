@@ -1,5 +1,5 @@
 /// One selected Roam conversation; frontend code drives a bounded poll and owns focus.
-namespace den.roam
+namespace marrow.roam
 
 @derive(Copy, Eq)
 pub enum Phase { Detached, Connecting, Switching, AwaitingSnapshot, Idle, Running }
@@ -113,7 +113,7 @@ pub fn Client.edit_draft(mut c: Client, revision: u64, move text: str) -> u64 fa
     c.edit_annotated_draft(revision, move text, [])?
 }
 
-fn Client.edit_annotated_draft(mut c: Client, revision: u64, move text: str, move notes: Vec<den.annotation.Note>) -> u64 fails { Error } {
+fn Client.edit_annotated_draft(mut c: Client, revision: u64, move text: str, move notes: Vec<marrow.annotation.Note>) -> u64 fails { Error } {
     c.check_revision(revision)?
     if text.len() > MAX_DRAFT_BYTES { fail Error { message: "Roam draft exceeds 64 KiB" } }
     replace_draft_text(mut c.drafts, move text, move notes)
@@ -370,7 +370,7 @@ pub fn Client.detach(mut c: Client) -> Loss needs { std.sys.Process } {
 /// local edit has not reached `edit_draft`. It must fit MAX_DRAFT_BYTES.
 /// The client reads it only before rotating the recipient, settling a matching
 /// send, or recording a disconnected send. Ordinary polls do not copy it.
-pub fn Client.poll(mut c: Client, wait_ns: u64, draft: Option<den.annotation.DraftView> = .None)
+pub fn Client.poll(mut c: Client, wait_ns: u64, draft: Option<marrow.annotation.DraftView> = .None)
     -> Update needs { std.sys.Process, std.sys.Clock }
 {
     if move c.candidate_snapshot.take() is .Some(view) {
@@ -399,16 +399,16 @@ pub fn Client.poll(mut c: Client, wait_ns: u64, draft: Option<den.annotation.Dra
 
 // A frontend can lend its newer bounded text without flattening it on each
 // keystroke or poll. Only a recipient transition or send receipt needs it.
-priv fn Client.sync_live_draft(mut c: Client, draft: Option<den.annotation.DraftView>) {
+priv fn Client.sync_live_draft(mut c: Client, draft: Option<marrow.annotation.DraftView>) {
     if draft is .Some(live) {
         let text = live.text
         assert text.len() <= MAX_DRAFT_BYTES
-        let notes: Vec<den.annotation.Note> = if live.notes is .Some(q) { q.to_vec() } else { [] }
+        let notes: Vec<marrow.annotation.Note> = if live.notes is .Some(q) { q.to_vec() } else { [] }
         replace_draft_text(mut c.drafts, text.slice(0, text.len()), move notes)
     }
 }
 
-priv fn poll_client(mut c: Client, wait_ns: u64, draft: Option<den.annotation.DraftView>) -> Update needs { std.sys.Clock } fails { Error } {
+priv fn poll_client(mut c: Client, wait_ns: u64, draft: Option<marrow.annotation.DraftView>) -> Update needs { std.sys.Clock } fails { Error } {
     if c.transport.is_none() { return .Waiting }
     let now = std.sys.Clock.now()
     let wait = std.num.min(wait_ns, MAX_POLL_NS)
@@ -445,7 +445,7 @@ priv fn poll_client(mut c: Client, wait_ns: u64, draft: Option<den.annotation.Dr
     .Waiting
 }
 
-priv fn Client.receive(mut c: Client, record: std.bytes.Bytes, draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+priv fn Client.receive(mut c: Client, record: std.bytes.Bytes, draft: Option<marrow.annotation.DraftView>) -> Update fails { Error } {
     let doc = parse_record(record)?
     let root = doc.root()
     let kind = token(root, "type")?
@@ -470,7 +470,7 @@ priv fn Client.receive(mut c: Client, record: std.bytes.Bytes, draft: Option<den
     fail invalid("bridge response")
 }
 
-priv fn Client.commit_attachment(mut c: Client, root: std.json.DocNode, draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+priv fn Client.commit_attachment(mut c: Client, root: std.json.DocNode, draft: Option<marrow.annotation.DraftView>) -> Update fails { Error } {
     let .Some(target) = c.handoff else { fail invalid("unsolicited attachment") }
     let a = c.verify_open_record(root, target)?
     let fresh = boolean(root, "fresh")?
@@ -502,7 +502,7 @@ priv fn Client.verify_open_record(c: Client, root: std.json.DocNode, target: Han
 }
 
 priv fn Client.install_attachment(mut c: Client, move a: Attachment, same_session: bool,
-    draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+    draft: Option<marrow.annotation.DraftView>) -> Update fails { Error } {
     c.sync_live_draft(draft)
     move_draft_home(mut c.drafts, a.identity)?
     c.handoff = .None
@@ -516,7 +516,7 @@ priv fn Client.install_attachment(mut c: Client, move a: Attachment, same_sessio
     .Attached { epoch: c.epoch }
 }
 
-priv fn Client.receive_result(mut c: Client, root: std.json.DocNode, draft: Option<den.annotation.DraftView>) -> Update fails { Error } {
+priv fn Client.receive_result(mut c: Client, root: std.json.DocNode, draft: Option<marrow.annotation.DraftView>) -> Update fails { Error } {
     let action = token(root, "action")?
     if action is "review" | "reviewReply" | "reviewResolve" { return c.receive_review_result(root, action)? }
     let reason: Option<str> = if root.get("error") is .Some(_) { .Some(brief(string(root, "error", MAX_RECORD)?)) } else { .None }
@@ -548,7 +548,7 @@ priv fn Client.receive_result(mut c: Client, root: std.json.DocNode, draft: Opti
 /// conversation and supplies a valid first view. Until then poll the old
 /// attachment as usual (but refuse outbound actions). Killing the provisional
 /// local bridge cannot stop or alter the old conversation.
-priv fn Client.poll_candidate(mut c: Client, draft: Option<den.annotation.DraftView>) -> Update
+priv fn Client.poll_candidate(mut c: Client, draft: Option<marrow.annotation.DraftView>) -> Update
     needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let now = std.sys.Clock.now()
     if c.attach_deadline is .Some(deadline) && now >= deadline {

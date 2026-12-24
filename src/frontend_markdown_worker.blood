@@ -1,37 +1,37 @@
-namespace den.frontend
+namespace marrow.frontend
 
 @derive(Copy)
-enum MarkdownPurpose { Explicit { ticket: u64 }, Refresh(den.buffers.Id, u64), Outline }
+enum MarkdownPurpose { Explicit { ticket: u64 }, Refresh(marrow.buffers.Id, u64), Outline }
 
 @derive(Copy)
 struct MarkdownDisplay { obscured: bool = false, document_focused: bool = true }
 
 @derive(Copy)
-struct MarkdownVersion { source: den.buffers.Id, revision: u64, purpose: MarkdownPurpose }
+struct MarkdownVersion { source: marrow.buffers.Id, revision: u64, purpose: MarkdownPurpose }
 
 struct MarkdownJob { version: MarkdownVersion, text: str, previous: Option<str> }
-struct MarkdownReply { version: MarkdownVersion, result: Result<MarkdownResult, den.markdown.TooLarge> }
+struct MarkdownReply { version: MarkdownVersion, result: Result<MarkdownResult, marrow.markdown.TooLarge> }
 
-enum MarkdownResult { Outline(Vec<den.markdown.Heading>), Projection(MarkdownProjection) }
+enum MarkdownResult { Outline(Vec<marrow.markdown.Heading>), Projection(MarkdownProjection) }
 struct MarkdownProjection {
-    editor: den.editing.Editor,
-    metadata: den.markdown.ReaderMetadata,
-    shift: Option<den.markdown.ReaderShift>,
+    editor: marrow.editing.Editor,
+    metadata: marrow.markdown.ReaderMetadata,
+    shift: Option<marrow.markdown.ReaderShift>,
 }
 
-fn MarkdownJob.project(move job: MarkdownJob) -> MarkdownResult fails { den.markdown.TooLarge } {
+fn MarkdownJob.project(move job: MarkdownJob) -> MarkdownResult fails { marrow.markdown.TooLarge } {
     let MarkdownJob { version, text, previous } = move job
-    if version.purpose is .Outline { return .Outline(den.markdown.source_headings(text)?) }
+    if version.purpose is .Outline { return .Outline(marrow.markdown.source_headings(text)?) }
     .Projection(project_markdown(move text, previous)?)
 }
 
-fn project_markdown(move text: str, previous: Option<str>) -> MarkdownProjection fails { den.markdown.TooLarge } {
-    let snapshot = den.markdown.render_owned(move text)?
-    let shift: Option<den.markdown.ReaderShift> = if previous is .Some(before) {
-        .Some(den.markdown.ReaderShift.between(before, snapshot.text))
+fn project_markdown(move text: str, previous: Option<str>) -> MarkdownProjection fails { marrow.markdown.TooLarge } {
+    let snapshot = marrow.markdown.render_owned(move text)?
+    let shift: Option<marrow.markdown.ReaderShift> = if previous is .Some(before) {
+        .Some(marrow.markdown.ReaderShift.between(before, snapshot.text))
     } else { .None }
-    let den.markdown.ReaderText { text, verbatim, metadata } = snapshot.into_reader()
-    let editor = den.editing.Editor.reader(move text, move verbatim)
+    let marrow.markdown.ReaderText { text, verbatim, metadata } = snapshot.into_reader()
+    let editor = marrow.editing.Editor.reader(move text, move verbatim)
     MarkdownProjection { editor: move editor, metadata: move metadata, shift }
 }
 
@@ -45,7 +45,7 @@ fn markdown_worker(work: std.sync.Channel<MarkdownJob>, replies: std.sync.Channe
     }
 }
 
-fn Session.can_refresh_reader(s: Session, display: MarkdownDisplay, reader: den.buffers.Id) -> bool {
+fn Session.can_refresh_reader(s: Session, display: MarkdownDisplay, reader: marrow.buffers.Id) -> bool {
     if display.obscured || s.follow.pending.is_some() || s.web.intent.is_some() || !s.workspace.is_displayed(reader) { return false }
     if s.active.id != reader { return true }
     if !display.document_focused { return true }
@@ -133,8 +133,8 @@ fn Session.pump_markdown(mut s: Session, display: MarkdownDisplay, work: std.syn
         if version.purpose is .Refresh(id, _) && s.markdown.by_reader(id) is .Some(i) {
             s.markdown.readers[i].refresh_at = 0
         }
-        if buffer.editor().source().len() > den.markdown.MAX_SOURCE_BYTES {
-            let result: Result<MarkdownResult, den.markdown.TooLarge> = .Err(den.markdown.TooLarge { limit: den.markdown.MAX_SOURCE_BYTES })
+        if buffer.editor().source().len() > marrow.markdown.MAX_SOURCE_BYTES {
+            let result: Result<MarkdownResult, marrow.markdown.TooLarge> = .Err(marrow.markdown.TooLarge { limit: marrow.markdown.MAX_SOURCE_BYTES })
             if s.finish_markdown(display, MarkdownReply { version, result: move result }, now) { redraw = true }
             if s.service_heading_motion(display, now) { redraw = true }
             if s.fill_markdown_picker() { redraw = true }
@@ -169,7 +169,7 @@ fn Session.finish_markdown(mut s: Session, display: MarkdownDisplay, move reply:
         .Outline => {
             let source = MarkdownSource { id: version.source, revision: version.revision }
             if !display.document_focused || display.obscured || s.active_source_outline() != .Some(source) { return false }
-            let outline: Result<Vec<den.markdown.Heading>, den.markdown.TooLarge> = match move result {
+            let outline: Result<Vec<marrow.markdown.Heading>, marrow.markdown.TooLarge> = match move result {
                 .Ok(.Outline(headings)) => .Ok(move headings),
                 .Err(err) => .Err(err),
                 .Ok(.Projection(_)) => return false,
@@ -215,7 +215,7 @@ fn Session.finish_markdown(mut s: Session, display: MarkdownDisplay, move reply:
     true
 }
 
-fn Session.install_markdown(mut s: Session, source: den.buffers.Id, revision: u64,
+fn Session.install_markdown(mut s: Session, source: marrow.buffers.Id, revision: u64,
     move data: MarkdownProjection, now: u64) -> Option<u64> needs { std.sys.Fs }
 {
     let MarkdownProjection { editor, metadata, shift } = move data
@@ -227,7 +227,7 @@ fn Session.install_markdown(mut s: Session, source: den.buffers.Id, revision: u6
         if shift is .Some(change) {
             if s.active.id == id { s.park_document() }
             if s.buffers.get(id) is .Some(old) {
-                let shift: Option<den.markdown.ReaderShift> = if old.web_info().is_some() { .None } else { .Some(change) }
+                let shift: Option<marrow.markdown.ReaderShift> = if old.web_info().is_some() { .None } else { .Some(change) }
                 s.workspace.reposition_snapshot(id, shift, old.editor().source(), editor.source())
                 s.navigation.jumps.splice(id, change.start, change.old_end - change.start, change.new_end - change.start)
             }
@@ -253,7 +253,7 @@ fn Session.install_markdown(mut s: Session, source: den.buffers.Id, revision: u6
     .Some(i)
 }
 
-fn Session.stamp_web_reader(mut s: Session, source: den.buffers.Id, reader: den.buffers.Id) {
+fn Session.stamp_web_reader(mut s: Session, source: marrow.buffers.Id, reader: marrow.buffers.Id) {
     if s.buffers.get(source) is .Some(buffer) && buffer.web_info() is .Some(meta) {
         let url = meta.url.clone()
         let fetched = meta.fetched

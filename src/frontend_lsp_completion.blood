@@ -1,21 +1,21 @@
-namespace den.frontend
+namespace marrow.frontend
 
 @derive(Copy, Eq)
 enum CompletionRetry { None, Waiting, Retried }
 
-struct WorkerCompletions { batch: u64, ticket: den.lsp.Ticket, items: Vec<den.lsp.CompletionItem> }
+struct WorkerCompletions { batch: u64, ticket: marrow.lsp.Ticket, items: Vec<marrow.lsp.CompletionItem> }
 
 struct ServerSuggestion {
     item: u64,
-    row: den.view.CompletionRow,
+    row: marrow.view.CompletionRow,
     filter: str,
     order: str,
     docs: str,
     refilter: Option<str>,
 }
 
-fn LspWorker.completion_reply(mut w: LspWorker, server: u64, query: LspQuery, move ticket: den.lsp.Ticket,
-    move result: den.lsp.LookupResult, replies: std.sync.Channel<LspReply>) {
+fn LspWorker.completion_reply(mut w: LspWorker, server: u64, query: LspQuery, move ticket: marrow.lsp.Ticket,
+    move result: marrow.lsp.LookupResult, replies: std.sync.Channel<LspReply>) {
     w.lookup = .None
     if query.command is .Complete { start, .. } {
         let .Completions(list) = move result else {
@@ -29,10 +29,10 @@ fn LspWorker.completion_reply(mut w: LspWorker, server: u64, query: LspQuery, mo
             return
         }
         let rows: Vec<ServerSuggestion> = []
-        let prefix = den.lsp.ByteSpan { start, end: query.origin.cursor }
+        let prefix = marrow.lsp.ByteSpan { start, end: query.origin.cursor }
         for i in 0..list.items.len() { rows.push(server_suggestion(list.items[i], i, prefix)) }
         let incomplete = list.incomplete
-        let den.lsp.CompletionList { items, .. } = move list
+        let marrow.lsp.CompletionList { items, .. } = move list
         w.completions = .Some(WorkerCompletions { batch: query.generation, ticket: move ticket, items: move items })
         let _ = replies.send(.Suggestions { query, epoch: w.epoch, rows: move rows, incomplete })
     } else if query.command is .Choose { .. } {
@@ -67,35 +67,35 @@ fn LspWorker.choose_completion(mut w: LspWorker, server: u64, query: LspQuery, b
     let _ = replies.send(.Accepted { query, epoch: w.epoch, edit: .None })
 }
 
-fn prepare_completion(session: den.lsp.Session, query: LspQuery, epoch: u64, ticket: den.lsp.Ticket,
-    item: den.lsp.CompletionItem) -> LspReply {
+fn prepare_completion(session: marrow.lsp.Session, query: LspQuery, epoch: u64, ticket: marrow.lsp.Ticket,
+    item: marrow.lsp.CompletionItem) -> LspReply {
     let refused = LspReply.Accepted { query, epoch, edit: .None }
     let .Some(plan) = item.edit(session, ticket) else { return refused }
     let .Some(placement) = plan.preview(session) else { return refused }
-    let stops = [den.editing.SelectedSpan { start: stop.span.start, end: stop.span.end } for stop in placement.stops]
+    let stops = [marrow.editing.SelectedSpan { start: stop.span.start, end: stop.span.end } for stop in placement.stops]
     let primary = plan.edits[plan.primary_index]
-    let additional: Vec<den.editing.RangeEdit> = []
+    let additional: Vec<marrow.editing.RangeEdit> = []
     for i in 0..plan.edits.len() {
         if i != plan.primary_index { additional.push(editor_completion_edit(plan.edits[i])) }
     }
-    let edit = den.editing.InsertCompletion { primary: editor_completion_edit(primary), additional: move additional,
+    let edit = marrow.editing.InsertCompletion { primary: editor_completion_edit(primary), additional: move additional,
         stops: move stops, exit: placement.exit }
     let signature = if item.detail is .Some(detail) { safe_inspection_text(detail, false) } else { item.label.clone() }
     .Accepted { query, epoch, edit: .Some(move edit), signature: move signature }
 }
 
-fn editor_completion_edit(edit: den.lsp.TextEdit) -> den.editing.RangeEdit {
-    den.editing.RangeEdit { span: den.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }, text: edit.text.clone() }
+fn editor_completion_edit(edit: marrow.lsp.TextEdit) -> marrow.editing.RangeEdit {
+    marrow.editing.RangeEdit { span: marrow.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }, text: edit.text.clone() }
 }
 
-fn server_suggestion(item: den.lsp.CompletionItem, index: u64, prefix: den.lsp.ByteSpan) -> ServerSuggestion {
+fn server_suggestion(item: marrow.lsp.CompletionItem, index: u64, prefix: marrow.lsp.ByteSpan) -> ServerSuggestion {
     let detail = if item.import_hint is .Some(hint) { safe_inspection_text(hint, false) }
         else if item.detail is .Some(value) { safe_inspection_text(value, false) } else { "" }
     let docs = if item.documentation is .Some(part) {
-        hover_text(den.lsp.Hover { parts: [part.clone()], range: .None })
+        hover_text(marrow.lsp.Hover { parts: [part.clone()], range: .None })
     } else { "" }
     if item.import_hint.is_some() { docs = if docs.is_empty() { detail.clone() } else { "$detail\n\n$docs" } }
-    ServerSuggestion { item: index, row: den.view.CompletionRow { label: safe_inspection_text(item.label, false),
+    ServerSuggestion { item: index, row: marrow.view.CompletionRow { label: safe_inspection_text(item.label, false),
         detail: move detail, kind: completion_kind(item.kind ?? 0) },
         filter: (if item.filter_text is .Some(filter) { filter.clone() } else { item.label.clone() }),
         order: (if item.sort_text is .Some(sort) { sort.clone() } else { "" }), docs: move docs,

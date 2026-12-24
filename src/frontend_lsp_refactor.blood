@@ -1,8 +1,8 @@
-namespace den.frontend
+namespace marrow.frontend
 
 struct EditProposal {
     title: str = "",
-    plan: den.lsp.EditPlan,
+    plan: marrow.lsp.EditPlan,
     sources: Vec<Option<LspRevision>>,
     rows: Vec<str> = [],
 }
@@ -15,20 +15,20 @@ struct EditCheck {
     baselines: Vec<Option<str>>,
 }
 
-enum CheckedTarget { Live(LspRevision), Unopened(den.buffers.LspFile) }
+enum CheckedTarget { Live(LspRevision), Unopened(marrow.buffers.LspFile) }
 struct CheckedEdit {
     path: str,
     observed: std.sys.Stat,
     target: CheckedTarget,
-    ranges: Vec<den.editing.RangeEdit>,
+    ranges: Vec<marrow.editing.RangeEdit>,
 }
 
-fn refactor_reply(server: Server, query: LspQuery, ticket: den.lsp.Ticket, move result: den.lsp.LookupResult) -> LspReply
+fn refactor_reply(server: Server, query: LspQuery, ticket: marrow.lsp.Ticket, move result: marrow.lsp.LookupResult) -> LspReply
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let proposals: Vec<EditProposal> = []
     match move result {
         .RenameDraft(draft) => try {
-            if move den.lsp.RenameDraft.resolve(draft, server.session, ticket)? is .Some(plan) {
+            if move marrow.lsp.RenameDraft.resolve(draft, server.session, ticket)? is .Some(plan) {
                 let rows = rename_rows(server.session, plan)
                 let sources = edit_sources(server, plan)
                 proposals.push(EditProposal { plan: move plan, sources: move sources, rows: move rows })
@@ -46,7 +46,7 @@ fn refactor_reply(server: Server, query: LspQuery, ticket: den.lsp.Ticket, move 
     .EditReview { query, epoch: server.used, proposals: move proposals }
 }
 
-fn edit_sources(server: Server, plan: den.lsp.EditPlan) -> Vec<Option<LspRevision>> {
+fn edit_sources(server: Server, plan: marrow.lsp.EditPlan) -> Vec<Option<LspRevision>> {
     [lsp_stamp(server, file.path) for file in plan.files]
 }
 
@@ -61,7 +61,7 @@ fn edit_path_label(path: str, root: str) -> view str from { path } {
     if start < path.len() && path.starts_with(root) && path.byte(start - 1) == '/' { path[start..path.len()] } else { path }
 }
 
-fn rename_rows(server: den.lsp.Session, plan: den.lsp.EditPlan) -> Vec<str> {
+fn rename_rows(server: marrow.lsp.Session, plan: marrow.lsp.EditPlan) -> Vec<str> {
     let rows: Vec<str> = []
     for file in plan.files {
         let source: view str = if file.disk is .Some(text) { text } else { server.synced_text(file.path) ?? "" }
@@ -110,19 +110,19 @@ fn preflight_edits(server: Server, move check: EditCheck, state: Option<str>, ge
             text
         }
         if lsp_stamp(server, file.path) != proposal.sources[i] { fail std.sys.io(.Invalid, "refactor buffer identity changed") }
-        let observed = try { den.files.verify_baseline(file.path, disk)? } catch {
+        let observed = try { marrow.files.verify_baseline(file.path, disk)? } catch {
             e => fail std.sys.io(.Invalid, e.message()),
         }
         let target: CheckedTarget = if proposal.sources[i] is .Some(source) { .Live(source) } else {
             let .Some(text) = file.disk.take() else { fail std.sys.io(.Invalid, "missing edit target snapshot") }
-            let undo_bytes = den.history.lsp_undo_size(state, file.path)
+            let undo_bytes = marrow.history.lsp_undo_size(state, file.path)
             if undo_bytes > undo_budget { fail std.sys.io(.Invalid, "refactor undo history exceeds read limit") }
             undo_budget -= undo_bytes
-            .Unopened(den.buffers.prepare_lsp_file(file.path, move text, observed, state))
+            .Unopened(marrow.buffers.prepare_lsp_file(file.path, move text, observed, state))
         }
-        let ranges: Vec<den.editing.RangeEdit> = []
+        let ranges: Vec<marrow.editing.RangeEdit> = []
         for edit in move file.edits {
-            ranges.push(den.editing.RangeEdit { span: den.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }, text: move edit.text })
+            ranges.push(marrow.editing.RangeEdit { span: marrow.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }, text: move edit.text })
         }
         result.push(CheckedEdit { path: move file.path, observed, target: move target, ranges: move ranges })
     }

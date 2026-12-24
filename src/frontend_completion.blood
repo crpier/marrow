@@ -1,4 +1,4 @@
-namespace den.frontend
+namespace marrow.frontend
 
 const COMPLETION_DEBOUNCE_NS: u64 = 55_000_000
 // Automatic requests use full-document LSP sync, never per-key exports on
@@ -16,7 +16,7 @@ struct CompletionUi {
 enum Suggestion { Word(u64), Server(u64), Path(u64) }
 
 struct InsertMenu {
-    origin: den.picker_ui.Origin,
+    origin: marrow.picker_ui.Origin,
     prefix: WordPrefix,
     words: Vec<NearbyWord> = [],
     sampled: bool = false,
@@ -33,7 +33,7 @@ struct InsertMenu {
 }
 
 struct ServerMenu {
-    origin: den.picker_ui.Origin,
+    origin: marrow.picker_ui.Origin,
     batch: u64,
     epoch: u64,
     prefix: str,
@@ -63,7 +63,7 @@ fn Session.keep_completion_request(s: Session, event: terminal.Event) -> bool {
 }
 
 fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u64,
-    launch: str, roam: den.roam.Client) -> bool {
+    launch: str, roam: marrow.roam.Client) -> bool {
     let explicit = completion_space(code, mods)
     let tab = code == terminal.KEY_TAB && no_modifier(mods)
     let down = (mods == terminal.MOD_CTRL && code == 'n') || (no_modifier(mods) && code == terminal.KEY_DOWN)
@@ -135,7 +135,7 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
     false
 }
 
-fn Session.completion_document_key(mut s: Session, key: den.editing.Key, mode: den.editing.Mode,
+fn Session.completion_document_key(mut s: Session, key: marrow.editing.Key, mode: marrow.editing.Mode,
     now: u64, launch: str) {
     if mode != .Insert || !s.completion.focused { s.document_input(key, now); return }
     let code = if key is .Text(text) && !text.is_empty() { std.text.decode_char(text, 0).c } else { std.text.Char(0) }
@@ -170,7 +170,7 @@ fn Session.completion_document_key(mut s: Session, key: den.editing.Key, mode: d
 fn Session.completion_trigger(s: Session, code: u32) -> Option<CompletionReason> {
     if !s.lsp.enabled || code <= ' ' { return .None }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return .None }
-    let .Some(language) = den.lsp.Language.for_path(buffer.path()) else { return .None }
+    let .Some(language) = marrow.lsp.Language.for_path(buffer.path()) else { return .None }
     if buffer.editor().source().len() > AUTO_COMPLETION_BYTES { return .None }
     if language == .Rust && code == ':' {
         let at = buffer.editor().cursor()
@@ -220,8 +220,8 @@ fn Session.open_completion(mut s: Session, reason: CompletionReason, explicit: b
         }
         menu.rank(s.lsp.epoch)
         let size = source.len()
-        let can_request = s.lsp.enabled && size <= (if explicit { den.lsp.MAX_SOURCE_BYTES } else { AUTO_COMPLETION_BYTES }) &&
-            den.lsp.Language.for_path(buffer.path()).is_some() &&
+        let can_request = s.lsp.enabled && size <= (if explicit { marrow.lsp.MAX_SOURCE_BYTES } else { AUTO_COMPLETION_BYTES }) &&
+            marrow.lsp.Language.for_path(buffer.path()).is_some() &&
             ((s.lsp.workspace is .Some(space) && s.lsp.path == buffer.path() && space.completion) ||
                 s.lsp.opening || s.lsp.path != buffer.path() || explicit)
         if can_request {
@@ -237,7 +237,7 @@ fn Session.open_completion(mut s: Session, reason: CompletionReason, explicit: b
     s.completion.menu = .Some(move menu)
 }
 
-fn Session.queue_completion(mut s: Session, command: LspCommand, origin: den.picker_ui.Origin, at: u64) {
+fn Session.queue_completion(mut s: Session, command: LspCommand, origin: marrow.picker_ui.Origin, at: u64) {
     s.lsp.generation += 1
     s.lsp.query = .Some(LspQuery { command, generation: s.lsp.generation, origin })
     s.lsp.submitted = false
@@ -306,12 +306,12 @@ fn Session.accept_suggestion(mut s: Session, menu: InsertMenu, now: u64) {
 }
 
 fn Session.accept_word(mut s: Session, menu: InsertMenu, word: str, now: u64) -> bool {
-    let span = den.editing.SelectedSpan { start: menu.prefix.start, end: menu.origin.cursor }
-    s.apply_completion(menu.origin, den.editing.InsertCompletion { primary: den.editing.RangeEdit { span,
+    let span = marrow.editing.SelectedSpan { start: menu.prefix.start, end: menu.origin.cursor }
+    s.apply_completion(menu.origin, marrow.editing.InsertCompletion { primary: marrow.editing.RangeEdit { span,
         text: word.clone() }, exit: span.start + word.len() }, "", now)
 }
 
-fn Session.apply_completion(mut s: Session, origin: den.picker_ui.Origin, move edit: den.editing.InsertCompletion,
+fn Session.apply_completion(mut s: Session, origin: marrow.picker_ui.Origin, move edit: marrow.editing.InsertCompletion,
     move signature: str, now: u64) -> bool {
     if origin != s.picker_origin() || !s.completion_owner(false) { return false }
     let id = s.active.id
@@ -330,8 +330,8 @@ fn Session.apply_completion(mut s: Session, origin: den.picker_ui.Origin, move e
     true
 }
 
-fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body: den.layout.Area,
-    caret: Option<den.view.ScreenCaret>, shell: bool) {
+fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area,
+    caret: Option<marrow.view.ScreenCaret>, shell: bool) {
     let menu = s.completion.menu.take()
     if !s.completion_owner(shell) { return }
     let .Some(pane) = pane_area(s.workspace.geometry(body), s.active.pane) else { return }
@@ -347,17 +347,17 @@ fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body
         (!(current.paths is .Some(paths)) || s.path_menu_current(current, paths)) {
         current.drawn = false
         if !current.ranked.is_empty() {
-            let rows: Vec<den.view.CompletionRow> = []
+            let rows: Vec<marrow.view.CompletionRow> = []
             let docs: Option<str> = .None
             for i in 0..current.ranked.len() {
                 match current.ranked[i] {
                     .Word(index) => {
-                        rows.push(den.view.CompletionRow { label: current.words[index].label.clone(), kind: "Word" })
+                        rows.push(marrow.view.CompletionRow { label: current.words[index].label.clone(), kind: "Word" })
                         if current.docs && current.selected == i { docs = .Some("") }
                     },
                     .Path(index) => if current.paths is .Some(paths) {
                         let item = paths.rows[index]
-                        rows.push(den.view.CompletionRow { label: item.name.clone(), kind: if item.folder { "Folder" } else { "File" } })
+                        rows.push(marrow.view.CompletionRow { label: item.name.clone(), kind: if item.folder { "Folder" } else { "File" } })
                     },
                     .Server(index) => if current.server is .Some(server) && server.epoch == s.lsp.epoch {
                         rows.push(server.rows[index].row.clone())
@@ -367,12 +367,12 @@ fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body
             }
             let tab = if current.waiting && s.lsp.query is .Some(query) && query.command is .Choose { .. } { "Resolving…" }
                 else if hint.is_empty() || current.navigated { "Tab: accept" } else { hint.clone() }
-            current.drawn = den.view.paint_completion(mut grid, pane, at, rows.view_of(), current.selected,
+            current.drawn = marrow.view.paint_completion(mut grid, pane, at, rows.view_of(), current.selected,
                 current.prefix.text, docs, mut current.docs_top, tab, s.theme)
         }
         let shown = current.drawn
         s.completion.menu = .Some(move current)
         if shown { return }
     }
-    if !hint.is_empty() { den.view.paint_call_hint(mut grid, pane, at, s.completion.signature, hint, s.theme) }
+    if !hint.is_empty() { marrow.view.paint_call_hint(mut grid, pane, at, s.completion.signature, hint, s.theme) }
 }

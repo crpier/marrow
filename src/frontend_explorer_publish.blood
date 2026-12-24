@@ -1,4 +1,4 @@
-namespace den.frontend
+namespace marrow.frontend
 
 fn Session.explorer_context(s: Session, t: TerminalUi, intent: ExplorerIntent) -> bool {
     if t.jobs.focused().is_some() || s.workspace.quickfix().focused || s.picker.active() || s.command.is_some() ||
@@ -38,12 +38,12 @@ fn Session.pump_explorer(mut s: Session, t: TerminalUi, work: std.sync.Channel<E
 }
 
 fn Session.publish_explorer(mut s: Session, intent: ExplorerIntent, move result: ExplorerResult, now: u64) -> bool
-    needs { std.sys.Fs, std.os.Libc } fails { den.explorer.Error }
+    needs { std.sys.Fs, std.os.Libc } fails { marrow.explorer.Error }
 {
     match move result {
         .Resolved(root) => {
             root.check()?
-            let existing: Option<den.buffers.Id> = for tree in s.explorer.trees {
+            let existing: Option<marrow.buffers.Id> = for tree in s.explorer.trees {
                 if tree.tab == intent.focus.tab && tree.root.path() == root.path() && tree.root.identity == root.identity {
                     break .Some(tree.item)
                 }
@@ -55,8 +55,8 @@ fn Session.publish_explorer(mut s: Session, intent: ExplorerIntent, move result:
                 return false
             }
             if intent.action is .Show { left: true } && s.workspace.new_explorer_room(intent.focus.body) is .Err(reason) {
-                let error: den.windows.Error = .Layout(reason)
-                fail den.explorer.Error { message: "Explorer sidebar: ${error.message()}" }
+                let error: marrow.windows.Error = .Layout(reason)
+                fail marrow.explorer.Error { message: "Explorer sidebar: ${error.message()}" }
             }
             s.explorer.queued = .Some(ExplorerWork { serial: intent.serial,
                 job: .Scan(ExplorerScan { root: move root, expanded: Set.new(), refresh: true }) })
@@ -68,12 +68,12 @@ fn Session.publish_explorer(mut s: Session, intent: ExplorerIntent, move result:
     }
 }
 
-fn Session.place_explorer(mut s: Session, item: den.buffers.Id, intent: ExplorerIntent, now: u64) fails { den.explorer.Error } {
-    let visit = den.windows.Visit { item }
+fn Session.place_explorer(mut s: Session, item: marrow.buffers.Id, intent: ExplorerIntent, now: u64) fails { marrow.explorer.Error } {
+    let visit = marrow.windows.Visit { item }
     if intent.action is .Show { left: true } {
         s.prepare_workspace()
         if s.workspace.place_explorer(visit, intent.focus.body) is .Err(reason) {
-            fail den.explorer.Error { message: "Explorer sidebar: ${reason.message()}" }
+            fail marrow.explorer.Error { message: "Explorer sidebar: ${reason.message()}" }
         }
         s.activate_document()
     } else {
@@ -94,10 +94,10 @@ fn Session.unfocus_explorer_changes(mut s: Session, from_focus: ExplorerFocus) {
     s.explorer.changes_leader = false
 }
 
-fn explorer_listing(move entries: Vec<den.explorer.Entry>, mut expanded: Set<str>, focus: str,
-    git: den.explorer.GitSnapshot) -> den.explorer.Listing
+fn explorer_listing(move entries: Vec<marrow.explorer.Entry>, mut expanded: Set<str>, focus: str,
+    git: marrow.explorer.GitSnapshot) -> marrow.explorer.Listing
 {
-    let list = den.explorer.Listing {}
+    let list = marrow.explorer.Listing {}
     if !focus.is_empty() && !git.hides(focus) {
         if entries.any(|e| !e.directory && e.path == focus) {
             for i in 0..focus.len() { if focus.byte(i) == '/' { let _ = expanded.insert(focus[0..i].clone()) } }
@@ -113,13 +113,13 @@ fn explorer_listing(move entries: Vec<den.explorer.Entry>, mut expanded: Set<str
         if entry.directory && !open { skip = .Some(entry.depth) }
         list.by_path.insert(entry.path.clone(), list.rows.len())
         let mark = git.mark(entry.path)
-        list.rows.push(den.explorer.Row { entry: move entry, expanded: open, mark })
+        list.rows.push(marrow.explorer.Row { entry: move entry, expanded: open, mark })
     }
     move list
 }
 
-fn remap_explorer_position(pos: den.windows.Position, before: den.explorer.Listing, after: den.explorer.Listing,
-    old: den.text_store.Text, next: den.text_store.Text) -> den.windows.Position
+fn remap_explorer_position(pos: marrow.windows.Position, before: marrow.explorer.Listing, after: marrow.explorer.Listing,
+    old: marrow.text_store.Text, next: marrow.text_store.Text) -> marrow.windows.Position
 {
     let row = old.line_of(pos.cursor)
     let next_row = std.num.min(row, after.rows.len().saturating_sub(1))
@@ -143,20 +143,20 @@ fn remap_explorer_position(pos: den.windows.Position, before: den.explorer.Listi
         let at = next.caret(line.start + std.num.min(column, line.end - line.start), false)
         cursor = if at == line.end && at > line.start { next.prev(at) } else { at }
     }
-    den.windows.Position { cursor, viewport: pos.viewport }
+    marrow.windows.Position { cursor, viewport: pos.viewport }
 }
 
-fn splice_explorer_branch(old: den.explorer.Listing, folder: den.explorer.Entry,
-    move children: Vec<den.explorer.Entry>) -> Vec<den.explorer.Entry> fails { den.explorer.Error }
+fn splice_explorer_branch(old: marrow.explorer.Listing, folder: marrow.explorer.Entry,
+    move children: Vec<marrow.explorer.Entry>) -> Vec<marrow.explorer.Entry> fails { marrow.explorer.Error }
 {
-    let .Some(at) = old.row(folder.path) else { fail den.explorer.path_error() }
+    let .Some(at) = old.row(folder.path) else { fail marrow.explorer.path_error() }
     let current = old.rows[at].entry
-    if current.identity != folder.identity || !current.directory { fail den.explorer.path_error() }
+    if current.identity != folder.identity || !current.directory { fail marrow.explorer.path_error() }
     let end = at + 1
     while end < old.rows.len() && old.rows[end].entry.depth > folder.depth { end += 1 }
     let count = old.rows.len() - (end - at - 1) + children.len()
-    if count > den.explorer.ROW_LIMIT { fail den.explorer.Error { message: "Explorer row limit reached" } }
-    let entries = Vec.with_capacity<den.explorer.Entry>(count)
+    if count > marrow.explorer.ROW_LIMIT { fail marrow.explorer.Error { message: "Explorer row limit reached" } }
+    let entries = Vec.with_capacity<marrow.explorer.Entry>(count)
     for i in 0..at + 1 { entries.push(old.rows[i].entry.clone()) }
     for child in move children { entries.push(move child) }
     for i in end..old.rows.len() { entries.push(old.rows[i].entry.clone()) }
@@ -164,11 +164,11 @@ fn splice_explorer_branch(old: den.explorer.Listing, folder: den.explorer.Entry,
 }
 
 fn Session.install_explorer(mut s: Session, intent: ExplorerIntent, move result: ExplorerScanned, now: u64)
-    needs { std.os.Libc } fails { den.explorer.Error }
+    needs { std.os.Libc } fails { marrow.explorer.Error }
 {
     let ExplorerScanned { scan, entries, git } = move result
     let ExplorerScan { root, expanded, reveal, branch, discard, .. } = move scan
-    if branch is .Some(folder) { den.explorer.check_branch(root, folder)? }
+    if branch is .Some(folder) { marrow.explorer.check_branch(root, folder)? }
     else { root.check()? }
     if intent.action is .Show { .. } {
         let .Some(snapshot) = move git else { return }
@@ -191,11 +191,11 @@ fn Session.install_explorer(mut s: Session, intent: ExplorerIntent, move result:
         let before = s.explorer.trees[i]
         let all_entries = if branch is .Some(folder) { splice_explorer_branch(before.list, folder, move entries)? } else { move entries }
         let list = explorer_listing(move all_entries, mut expanded, reveal, if git is .Some(snapshot) { snapshot } else { before.git })
-        if expanded.len() > den.explorer.ROW_LIMIT { fail den.explorer.Error { message: "Explorer expansion limit reached" } }
+        if expanded.len() > marrow.explorer.ROW_LIMIT { fail marrow.explorer.Error { message: "Explorer expansion limit reached" } }
         if intent.passive() && list.row(reveal).is_none() { return }
         let edits = if discard { Map.new<str, str>() } else { before.draft(buffer.editor().source()) }
         list.carry_draft(before.list, edits)
-        if list.rows.len() > den.explorer.ROW_LIMIT { fail den.explorer.Error { message: "Explorer draft and listing exceed the row limit" } }
+        if list.rows.len() > marrow.explorer.ROW_LIMIT { fail marrow.explorer.Error { message: "Explorer draft and listing exceed the row limit" } }
         let highlighted = if intent.passive() { move reveal }
             else if list.row(before.highlighted).is_some() { before.highlighted.clone() } else { "" }
         let snapshot = move git.take()
@@ -207,10 +207,10 @@ fn Session.install_explorer(mut s: Session, intent: ExplorerIntent, move result:
     if !intent.passive() { s.notice = ""; s.notice_until = 0 }
 }
 
-fn stale_explorer_open() -> den.explorer.Error { den.explorer.Error { message: "Explorer open canceled: destination changed" } }
+fn stale_explorer_open() -> marrow.explorer.Error { marrow.explorer.Error { message: "Explorer open canceled: destination changed" } }
 
 fn Session.visit_explorer_file(mut s: Session, intent: ExplorerIntent, move result: ExplorerOpened)
-    needs { std.sys.Fs, std.os.Libc } fails { den.explorer.Error }
+    needs { std.sys.Fs, std.os.Libc } fails { marrow.explorer.Error }
 {
     let .Open(landing) = intent.action else { return }
     let ExplorerOpened { file, observed, live, prepared } = move result
@@ -242,14 +242,14 @@ fn Session.visit_explorer_file(mut s: Session, intent: ExplorerIntent, move resu
     s.explorer.last = .None
 }
 
-fn Session.finish_explorer_apply(mut s: Session, intent: ExplorerIntent, move result: den.explorer.Applied, now: u64) {
+fn Session.finish_explorer_apply(mut s: Session, intent: ExplorerIntent, move result: marrow.explorer.Applied, now: u64) {
     let .Apply(id) = intent.action else { return }
     let count = result.done.len()
     if count > 0 && s.explorer.index(id) is .Some(i) && s.buffers.get(id) is .Some(buffer) {
         let tree = s.explorer.trees[i]
         let edits = tree.draft(buffer.editor().source())
         let completed = Set.new<str>()
-        let entries = Vec.with_capacity<den.explorer.Entry>(tree.list.rows.len())
+        let entries = Vec.with_capacity<marrow.explorer.Entry>(tree.list.rows.len())
         let missing = false
         for done in move result.done {
             let _ = edits.remove(done.key)
@@ -260,7 +260,7 @@ fn Session.finish_explorer_apply(mut s: Session, intent: ExplorerIntent, move re
         for row in tree.list.rows {
             if !completed.contains_str(row.entry.path) { entries.push(row.entry.clone()) }
         }
-        entries.sort_by(|a, b| den.explorer.tree_order(a, b))
+        entries.sort_by(|a, b| marrow.explorer.tree_order(a, b))
         let expanded = tree.expanded.clone()
         let list = explorer_listing(move entries, mut expanded, "", tree.git)
         list.carry_draft(tree.list, edits)

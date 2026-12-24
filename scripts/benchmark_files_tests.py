@@ -83,6 +83,21 @@ class FixtureTests(unittest.TestCase):
 
 
 class ReopenTests(unittest.TestCase):
+    def test_sidecar_discovery_preserves_rust_and_pre_rename_blood_baselines(self):
+        cases = (
+            ("den/undo/rust.json", 8),
+            ("den/undo-blood-v1/old.bin", 12),
+            ("marrow/undo-blood-v1/new.bin", 20),
+            ("marrow/undo/not-rust.json", 32),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for path, size in cases:
+                sidecar = root / path
+                sidecar.parent.mkdir(parents=True, exist_ok=True)
+                sidecar.write_bytes(b"x" * size)
+            self.assertEqual(files.undo_sidecars(root), {"undo/*.json": [8], "undo-blood-v1/*.bin": [12, 20]})
+
     def test_trial_reopens_with_same_file_and_private_state_even_without_sidecar(self):
         fixture = files.Fixture(len(files.BLOCK))
         initial, reopened = MagicMock(), MagicMock()
@@ -90,15 +105,15 @@ class ReopenTests(unittest.TestCase):
         reopened.__enter__.return_value = reopened
         binary = Path("editor")
 
-        def measure(den):
-            self.assertIs(den, initial)
+        def measure(marrow):
+            self.assertIs(marrow, initial)
             work = pty.call_args.args[1]
             with (work / files.bench.FILE).open("r+b") as output:
                 output.write(files.REPLACEMENT)
             return {"startup_ms": 19}
 
-        def check(den, path, used_fixture):
-            self.assertIs(den, reopened)
+        def check(marrow, path, used_fixture):
+            self.assertIs(marrow, reopened)
             self.assertIs(used_fixture, fixture)
             self.assertEqual(path, pty.call_args.args[1] / files.bench.FILE)
             initial.__exit__.assert_called_once()
@@ -117,15 +132,15 @@ class ReopenTests(unittest.TestCase):
         self.assertEqual(result["reopened_undo"]["outcome"], "no-op")
 
     def test_prompt_completion_requires_the_prompt_caret_not_a_suggestion(self):
-        den = MagicMock()
-        den.screen.cursor = SimpleNamespace(x=6, y=4, hidden=False)
-        den.row.side_effect = {4: "   │:w  │", 5: "   │:write  │", files.bench.ROWS - 1: " COMMAND records.txt"}.get
-        self.assertTrue(files.command_frame(den, ":w"))
-        den.screen.cursor.x = 5
-        self.assertFalse(files.command_frame(den, ":w"))
-        den.screen.cursor.x = 6
-        den.screen.cursor.hidden = True
-        self.assertFalse(files.command_frame(den, ":w"))
+        marrow = MagicMock()
+        marrow.screen.cursor = SimpleNamespace(x=6, y=4, hidden=False)
+        marrow.row.side_effect = {4: "   │:w  │", 5: "   │:write  │", files.bench.ROWS - 1: " COMMAND records.txt"}.get
+        self.assertTrue(files.command_frame(marrow, ":w"))
+        marrow.screen.cursor.x = 5
+        self.assertFalse(files.command_frame(marrow, ":w"))
+        marrow.screen.cursor.x = 6
+        marrow.screen.cursor.hidden = True
+        self.assertFalse(files.command_frame(marrow, ":w"))
 
 
 class VerdictTests(unittest.TestCase):

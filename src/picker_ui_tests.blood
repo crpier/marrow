@@ -1,4 +1,4 @@
-namespace den.picker_ui;
+namespace marrow.picker_ui;
 
 priv fn fixture_git(directory: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let cmd = std.sys.command("git")
@@ -8,21 +8,21 @@ priv fn fixture_git(directory: str) needs { std.sys.Process, std.test.Asserts } 
     assert out.status is .Code { code: 0 }
 }
 
-priv fn fixture_origin(store: den.buffers.Store, id: den.buffers.Id) -> Origin {
+priv fn fixture_origin(store: marrow.buffers.Store, id: marrow.buffers.Id) -> Origin {
     if store.get(id) is .Some(buffer) {
-        return Origin { pane: den.layout.PaneId { value: 7 }, item: .Some(id),
+        return Origin { pane: marrow.layout.PaneId { value: 7 }, item: .Some(id),
             revision: buffer.revision(), cursor: buffer.editor().cursor() }
     }
-    Origin { pane: den.layout.PaneId { value: 7 } }
+    Origin { pane: marrow.layout.PaneId { value: 7 } }
 }
 
-priv fn candidate(name: str) -> den.picker.Candidate {
-    den.picker.Candidate { target: .File(std.path.OsPath.from_str("/$name")), label: name.clone() }
+priv fn candidate(name: str) -> marrow.picker.Candidate {
+    marrow.picker.Candidate { target: .File(std.path.OsPath.from_str("/$name")), label: name.clone() }
 }
 
 test "picker UI discovers Git once per source and preserves marked intent through failure, cancel and resume" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("den-picker-ui")?
+        let tmp = std.r#test.TempDir.with_prefix("marrow-picker-ui")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.sys.Fs.resolve(tmp.path())?
         fixture_git(root)?
@@ -35,7 +35,7 @@ test "picker UI discovers Git once per source and preserves marked intent throug
         std.sys.write_text(b, "beta\n")?
         std.sys.write_text(std.path.join(root, ".gitignore"), "ignored.txt\nother/\n")?
         std.sys.write_text(std.path.join(root, "ignored.txt"), "not found\n")?
-        let store = den.buffers.Store.new()
+        let store = marrow.buffers.Store.new()
         let id = store.open("")?
         assert store.handle(id, .Text("i")) && store.handle(id, .Text("unsaved")) && store.handle(id, .Escape)
         let origin = fixture_origin(store, id)
@@ -43,7 +43,7 @@ test "picker UI discovers Git once per source and preserves marked intent throug
         assert command("files ") == .Some(.Files) && command("buffers") == .Some(.Buffers)
         assert command("files arg").is_none() && shortcut('f') == .Some(.Files)
         assert shortcut(' ') == .Some(.Buffers) && shortcut('r') == .Some(.Resume)
-        let .Discover(work) = c.launch(.Files, den.project.Facts { launch: root.clone() }, origin, store) else { assert false; return }
+        let .Discover(work) = c.launch(.Files, marrow.project.Facts { launch: root.clone() }, origin, store) else { assert false; return }
         assert c.handle(.Paste("set"), 4, origin) is .Stay
         assert c.handle(.Edit(.Enter), 4, origin) is .Stay
         assert c.install(work.ticket, work.run(store, [id])?)
@@ -78,29 +78,29 @@ test "picker UI discovers Git once per source and preserves marked intent throug
         assert c.handle(.Edit(.Escape), 4, origin) is .Stay && c.picker().mark_count() == 2
         assert !c.finish(below, .None)
         assert c.handle(.Control('c'), 4, origin) is .Closed
-        let .Discover(resume) = c.launch(.Resume, den.project.Facts { launch: other.clone(), pin: other.clone() }, origin, store)
+        let .Discover(resume) = c.launch(.Resume, marrow.project.Facts { launch: other.clone(), pin: other.clone() }, origin, store)
             else { assert false; return }
         assert resume.source is .Files(scope) && scope.directory() == root
         assert !c.install(work.ticket, []) && c.install(resume.ticket, resume.run(store, [id])?)
         assert c.editor().text() == "setmissing" && c.picker().mark_count() == 1
         assert c.problem().contains("Results changed")
         assert store.get(id) is .Some(buffer) && buffer.editor().text() == "unsaved" && buffer.editor().cursor() == origin.cursor
-        assert den.picker.buffer_ids(store, id).len() == 1
+        assert marrow.picker.buffer_ids(store, id).len() == 1
     }
 }
 
 test "picker UI offers filesystem fallback without implicitly walking outside Git" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("den-picker-fallback-ui")?
+        let tmp = std.r#test.TempDir.with_prefix("marrow-picker-fallback-ui")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.sys.Fs.resolve(tmp.path())?
         std.sys.write_text(tmp.join("one.txt")?, "outside Git\n")?
-        let store = den.buffers.Store.new()
-        let origin = Origin { pane: den.layout.PaneId { value: 1 } }
+        let store = marrow.buffers.Store.new()
+        let origin = Origin { pane: marrow.layout.PaneId { value: 1 } }
         let c = Controller.new()
-        let .Discover(git) = c.launch(.Files, den.project.Facts { launch: root.clone() }, origin, store)
+        let .Discover(git) = c.launch(.Files, marrow.project.Facts { launch: root.clone() }, origin, store)
             else { assert false; return }
-        let error = try { let _ = git.run(store, [])?; "" } catch { den.picker.Error { message } => message.clone() }
+        let error = try { let _ = git.run(store, [])?; "" } catch { marrow.picker.Error { message } => message.clone() }
         assert error.contains("No Git worktree") && c.reject(git.ticket, error)
         assert c.handle(.Paste("one"), 4, origin) is .Stay && c.picker().count() == 0
         let .Discover(files) = c.handle(.Control('f'), 4, origin) else { assert false; return }
@@ -112,7 +112,7 @@ test "picker UI offers filesystem fallback without implicitly walking outside Gi
 
 test "picker UI uses the modal editor with independent drafts, regex rejection and escaped input containment" {
     let c = Controller.new()
-    let origin = Origin { pane: den.layout.PaneId { value: 3 } }
+    let origin = Origin { pane: marrow.layout.PaneId { value: 3 } }
     let w = c.begin(.Recent, origin)
     assert c.install(w.ticket, [candidate("alpha.txt"), candidate("beta.txt")])
     assert c.handle(key(terminal.KEY_DOWN, 0).unwrap_or(.Edit(.Up)), 4, origin) is .Stay
@@ -142,17 +142,17 @@ test "picker UI uses the modal editor with independent drafts, regex rejection a
 
 test "picker UI maps buffer focus separately from split and never edits the live buffer during preview" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("den-picker-buffer-ui")?
+        let tmp = std.r#test.TempDir.with_prefix("marrow-picker-buffer-ui")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("working.txt")?
         std.sys.write_text(path, "disk\n")?
-        let store = den.buffers.Store.new()
+        let store = marrow.buffers.Store.new()
         let first = store.open("")?
         let second = store.open(path)?
         assert store.replace_range(second, 0, 0, 4, "live", 2)
         let origin = fixture_origin(store, first)
         let c = Controller.new()
-        let .Discover(bufs) = c.launch(.Buffers, den.project.Facts { launch: "" }, origin, store) else { assert false; return }
+        let .Discover(bufs) = c.launch(.Buffers, marrow.project.Facts { launch: "" }, origin, store) else { assert false; return }
         assert c.install(bufs.ticket, bufs.run(store, [first, second])?)
         let .Some(req) = c.preview_request(4) else { assert false; return }
         let old = req.read(store, [first, second], 4)?
@@ -181,20 +181,20 @@ test "picker UI maps buffer focus separately from split and never edits the live
 
 test "picker UI preflights every marked location but opens a file once and keeps the first destination" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("den-picker-batch-locations")?
+        let tmp = std.r#test.TempDir.with_prefix("marrow-picker-batch-locations")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("same.txt")?
         std.sys.write_text(path, "first\nsecond\n")?
-        let store = den.buffers.Store.new()
+        let store = marrow.buffers.Store.new()
         let id = store.open("")?
         let origin = fixture_origin(store, id)
         let c = Controller.new()
         let work = c.begin(.Locations, origin)
         let target = std.path.OsPath.from_str(path)
-        let first = den.picker.Location { path: target.clone(), line: 0, column: 1, expected: "first" }
-        let second = den.picker.Location { path: target.clone(), line: 1, column: 2, expected: "second" }
-        assert c.install(work.ticket, [den.picker.Candidate { target: .Location(move first), label: "same.txt" },
-            den.picker.Candidate { target: .Location(move second), label: "same.txt" }])
+        let first = marrow.picker.Location { path: target.clone(), line: 0, column: 1, expected: "first" }
+        let second = marrow.picker.Location { path: target.clone(), line: 1, column: 2, expected: "second" }
+        assert c.install(work.ticket, [marrow.picker.Candidate { target: .Location(move first), label: "same.txt" },
+            marrow.picker.Candidate { target: .Location(move second), label: "same.txt" }])
         assert c.handle(.Edit(.Tab), 4, origin) is .Stay && c.handle(.Edit(.Tab), 4, origin) is .Stay
         let .Commit(open) = c.handle(.Edit(.Enter), 4, origin) else { assert false; return }
         assert open.intent is .Open(plan) && plan.mode == .Current && plan.targets().len == 2
@@ -213,19 +213,19 @@ test "picker UI preflights every marked location but opens a file once and keeps
 
 test "picker UI submits project grep, preserves filter drafts across options and refuses stale live hits" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("den-picker-grep-ui")?
+        let tmp = std.r#test.TempDir.with_prefix("marrow-picker-grep-ui")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.sys.Fs.resolve(tmp.path())?
         fixture_git(root)?
         let path = tmp.join("match.rs")?
         std.sys.write_text(path, "let disk = NeedLE;\n")?
-        let store = den.buffers.Store.new()
+        let store = marrow.buffers.Store.new()
         let origin_id = store.open("")?
         let hidden = store.open(path)?
         assert store.replace_range(hidden, 0, 0, 18, "let live = Needle;", 0)
         let origin = fixture_origin(store, origin_id)
         let c = Controller.new()
-        assert c.launch(.Grep(.Literal), den.project.Facts { launch: root.clone() }, origin, store) is .Stay
+        assert c.launch(.Grep(.Literal), marrow.project.Facts { launch: root.clone() }, origin, store) is .Stay
         assert c.grep_prompt().is_some() && c.editor().mode() is .Insert
         assert c.handle(.Paste("Needle"), 0, origin) is .Stay
         let .Discover(grep) = c.handle(.Edit(.Enter), 0, origin) else { assert false; return }

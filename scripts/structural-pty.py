@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Blood and JS/JSX structural objects in a real Den PTY from a foreign cwd."""
+"""Exercise Blood and JS/JSX structural objects in a real Marrow PTY from a foreign cwd."""
 
 import argparse
 from pathlib import Path
@@ -118,7 +118,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("binary", type=CASES["binary_path"])
     args = cli.parse_args()
-    with tempfile.TemporaryDirectory(prefix="den-structural-pty-") as temp:
+    with tempfile.TemporaryDirectory(prefix="marrow-structural-pty-") as temp:
         for case in cases():
             root = Path(temp) / case.name
             # The existing PTY runner isolates user state and uses a foreign
@@ -131,20 +131,20 @@ def main():
             no_tools = root / "bin"
             no_tools.mkdir()
             env["PATH"] = str(no_tools)
-            env["DEN_LSP"] = "off"
+            env["MARROW_LSP"] = "off"
             for name, content in case.initial.items():
                 (work / name).write_bytes(content)
-            with CASES["Pty"](args.binary, work, case.path, env) as den:
-                den.ready()
+            with CASES["Pty"](args.binary, work, case.path, env) as marrow:
+                marrow.ready()
                 for step in case.steps:
-                    since = len(den.output)
-                    den.send(step.keys)
+                    since = len(marrow.output)
+                    marrow.send(step.keys)
                     if step.notice is not None:
-                        den.see(step.notice[1], since)
-                    den.wait(lambda: CASES["disk_matches"](work, step.disk),
+                        marrow.see(step.notice[1], since)
+                    marrow.wait(lambda: CASES["disk_matches"](work, step.disk),
                              f"saved snapshot after {step.keys!r}")
-                den.send(case.quit_keys)
-                den.finish()
+                marrow.send(case.quit_keys)
+                marrow.finish()
             actual = CASES["disk_bytes"](work)
             assert actual == case.expected, (case.name, actual, case.expected)
             print(f"PASS {case.name}")
