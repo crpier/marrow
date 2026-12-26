@@ -3,22 +3,103 @@ namespace marrow.frontend
 @derive(std.Json)
 priv struct ControlLocation { priv path: str, priv line: u64, priv column: u64, priv description: str }
 @derive(std.Json)
-priv struct ControlList { priv selected: Option<u64>, priv entries: Vec<ControlLocation> }
+priv struct ControlList {
+    @std.Json(omit_empty) priv id: Option<u64> = .None,
+    @std.Json(omit_empty) priv name: Option<str> = .None,
+    priv selected: Option<u64> = .None,
+    priv entries: Vec<ControlLocation> = [],
+}
+@derive(std.Json)
+priv struct ControlSummary { priv id: u64, priv name: str, priv count: u64, priv selected: Option<u64>, priv current: bool }
 
-pub fn Session.control_list(s: Session) -> str {
-    let out = ControlList { selected: .None, entries: [] }
-    if s.workspace.quickfix().list is .Some(list) {
+priv fn control_summaries(w: marrow.windows.Workspace) -> Vec<ControlSummary> {
+    let current = w.named_current()
+    let summaries: Vec<ControlSummary> = []
+    for info in w.named_lists() {
+        let selected: Option<u64> = if info.selected is .Some(row) { .Some(row+1) } else { .None }
+        summaries.push(ControlSummary { id: info.id, name: info.name.clone(), count: info.count, selected, current: current == .Some(info.id) })
+    }
+    move summaries
+}
+
+priv fn control_summary(w: marrow.windows.Workspace, id: u64) -> ControlSummary fails { marrow.control.Problem } {
+    for info in control_summaries(w) { if info.id == id { return info.clone() } }
+    fail marrow.control.problem("unknown Quickfix list")
+}
+
+priv fn ControlList.locations(mut out: ControlList, entries: Vec<marrow.quickfix.Entry>) {
+    for e in entries {
+        out.entries.push(ControlLocation { path: e.path.clone(), line: e.line+1, column: e.column+1, description: e.excerpt.clone() })
+    }
+}
+
+pub fn Session.control_list(s: Session, args: [str]) -> str fails { marrow.control.Problem } {
+    if args[1] == "list" && args.len == 2 { return std.json.encode<Vec<ControlSummary>>(control_summaries(s.workspace)) }
+    if args[1] != "inspect" || !(args.len == 2 || args.len == 4 && args[2] == "--id") {
+        fail marrow.control.problem("expected quickfix list or quickfix inspect [--id ID]")
+    }
+    let target: Option<u64> = if args.len == 4 { .Some(control_number(args[3])?) } else { s.workspace.named_current() }
+    let out = ControlList {}
+    if target is .Some(id) {
+        let info = control_summary(s.workspace, id)?
+        let .Some(entries) = s.workspace.named_entries(id) else { fail marrow.control.problem("unknown Quickfix list") }
+        out.id = .Some(id)
+        out.name = .Some(move info.name)
+        out.selected = info.selected
+        out.locations(entries)
+    } else if s.workspace.quickfix().list is .Some(list) {
         out.selected = .Some(list.row()+1)
-        for e in list.entries {
-            out.entries.push(ControlLocation { path: e.path.clone(), line: e.line+1, column: e.column+1, description: e.excerpt.clone() })
-        }
+        out.locations(list.entries)
     }
     std.json.encode<ControlList>(out)
 }
 
-pub fn Session.control_pin(mut s: Session, t: TerminalUi, input: str, append: bool) fails { marrow.control.Problem } {
+priv fn Session.control_activate(mut s: Session, id: u64, tab: u64) fails { marrow.control.Problem, marrow.windows.NamedError } {
+    for target in s.workspace.tab_ids() {
+        if target.number() != tab { continue }
+        // Only change the workspace index for this operation. Do not bind
+        // the frontend to another document, even on a failed activation.
+        let original = s.workspace.active_tab()
+        let _ = s.workspace.focus_tab(target)
+        defer { let _ = s.workspace.focus_tab(original) }
+        s.workspace.named_activate(id)?
+        return
+    }
+    fail marrow.control.problem("unknown tab")
+}
+
+pub fn Session.control_quickfix(mut s: Session, t: TerminalUi, args: [str]) -> str fails { marrow.control.Problem } {
+    try {
+        if args.len == 3 && args[1] is "set" | "append" {
+            let append = args[1] == "append"
+            let target: Option<u64> = if append { s.workspace.named_current() } else { .None }
+            return s.control_pin(t, args[2], append, target)?
+        }
+        if args.len == 4 && args[1] == "create" && args[2] == "--name" {
+            let id = s.workspace.named_create(args[3])?
+            return "{\"ok\":true,\"id\":$id}"
+        }
+        if args.len < 4 || args[2] != "--id" { fail marrow.control.problem("expected Quickfix action with --id ID") }
+        let id = control_number(args[3])?
+        match args[1] {
+            "append" if args.len == 5 => return s.control_pin(t, args[4], true, .Some(id))?,
+            "rename" if args.len == 6 && args[4] == "--name" => s.workspace.named_rename(id, args[5])?,
+            "delete" if args.len == 4 => s.workspace.named_delete(id)?,
+            "activate" if args.len == 4 => s.workspace.named_activate(id)?,
+            "activate" if args.len == 6 && args[4] == "--tab" => s.control_activate(id, control_number(args[5])?)?,
+            _ => fail marrow.control.problem("unknown Quickfix action or invalid arguments"),
+        }
+        "{\"ok\":true}"
+    } catch {
+        marrow.control.Problem { message, .. } => fail marrow.control.problem(message),
+        e => fail marrow.control.problem(e.message()),
+    }
+}
+
+priv fn Session.control_pin(mut s: Session, t: TerminalUi, input: str, append: bool, target: Option<u64>) -> str
+    fails { marrow.control.Problem, marrow.windows.NamedError } {
     let rows = try { std.json.decode<Vec<ControlLocation>>(input)? } catch { _ => fail marrow.control.problem("expected JSON locations: path, line, column, description") }
-    let existing = if append && s.workspace.quickfix().list is .Some(list) { list.entries.len() } else { 0 }
+    let existing = if append && target.is_none() && s.workspace.quickfix().list is .Some(list) { list.entries.len() } else { 0 }
     if rows.is_empty() || existing + rows.len() > marrow.quickfix.MAX_ENTRIES { fail marrow.control.problem("expected 1 to 4096 Quickfix entries in total") }
     let entries: Vec<marrow.quickfix.Entry> = []
     for row in rows {
@@ -37,6 +118,11 @@ pub fn Session.control_pin(mut s: Session, t: TerminalUi, input: str, append: bo
         }
         entries.push(move entry)
     }
+    if target is .Some(id) {
+        let info = control_summary(s.workspace, id)?
+        let (added, skipped) = s.workspace.named_append(id, move entries)?
+        return "{\"ok\":true,\"id\":$id,\"name\":${std.json.encode<str>(info.name)},\"added\":$added,\"skipped\":$skipped}"
+    }
     let q = s.workspace.take_quickfix()
     if append && move q.list.take() is .Some(list) {
         list.append(move entries)
@@ -44,4 +130,5 @@ pub fn Session.control_pin(mut s: Session, t: TerminalUi, input: str, append: bo
         q.epoch += 1
     } else { q.pin(move entries) }
     s.workspace.put_quickfix(move q)
+    "{\"ok\":true}"
 }
