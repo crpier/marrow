@@ -2,8 +2,8 @@ namespace marrow.windows
 
 // One canonical collection per instance. History only remembers its ID;
 // each tab materializes a reader for its current list, never a second history.
-priv const MAX_NAMED: u64 = 128
-priv const NAMED_BYTES: u64 = 32 * 1024 * 1024
+pub const MAX_NAMED: u64 = 128
+pub const NAMED_BYTES: u64 = 32 * 1024 * 1024
 
 pub struct NamedInfo { pub id: u64, pub name: str, pub count: u64, pub selected: Option<u64> }
 @derive(Copy)
@@ -49,8 +49,8 @@ pub fn Workspace.named_find(w: Workspace, name: str) -> Option<u64> {
     .None
 }
 
-priv fn valid_name(name: str) -> bool {
-    !name.is_empty() && name.len() <= 256 && !terminal.has_term_hazard(name) &&
+pub fn valid_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 256 && name.trim_view() == name && !terminal.has_term_hazard(name) &&
         !name.contains("\n") && !name.contains("\r") && !name.contains("\t")
 }
 
@@ -158,4 +158,52 @@ pub fn Workspace.named_relocate(mut w: Workspace, id: u64, moves: [(u64, u64)]) 
     let .Some(i) = w.named_index(id) else { return }
     for (row, line) in moves { w.named[i].entries[row].line = line }
     for tab in 0..w.tabs.len() { w.tabs[tab].quickfix.named_relocate(id, moves) }
+}
+
+pub fn Workspace.snapshot_named(w: Workspace) -> NamedSnapshot {
+    let saved = NamedSnapshot { next_id: w.next_named, lists: w.named.clone() }
+    for t in w.tabs {
+        let tab = NamedTab { current: t.quickfix.named_id() }
+        for item in w.named {
+            if !item.entries.is_empty() && t.quickfix.named_row(item.id) is .Some(row) {
+                tab.positions.push((item.id, row))
+            }
+        }
+        saved.tabs.push(move tab)
+    }
+    move saved
+}
+
+// Validate before installing any reader. Empty tab metadata is also valid
+// for legacy layouts that predate named lists.
+pub fn Workspace.restore_named(mut w: Workspace, move saved: NamedSnapshot) -> bool {
+    if !w.named.is_empty() || saved.next_id == 0 || saved.lists.len() > MAX_NAMED { return false }
+    if !saved.tabs.is_empty() && saved.tabs.len() != w.tabs.len() { return false }
+    let names: Set<str> = Set.new()
+    let sizes: Map<u64, u64> = Map.new()
+    let bytes = 0u64
+    for item in saved.lists {
+        if item.id == 0 || item.id >= saved.next_id || sizes.contains(item.id) ||
+            !valid_name(item.name) || !names.insert(std.text.lower(item.name)) ||
+            item.entries.len() > marrow.quickfix.MAX_ENTRIES { return false }
+        sizes.insert(item.id, item.entries.len())
+        bytes += total_bytes(item.entries.view_of())
+        if bytes > NAMED_BYTES { return false }
+    }
+    for tab in saved.tabs {
+        if tab.current is .Some(id) && !sizes.contains(id) { return false }
+        let seen: Set<u64> = Set.new()
+        for (id, row) in tab.positions {
+            if row >= (sizes.lookup(id) ?? 0) || !seen.insert(id) { return false }
+        }
+    }
+    w.next_named = saved.next_id
+    w.named = move saved.lists
+    for i in 0..saved.tabs.len() {
+        for (id, row) in saved.tabs[i].positions { w.tabs[i].quickfix.remember(id, row) }
+        if saved.tabs[i].current is .Some(id) && w.named_index(id) is .Some(index) {
+            w.tabs[i].quickfix.activate(w.named[index])
+        }
+    }
+    true
 }
