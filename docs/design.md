@@ -9,6 +9,8 @@ Use this as a map of the intended editor. The [README](../README.md) describes t
 3. **One modal editing language wherever there is editable text.** A command line, picker query, or future commit message should not need a second set of movement and editing rules. An input opens in Insert; Escape normally leaves Insert/Visual first, then dismisses from Normal; a submitted file-local search awaiting its result is an exception because Escape cancels it immediately. The bottom-left is the single place to look for the active input's mode. List navigation remains list navigation; not every widget is a text editor.
 4. **Keep text safe and interaction fast.** Preserve graphemes, LF/CRLF, and final-newline bytes. Related edits undo together. Do not replace dirty in-memory text with external changes. Expensive work belongs off the editing path, with bounded work and stale results rejected. Future terminal overload should slow the producer rather than drop output or stall editing.
 
+**Agreed appearance target — Blood-only picker accent.** Give `.blood` a distinctive red suffix in [picker filenames](appearance.md) rather than adopting the proposed language-wide extension palette. Existing icon colors are independent.
+
 ## Architecture review direction
 
 **Preference — deep modules with narrow interfaces in Blood.** A caller should be able to request an editing action without knowing every step needed to keep other windows, search results and navigation in sync. Judge depth by the rules a module hides from callers and the behavior tests can exercise through its interface.
