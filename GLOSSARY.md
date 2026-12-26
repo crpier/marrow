@@ -8,11 +8,11 @@ Shared vocabulary for Marrow's editing and workspace experience.
 One running editor containing one or more tabs. Its launch directory need not be the project root for every view.
 
 **Tab**:
-One view of the work in a Marrow instance, with its own window layout and set of open items.
+One view of the work in a Marrow instance, with its own window layout and access to the instance’s document buffers.
 _Avoid_: Buffer tab (for a label that just switches items)
 
 **Open item**:
-A buffer or persistent tool that belongs to a tab and can be shown in one of its windows. An open item need not be displayed in any window.
+A buffer or persistent tool available to show in a window. An open item need not be displayed in any window.
 
 **Pane**:
 A slot in the tiled workspace layout.
