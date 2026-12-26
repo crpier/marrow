@@ -1,15 +1,15 @@
 namespace marrow.frontend
 
-struct RefactorUi {
-    phase: Option<RefactorPhase> = .None,
-    draining: bool = false,
-    name: str = "",
-    pending: Option<EditCheck> = .None,
-    group: Vec<RenameMember> = [],
-    root: str = "",
+priv struct RefactorUi {
+    priv phase: Option<RefactorPhase> = .None,
+    priv draining: bool = false,
+    priv name: str = "",
+    priv pending: Option<EditCheck> = .None,
+    priv group: Vec<RenameMember> = [],
+    priv root: str = "",
 }
 
-enum RefactorPhase {
+pub enum RefactorPhase {
     Naming { origin: marrow.windows.DocumentOrigin, prompt: marrow.prompt.Prompt },
     Waiting,
     Preview(EditReview),
@@ -18,16 +18,16 @@ enum RefactorPhase {
 }
 
 @derive(Copy)
-struct ReviewCursor { selected: u64 = 0, top: u64 = 0, shown: bool = false }
+pub struct ReviewCursor { priv selected: u64 = 0, priv top: u64 = 0, priv shown: bool = false }
 
-struct EditReview {
-    query: LspQuery,
-    epoch: u64,
-    proposals: Vec<EditProposal>,
-    cursor: ReviewCursor = ReviewCursor {},
+priv struct EditReview {
+    priv query: LspQuery,
+    priv epoch: u64,
+    priv proposals: Vec<EditProposal>,
+    priv cursor: ReviewCursor = ReviewCursor {},
 }
 
-fn Session.start_refactor(mut s: Session, rename: bool, now: u64) {
+pub fn Session.start_refactor(mut s: Session, rename: bool, now: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let language = marrow.lsp.Language.for_path(buffer.path())
     if s.lsp.enabled && language == .Some(.Blood) {
@@ -52,7 +52,7 @@ fn Session.start_refactor(mut s: Session, rename: bool, now: u64) {
     } else { s.request_refactor(.Actions, "", now) }
 }
 
-fn Session.request_refactor(mut s: Session, kind: LspCommand, move name: str, now: u64) {
+priv fn Session.request_refactor(mut s: Session, kind: LspCommand, move name: str, now: u64) {
     s.lookup_language(kind, now)
     if s.lsp.runtime.current() is .Some(query) && query.command == kind {
         s.refactor.phase = .Some(.Waiting)
@@ -62,7 +62,7 @@ fn Session.request_refactor(mut s: Session, kind: LspCommand, move name: str, no
     s.refactor.draining = true
 }
 
-fn Session.cancel_refactor(mut s: Session) {
+pub fn Session.cancel_refactor(mut s: Session) {
     if s.refactor.phase.is_none() { return }
     if s.refactor.phase is .Some(.Checking { .. }) ||
         (s.refactor.phase is .Some(.Waiting) && s.lsp.runtime.current().is_some()) {
@@ -73,7 +73,7 @@ fn Session.cancel_refactor(mut s: Session) {
     if move s.refactor.phase.take() is .Some(.Naming { prompt, .. }) { s.detach_prompt(mut prompt) }
 }
 
-fn valid_rename_name(text: str) -> bool {
+priv fn valid_rename_name(text: str) -> bool {
     if text.is_empty() || terminal.has_term_hazard(text) { return false }
     let at = 0u64
     while at < text.len() {
@@ -84,7 +84,7 @@ fn valid_rename_name(text: str) -> bool {
     true
 }
 
-fn Session.refactor_input(mut s: Session, event: terminal.Event, input: [u8], now: u64) -> bool needs { std.sys.Fs } {
+pub fn Session.refactor_input(mut s: Session, event: terminal.Event, input: [u8], now: u64) -> bool needs { std.sys.Fs } {
     if s.refactor.phase.is_none() { return false }
     let handled = event is .Key { kind, .. } && kind != terminal.KEY_RELEASE || event is .Paste { .. }
     if !handled { return true }
@@ -140,7 +140,7 @@ fn Session.refactor_input(mut s: Session, event: terminal.Event, input: [u8], no
     true
 }
 
-fn ReviewCursor.move_selection(mut cursor: ReviewCursor, code: u32, count: u64) {
+pub fn ReviewCursor.move_selection(mut cursor: ReviewCursor, code: u32, count: u64) {
     if count == 0 { return }
     let before = cursor.selected
     if code == 'j' || code == terminal.KEY_DOWN { cursor.selected = std.num.min(count - 1, cursor.selected + 1) }
@@ -150,7 +150,7 @@ fn ReviewCursor.move_selection(mut cursor: ReviewCursor, code: u32, count: u64) 
     if cursor.selected != before { cursor.shown = false }
 }
 
-fn Session.preview_refactor_input(mut s: Session, move review: EditReview, event: terminal.Event, now: u64) {
+priv fn Session.preview_refactor_input(mut s: Session, move review: EditReview, event: terminal.Event, now: u64) {
     if event is .Key { code, mods, kind, .. } && no_modifier(mods) {
         let rename = review.query.command == .Rename
         if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS && review.cursor.shown {
@@ -166,7 +166,7 @@ fn Session.preview_refactor_input(mut s: Session, move review: EditReview, event
     s.refactor.phase = .Some(.Preview(move review))
 }
 
-fn Session.edit_target(s: Session, file: marrow.lsp.DocumentEdits, source: Option<LspRevision>) -> bool {
+priv fn Session.edit_target(s: Session, file: marrow.lsp.DocumentEdits, source: Option<LspRevision>) -> bool {
     if source is .Some(stamp) && file.disk.is_none() {
         return s.buffers.get(stamp.id) is .Some(buffer) && buffer.path() == file.path &&
             buffer.revision() == stamp.revision && stamp.revision == file.revision &&
@@ -175,14 +175,14 @@ fn Session.edit_target(s: Session, file: marrow.lsp.DocumentEdits, source: Optio
     source.is_none() && file.disk.is_some() && s.buffers.by_path(file.path).is_none()
 }
 
-fn Session.proposal_current(s: Session, proposal: EditProposal) -> bool {
+priv fn Session.proposal_current(s: Session, proposal: EditProposal) -> bool {
     for i in 0..proposal.plan.files.len() {
         if !s.edit_target(proposal.plan.files[i], proposal.sources[i]) { return false }
     }
     true
 }
 
-fn Session.install_edit_review(mut s: Session, query: LspQuery, epoch: u64, move proposals: Vec<EditProposal>, shell: bool,
+pub fn Session.install_edit_review(mut s: Session, query: LspQuery, epoch: u64, move proposals: Vec<EditProposal>, shell: bool,
     now: u64) -> bool {
     if !s.waiting_for_refactor(query) { return false }
     let current = s.finish_inspection(query, shell)
@@ -204,11 +204,11 @@ fn Session.install_edit_review(mut s: Session, query: LspQuery, epoch: u64, move
     true
 }
 
-fn Session.waiting_for_refactor(s: Session, query: LspQuery) -> bool {
+pub fn Session.waiting_for_refactor(s: Session, query: LspQuery) -> bool {
     s.refactor.phase is .Some(.Waiting) && s.lsp.runtime.owns(query)
 }
 
-fn Session.confirm_refactor(mut s: Session, query: LspQuery, epoch: u64, move proposal: EditProposal, now: u64) {
+priv fn Session.confirm_refactor(mut s: Session, query: LspQuery, epoch: u64, move proposal: EditProposal, now: u64) {
     if epoch != s.lsp.runtime.epoch || s.lsp.runtime.workspace.is_none() || !query.origin.same_caret(s.document_origin()) || !s.proposal_current(proposal) {
         s.recall_notice("Refactor canceled: buffer or language workspace changed", now)
         return
@@ -230,7 +230,7 @@ fn Session.confirm_refactor(mut s: Session, query: LspQuery, epoch: u64, move pr
     s.notify("Checking refactor targets…", now)
 }
 
-fn Session.send_edit_check(mut s: Session, work: std.sync.Channel<LspWork>, now: u64) {
+pub fn Session.send_edit_check(mut s: Session, work: std.sync.Channel<LspWork>, now: u64) {
     let .Some(check) = s.refactor.pending.take() else { return }
     match move work.try_send(.CheckEdits(move check)) {
         .Err { error: .Full { item: .CheckEdits(back) } } => s.refactor.pending = .Some(move back),
@@ -239,7 +239,7 @@ fn Session.send_edit_check(mut s: Session, work: std.sync.Channel<LspWork>, now:
     }
 }
 
-fn Session.finish_edit_check(mut s: Session, query: LspQuery, epoch: u64, move result: Result<Vec<CheckedEdit>, str>,
+pub fn Session.finish_edit_check(mut s: Session, query: LspQuery, epoch: u64, move result: Result<Vec<CheckedEdit>, str>,
     shell: bool, now: u64) -> bool needs { std.sys.Fs } {
     if !(s.refactor.phase is .Some(.Checking { query: checked, epoch: checked_epoch }) &&
         checked.generation == query.generation && checked_epoch == epoch) { return false }

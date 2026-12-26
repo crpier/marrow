@@ -31,7 +31,7 @@ pub fn Key.named(name: str) -> Option<Key> {
     }
 }
 
-fn Key.symbol(key: Key) -> view str {
+pub fn Key.symbol(key: Key) -> view str {
     match key {
         .Text(text) => text,
         .Left => "h", .Right => "l", .Up => "k", .Down => "j",
@@ -43,18 +43,18 @@ fn Key.symbol(key: Key) -> view str {
 }
 
 @derive(Copy)
-struct YankEndpoints { first: u64, last: u64 }
+priv struct YankEndpoints { priv first: u64, priv last: u64 }
 
-enum YankRegion {
+pub enum YankRegion {
     Linear { span: SelectedSpan, linewise: bool },
     // Store only nonempty spans from the copying pass: a block copies whole
     // graphemes (including tabs), not its virtual columns on short rows.
     Block(Vec<SelectedSpan>),
 }
 
-struct YankFeedback { shape: YankRegion, request: Option<u64> }
+pub struct YankFeedback { priv shape: YankRegion, priv request: Option<u64> }
 
-struct KeyYank { endpoints: YankEndpoints, generation: u64, feedback: Option<YankFeedback> }
+priv struct KeyYank { priv endpoints: YankEndpoints, priv generation: u64, priv feedback: Option<YankFeedback> }
 
 pub struct Editor {
     priv storage: marrow.text_store.Text,
@@ -106,37 +106,37 @@ pub fn Editor.new(move text: str) -> Editor {
     Editor.from_open_text(move text, move history)
 }
 
-fn Editor.bounded(move text: str, byte_limit: u64) -> Editor {
+pub fn Editor.bounded(move text: str, byte_limit: u64) -> Editor {
     assert text.len() <= byte_limit
     let editor = Editor.new(move text)
     editor.byte_limit = byte_limit
     move editor
 }
 
-fn Editor.snapshot(move text: str) -> Editor {
+pub fn Editor.snapshot(move text: str) -> Editor {
     let editor = Editor.new(move text)
     editor.read_only = true
     move editor
 }
 
-fn Editor.web_snapshot(move text: str) -> Editor {
+pub fn Editor.web_snapshot(move text: str) -> Editor {
     let editor = Editor.from_open_text(move text, marrow.history.History.new(""))
     editor.read_only = true
     move editor
 }
 
-fn Editor.reader(move text: str, move literal_ranges: Vec<marrow.markdown.Range>, move tables: Vec<marrow.markdown.Table> = []) -> Editor {
+pub fn Editor.reader(move text: str, move literal_ranges: Vec<marrow.markdown.Range>, move tables: Vec<marrow.markdown.Table> = []) -> Editor {
     Editor { storage: marrow.text_store.Text.new(move text), read_only: true, literal_ranges: move literal_ranges, tables: move tables,
         newline: "\n", indentation: .Default, history: marrow.history.History.new("") }
 }
 
-fn Editor.verbatim(e: Editor) -> marrow.display_rows.Blocks from { e } {
+pub fn Editor.verbatim(e: Editor) -> marrow.display_rows.Blocks from { e } {
     marrow.display_rows.Blocks { literal: e.literal_ranges.view_of(), tables: e.tables.view_of() }
 }
 
 // Only for construction with a tree built or restored from these very bytes.
 // Adoption of arbitrary trees into existing editors uses install_history.
-fn Editor.from_open_text(move text: str, move history: marrow.history.History) -> Editor {
+priv fn Editor.from_open_text(move text: str, move history: marrow.history.History) -> Editor {
     let newline = detect_newline(text)
     let indentation = detect_indentation(text)
     Editor { storage: marrow.text_store.Text.new(move text), newline, indentation, history: move history }
@@ -144,7 +144,7 @@ fn Editor.from_open_text(move text: str, move history: marrow.history.History) -
 
 // The store builds pieces and history from these exact disk bytes before
 // publishing the editor. Read the original bytes for newline and indent style.
-fn Editor.from_disk_snapshot(text: str, move storage: marrow.text_store.Text, move history: marrow.history.History) -> Editor {
+pub fn Editor.from_disk_snapshot(text: str, move storage: marrow.text_store.Text, move history: marrow.history.History) -> Editor {
     Editor { storage: move storage, newline: detect_newline(text), indentation: detect_indentation(text),
         history: move history }
 }
@@ -192,7 +192,7 @@ pub fn Editor.swap_bank(mut e: Editor, move bank: Bank) -> Bank {
 
 /// The unfinished Normal or Visual command; empty on completion, cancellation or in Insert.
 pub fn Editor.pending(e: Editor) -> str { e.command.echo.clone() }
-fn Editor.line_ending(e: Editor) -> view str { e.newline }
+pub fn Editor.line_ending(e: Editor) -> view str { e.newline }
 
 /// Returns false for an unsupported key or suffix. An accepted prefix or a recognized
 /// command that cannot act is a no-op (apart from keeping or clearing pending input).
@@ -201,7 +201,7 @@ pub fn Editor.handle(mut e: Editor, key: Key) -> bool {
     e.dispatch(key)
 }
 
-fn Editor.dispatch(mut e: Editor, key: Key) -> bool {
+pub fn Editor.dispatch(mut e: Editor, key: Key) -> bool {
     e.macros.search = .None
     e.macros.placement = .None
     e.macros.turns.clear()
@@ -214,7 +214,7 @@ fn Editor.dispatch(mut e: Editor, key: Key) -> bool {
     answer
 }
 
-fn Editor.begin_changes(mut e: Editor) {
+pub fn Editor.begin_changes(mut e: Editor) {
     e.key_yank = .None
     e.function_miss = .None
     e.swap_miss = .None
@@ -224,12 +224,12 @@ fn Editor.begin_changes(mut e: Editor) {
 
 /// Inclusive source endpoints of a successful yank in the last dispatch.
 /// An edit after a yank in a macro supersedes it.
-fn Editor.key_yank(e: Editor) -> Option<YankEndpoints> {
+pub fn Editor.key_yank(e: Editor) -> Option<YankEndpoints> {
     let yank = e.key_yank?
     if yank.generation == e.text_revision { .Some(yank.endpoints) } else { .None }
 }
 
-fn Editor.take_yank_feedback(mut e: Editor) -> Option<YankFeedback> {
+pub fn Editor.take_yank_feedback(mut e: Editor) -> Option<YankFeedback> {
     let .Some(yank) = move e.key_yank.take() else { return .None }
     if yank.generation != e.text_revision { return .None }
     let feedback = yank.feedback.take()
@@ -250,7 +250,7 @@ pub fn Editor.cancel_pending(mut e: Editor) {
 /// Change is swallowing its attempted Insert body (until Escape or Ctrl-c).
 pub fn Editor.discarding_clipboard_change(e: Editor) -> bool { e.rejected_clipboard_change }
 
-fn Editor.handle_key(mut e: Editor, key: Key) -> bool {
+pub fn Editor.handle_key(mut e: Editor, key: Key) -> bool {
     if e.rejected_clipboard_change {
         if key is .Escape | .Cancel { e.rejected_clipboard_change = false }
         return true
@@ -283,7 +283,7 @@ pub fn Editor.replace_range(mut e: Editor, start: u64, end: u64, text: str, care
 }
 
 // A Normal splice commits immediately; an Insert splice belongs to its open transaction.
-fn Editor.splice(mut e: Editor, start: u64, end: u64, inserted: str, caret: u64) -> bool {
+pub fn Editor.splice(mut e: Editor, start: u64, end: u64, inserted: str, caret: u64) -> bool {
     let range = marrow.text_store.Span { start, end }
     if e.storage.len() - (end - start) + inserted.len() > e.byte_limit || e.storage.range_equals(range, inserted) ||
         !e.explorer_allows(range, inserted) || !e.can_splice_quote_draft(range, inserted, inserted.len()) { return false }
@@ -300,18 +300,18 @@ fn Editor.splice(mut e: Editor, start: u64, end: u64, inserted: str, caret: u64)
     true
 }
 
-fn Editor.clamp_normal(mut e: Editor) {
+pub fn Editor.clamp_normal(mut e: Editor) {
     let at = e.cursor
     if e.storage.at_line_end(at) && !e.storage.at_line_start(at) { e.cursor = e.storage.prev(at) }
 }
 
-fn Editor.move_to(mut e: Editor, at: u64) {
+pub fn Editor.move_to(mut e: Editor, at: u64) {
     e.land(at)
     e.desired_column = .None
     e.display_goal = .None
 }
 
-fn Editor.land(mut e: Editor, at: u64) {
+pub fn Editor.land(mut e: Editor, at: u64) {
     if !(e.mode is .Insert) {
         e.cursor = e.quote_caret(at)
         if e.mode is .Normal { e.clamp_normal() }
@@ -331,7 +331,7 @@ fn Editor.land(mut e: Editor, at: u64) {
     }
 }
 
-fn Editor.move_vertical(mut e: Editor, down: bool, count: u64) {
+pub fn Editor.move_vertical(mut e: Editor, down: bool, count: u64) {
     let text = e.storage
     let start = text.row_start(e.cursor)
     let target = text.step_lines(start, down, count)
@@ -342,31 +342,8 @@ fn Editor.move_vertical(mut e: Editor, down: bool, count: u64) {
     e.desired_column = .Some(goal)
 }
 
-fn cell_width(grapheme: str, column: u64) -> u64 {
+priv fn cell_width(grapheme: str, column: u64) -> u64 {
     if grapheme == "\t" { 2 - column % 2 } else { std.num.max(1, std.text.grapheme_width(grapheme)) }
-}
-
-fn column_at(text: str, start: u64, end: u64) -> u64 {
-    let at = start
-    let column: u64 = 0
-    while at < end {
-        let next = text.next_grapheme(at)
-        column += cell_width(text[at..next], column)
-        at = next
-    }
-    column
-}
-
-fn offset_at_column(text: str, start: u64, end: u64, goal: u64) -> u64 {
-    let at = start
-    let column: u64 = 0
-    while at < end {
-        let next = text.next_grapheme(at)
-        column += cell_width(text[at..next], column)
-        if column > goal { break }
-        at = next
-    }
-    at
 }
 
 priv fn repaired_boundary(text: str, floor: u64, at: u64, right: bool) -> u64 {
@@ -382,7 +359,7 @@ priv fn repaired_boundary(text: str, floor: u64, at: u64, right: bool) -> u64 {
     boundary
 }
 
-fn aligned_caret(text: str, at: u64, right: bool) -> u64 {
+priv fn aligned_caret(text: str, at: u64, right: bool) -> u64 {
     let offset = std.num.min(at, text.len())
     if offset == 0 || offset == text.len() { return offset }
     let left = text.byte(offset - 1)
@@ -394,47 +371,38 @@ fn aligned_caret(text: str, at: u64, right: bool) -> u64 {
     repaired_boundary(text, line_start(text, offset), offset, right)
 }
 
-fn floor_boundary(text: str, at: u64) -> u64 { aligned_caret(text, at, false) }
+pub fn floor_boundary(text: str, at: u64) -> u64 { aligned_caret(text, at, false) }
 
-fn grapheme_boundary(text: str, at: u64) -> bool {
+priv fn grapheme_boundary(text: str, at: u64) -> bool {
     at <= text.len() && text.is_char_boundary(at) && floor_boundary(text, at) == at
 }
 
-fn detect_newline(text: str) -> str {
+priv fn detect_newline(text: str) -> str {
     let lf = next_lf(text, 0)
     if lf < text.len() && lf > 0 && text.byte(lf - 1) == 13 { "\r\n" } else { "\n" }
 }
 
-fn next_lf(text: str, at: u64) -> u64 {
+priv fn next_lf(text: str, at: u64) -> u64 {
     std.text.find_byte_in(text, at, text.len(), 10)
 }
 
-fn at_line_start(text: str, at: u64) -> bool {
-    at == 0 || text.byte(at - 1) == 10
-}
-
-fn at_line_end(text: str, at: u64) -> bool {
-    at == text.len() || text.byte(at) == 10 ||
-        (text.byte(at) == 13 && at + 1 < text.len() && text.byte(at + 1) == 10)
-}
-
-fn line_start(text: str, at: u64) -> u64 {
+pub fn line_start(text: str, at: u64) -> u64 {
     let bytes: [u8] = text
     if std.bytes.rfind_byte(bytes[0..at], 10) is .Some(lf) { lf + 1 } else { 0 }
 }
 
-fn line_end(text: str, at: u64) -> u64 {
+pub fn line_end(text: str, at: u64) -> u64 {
     let lf = next_lf(text, at)
     if lf < text.len() && lf > 0 && text.byte(lf - 1) == 13 { lf - 1 } else { lf }
 }
 
-fn line_after(text: str, at: u64) -> u64 {
+pub fn line_after(text: str, at: u64) -> u64 {
     let lf = next_lf(text, at)
     if lf == text.len() { lf } else { lf + 1 }
 }
 
 // `start` and the result are line starts, including the editable EOF line.
-fn step_lines(text: str, start: u64, down: bool, count: u64) -> u64 {
+priv fn step_lines(text: str, start: u64, down: bool, count: u64) -> u64 {
     let at = start
     for _ in 0..count {
         if down {
@@ -449,21 +417,7 @@ fn step_lines(text: str, start: u64, down: bool, count: u64) -> u64 {
     at
 }
 
-fn horizontal(text: str, start: u64, right: bool, count: u64) -> u64 {
-    let at = start
-    for _ in 0..count {
-        if right {
-            if at_line_end(text, at) { break }
-            at = text.next_grapheme(at)
-        } else {
-            if at_line_start(text, at) { break }
-            at = text.prev_grapheme(at)
-        }
-    }
-    at
-}
-
-fn first_nonblank(text: str, start: u64, end: u64) -> u64 {
+priv fn first_nonblank(text: str, start: u64, end: u64) -> u64 {
     let at = start
     while at < end {
         let next = text.next_grapheme(at)

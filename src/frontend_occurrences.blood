@@ -1,17 +1,17 @@
 namespace marrow.frontend
 
-const OCCURRENCE_IDLE_NS: u64 = 150_000_000
-const OCCURRENCE_PREVIEW_NS: u64 = 500_000_000
-const OCCURRENCE_JUMP_NS: u64 = 2_000_000_000
+priv const OCCURRENCE_IDLE_NS: u64 = 150_000_000
+priv const OCCURRENCE_PREVIEW_NS: u64 = 500_000_000
+priv const OCCURRENCE_JUMP_NS: u64 = 2_000_000_000
 
 @derive(Copy, Eq)
-struct OccurrenceMotion { backward: bool, count: u64 }
+priv struct OccurrenceMotion { priv backward: bool, priv count: u64 }
 
-struct OccurrenceRing {
-    origin: marrow.windows.DocumentOrigin,
-    epoch: u64,
+priv struct OccurrenceRing {
+    priv origin: marrow.windows.DocumentOrigin,
+    priv epoch: u64,
     // Empty is a settled miss for this origin, not a reason to poll again.
-    spans: Vec<marrow.search.Span>,
+    priv spans: Vec<marrow.search.Span>,
 }
 
 priv fn Session.occurrence_owner(s: Session, t: TerminalUi) -> bool {
@@ -24,7 +24,7 @@ priv fn Session.occurrence_current(s: Session, t: TerminalUi, ring: OccurrenceRi
         ring.origin.same_caret(s.document_origin())
 }
 
-fn Session.occurrence_paint(s: Session, t: TerminalUi) -> Option<[marrow.search.Span]> from s {
+pub fn Session.occurrence_paint(s: Session, t: TerminalUi) -> Option<[marrow.search.Span]> from s {
     if s.lsp.occurrences is .Some(ring) && s.occurrence_current(t, ring) && !ring.spans.is_empty() {
         .Some(ring.spans.view_of())
     } else { .None }
@@ -32,7 +32,7 @@ fn Session.occurrence_paint(s: Session, t: TerminalUi) -> Option<[marrow.search.
 
 // Cancel pending requests through the same input fence as foreground LSP.
 // A settled ring survives only its own chord and the digits of its count.
-fn Session.occurrence_activity(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) -> bool {
+pub fn Session.occurrence_activity(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) -> bool {
     s.lsp.occurrence_due = now + OCCURRENCE_IDLE_NS
     let .Some(ring) = s.lsp.occurrences else { return false }
     if s.occurrence_current(t, ring) && event is .Key { code, mods, .. } {
@@ -46,11 +46,11 @@ fn Session.occurrence_activity(mut s: Session, t: TerminalUi, event: terminal.Ev
     visible
 }
 
-fn Session.start_occurrence(mut s: Session, motion: Option<OccurrenceMotion>, now: u64) {
+pub fn Session.start_occurrence(mut s: Session, motion: Option<OccurrenceMotion>, now: u64) {
     s.lsp.runtime.request(.Occurrences(motion), s.document_origin(), now, motion.is_some())
 }
 
-fn Session.occurrence_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: u8, pending: str, now: u64) -> bool {
+pub fn Session.occurrence_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: u8, pending: str, now: u64) -> bool {
     if mods != terminal.MOD_CTRL || !(code is 'n' | 'p') || !s.idle_backed_document(t) { return false }
     let .Some(count) = search_count(pending) else { return false }
     if kind != terminal.KEY_PRESS { return true }
@@ -86,14 +86,14 @@ priv fn Session.occurrence_caret(s: Session) -> bool {
     std.text.is_ascii_alpha(byte) || std.text.is_ascii_digit(byte) || byte is '_' | '$' | '#' | '\\' || byte >= 128
 }
 
-fn Session.occurrence_preview_at(s: Session, t: TerminalUi) -> u64 {
+pub fn Session.occurrence_preview_at(s: Session, t: TerminalUi) -> u64 {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return 0 }
     if !s.lsp.runtime.can_preview_occurrences(buffer) || !buffer.editor().pending().is_empty() || !s.occurrence_owner(t) { return 0 }
     if s.lsp.occurrences is .Some(ring) && s.occurrence_current(t, ring) || !s.occurrence_caret() { return 0 }
     s.lsp.occurrence_due
 }
 
-fn Session.fence_occurrences(mut s: Session, t: TerminalUi, generation: std.sync.Atomic<u64>) -> bool {
+pub fn Session.fence_occurrences(mut s: Session, t: TerminalUi, generation: std.sync.Atomic<u64>) -> bool {
     if s.lsp.runtime.current() is .Some(query) && query.command is .Occurrences(_) &&
         (!s.occurrence_owner(t) || !query.origin.same_caret(s.document_origin())) { s.cancel_lsp_lookup(generation) }
     if s.lsp.occurrences is .Some(ring) && !s.occurrence_current(t, ring) {
@@ -104,7 +104,7 @@ fn Session.fence_occurrences(mut s: Session, t: TerminalUi, generation: std.sync
     false
 }
 
-fn Session.finish_occurrences(mut s: Session, t: TerminalUi, query: LspQuery, epoch: u64, spans: [marrow.lsp.ByteSpan]) -> bool {
+pub fn Session.finish_occurrences(mut s: Session, t: TerminalUi, query: LspQuery, epoch: u64, spans: [marrow.lsp.ByteSpan]) -> bool {
     let .Occurrences(motion) = query.command else { return false }
     if !s.lsp.runtime.finish(query) { return false }
     if epoch != s.lsp.runtime.epoch || !(s.lsp.runtime.workspace is .Some(space) && space.epoch == epoch && !space.indexing) ||

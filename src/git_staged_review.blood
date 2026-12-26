@@ -2,24 +2,24 @@ namespace marrow.git
 
 // A read is pinned to one checkout, index and HEAD. The worker checks the
 // resolved OID again after reading; the UI only rechecks metadata, never Git.
-struct StagedStamp {
-    root: str,
-    marker: std.sys.Stat,
-    commit: Option<str>,
-    historical: Option<str> = .None,
-    range: str = "",
-    watched: Vec<StagedWatch>,
+pub struct StagedStamp {
+    priv root: str,
+    priv marker: std.sys.Stat,
+    priv commit: Option<str>,
+    priv historical: Option<str> = .None,
+    priv range: str = "",
+    priv watched: Vec<StagedWatch>,
 }
 
-struct StagedWatch { path: std.path.OsPath, stamp: Option<std.sys.Stat> }
+pub struct StagedWatch { priv path: std.path.OsPath, priv stamp: Option<std.sys.Stat> }
 
-fn StagedWatch.read(path: std.path.OsPath) -> StagedWatch needs { std.sys.Fs } fails { Error } {
+pub fn StagedWatch.read(path: std.path.OsPath) -> StagedWatch needs { std.sys.Fs } fails { Error } {
     let stamp = stat_optional(path)?
     if stamp is .Some(st) && st.kind != .File { fail Error { message: "Unsupported Git metadata path" } }
     StagedWatch { path: path.clone(), stamp }
 }
 
-fn StagedStamp.validate(s: StagedStamp) needs { std.sys.Fs } fails { Error } {
+pub fn StagedStamp.validate(s: StagedStamp) needs { std.sys.Fs } fails { Error } {
     try {
         if std.sys.Fs.resolve(s.root)? != s.root || checkout_marker(s.root)? != s.marker {
             fail stale_staged()
@@ -28,9 +28,9 @@ fn StagedStamp.validate(s: StagedStamp) needs { std.sys.Fs } fails { Error } {
     for entry in s.watched { if stat_optional(entry.path)? != entry.stamp { fail stale_staged() } }
 }
 
-fn stale_staged() -> Error { Error { message: "Git checkout, HEAD or index changed; refresh Staged changes" } }
+priv fn stale_staged() -> Error { Error { message: "Git checkout, HEAD or index changed; refresh Staged changes" } }
 
-fn StagedStamp.recheck(s: StagedStamp, repo: Repository, now: u64)
+pub fn StagedStamp.recheck(s: StagedStamp, repo: Repository, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     check_worktree(repo, now)?
@@ -38,7 +38,7 @@ fn StagedStamp.recheck(s: StagedStamp, repo: Repository, now: u64)
     s.validate()?
 }
 
-fn staged_stamp(repo: Repository, now: u64) -> StagedStamp
+priv fn staged_stamp(repo: Repository, now: u64) -> StagedStamp
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let marker = checkout_marker(repo.directory)?
@@ -76,7 +76,7 @@ fn staged_stamp(repo: Repository, now: u64) -> StagedStamp
     move stamp
 }
 
-fn staged_git_path(repo: Repository, name: str, now: u64) -> std.path.OsPath
+priv fn staged_git_path(repo: Repository, name: str, now: u64) -> std.path.OsPath
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let out = run(repo.directory, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()], PATH_LIMIT, now)?
@@ -86,7 +86,7 @@ fn staged_git_path(repo: Repository, name: str, now: u64) -> std.path.OsPath
     move path
 }
 
-struct StagedPaths { stamp: StagedStamp, paths: Vec<ReviewPath>, patch: Option<StagedPatch> }
+pub struct StagedPaths { pub stamp: StagedStamp, pub paths: Vec<ReviewPath>, pub patch: Option<StagedPatch> }
 
 priv fn resolve_revision(repo: Repository, revision: str, now: u64) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
@@ -142,7 +142,7 @@ priv fn commit_stamp(repo: Repository, revision: str, now: u64) -> StagedStamp
     StagedStamp { root: repo.directory.clone(), marker, commit: move parent, historical: .Some(move id), watched: [] }
 }
 
-fn staged_paths(start: str, root: str, current: str, revision: str = "") -> StagedPaths
+pub fn staged_paths(start: str, root: str, current: str, revision: str = "") -> StagedPaths
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let now = std.sys.Clock.now()
@@ -178,9 +178,9 @@ fn staged_paths(start: str, root: str, current: str, revision: str = "") -> Stag
     StagedPaths { stamp, paths: move paths, patch: move patch }
 }
 
-fn read_staged_paths(repo: Repository, stamp: StagedStamp, current: str, raw: [u8], mut child: std.sys.IoChild, now: u64)
+priv fn read_staged_paths(repo: Repository, stamp: StagedStamp, current: str, raw: [u8], mut child: std.sys.IoChild, now: u64)
     -> (Vec<ReviewPath>, Option<StagedPatch>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let at = 0u64
     let budget = REVIEW_SCAN_BYTES
@@ -213,9 +213,9 @@ fn read_staged_paths(repo: Repository, stamp: StagedStamp, current: str, raw: [u
     (move paths, move patch)
 }
 
-fn regular_mode(mode: str) -> bool { mode == "100644" || mode == "100755" }
+priv fn regular_mode(mode: str) -> bool { mode == "100644" || mode == "100755" }
 
-fn staged_blob_ok(mut child: std.sys.IoChild, oid: str, absent: bool, mut seen: Map<str, bool>,
+priv fn staged_blob_ok(mut child: std.sys.IoChild, oid: str, absent: bool, mut seen: Map<str, bool>,
     mut bytes: std.bytes.Bytes, mut budget: u64, now: u64) -> bool needs { std.sys.Clock } fails { Error }
 {
     if absent { return true }
@@ -245,7 +245,7 @@ fn staged_blob_ok(mut child: std.sys.IoChild, oid: str, absent: bool, mut seen: 
 // One bulk Git process for the list, but never an unbounded write/read cycle.
 // A single request of at most 74 bytes is outstanding; read and validate its
 // entire response before asking for the next one. Oversized blobs are not read.
-fn staged_blob_size(mut child: std.sys.IoChild, oid: str, mut bytes: std.bytes.Bytes, now: u64) -> u64
+priv fn staged_blob_size(mut child: std.sys.IoChild, oid: str, mut bytes: std.bytes.Bytes, now: u64) -> u64
     needs { std.sys.Clock } fails { Error }
 {
     bytes.clear()
@@ -256,7 +256,7 @@ fn staged_blob_size(mut child: std.sys.IoChild, oid: str, mut bytes: std.bytes.B
     staged_size(bytes.view_of()[0..line], oid)?
 }
 
-fn staged_size(line: [u8], oid: str) -> u64 fails { Error } {
+priv fn staged_size(line: [u8], oid: str) -> u64 fails { Error } {
     let prefix = "$oid blob "
     if line.len <= prefix.len() || !std.bytes.eq(line[0..prefix.len()], prefix) { fail malformed("Git staged blob header") }
     let pos = prefix.len()
@@ -265,11 +265,11 @@ fn staged_size(line: [u8], oid: str) -> u64 fails { Error } {
     size
 }
 
-fn write_staged_blob_request(mut child: std.sys.IoChild, request: str) fails { Error } {
+priv fn write_staged_blob_request(mut child: std.sys.IoChild, request: str) fails { Error } {
     try { child.write_all(request)? } catch { std.sys.IoError { kind, .. } => fail io_error("Git staged blob request", kind) }
 }
 
-fn staged_blob_line(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+priv fn staged_blob_line(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now: u64) -> u64 needs { std.sys.Clock } fails { Error } {
     loop {
         let raw = bytes.view_of()
         let end = std.num.min(raw.len, 128)
@@ -280,7 +280,7 @@ fn staged_blob_line(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now:
     }
 }
 
-fn read_staged_blob(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now: u64) needs { std.sys.Clock } fails { Error } {
+priv fn read_staged_blob(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now: u64) needs { std.sys.Clock } fails { Error } {
     let left = JOB_NS.saturating_sub(std.sys.Clock.now().saturating_sub(now))
     if left == 0 { fail Error { message: "Staged changes scan timed out" } }
     try {
@@ -288,13 +288,13 @@ fn read_staged_blob(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, now:
     } catch { std.sys.IoError { kind, .. } => fail io_error("Git staged blob response", kind), _ => ? }
 }
 
-fn staged_file(root: str, path: str) -> File fails { Error } {
+priv fn staged_file(root: str, path: str) -> File fails { Error } {
     let base = if root.ends_with("/") { root.clone() } else { "$root/" }
     if !path.starts_with(base) { fail Error { message: "Git path is outside the review checkout" } }
     Repository { directory: root.clone() }.file(std.path.OsPath.from_str(path[base.len()..path.len()]))?
 }
 
-fn open_staged_patch(stamp: StagedStamp, path: str) -> StagedPatch
+pub fn open_staged_patch(stamp: StagedStamp, path: str) -> StagedPatch
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     stamp.validate()?
@@ -305,8 +305,8 @@ fn open_staged_patch(stamp: StagedStamp, path: str) -> StagedPatch
     move patch
 }
 
-fn staged_patch(file: File, stamp: StagedStamp, now: u64) -> StagedPatch
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+priv fn staged_patch(file: File, stamp: StagedStamp, now: u64) -> StagedPatch
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     if stamp.historical is .Some(id) {
         let base: Option<Entry> = if stamp.commit is .Some(parent) { tree_entry(file, parent, now)? } else { .None }
@@ -328,7 +328,7 @@ fn staged_patch(file: File, stamp: StagedStamp, now: u64) -> StagedPatch
 // gf checks the existing worktree entry separately from the review snapshots.
 // This does not read working text or bind a buffer. The UI revalidates the same
 // stat through Store.open_review, including when reusing an existing buffer.
-fn staged_working_stamp(root: str, path: str, marker: std.sys.Stat) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+pub fn staged_working_stamp(root: str, path: str, marker: std.sys.Stat) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
     let checkout = checkout_marker(root)?
     if checkout.kind != marker.kind || checkout.file_id().is_none() || checkout.file_id() != marker.file_id() ||
         (checkout.kind is .File && checkout != marker) { fail stale_staged() }
@@ -340,15 +340,15 @@ fn staged_working_stamp(root: str, path: str, marker: std.sys.Stat) -> std.sys.S
     disk
 }
 
-struct StagedPatch {
-    text: str,
+pub struct StagedPatch {
+    pub text: str,
     // One byte per logical row: '-' removed, '+' added, ' ' context.
-    kinds: Vec<u8>,
-    hunks: Vec<u64>,
-    replacement: bool = false,
+    pub kinds: Vec<u8>,
+    pub hunks: Vec<u64>,
+    pub replacement: bool = false,
 }
 
-fn Comparison.staged_text(diff: Comparison) -> StagedPatch {
+pub fn Comparison.staged_text(diff: Comparison) -> StagedPatch {
     snapshot_patch(diff.old, diff.new, diff.changes.view_of())
 }
 
@@ -367,7 +367,7 @@ priv fn snapshot_patch(old: Text, new: Text, changes: [Hunk]) -> StagedPatch {
     move patch
 }
 
-fn StagedPatch.append(mut p: StagedPatch, text: Text, row: u64, kind: u8) {
+pub fn StagedPatch.append(mut p: StagedPatch, text: Text, row: u64, kind: u8) {
     // A formerly unterminated line needs a structural separator only when a
     // subsequent patch row follows it. Keep the original line content exact.
     if !p.kinds.is_empty() && !p.text.ends_with("\n") { p.text.push("\n") }

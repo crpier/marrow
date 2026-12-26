@@ -1,72 +1,72 @@
 namespace marrow.frontend
 
 @derive(Eq)
-enum PiQueueItem {
+priv enum PiQueueItem {
     Remote { steer: bool, text: str },
     Inactive(u64),
     Recovery { id: u64, revision: u64 },
 }
 
-struct PiQueueRow { line: u64, item: PiQueueItem }
+priv struct PiQueueRow { priv line: u64, priv item: PiQueueItem }
 
-struct PiQueue {
-    id: Option<marrow.buffers.Id> = .None,
-    pane: Option<marrow.layout.PaneId> = .None,
-    return_to: Option<marrow.layout.PaneId> = .None,
-    position: marrow.windows.Position = marrow.windows.Position {},
-    rows: Vec<PiQueueRow> = [],
-    stamp: Option<u64> = .None,
-    epoch: Option<u64> = .None,
-    dirty: bool = true,
-    requested: bool = false,
+priv struct PiQueue {
+    priv id: Option<marrow.buffers.Id> = .None,
+    priv pane: Option<marrow.layout.PaneId> = .None,
+    priv return_to: Option<marrow.layout.PaneId> = .None,
+    priv position: marrow.windows.Position = marrow.windows.Position {},
+    priv rows: Vec<PiQueueRow> = [],
+    priv stamp: Option<u64> = .None,
+    priv epoch: Option<u64> = .None,
+    priv dirty: bool = true,
+    priv requested: bool = false,
 }
 
-fn Session.pi_queue_focused(s: Session) -> bool { s.pi_tab() && s.pi.queue.id == .Some(s.active.id) }
+pub fn Session.pi_queue_focused(s: Session) -> bool { s.pi_tab() && s.pi.queue.id == .Some(s.active.id) }
 
-fn pi_queue_fits(body: marrow.layout.Area) -> bool { body.width >= 12 && body.height >= 10 }
+priv fn pi_queue_fits(body: marrow.layout.Area) -> bool { body.width >= 12 && body.height >= 10 }
 
-fn pi_send_intent(intent: marrow.roam.Intent) -> str { if intent is .Steer { "Steer" } else { "Send/follow-up" } }
+priv fn pi_send_intent(intent: marrow.roam.Intent) -> str { if intent is .Steer { "Steer" } else { "Send/follow-up" } }
 
-fn pi_attempt(attempt: marrow.roam.Attempt) -> str {
+priv fn pi_attempt(attempt: marrow.roam.Attempt) -> str {
     let status = if attempt.status is .Unknown { "Uncertain" } else { "Unconfirmed" }
     "$status ${pi_send_intent(attempt.intent)} #${attempt.id} rev ${attempt.revision}"
 }
 
-fn queue_excerpt(text: str, limit: u64) -> str {
+priv fn queue_excerpt(text: str, limit: u64) -> str {
     let end = text.floor_char_boundary(std.num.min(text.len(), limit))
     let display = safe_inspection_text(text[0..end], false)
     if end == text.len() { move display } else { "$display…" }
 }
 
-struct PiQueueProjection {
-    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
-    rows: Vec<PiQueueRow> = [],
-    next_line: u64 = 0,
+pub struct PiQueueProjection {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv rows: Vec<PiQueueRow> = [],
+    priv next_line: u64 = 0,
 }
 
-fn PiQueueProjection.line(mut p: PiQueueProjection, text: str) {
+pub fn PiQueueProjection.line(mut p: PiQueueProjection, text: str) {
     if p.next_line != 0 { p.bytes.push_byte('\n') }
     p.bytes.push_str(text)
     p.next_line += 1
 }
 
-fn PiQueueProjection.item(mut p: PiQueueProjection, move item: PiQueueItem, label: str, excerpt: str) {
+priv fn PiQueueProjection.item(mut p: PiQueueProjection, move item: PiQueueItem, label: str, excerpt: str) {
     p.rows.push(PiQueueRow { line: p.next_line, item: move item })
     p.line("$label · $excerpt")
 }
 
-fn PiQueueProjection.remote(mut p: PiQueueProjection, items: [str], steer: bool) {
+priv fn PiQueueProjection.remote(mut p: PiQueueProjection, items: [str], steer: bool) {
     let label = if steer { "Steer · Roam" } else { "Follow-up · Roam" }
     for text in items {
         p.item(.Remote { steer, text: text.clone() }, label, queue_excerpt(text, 64 * 1024))
     }
 }
 
-fn pi_queue_origin(home: marrow.roam.Identity) -> str {
+priv fn pi_queue_origin(home: marrow.roam.Identity) -> str {
     "${safe_inspection_text(home.session, false)} / ${safe_inspection_text(home.conversation, false)}"
 }
 
-fn pi_queue_projection(roam: marrow.roam.Client, a: marrow.roam.Attachment) -> PiQueueProjection {
+priv fn pi_queue_projection(roam: marrow.roam.Client, a: marrow.roam.Attachment) -> PiQueueProjection {
     let p = PiQueueProjection {}
     p.line("Pi queue · server-owned · Space Space u")
     if roam.snapshot() is .Some(snapshot) && snapshot.epoch == a.epoch {
@@ -96,12 +96,12 @@ fn pi_queue_projection(roam: marrow.roam.Client, a: marrow.roam.Attachment) -> P
     move p
 }
 
-fn queue_row(rows: [PiQueueRow], line: u64) -> Option<view PiQueueRow> from { rows } {
+priv fn queue_row(rows: [PiQueueRow], line: u64) -> Option<view PiQueueRow> from { rows } {
     for row in rows { if row.line == line { return .Some(row) } }
     .None
 }
 
-fn queue_survivor(rows: [PiQueueRow], previous: [PiQueueRow], row: u64) -> u64 {
+priv fn queue_survivor(rows: [PiQueueRow], previous: [PiQueueRow], row: u64) -> u64 {
     if queue_row(previous, row) is .Some(old) {
         // The wire has no remote item IDs. Do not guess which identical
         // excerpt survived; the header is an inert fallback, never a draft.
@@ -122,7 +122,7 @@ fn queue_survivor(rows: [PiQueueRow], previous: [PiQueueRow], row: u64) -> u64 {
     0
 }
 
-fn Session.pi_queue_publish(mut s: Session, move p: PiQueueProjection, reset: bool) {
+priv fn Session.pi_queue_publish(mut s: Session, move p: PiQueueProjection, reset: bool) {
     let .Some(id) = s.pi.queue.id else { return }
     let PiQueueProjection { bytes, rows, .. } = move p
     let position = marrow.windows.Position {}
@@ -153,7 +153,7 @@ fn Session.pi_queue_publish(mut s: Session, move p: PiQueueProjection, reset: bo
     }
 }
 
-fn Session.pi_queue_discard_route(mut s: Session) {
+priv fn Session.pi_queue_discard_route(mut s: Session) {
     s.close_command()
     s.cancel_search()
     s.pi.chord = .Idle
@@ -163,7 +163,7 @@ fn Session.pi_queue_discard_route(mut s: Session) {
     s.pi.draining = true
 }
 
-fn Session.pi_queue_clear(mut s: Session, label: str) {
+pub fn Session.pi_queue_clear(mut s: Session, label: str) {
     s.pi.queue.epoch = .None
     s.pi.queue.stamp = .None
     s.pi.queue.dirty = true
@@ -173,7 +173,7 @@ fn Session.pi_queue_clear(mut s: Session, label: str) {
     s.pi_queue_publish(move p, true)
 }
 
-fn Session.pi_queue_project(mut s: Session, roam: marrow.roam.Client) -> bool {
+pub fn Session.pi_queue_project(mut s: Session, roam: marrow.roam.Client) -> bool {
     if !s.pi_tab() || !s.pi.queue.requested || !(s.pi.connection.phase is .Idle | .Running) { return false }
     let version = roam.queue_version()
     if !s.pi.queue.dirty && s.pi.queue.stamp == .Some(version) { return false }
@@ -191,11 +191,11 @@ fn Session.pi_queue_project(mut s: Session, roam: marrow.roam.Client) -> bool {
     true
 }
 
-fn Session.pi_queue_default_pane(s: Session, tab: PiTab) -> marrow.layout.PaneId {
+priv fn Session.pi_queue_default_pane(s: Session, tab: PiTab) -> marrow.layout.PaneId {
     s.pi.queue.return_to ?? tab.prompt_pane ?? tab.reader_pane
 }
 
-fn Session.pi_queue_layout(mut s: Session, t: TerminalUi) -> bool {
+pub fn Session.pi_queue_layout(mut s: Session, t: TerminalUi) -> bool {
     if !s.pi_tab() || !s.pi.queue.requested || t.jobs.focused().is_some() { return false }
     let .Some(tab) = s.pi.tab else { return false }
     let .Some(id) = s.pi.queue.id else { return false }
@@ -234,7 +234,7 @@ fn Session.pi_queue_layout(mut s: Session, t: TerminalUi) -> bool {
     s.pi.queue.pane.is_some()
 }
 
-fn Session.pi_queue_toggle(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) {
+pub fn Session.pi_queue_toggle(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) {
     s.pi_fence()
     if s.pi_queue_focused() { s.pi_queue_return(); return }
     let .Some(tab) = s.pi.tab else { s.notify("Use :pi to open the Pi tab", now); return }
@@ -253,7 +253,7 @@ fn Session.pi_queue_toggle(mut s: Session, mut t: TerminalUi, roam: marrow.roam.
     } else { s.notify("Pi queue needs more room above the prompt", now) }
 }
 
-fn Session.pi_queue_return(mut s: Session) {
+pub fn Session.pi_queue_return(mut s: Session) {
     let .Some(tab) = s.pi.tab else { return }
     let pane = s.pi_queue_default_pane(tab)
     s.pi.queue.return_to = .None

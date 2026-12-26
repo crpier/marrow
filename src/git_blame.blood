@@ -1,11 +1,11 @@
 namespace marrow.git;
 
-const BLAME_LIMIT: u64 = 8 * TEXT_LIMIT;
-const BLAME_ROWS: u64 = 4096;
+priv const BLAME_LIMIT: u64 = 8 * TEXT_LIMIT;
+priv const BLAME_ROWS: u64 = 4096;
 
 pub struct Attribution {
-    filename: str = "",
-    previous: Option<(str, str)> = .None,
+    priv filename: str = "",
+    priv previous: Option<(str, str)> = .None,
     pub commit: str,
     pub author: str,
     pub subject: str,
@@ -20,7 +20,7 @@ pub struct BlameRow {
     pub origin: Option<Attribution>,
 }
 
-struct BlameInput { current: Text, baseline: Text, changes: Vec<Hunk>, commit: Option<str> }
+priv struct BlameInput { priv current: Text, priv baseline: Text, priv changes: Vec<Hunk>, priv commit: Option<str> }
 
 /// Blame one source row against a pinned HEAD. Insertion and replacement rows
 /// are uncommitted; surviving rows account for earlier additions/deletions.
@@ -70,7 +70,7 @@ pub fn File.blame_file(file: File, input: Worktree) -> Vec<BlameRow>
     move result
 }
 
-fn blame_input(file: File, input: Worktree, now: u64) -> BlameInput
+priv fn blame_input(file: File, input: Worktree, now: u64) -> BlameInput
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     check_worktree(file.repo, now)?
     let commit = head(file.repo, now)?
@@ -82,11 +82,11 @@ fn blame_input(file: File, input: Worktree, now: u64) -> BlameInput
     BlameInput { current, baseline, changes, commit }
 }
 
-fn blame_text(source: Text, row: u64) -> str {
+priv fn blame_text(source: Text, row: u64) -> str {
     display_line(source.source[source.offsets[row]..source.offsets[row + 1]]).to_owned()
 }
 
-fn head_row(hunks: [Hunk], line: u64) -> Option<u64> {
+priv fn head_row(hunks: [Hunk], line: u64) -> Option<u64> {
     let lo = 0u64
     let hi = hunks.len
     while lo < hi {
@@ -99,7 +99,7 @@ fn head_row(hunks: [Hunk], line: u64) -> Option<u64> {
     .Some(prior.old_rows.end + line - prior.new_rows.end)
 }
 
-fn porcelain(file: File, commit: str, line: Option<u64>, now: u64) -> Vec<u8>
+priv fn porcelain(file: File, commit: str, line: Option<u64>, now: u64) -> Vec<u8>
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     // Unlike ls-files/ls-tree, blame requires one path as argv. Blood 0.0.20
     // cannot run raw argv with a deadline; never pass a lossy substitute.
@@ -112,7 +112,7 @@ fn porcelain(file: File, commit: str, line: Option<u64>, now: u64) -> Vec<u8>
     checked("Git blame", run(file.repo.directory, args, BLAME_LIMIT, now)?)?
 }
 
-fn blame_record(raw: [u8], mut at: u64) -> (u64, Attribution) fails { Error } {
+priv fn blame_record(raw: [u8], mut at: u64) -> (u64, Attribution) fails { Error } {
     let header = blame_line(raw, mut at)?
     let sep = std.bytes.find_byte(header, 0, header.len, 32)
     if sep == header.len || !valid_oid(header[0..sep]) { fail malformed("Git blame object ID") }
@@ -180,14 +180,14 @@ priv fn blame_path(raw: [u8]) -> str {
     if (try utf8(raw, "Git blame path")) is .Ok(path) { path } else { "" }
 }
 
-fn Comparison.file_blame(diff: Comparison) -> Vec<BlameRow>
+pub fn Comparison.file_blame(diff: Comparison) -> Vec<BlameRow>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let _ = check_live_disk(diff.file)?
     diff.file.blame_file(.Buffer { text: diff.new.source.clone() })?
 }
 
-struct BlameDetail { label: str, message: str, target: Option<Attribution> }
+pub struct BlameDetail { pub label: str, pub message: str, pub target: Option<Attribution> }
 
 priv fn historical_text(repo: Repository, oid: str, path: str, now: u64) -> Text
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
@@ -233,7 +233,7 @@ priv fn blame_hunk(repo: Repository, target: Attribution, now: u64) -> str
     "No matching historical hunk"
 }
 
-fn Comparison.blame_detail(diff: Comparison, target: Attribution) -> BlameDetail
+pub fn Comparison.blame_detail(diff: Comparison, target: Attribution) -> BlameDetail
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let repo = diff.file.repo
@@ -244,7 +244,7 @@ fn Comparison.blame_detail(diff: Comparison, target: Attribution) -> BlameDetail
     BlameDetail { label: "Full blame", message: "${target.commit} · ${target.author}\n$message\n\n$patch", target: .Some(target.clone()) }
 }
 
-fn Comparison.parent_blame(diff: Comparison, target: Attribution) -> BlameDetail
+pub fn Comparison.parent_blame(diff: Comparison, target: Attribution) -> BlameDetail
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let repo = diff.file.repo
@@ -284,7 +284,7 @@ fn Comparison.parent_blame(diff: Comparison, target: Attribution) -> BlameDetail
     BlameDetail { label: "First parent", message: "$prefix\n${commit_text(repo, parent, now)?}\n\nNo unambiguous corresponding line", target: .None }
 }
 
-fn blame_line(raw: [u8], mut at: u64) -> [u8] from { raw } fails { Error } {
+priv fn blame_line(raw: [u8], mut at: u64) -> [u8] from { raw } fails { Error } {
     let start = at
     let end = std.bytes.find_byte(raw, start, raw.len, 10)
     if end == raw.len { fail malformed("Git blame line") }
@@ -292,7 +292,7 @@ fn blame_line(raw: [u8], mut at: u64) -> [u8] from { raw } fails { Error } {
     raw[start..end]
 }
 
-fn metadata_label(raw: [u8]) -> str {
+priv fn metadata_label(raw: [u8]) -> str {
     let label = std.text.from_utf8_lossy(raw)
     let end = label.floor_char_boundary(std.num.min(512u64, label.len()))
     marrow.project.path_label(std.path.OsPath.from_str(label[0..end]))

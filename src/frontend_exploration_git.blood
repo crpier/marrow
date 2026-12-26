@@ -1,22 +1,22 @@
 namespace marrow.frontend
 
-struct ReviewScan {
-    discover: bool = false,
-    live: Map<str, str> = Map.new<str, str>(),
-    root: str,
-    name: str,
-    stamp: Option<marrow.git.StagedStamp> = .None,
-    files: Vec<ReviewInput> = [],
-    excluded: Vec<str> = [],
+pub struct ReviewScan {
+    priv discover: bool = false,
+    priv live: Map<str, str> = Map.new<str, str>(),
+    priv root: str,
+    priv name: str,
+    priv stamp: Option<marrow.git.StagedStamp> = .None,
+    priv files: Vec<ReviewInput> = [],
+    priv excluded: Vec<str> = [],
 }
 
-struct ReviewInput {
-    path: str,
-    rename: str = "",
-    live: Option<str> = .None,
+priv struct ReviewInput {
+    priv path: str,
+    priv rename: str = "",
+    priv live: Option<str> = .None,
 }
 
-fn DiffView.review_name(v: DiffView) -> str {
+priv fn DiffView.review_name(v: DiffView) -> str {
     if v.list is .Some(list) && list.staged is .Some(stamp) {
         if !stamp.range.is_empty() { return "Range ${stamp.range}" }
         if stamp.historical is .Some(id) { return "Commit $id" }
@@ -67,7 +67,7 @@ priv fn working_file_rows(path: str, source: str, patch: marrow.git.ReviewPatch)
     .Some(move file)
 }
 
-fn ReviewScan.run(move scan: ReviewScan) -> marrow.navigation.Exploration
+pub fn ReviewScan.run(move scan: ReviewScan) -> marrow.navigation.Exploration
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { marrow.project.Error }
 {
     let set = marrow.navigation.Exploration { root: scan.root.clone(), review: scan.name.clone(), excluded: scan.excluded.clone() }
@@ -152,7 +152,7 @@ fn ReviewScan.run(move scan: ReviewScan) -> marrow.navigation.Exploration
     move set
 }
 
-fn Session.live_review_scan(s: Session, root: str, name: str) -> Option<ReviewScan> from {} {
+pub fn Session.live_review_scan(s: Session, root: str, name: str) -> Option<ReviewScan> from {} {
     let scan = ReviewScan { root: root.clone(), name: name.clone(), discover: true }
     if name == "Unstaged" {
         let prefix = repo_prefix(root)
@@ -168,7 +168,7 @@ fn Session.live_review_scan(s: Session, root: str, name: str) -> Option<ReviewSc
     .Some(move scan)
 }
 
-fn Session.scan_review_visits(mut s: Session, refresh: Option<u64>, now: u64) {
+pub fn Session.scan_review_visits(mut s: Session, refresh: Option<u64>, now: u64) {
     let .Some(v) = s.active_diff() else { s.notify("Open a Git comparison first", now); return }
     let view = s.diff.views[v]
     let scan = ReviewScan { root: view.root.clone(), name: view.review_name() }
@@ -199,7 +199,7 @@ fn Session.scan_review_visits(mut s: Session, refresh: Option<u64>, now: u64) {
     s.notify("Scanning comparison rows", now)
 }
 
-fn Session.review_file_index(mut s: Session, index: u64) -> Option<u64> {
+pub fn Session.review_file_index(mut s: Session, index: u64) -> Option<u64> {
     let v = s.active_diff()?
     let view = s.diff.views[v]
     let set = s.explore.book.sets[index]
@@ -210,10 +210,10 @@ fn Session.review_file_index(mut s: Session, index: u64) -> Option<u64> {
     if set.files[j].live == .Some(live) { return .Some(j) }
     let file = if view.staged_rows is .Some(rows) {
         if rows.kinds.len() > 300000 { return .None }
-        review_file_rows(view.path.clone(), b.editor().text(), rows.kinds.view_of())
+        review_file_rows(view.path, b.editor().text(), rows.kinds.view_of())
     } else {
         let paint = s.diff.paint(s.active.id, b.revision(), false, view.rename_source())?
-        working_file_rows(view.path.clone(), b.editor().text(), paint.patch)?
+        working_file_rows(view.path, b.editor().text(), paint.patch)?
     }
     if view.staged_rows.is_some() && file.rows != set.files[j].rows { return .None }
     file.inherit(set.files[j])
@@ -223,7 +223,7 @@ fn Session.review_file_index(mut s: Session, index: u64) -> Option<u64> {
     .Some(j)
 }
 
-fn Session.review_display(s: Session, row: u64) -> Option<u64> {
+pub fn Session.review_display(s: Session, row: u64) -> Option<u64> {
     let view = s.diff.views[s.active_diff()?]
     if view.staged_rows.is_some() { return .Some(row) }
     let b = s.buffers.get(s.active.id)?
@@ -231,7 +231,7 @@ fn Session.review_display(s: Session, row: u64) -> Option<u64> {
     .Some(paint.patch.working_row(row, false))
 }
 
-fn Session.review_colors(s: Session, v: u64, revision: u64) -> Option<view marrow.navigation.ExploredFile> from { s } {
+pub fn Session.review_colors(s: Session, v: u64, revision: u64) -> Option<view marrow.navigation.ExploredFile> from { s } {
     if s.explore.paused || !s.explore.show { return .None }
     let i = s.explore.current?
     let set = s.explore.book.sets[i]
@@ -241,7 +241,7 @@ fn Session.review_colors(s: Session, v: u64, revision: u64) -> Option<view marro
     if set.files[j].live == .Some((view.id, revision)) { .Some(s.explore.book.sets[i].files[j]) } else { .None }
 }
 
-fn Session.mark_review_window(mut s: Session, i: u64, j: u64, area: marrow.layout.Area, line: u64) -> bool {
+pub fn Session.mark_review_window(mut s: Session, i: u64, j: u64, area: marrow.layout.Area, line: u64) -> bool {
     let .Some(v) = s.active_diff() else { return false }
     let view = s.diff.views[v]
     let .Some(b) = s.buffers.get(s.active.id) else { return false }
@@ -273,7 +273,7 @@ fn Session.mark_review_window(mut s: Session, i: u64, j: u64, area: marrow.layou
     changed
 }
 
-fn Session.observe_review_reader(mut s: Session, i: u64, now: u64) -> bool {
+pub fn Session.observe_review_reader(mut s: Session, i: u64, now: u64) -> bool {
     let .Some(reader) = s.diff.hunk else { return false }
     let cursor = reader.editor.cursor()
     if s.explore.hunk_cursor != .Some(cursor) {
@@ -295,7 +295,7 @@ fn Session.observe_review_reader(mut s: Session, i: u64, now: u64) -> bool {
     false
 }
 
-fn Session.visit_review_row(mut s: Session, i: u64, j: u64, target: Option<u64>, now: u64) {
+pub fn Session.visit_review_row(mut s: Session, i: u64, j: u64, target: Option<u64>, now: u64) {
     let set = s.explore.book.sets[i]
     let .Some(v) = s.active_diff() else { s.notify("Return to the matching comparison", now); return }
     let view = s.diff.views[v]
@@ -348,7 +348,7 @@ fn Session.visit_review_row(mut s: Session, i: u64, j: u64, target: Option<u64>,
     }
 }
 
-fn Session.finish_review_visit(mut s: Session, now: u64) {
+pub fn Session.finish_review_visit(mut s: Session, now: u64) {
     let .Some((epoch, j, jump)) = s.explore.landing.take() else { return }
     if epoch != s.diff.load.epoch { return }
     let .Some(i) = s.explore.current else { return }
@@ -359,7 +359,7 @@ fn Session.finish_review_visit(mut s: Session, now: u64) {
 
 // Capture only the rows authorized by this particular staging request.
 // The destination is derived from a fresh HEAD/index comparison on success.
-fn Session.capture_staging(mut s: Session, request: GitRequest) {
+pub fn Session.capture_staging(mut s: Session, request: GitRequest) {
     s.explore.staging = .None
     let .Some(i) = s.explore.current else { return }
     if s.explore.pending || s.explore.book.sets[i].review != "Unstaged" { return }
@@ -381,7 +381,7 @@ fn Session.capture_staging(mut s: Session, request: GitRequest) {
         review: "Unstaged", files: [move file] })
 }
 
-fn Session.stage_visits(mut s: Session) {
+pub fn Session.stage_visits(mut s: Session) {
     let .Some(credit) = move s.explore.staging.take() else { return }
     if s.explore.pending { return }
     s.explore.queued = .Some(ExploreScan { staged_root: credit.root.clone() })
@@ -389,7 +389,7 @@ fn Session.stage_visits(mut s: Session) {
     s.explore.pending = true
 }
 
-fn Session.install_staged_visits(mut s: Session, move staged: marrow.navigation.Exploration, credit: marrow.navigation.Exploration) {
+pub fn Session.install_staged_visits(mut s: Session, move staged: marrow.navigation.Exploration, credit: marrow.navigation.Exploration) {
     let dest: Option<u64> = .None
     for i in 0..s.explore.book.sets.len() {
         let set = s.explore.book.sets[i]

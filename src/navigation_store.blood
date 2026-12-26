@@ -27,10 +27,10 @@ pub fn StoreError.message(e: StoreError) -> str {
 /// first; positions, named marks and numbered exits are newest first. For an
 /// exit delta, supply only new visits/jumps, changed marks and at most one exit.
 pub struct State {
-    positions: Vec<SavedPosition> = [],
-    jumps: Vec<SavedPosition> = [],
-    named: Vec<SavedMark> = [],
-    exits: Vec<SavedPosition> = [],
+    pub positions: Vec<SavedPosition> = [],
+    pub jumps: Vec<SavedPosition> = [],
+    pub named: Vec<SavedMark> = [],
+    pub exits: Vec<SavedPosition> = [],
 }
 
 priv fn state_dirs(root: str) -> (str, str) fails { StoreError } {
@@ -40,7 +40,7 @@ priv fn state_dirs(root: str) -> (str, str) fails { StoreError } {
     (move parent, move dir)
 }
 
-fn stat_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn stat_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
     try { .Some(std.sys.Fs.lstat(path)?) } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
         e => fail e,
@@ -49,7 +49,7 @@ fn stat_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { st
 
 priv fn private_mode(st: std.sys.Stat) -> bool { (st.mode & 0o077u16) == 0 }
 
-fn require_dir(path: str, private_dir: bool) -> bool needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+priv fn require_dir(path: str, private_dir: bool) -> bool needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
     let .Some(st) = stat_entry(path)? else { return false }
     if st.kind != .Dir || (private_dir && !private_mode(st)) { fail StoreError.UnsafeStorage }
     true
@@ -66,7 +66,7 @@ priv fn require_file(st: std.sys.Stat) fails { StoreError } {
     if st.kind != .File || !private_mode(st) { fail StoreError.UnsafeStorage }
 }
 
-fn read_private_snapshot(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+priv fn read_private_snapshot(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
     let .Some(entry) = stat_entry(path)? else { return .None }
     require_file(entry)?
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
@@ -113,7 +113,7 @@ pub fn merge(root: str, move delta: State) needs { std.sys.Fs } fails { StoreErr
     write_private_snapshot(path, bytes.view_of())?
 }
 
-fn lock_private_snapshot(root: str, parent: str, dir: str) -> std.os.Fd
+priv fn lock_private_snapshot(root: str, parent: str, dir: str) -> std.os.Fd
     needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(root)?
     prepare_dir(parent, false)?
@@ -132,7 +132,7 @@ fn lock_private_snapshot(root: str, parent: str, dir: str) -> std.os.Fd
     move fd
 }
 
-fn write_private_snapshot(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_private_snapshot(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.AtomicFile.create(path, 0o600u32)?
     try { file.write_all(bytes)? } catch {
         e => { std.sys.AtomicFile.abort(move file); fail e },

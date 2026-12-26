@@ -2,6 +2,10 @@
 
 The performance target is for Marrow to respond faster, sustain more edits per second, and use less CPU and memory than Rust Den on matched work. These are end-to-end comparisons of the supplied executables, not a language benchmark or evidence of full feature parity.
 
+## Explicit visibility, Linux, 2026-12-26
+
+Release `75f6f8ec1cf1` vs Rust `44b308244468`: seven pairs passed all basic metrics except 1 MiB startup (7.184 vs 6.617 ms). A 21-pair repeat of that case passed all seven metrics. Median startup was 4.595 vs 5.494 ms, with a margin of at least 5% in 17 pairs. Reports: `.blood/comparison-explicit.json` and `.blood/comparison-explicit-21.json`. These measurements cover basic editing and saving only.
+
 ## Blood architecture changes, Linux, 2026-12-26
 
 Release `78ced4f15885` vs Rust `44b308244468`: seven pairs passed the basic audit. Lua startup (5.071 vs 5.239 ms) and 8 MiB save (31.94 vs 32.87 ms) fell short of the 5% margin. Separate 21-pair reruns of those two cases passed all metrics. Lua startup took 4.556 vs 5.853 ms (16/21 wins), and 8 MiB save took 29.92 vs 38.86 ms (17/21 wins). Local reports: `.blood/{comparison,workflows,files}-worker.json` and `.blood/{workflows,files}-worker-21.json`. These comparisons measure the two editors; they cannot isolate the effect of this refactor.

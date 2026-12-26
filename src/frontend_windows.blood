@@ -1,6 +1,6 @@
 namespace marrow.frontend
 
-fn Session.new(move buffers: marrow.buffers.Store, id: marrow.buffers.Id) -> Session {
+pub fn Session.new(move buffers: marrow.buffers.Store, id: marrow.buffers.Id) -> Session {
     let buffer = buffers.get(id)
     let cursor = if buffer is .Some(entry) { entry.editor().cursor() } else { 0 }
     let workspace = marrow.windows.Workspace.new(marrow.windows.Visit { item: id,
@@ -9,23 +9,23 @@ fn Session.new(move buffers: marrow.buffers.Store, id: marrow.buffers.Id) -> Ses
     Session { buffers: move buffers, workspace: move workspace, active }
 }
 
-fn Session.document_origin(s: Session) -> marrow.windows.DocumentOrigin {
+pub fn Session.document_origin(s: Session) -> marrow.windows.DocumentOrigin {
     s.active.capture(s.buffers)
 }
 
-fn Session.document_cursor(s: Session) -> u64 {
+pub fn Session.document_cursor(s: Session) -> u64 {
     if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().cursor() } else { 0 }
 }
 
-fn Session.document_mode(s: Session) -> marrow.editing.Mode {
+pub fn Session.document_mode(s: Session) -> marrow.editing.Mode {
     if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().mode() } else { .Normal }
 }
 
-fn Session.park_document(mut s: Session) {
+pub fn Session.park_document(mut s: Session) {
     let _ = s.workspace.park(s.active, s.buffers)
 }
 
-fn Session.prepare_workspace(mut s: Session) {
+pub fn Session.prepare_workspace(mut s: Session) {
     s.prefix_help = .None
     s.cancel_search()
     if s.review is .Some(review) { s.restore_origin(review.origin) }
@@ -35,7 +35,7 @@ fn Session.prepare_workspace(mut s: Session) {
     s.workspace.park_markdown()
 }
 
-fn Session.activate_document(mut s: Session) {
+pub fn Session.activate_document(mut s: Session) {
     let window = s.workspace.active()
     if window.id == s.active.pane && window.current.item == s.active.id { return }
     s.yank = .None
@@ -52,7 +52,7 @@ fn Session.activate_document(mut s: Session) {
 }
 
 // Validate the full destination before canceling input or parking a caret.
-fn Session.focus_window(mut s: Session, pane: marrow.layout.PaneId, tab: Option<marrow.windows.TabId> = .None,
+pub fn Session.focus_window(mut s: Session, pane: marrow.layout.PaneId, tab: Option<marrow.windows.TabId> = .None,
     leave_list: bool = false) -> bool {
     let target = tab ?? s.workspace.active_tab()
     if !s.workspace.contains_pane(target, pane) { return false }
@@ -64,7 +64,7 @@ fn Session.focus_window(mut s: Session, pane: marrow.layout.PaneId, tab: Option<
     true
 }
 
-fn Session.select(mut s: Session, id: marrow.buffers.Id) {
+pub fn Session.select(mut s: Session, id: marrow.buffers.Id) {
     if s.active.id == id { return }
     let old = s.active.id
     let origin = s.here()
@@ -80,14 +80,14 @@ fn Session.select(mut s: Session, id: marrow.buffers.Id) {
     } else { s.record_jump(origin) }
 }
 
-fn Session.select_visit(mut s: Session, visit: marrow.windows.Visit) {
+pub fn Session.select_visit(mut s: Session, visit: marrow.windows.Visit) {
     if s.active.id == visit.item { return }
     s.prepare_workspace()
     s.workspace.select(visit)
     s.activate_document()
 }
 
-fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
+pub fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
     if marrow.web.looks_like_url(path) {
         s.notify("Open URLs with :edit, then split the buffer", now)
         return .None
@@ -99,13 +99,13 @@ fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<marrow.b
 }
 
 // Also used when opening a document from terminal inspection.
-fn Session.open(mut s: Session, path: str, now: u64) -> bool needs { std.sys.Fs } {
+pub fn Session.open(mut s: Session, path: str, now: u64) -> bool needs { std.sys.Fs } {
     let .Some(id) = s.load_document(path, now) else { return false }
     s.select(id)
     true
 }
 
-fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bool) {
+pub fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bool) {
     s.seal_visits(id)
     s.markdown.forget(id)
     s.explorer.forget(id)
@@ -119,7 +119,7 @@ fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bool) 
     }
 }
 
-fn Session.commit_buffer_close(mut s: Session, id: marrow.buffers.Id, discard: bool, now: u64) needs { std.sys.Fs } {
+pub fn Session.commit_buffer_close(mut s: Session, id: marrow.buffers.Id, discard: bool, now: u64) needs { std.sys.Fs } {
     let items = s.workspace.open_items(s.workspace.active_tab())
     let reusable = for item in items { if item != id && s.workspace.reusable(item) { break true } } else { false }
     let fallback: Option<marrow.windows.Visit> = if !reusable {
@@ -138,7 +138,7 @@ fn Session.commit_buffer_close(mut s: Session, id: marrow.buffers.Id, discard: b
     }
 }
 
-fn Session.commit_tab_close(mut s: Session, force: bool, approved: Vec<marrow.buffers.Id>, now: u64) {
+pub fn Session.commit_tab_close(mut s: Session, force: bool, approved: Vec<marrow.buffers.Id>, now: u64) {
     let panes = s.workspace.window_ids()
     let return_tab: Option<marrow.windows.TabId> = for view in s.diff.views {
         if view.return_tab.is_some() && panes.contains(view.pane) { break view.return_tab }
@@ -154,7 +154,7 @@ fn Session.commit_tab_close(mut s: Session, force: bool, approved: Vec<marrow.bu
     }
 }
 
-fn Session.split_document(mut s: Session, path: str, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64)
+priv fn Session.split_document(mut s: Session, path: str, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64)
     needs { std.sys.Fs }
 {
     // Before reading, require room for at least a split of this item. Once
@@ -167,7 +167,7 @@ fn Session.split_document(mut s: Session, path: str, axis: marrow.layout.Axis, b
     let _ = s.split_prepared(id, axis, body, now)
 }
 
-fn Session.split_loaded(mut s: Session, id: marrow.buffers.Id, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64) -> bool {
+pub fn Session.split_loaded(mut s: Session, id: marrow.buffers.Id, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64) -> bool {
     s.prepare_workspace()
     s.split_prepared(id, axis, body, now)
 }
@@ -190,7 +190,7 @@ priv fn Session.split_prepared(mut s: Session, id: marrow.buffers.Id, axis: marr
     }
 }
 
-fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
+pub fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
     let .Some(id) = s.load_document(path, now) else { return }
     let origin = s.here()
     match s.workspace.new_tab(s.resumed_visit(id)) {
@@ -202,7 +202,7 @@ fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
     }
 }
 
-fn Session.window_command(mut s: Session, command: marrow.windows.Command, body: marrow.layout.Area, now: u64,
+pub fn Session.window_command(mut s: Session, command: marrow.windows.Command, body: marrow.layout.Area, now: u64,
     from_caret: Option<marrow.layout.Caret> = .None) needs { std.sys.Fs }
 {
     if s.pi_tab() && !(command is .Focus { .. } | .CycleWindow { .. } | .Edge(_) | .Previous |
@@ -262,7 +262,7 @@ fn Session.window_command(mut s: Session, command: marrow.windows.Command, body:
     }
 }
 
-fn Session.focus_caret(s: Session, body: marrow.layout.Area) -> marrow.layout.Caret {
+pub fn Session.focus_caret(s: Session, body: marrow.layout.Area) -> marrow.layout.Caret {
     if s.buffers.get(s.active.id) is .Some(buffer) {
         let geometry = s.workspace.geometry(body)
         if pane_area(geometry, s.active.pane) is .Some(area) {
@@ -277,14 +277,14 @@ fn Session.focus_caret(s: Session, body: marrow.layout.Area) -> marrow.layout.Ca
     marrow.layout.Caret {}
 }
 
-fn document_body(t: TerminalUi) -> marrow.layout.Area {
+priv fn document_body(t: TerminalUi) -> marrow.layout.Area {
     let bottom = t.jobs.visible_bottom()
     let focused = if bottom.is_some() && bottom == t.jobs.focused() { BOTTOM_PANE } else { TOP_PANE }
     let geometry = terminal_geometry(t.frame, bottom.is_some(), focused)
     pane_area(geometry, TOP_PANE) ?? marrow.layout.Area { width: 0, height: 0 }
 }
 
-fn suffix_byte(code: u32, mods: u8) -> u8 {
+priv fn suffix_byte(code: u32, mods: u8) -> u8 {
     if cancel_key(code, mods) { return 27 }
     if no_modifier(mods) {
         if code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE { return 'h' }
@@ -297,11 +297,11 @@ fn suffix_byte(code: u32, mods: u8) -> u8 {
     0
 }
 
-fn optional_count(pending: str) -> Option<u64> {
+priv fn optional_count(pending: str) -> Option<u64> {
     if pending.is_empty() { .None } else { modal_count(pending) }
 }
 
-fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, pending: str,
+pub fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, pending: str,
     now: u64) -> bool needs { std.sys.Fs, std.sys.Process }
 {
     if s.window_keys.pending() {

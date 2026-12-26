@@ -1,40 +1,40 @@
 namespace marrow.frontend
 
-const SPELL_SETTLE_NS: u64 = 150_000_000
-const SPELL_POLL_NS: u64 = 18_000_000
+priv const SPELL_SETTLE_NS: u64 = 150_000_000
+priv const SPELL_POLL_NS: u64 = 18_000_000
 priv const SPELL_DISABLED: str = "Spell-check is disabled (MARROW_SPELL=off)"
 
 @derive(Copy, Eq)
-struct SpellVersion { id: marrow.buffers.Id, revision: u64, prose: marrow.spell.Prose }
+priv struct SpellVersion { priv id: marrow.buffers.Id, priv revision: u64, priv prose: marrow.spell.Prose }
 
-struct SpellCheck { version: SpellVersion, result: Result<Vec<marrow.search.Span>, marrow.spell.BackendError> }
-
-@derive(Copy, Eq)
-struct SpellTarget { origin: marrow.windows.DocumentOrigin, span: marrow.search.Span }
-
-struct SpellWord { target: SpellTarget, word: str }
-struct SpellMenu { target: SpellTarget, word: str, choices: Vec<str>, selected: u64 = 0, shown: bool = false }
+priv struct SpellCheck { priv version: SpellVersion, priv result: Result<Vec<marrow.search.Span>, marrow.spell.BackendError> }
 
 @derive(Copy, Eq)
-enum SpellWork { Check(SpellVersion), Suggest(u64), Add }
+priv struct SpellTarget { priv origin: marrow.windows.DocumentOrigin, priv span: marrow.search.Span }
 
-enum SpellJob { Check(SpellVersion, str), Suggest(u64, SpellWord), Add(SpellWord) }
-enum SpellReply {
+priv struct SpellWord { priv target: SpellTarget, priv word: str }
+priv struct SpellMenu { priv target: SpellTarget, priv word: str, priv choices: Vec<str>, priv selected: u64 = 0, priv shown: bool = false }
+
+@derive(Copy, Eq)
+priv enum SpellWork { Check(SpellVersion), Suggest(u64), Add }
+
+pub enum SpellJob { Check(SpellVersion, str), Suggest(u64, SpellWord), Add(SpellWord) }
+priv enum SpellReply {
     Check(SpellCheck),
     Suggest(u64, SpellWord, Result<Vec<str>, marrow.spell.BackendError>),
     Add(SpellTarget, Result<(), marrow.spell.DictionaryError>),
 }
 
-struct SpellUi {
-    enabled: bool = true,
-    checked: Vec<SpellCheck> = [],
-    due: u64 = 0,
-    poll: u64 = 0,
-    queued: Option<SpellJob> = .None,
-    in_flight: Option<SpellWork> = .None,
-    serial: u64 = 0,
-    pending: Option<u64> = .None,
-    menu: Option<SpellMenu> = .None,
+pub struct SpellUi {
+    priv enabled: bool = true,
+    priv checked: Vec<SpellCheck> = [],
+    priv due: u64 = 0,
+    priv poll: u64 = 0,
+    priv queued: Option<SpellJob> = .None,
+    priv in_flight: Option<SpellWork> = .None,
+    priv serial: u64 = 0,
+    priv pending: Option<u64> = .None,
+    priv menu: Option<SpellMenu> = .None,
 }
 
 priv fn spell_prose(buffer: marrow.buffers.Buffer) -> Option<marrow.spell.Prose> {
@@ -46,7 +46,7 @@ priv fn spell_enabled(window: marrow.windows.Window, prose: marrow.spell.Prose) 
     window.spell ?? prose != .Plain
 }
 
-fn Session.set_document_spell(mut s: Session, prefix: u8, now: u64) {
+pub fn Session.set_document_spell(mut s: Session, prefix: u8, now: u64) {
     if !s.ordinary_document() { return }
     if !s.spell.enabled { s.notify(SPELL_DISABLED.clone(), now); return }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
@@ -63,11 +63,11 @@ fn Session.set_document_spell(mut s: Session, prefix: u8, now: u64) {
     s.recall_notice(if enabled { "Spell-check on in this window" } else { "Spell-check off in this window" }, now)
 }
 
-fn SpellUi.activity(mut ui: SpellUi, now: u64) {
+pub fn SpellUi.activity(mut ui: SpellUi, now: u64) {
     if ui.enabled { ui.due = now + SPELL_SETTLE_NS }
 }
 
-fn SpellUi.cancel_suggestions(mut ui: SpellUi) {
+priv fn SpellUi.cancel_suggestions(mut ui: SpellUi) {
     ui.pending = .None
     ui.menu = .None
     if ui.queued is .Some(.Suggest(_, _)) { ui.queued = .None }
@@ -84,7 +84,7 @@ priv fn SpellUi.result(ui: SpellUi, version: SpellVersion) -> Option<view SpellC
     .Some(ui.checked[i])
 }
 
-fn SpellUi.marks(ui: SpellUi, window: marrow.windows.Window, buffer: marrow.buffers.Buffer) -> Option<[marrow.search.Span]> from { ui } {
+pub fn SpellUi.marks(ui: SpellUi, window: marrow.windows.Window, buffer: marrow.buffers.Buffer) -> Option<[marrow.search.Span]> from { ui } {
     if spell_prose(buffer) is .Some(prose) && spell_enabled(window, prose) &&
         ui.result(SpellVersion { id: window.current.item, revision: buffer.revision(), prose }) is .Some(check) &&
         check.result is .Ok(marks) { return .Some(marks.view_of()) }
@@ -127,7 +127,7 @@ priv fn Session.spell_word(mut s: Session, now: u64) -> Option<SpellWord> {
     .Some(SpellWord { target: SpellTarget { origin, span }, word: move word })
 }
 
-fn Session.begin_spell(mut s: Session, t: TerminalUi, add: bool, now: u64) {
+pub fn Session.begin_spell(mut s: Session, t: TerminalUi, add: bool, now: u64) {
     if !s.spell_owner(t) { return }
     if s.spell.in_flight == .Some(.Add) || s.spell.queued is .Some(.Add(_)) {
         s.notify("Marrow dictionary update in progress", now)
@@ -159,7 +159,7 @@ priv fn Session.spell_target_current(s: Session, t: TerminalUi, target: SpellTar
     spell_at(marks, target.origin.cursor) == .Some(target.span)
 }
 
-fn Session.spell_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) -> bool {
+pub fn Session.spell_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) -> bool {
     if s.spell.pending.is_some() {
         s.spell.cancel_suggestions()
         if event is .Key { code, mods, .. } && (cancel_key(code, mods) || code == terminal.KEY_ENTER) {
@@ -198,7 +198,7 @@ priv fn Session.accept_spelling(mut s: Session, target: SpellTarget, word: str, 
     s.spell.activity(now)
 }
 
-fn Session.paint_spelling(mut s: Session, t: TerminalUi, mut g: terminal.Grid, caret: Option<marrow.view.ScreenCaret>) -> bool {
+pub fn Session.paint_spelling(mut s: Session, t: TerminalUi, mut g: terminal.Grid, caret: Option<marrow.view.ScreenCaret>) -> bool {
     let .Some(menu) = move s.spell.menu.take() else { return false }
     if !s.spell_target_current(t, menu.target) { return false }
     menu.shown = false
@@ -229,7 +229,7 @@ priv fn Session.spell_versions(s: Session, t: TerminalUi) -> Vec<SpellVersion> {
     move versions
 }
 
-fn Session.next_spell_work(mut s: Session, t: TerminalUi, now: u64) -> Option<SpellJob> {
+pub fn Session.next_spell_work(mut s: Session, t: TerminalUi, now: u64) -> Option<SpellJob> {
     if !s.spell.enabled || s.spell.in_flight.is_some() { return .None }
     if move s.spell.queued.take() is .Some(job) { return .Some(move job) }
     if s.spell.due == 0 || s.spell.due > now { return .None }
@@ -252,11 +252,11 @@ fn Session.next_spell_work(mut s: Session, t: TerminalUi, now: u64) -> Option<Sp
     .Some(.Check(version, buffer.editor().text()))
 }
 
-fn SpellJob.tag(job: SpellJob) -> SpellWork {
+pub fn SpellJob.tag(job: SpellJob) -> SpellWork {
     match job { .Check(version, _) => .Check(version), .Suggest(serial, _) => .Suggest(serial), .Add(_) => .Add }
 }
 
-fn spell_worker(state: str, cancel: std.sync.Atomic<bool>, work: std.sync.Channel<SpellJob>, replies: std.sync.Channel<SpellReply>)
+priv fn spell_worker(state: str, cancel: std.sync.Atomic<bool>, work: std.sync.Channel<SpellJob>, replies: std.sync.Channel<SpellReply>)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
 {
     let .Ok(job) = move work.try_recv() else { return }
@@ -271,7 +271,7 @@ fn spell_worker(state: str, cancel: std.sync.Atomic<bool>, work: std.sync.Channe
     let _ = replies.try_send(move reply)
 }
 
-fn Session.finish_spell(mut s: Session, t: TerminalUi, move reply: SpellReply, now: u64) {
+pub fn Session.finish_spell(mut s: Session, t: TerminalUi, move reply: SpellReply, now: u64) {
     s.spell.in_flight = .None
     s.spell.poll = 0
     match move reply {
@@ -308,7 +308,7 @@ fn Session.finish_spell(mut s: Session, t: TerminalUi, move reply: SpellReply, n
     }
 }
 
-fn Session.stale_spell_work(s: Session, t: TerminalUi) -> bool {
+pub fn Session.stale_spell_work(s: Session, t: TerminalUi) -> bool {
     match s.spell.in_flight {
         .Some(.Suggest(serial)) => s.spell.pending != .Some(serial),
         .Some(.Check(version)) => s.spell.queued.is_some() || !s.spell_versions(t).contains(version),

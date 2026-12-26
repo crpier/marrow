@@ -1,15 +1,15 @@
 namespace marrow.frontend
 
-const HEALTH_PATH_BYTES: u64 = 32 * 1024
-const HEALTH_PATH_ENTRIES: u64 = 64
-const HEALTH_FILE_BYTES: u64 = 4096
-const HEALTH_NS: u64 = 250_000_000
+priv const HEALTH_PATH_BYTES: u64 = 32 * 1024
+priv const HEALTH_PATH_ENTRIES: u64 = 64
+priv const HEALTH_FILE_BYTES: u64 = 4096
+priv const HEALTH_NS: u64 = 250_000_000
 
-struct HealthTool { name: str, purpose: str, fallback: str }
+priv struct HealthTool { priv name: str, priv purpose: str, priv fallback: str }
 
 // Only tools that the current editor invokes. This is not a package list or
 // a claim that finding an executable makes its service usable.
-const HEALTH_TOOLS: [HealthTool; 21] = [
+priv const HEALTH_TOOLS: [HealthTool; 21] = [
     HealthTool { name: "git", purpose: "Git file lists, checkout discovery, hunks and changes.", fallback: "Use :e PATH or sF with rg; local editing still works." },
     HealthTool { name: "rg", purpose: "Filesystem files, project search and TODO results.", fallback: "Use / for file-local search or :e PATH to open a file." },
     HealthTool { name: "blood", purpose: "Blood language server (blood lsp).", fallback: "Bundled highlighting and local word completion still work." },
@@ -34,20 +34,20 @@ const HEALTH_TOOLS: [HealthTool; 21] = [
 ]
 
 @derive(Copy)
-enum HealthFilter { All, One(u64) }
+priv enum HealthFilter { All, One(u64) }
 
 @derive(Copy)
-struct HealthJob { serial: u64, filter: HealthFilter, lsp: bool, spell: bool }
+pub struct HealthJob { priv serial: u64, priv filter: HealthFilter, priv lsp: bool, priv spell: bool }
 
-struct HealthReply { serial: u64, rows: Vec<str> }
+priv struct HealthReply { priv serial: u64, priv rows: Vec<str> }
 
-fn health_filter(arg: str) -> Option<HealthFilter> {
+priv fn health_filter(arg: str) -> Option<HealthFilter> {
     if arg.is_empty() { return .Some(.All) }
     for i in 0..HEALTH_TOOLS.len { if HEALTH_TOOLS[i].name == arg { return .Some(.One(i)) } }
     .None
 }
 
-fn Session.open_health(mut s: Session, arg: str) {
+pub fn Session.open_health(mut s: Session, arg: str) {
     s.reports.serial += 1
     let serial = s.reports.serial
     let filter = health_filter(arg)
@@ -59,7 +59,7 @@ fn Session.open_health(mut s: Session, arg: str) {
     } else { .None }
 }
 
-fn Reports.finish_health(mut r: Reports, move reply: HealthReply) -> bool {
+pub fn Reports.finish_health(mut r: Reports, move reply: HealthReply) -> bool {
     if !(r.open is .Some(report) && report.kind is .Health(serial) && serial == reply.serial) { return false }
     r.open = .Some(Report { kind: .Health(reply.serial), source: move reply.rows })
     true
@@ -77,9 +77,9 @@ priv fn health_executable(root: std.os.DirFd, path: str) -> bool needs { std.sys
     } catch { std.sys.IoError { .. } => false }
 }
 
-struct HealthPaths { dirs: Vec<str> = [], limited: bool = false }
+pub struct HealthPaths { priv dirs: Vec<str> = [], priv limited: bool = false }
 
-fn HealthPaths.parse(path: str) -> HealthPaths {
+pub fn HealthPaths.parse(path: str) -> HealthPaths {
     if path.len() > HEALTH_PATH_BYTES { return HealthPaths { limited: true } }
     let paths = HealthPaths {}
     let entries = path.split(":")
@@ -97,7 +97,7 @@ priv fn health_candidate(root: std.os.DirFd, dir: str, name: str) -> Option<str>
 }
 
 // Same absolute-only PATH policy for a requested launch and its health report.
-fn trusted_path_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+priv fn trusted_path_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let root = try { std.os.DirFd.open_dir("/")? } catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move root)
     let paths = HealthPaths.parse(std.sys.Env.var("PATH") ?? "")
@@ -108,7 +108,7 @@ fn trusted_path_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, 
 }
 
 @derive(Copy)
-struct HealthScan { serial: u64, deadline: u64 }
+priv struct HealthScan { priv serial: u64, priv deadline: u64 }
 
 priv fn HealthScan.stopped(scan: HealthScan, generation: std.sync.Atomic<u64>) -> bool needs { std.sys.Clock } {
     generation.load(.Acquire) != scan.serial || std.sys.Clock.now() >= scan.deadline
@@ -143,7 +143,7 @@ priv fn HealthScan.blood(scan: HealthScan, root: std.os.DirFd, dirs: [str], gene
     else { "Missing blood · set BLOOD to an absolute executable path." }
 }
 
-fn HealthJob.run(job: HealthJob, generation: std.sync.Atomic<u64>) -> HealthReply
+pub fn HealthJob.run(job: HealthJob, generation: std.sync.Atomic<u64>) -> HealthReply
     needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
 {
     let serial = job.serial

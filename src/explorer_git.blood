@@ -1,19 +1,19 @@
 namespace marrow.explorer
 
-const GIT_LIMIT: u64 = 4 * 1024 * 1024
-const GIT_ROWS: u64 = 65536
+priv const GIT_LIMIT: u64 = 4 * 1024 * 1024
+priv const GIT_ROWS: u64 = 65536
 
-struct GitSnapshot {
-    ignored: Set<str> = Set.new(),
-    tracked: Set<str> = Set.new(),
-    marks: Map<str, Mark> = Map.new(),
+pub struct GitSnapshot {
+    priv ignored: Set<str> = Set.new(),
+    priv tracked: Set<str> = Set.new(),
+    priv marks: Map<str, Mark> = Map.new(),
 }
 
-fn mark_rank(mark: Mark) -> u8 {
+priv fn mark_rank(mark: Mark) -> u8 {
     match mark { .Clean => 0, .Untracked => 1, .Deleted => 2, .Modified => 3, .Staged => 4, .Conflict => 5 }
 }
 
-fn status_mark(index: u8, work: u8) -> Mark {
+priv fn status_mark(index: u8, work: u8) -> Mark {
     if index == 'U' || work == 'U' || (index == work && index is 'A' | 'D') { return .Conflict }
     if index == '?' { return .Untracked }
     if work == 'D' || index == 'D' { return .Deleted }
@@ -21,28 +21,28 @@ fn status_mark(index: u8, work: u8) -> Mark {
     .Modified
 }
 
-fn GitSnapshot.mark(git: GitSnapshot, path: str) -> Mark { if git.marks.get_view_str(path) is .Some(mark) { mark.to_owned() } else { .Clean } }
+pub fn GitSnapshot.mark(git: GitSnapshot, path: str) -> Mark { if git.marks.get_view_str(path) is .Some(mark) { mark.to_owned() } else { .Clean } }
 
-fn GitSnapshot.hides(git: GitSnapshot, path: str) -> bool {
+pub fn GitSnapshot.hides(git: GitSnapshot, path: str) -> bool {
     if git.tracked.contains_str(path) { return false }
     git.ignored.contains_str(path) || below_ignored(git, path)
 }
 
-fn below_ignored(git: GitSnapshot, path: str) -> bool {
+priv fn below_ignored(git: GitSnapshot, path: str) -> bool {
     for i in 0..path.len() { if path.byte(i) == '/' && git.ignored.contains_str(path[0..i]) { return true } }
     false
 }
 
-fn bad_status() -> Error { Error { message: "Malformed Git explorer snapshot" } }
+priv fn bad_status() -> Error { Error { message: "Malformed Git explorer snapshot" } }
 
-fn status_path(bytes: [u8]) -> Option<str> {
+priv fn status_path(bytes: [u8]) -> Option<str> {
     let name = try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => return .None }
     let at = if name.ends_with("/") { name.len() - 1 } else { name.len() }
     let path: view str = name[0..at]
     if safe_relative(path) { .Some(path.to_owned()) } else { .None }
 }
 
-fn GitSnapshot.parse(mut git: GitSnapshot, input: [u8], prefix: str, cached: bool) fails { Error } {
+pub fn GitSnapshot.parse(mut git: GitSnapshot, input: [u8], prefix: str, cached: bool) fails { Error } {
     let at = 0u64
     let count = 0u64
     while at < input.len {
@@ -79,7 +79,7 @@ fn GitSnapshot.parse(mut git: GitSnapshot, input: [u8], prefix: str, cached: boo
     }
 }
 
-fn GitSnapshot.remember_mark(mut git: GitSnapshot, move path: str, mark: Mark) {
+priv fn GitSnapshot.remember_mark(mut git: GitSnapshot, move path: str, mark: Mark) {
     if mark_rank(mark) > mark_rank(git.mark(path)) { git.marks.insert(move path, mark) }
 }
 
@@ -87,7 +87,7 @@ fn GitSnapshot.remember_mark(mut git: GitSnapshot, move path: str, mark: Mark) {
 // configured filter's process or clean program. Read names (never values),
 // and shadow each driver setting on this read-only invocation. With external
 // transformations disabled, a filter-managed path may look modified.
-fn status_command(base: str, spec: str) -> std.sys.Command from {}
+priv fn status_command(base: str, spec: str) -> std.sys.Command from {}
     needs { std.sys.Env, std.sys.Process } fails { marrow.project.Error, Error }
 {
     let read = marrow.project.git_command(base, ["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"])
@@ -115,7 +115,7 @@ fn status_command(base: str, spec: str) -> std.sys.Command from {}
     move command
 }
 
-fn git_snapshot(root: Root) -> GitSnapshot needs { std.sys.Env, std.sys.Process } fails { Error } {
+pub fn git_snapshot(root: Root) -> GitSnapshot needs { std.sys.Env, std.sys.Process } fails { Error } {
     let git = GitSnapshot {}
     let .Some(checkout) = root.scope.checkout() else { return move git }
     try {

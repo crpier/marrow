@@ -4,29 +4,29 @@ namespace marrow.editing
 // contains the full, exact Markdown, never these private projection tokens.
 // Tokens alone carry no provenance. Only locally produced Note spans can
 // allocate a slot. Two tokens let a quote edit create a normal undo splice.
-const QUOTE_CELL: str = "\u{000b}"
-const QUOTE_EDITED_CELL: str = "\u{000c}"
+priv const QUOTE_CELL: str = "\u{000b}"
+priv const QUOTE_EDITED_CELL: str = "\u{000c}"
 
 @derive(Copy)
-struct QuoteSlot { at: u64, quote: u64 }
+priv struct QuoteSlot { priv at: u64, priv quote: u64 }
 
-struct QuoteBlock {
-    text: str,
-    label: str,
-    note: marrow.annotation.Note,
+priv struct QuoteBlock {
+    priv text: str,
+    priv label: str,
+    priv note: marrow.annotation.Note,
 }
 
-struct DraftProjection {
-    wire: marrow.text_store.Text,
-    quotes: Vec<QuoteBlock> = [],
-    slots: Vec<QuoteSlot> = [],
-    notes: Vec<marrow.annotation.Note> = [],
-    revisions: Map<u64, Vec<QuoteSlot>> = Map.new(),
+pub struct DraftProjection {
+    priv wire: marrow.text_store.Text,
+    priv quotes: Vec<QuoteBlock> = [],
+    priv slots: Vec<QuoteSlot> = [],
+    priv notes: Vec<marrow.annotation.Note> = [],
+    priv revisions: Map<u64, Vec<QuoteSlot>> = Map.new(),
 }
 
-struct FoldedInsert { text: str, quotes: Vec<QuoteBlock>, offsets: Vec<u64> }
+priv struct FoldedInsert { priv text: str, priv quotes: Vec<QuoteBlock>, priv offsets: Vec<u64> }
 
-fn fold_content(text: str, notes: [marrow.annotation.Note], token: str) -> FoldedInsert {
+priv fn fold_content(text: str, notes: [marrow.annotation.Note], token: str) -> FoldedInsert {
     let projected = ""
     let since = 0u64
     let quotes: Vec<QuoteBlock> = []
@@ -48,7 +48,7 @@ fn fold_content(text: str, notes: [marrow.annotation.Note], token: str) -> Folde
     FoldedInsert { text: move projected, quotes: move quotes, offsets: move offsets }
 }
 
-fn Editor.draft(move text: str, notes: [marrow.annotation.Note], limit: u64) -> Editor {
+pub fn Editor.draft(move text: str, notes: [marrow.annotation.Note], limit: u64) -> Editor {
     if notes.len == 0 {
         let e = Editor.bounded(move text, limit)
         e.quote_capable = true
@@ -63,48 +63,48 @@ fn Editor.draft(move text: str, notes: [marrow.annotation.Note], limit: u64) -> 
     move e
 }
 
-fn Editor.draft_state(e: Editor) -> Option<view DraftProjection> from e {
+pub fn Editor.draft_state(e: Editor) -> Option<view DraftProjection> from e {
     if e.draft.is_empty() { .None } else { .Some(e.draft[0]) }
 }
 
-fn Editor.draft_view(e: Editor) -> marrow.annotation.DraftView from e {
+pub fn Editor.draft_view(e: Editor) -> marrow.annotation.DraftView from e {
     if e.draft_state() is .Some(d) { return marrow.annotation.DraftView { text: d.wire, notes: .Some(d.notes.view_of()) } }
     marrow.annotation.DraftView { text: e.storage }
 }
 
-fn Editor.quote_slot(e: Editor, at: u64) -> Option<u64> {
+pub fn Editor.quote_slot(e: Editor, at: u64) -> Option<u64> {
     let .Some(d) = e.draft_state() else { return .None }
     let i = d.lower_slot(at)
     if i < d.slots.len() && d.slots[i].at == at { .Some(i) } else { .None }
 }
 
-fn Editor.quote_caret(e: Editor, at: u64) -> u64 {
+pub fn Editor.quote_caret(e: Editor, at: u64) -> u64 {
     if at > 0 && e.quote_slot(at - 1).is_some() { at - 1 } else { at }
 }
 
-fn Editor.quote_label(e: Editor, at: u64) -> Option<view str> from e {
+pub fn Editor.quote_label(e: Editor, at: u64) -> Option<view str> from e {
     let .Some(d) = e.draft_state() else { return .None }
     let .Some(slot) = e.quote_slot(at) else { return .None }
     .Some(d.quotes[d.slots[slot].quote].label)
 }
 
-fn Editor.quote_preview(move text: str, limit: u64) -> Editor {
+pub fn Editor.quote_preview(move text: str, limit: u64) -> Editor {
     let editor = Editor.bounded(move text, limit)
     editor.read_only = true
     move editor
 }
 
-fn Editor.enable_quote_edit(mut e: Editor) { e.read_only = false }
+pub fn Editor.enable_quote_edit(mut e: Editor) { e.read_only = false }
 
-fn Editor.quote_wire_size(e: Editor, at: u64) -> u64 {
+pub fn Editor.quote_wire_size(e: Editor, at: u64) -> u64 {
     if e.draft_state() is .Some(d) && e.quote_slot(at) is .Some(i) { d.quotes[d.slots[i].quote].text.len() } else { 0 }
 }
 
-fn Editor.quote_equals(e: Editor, at: u64, text: str) -> bool {
+pub fn Editor.quote_equals(e: Editor, at: u64, text: str) -> bool {
     e.draft_state() is .Some(d) && e.quote_slot(at) is .Some(i) && d.quotes[d.slots[i].quote].text == text
 }
 
-fn Editor.quote_snapshot(e: Editor, at: u64) -> Option<(str, str)> {
+pub fn Editor.quote_snapshot(e: Editor, at: u64) -> Option<(str, str)> {
     let .Some(d) = e.draft_state() else { return .None }
     let i = e.quote_slot(at)?
     let q = d.quotes[d.slots[i].quote]
@@ -113,12 +113,12 @@ fn Editor.quote_snapshot(e: Editor, at: u64) -> Option<(str, str)> {
     .Some((q.text["Annotation from ".len()..title - 1].clone(), q.text[q.note.body_start..q.note.body_end].clone()))
 }
 
-fn Editor.image_at(e: Editor, at: u64) -> Option<u64> {
+pub fn Editor.image_at(e: Editor, at: u64) -> Option<u64> {
     let d = e.draft_state()?
     d.notes[e.quote_slot(at)?].image
 }
 
-fn Editor.image_jump(e: Editor, backward: bool, count: u64) -> Option<u64> {
+pub fn Editor.image_jump(e: Editor, backward: bool, count: u64) -> Option<u64> {
     let d = e.draft_state()?
     let left = count
     for i in 0..d.slots.len() {
@@ -131,7 +131,7 @@ fn Editor.image_jump(e: Editor, backward: bool, count: u64) -> Option<u64> {
     .None
 }
 
-fn DraftProjection.lower_slot(d: DraftProjection, at: u64) -> u64 {
+pub fn DraftProjection.lower_slot(d: DraftProjection, at: u64) -> u64 {
     let lo = 0u64
     let hi = d.slots.len()
     while lo < hi {
@@ -141,16 +141,16 @@ fn DraftProjection.lower_slot(d: DraftProjection, at: u64) -> u64 {
     lo
 }
 
-fn DraftProjection.raw_at(d: DraftProjection, at: u64) -> u64 {
+pub fn DraftProjection.raw_at(d: DraftProjection, at: u64) -> u64 {
     let i = d.lower_slot(at)
     if i == 0 { at } else { d.notes[i - 1].end + (at - d.slots[i - 1].at - 1) }
 }
 
-fn Editor.draft_len(e: Editor) -> u64 {
+pub fn Editor.draft_len(e: Editor) -> u64 {
     if e.draft_state() is .Some(d) { d.wire.len() } else { e.storage.len() }
 }
 
-fn Editor.quote_boundary_safe(e: Editor, start: u64, end: u64, text: str) -> bool {
+priv fn Editor.quote_boundary_safe(e: Editor, start: u64, end: u64, text: str) -> bool {
     let .Some(d) = e.draft_state() else { return true }
     // If a surviving fold borders the edit, its row must remain standalone.
     let after = d.lower_slot(end)
@@ -163,16 +163,16 @@ fn Editor.quote_boundary_safe(e: Editor, start: u64, end: u64, text: str) -> boo
     true
 }
 
-fn Editor.draft_range_len(e: Editor, range: marrow.text_store.Span) -> u64 {
+pub fn Editor.draft_range_len(e: Editor, range: marrow.text_store.Span) -> u64 {
     if e.draft_state() is .Some(d) { d.raw_at(range.end) - d.raw_at(range.start) } else { range.end - range.start }
 }
 
-fn Editor.can_splice_quote_draft(e: Editor, range: marrow.text_store.Span, text: str, bytes: u64) -> bool {
+pub fn Editor.can_splice_quote_draft(e: Editor, range: marrow.text_store.Span, text: str, bytes: u64) -> bool {
     if !e.quote_capable { return true }
     bytes <= e.byte_limit - (e.draft_len() - e.draft_range_len(range)) && e.quote_boundary_safe(range.start, range.end, text)
 }
 
-fn Editor.remember_quotes(mut e: Editor) {
+pub fn Editor.remember_quotes(mut e: Editor) {
     if e.draft.is_empty() { return }
     if move e.draft.try_pop() is .Some(d) {
         let id = e.history.current_id()
@@ -182,7 +182,7 @@ fn Editor.remember_quotes(mut e: Editor) {
     }
 }
 
-fn Editor.restore_quotes(mut e: Editor, revision: u64, change_base: u64) {
+pub fn Editor.restore_quotes(mut e: Editor, revision: u64, change_base: u64) {
     if e.draft.is_empty() { return }
     if move e.draft.try_pop() is .Some(d) {
         let slots = d.revisions.lookup(revision) ?? []
@@ -203,7 +203,7 @@ fn Editor.restore_quotes(mut e: Editor, revision: u64, change_base: u64) {
     }
 }
 
-fn DraftProjection.expand(d: DraftProjection, projection: marrow.text_store.Text, slots: [QuoteSlot], start: u64, end: u64) -> str {
+priv fn DraftProjection.expand(d: DraftProjection, projection: marrow.text_store.Text, slots: [QuoteSlot], start: u64, end: u64) -> str {
     let at = start
     let wire = std.text.with_capacity(end - start)
     let chunk = ""
@@ -220,13 +220,13 @@ fn DraftProjection.expand(d: DraftProjection, projection: marrow.text_store.Text
     wire
 }
 
-fn DraftProjection.rebuild_wire(mut d: DraftProjection, projection: marrow.text_store.Text) {
+pub fn DraftProjection.rebuild_wire(mut d: DraftProjection, projection: marrow.text_store.Text) {
     let wire = d.expand(projection, d.slots.view_of(), 0, projection.len())
     d.wire = marrow.text_store.Text.new(move wire)
     d.note_offsets()
 }
 
-fn DraftProjection.note_offsets(mut d: DraftProjection) {
+priv fn DraftProjection.note_offsets(mut d: DraftProjection) {
     d.notes.clear()
     let extra = 0u64
     for slot in d.slots {
@@ -238,7 +238,7 @@ fn DraftProjection.note_offsets(mut d: DraftProjection) {
 
 // Common typing path: splice the wire store in place and remap only slots.
 // The history holds stable quote IDs, not copied snapshots on each edit.
-fn Editor.splice_projection(mut e: Editor, range: marrow.text_store.Span, inserted: str,
+pub fn Editor.splice_projection(mut e: Editor, range: marrow.text_store.Span, inserted: str,
     wire: str, add: [QuoteSlot]) {
     if move e.draft.try_pop() is .Some(d) {
         let raw = marrow.text_store.Span { start: d.raw_at(range.start), end: d.raw_at(range.end) }
@@ -269,7 +269,7 @@ fn Editor.splice_projection(mut e: Editor, range: marrow.text_store.Span, insert
     }
 }
 
-fn Editor.replace_quotes(mut e: Editor, start: u64, end: u64, content: marrow.annotation.Content, caret: u64) -> bool {
+pub fn Editor.replace_quotes(mut e: Editor, start: u64, end: u64, content: marrow.annotation.Content, caret: u64) -> bool {
     if content.notes.is_empty() { return e.replace_range(start, end, content.text, caret) }
     e.begin_changes()
     if !e.splice_quotes(start, end, content, caret) { return false }
@@ -277,7 +277,7 @@ fn Editor.replace_quotes(mut e: Editor, start: u64, end: u64, content: marrow.an
     true
 }
 
-fn Editor.splice_quotes(mut e: Editor, start: u64, end: u64, content: marrow.annotation.Content, caret: u64) -> bool {
+priv fn Editor.splice_quotes(mut e: Editor, start: u64, end: u64, content: marrow.annotation.Content, caret: u64) -> bool {
     if !e.quote_capable || e.mode != .Normal || e.read_only || start > end || end > e.storage.len() { return false }
     let range = marrow.text_store.Span { start, end }
     let fold = fold_content(content.text, content.notes.view_of(), QUOTE_CELL)
@@ -310,11 +310,11 @@ fn Editor.splice_quotes(mut e: Editor, start: u64, end: u64, content: marrow.ann
     true
 }
 
-fn fold_tail(text: str, at: u64) -> bool {
+priv fn fold_tail(text: str, at: u64) -> bool {
     text.byte(at) == 10 || (text.byte(at) == 13 && at + 1 < text.len() && text.byte(at + 1) == 10)
 }
 
-fn Editor.capture_span(e: Editor, start: u64, end: u64, kind: SelectionKind) -> Register {
+pub fn Editor.capture_span(e: Editor, start: u64, end: u64, kind: SelectionKind) -> Register {
     if e.draft_state() is .Some(d) {
         let a = d.raw_at(start)
         let b = d.raw_at(end)
@@ -332,7 +332,7 @@ fn Editor.capture_span(e: Editor, start: u64, end: u64, kind: SelectionKind) -> 
     capture_register(e.storage.slice(start, end), kind)
 }
 
-fn Editor.put_quotes(mut e: Editor, at: u64, end: u64, register: Register, count: u64, limit: u64,
+pub fn Editor.put_quotes(mut e: Editor, at: u64, end: u64, register: Register, count: u64, limit: u64,
     linewise: bool, leave_after: bool = false) -> bool {
     if !e.quote_capable { e.clipboard.notice = .Some("This buffer cannot hold source annotations"); return false }
     if register.text.len() > limit / count || register.text.len() > e.byte_limit / count { return false }

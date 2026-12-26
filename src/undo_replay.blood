@@ -21,7 +21,7 @@ priv struct ReplayInput {
     text: [u8],
 }
 
-fn ReplayPiece.patch_text(piece: ReplayPiece, nodes: [Revision]) -> view str from nodes {
+pub fn ReplayPiece.patch_text(piece: ReplayPiece, nodes: [Revision]) -> view str from nodes {
     let c = nodes[piece.source.revision].changes[piece.source.change]
     if piece.source.inserted { c.inserted } else { c.removed }
 }
@@ -143,7 +143,7 @@ priv fn UndoReplay.splice(mut r: UndoReplay, src: ReplayInput, start: u64, old: 
     r.len = kept + new.len
 }
 
-fn UndoReplay.project_splice(mut r: UndoReplay, start: u64, old: u64, new: ReplayPiece) fails { Error } {
+pub fn UndoReplay.project_splice(mut r: UndoReplay, start: u64, old: u64, new: ReplayPiece) fails { Error } {
     if start > r.len || old > r.len - start || new.len > u64.MAX - (r.len - old) { fail Error.Invalid }
     r.seek(start)?
     let left = old
@@ -156,7 +156,7 @@ fn UndoReplay.project_splice(mut r: UndoReplay, start: u64, old: u64, new: Repla
     r.len = r.len - old + new.len
 }
 
-fn UndoReplay.apply(mut r: UndoReplay, src: ReplayInput, id: u64, forward: bool) fails { Error } {
+pub fn UndoReplay.apply(mut r: UndoReplay, src: ReplayInput, id: u64, forward: bool) fails { Error } {
     let node = src.nodes[id]
     r.seek(if forward { node.before } else { node.after })?
     r.check_cut(src)?
@@ -172,7 +172,7 @@ fn UndoReplay.apply(mut r: UndoReplay, src: ReplayInput, id: u64, forward: bool)
     r.check_cut(src)?
 }
 
-fn UndoReplay.rewind(mut r: UndoReplay, src: ReplayInput, current: u64) fails { Error } {
+pub fn UndoReplay.rewind(mut r: UndoReplay, src: ReplayInput, current: u64) fails { Error } {
     let id = current
     while id != 0 {
         r.apply(src, id, false)?
@@ -181,11 +181,11 @@ fn UndoReplay.rewind(mut r: UndoReplay, src: ReplayInput, current: u64) fails { 
 }
 
 // Use one ordered walk for hashing, comparison and the final owned landing.
-fn UndoReplay.piece_at(r: UndoReplay, i: u64) -> ReplayPiece {
+pub fn UndoReplay.piece_at(r: UndoReplay, i: u64) -> ReplayPiece {
     if i < r.left.len() { r.left[i] } else { r.right[r.left.len() + r.right.len() - 1 - i] }
 }
 
-fn UndoReplay.digest(mut r: UndoReplay, src: ReplayInput) -> [u8; 32] fails { Error } {
+pub fn UndoReplay.digest(mut r: UndoReplay, src: ReplayInput) -> [u8; 32] fails { Error } {
     r.budget.bytes(r.len)?
     let hash = std.crypto.Sha256.new()
     for i in 0..(r.left.len() + r.right.len()) {
@@ -195,7 +195,7 @@ fn UndoReplay.digest(mut r: UndoReplay, src: ReplayInput) -> [u8; 32] fails { Er
     hash.finish()
 }
 
-fn UndoReplay.check_saved(mut r: UndoReplay, src: ReplayInput) fails { Error } {
+pub fn UndoReplay.check_saved(mut r: UndoReplay, src: ReplayInput) fails { Error } {
     if r.len != src.text.len { fail Error.Invalid }
     let at = 0u64
     for i in 0..(r.left.len() + r.right.len()) {
@@ -210,7 +210,7 @@ fn UndoReplay.check_saved(mut r: UndoReplay, src: ReplayInput) fails { Error } {
     }
 }
 
-fn UndoReplay.materialize(r: UndoReplay, src: ReplayInput) -> str fails { Error } {
+pub fn UndoReplay.materialize(r: UndoReplay, src: ReplayInput) -> str fails { Error } {
     let bytes = std.bytes.Bytes.with_capacity(r.len)
     for i in 0..(r.left.len() + r.right.len()) { bytes.push_bytes(src.bytes(r.piece_at(i))) }
     try { std.bytes.Bytes.into_str(move bytes)? } catch { _ => fail Error.Invalid }

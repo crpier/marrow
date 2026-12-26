@@ -1,8 +1,8 @@
 namespace marrow.picker;
 
-const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
-const MAX_OPEN_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_PREVIEW_ROWS: u64 = 40;
+pub const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+priv const MAX_OPEN_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_PREVIEW_ROWS: u64 = 40;
 
 pub struct Preview {
     pub lines: Vec<str>,
@@ -21,7 +21,7 @@ pub fn Location.offset(loc: Location, text: str) -> Option<u64> {
     .Some(start + loc.column)
 }
 
-fn Location.offset_in(loc: Location, text: marrow.text_store.Text) -> Option<u64> {
+pub fn Location.offset_in(loc: Location, text: marrow.text_store.Text) -> Option<u64> {
     let line = text.line(loc.line)?
     let span = marrow.text_store.Span { start: line.start, end: line.end }
     if loc.column > line.end - line.start || !text.is_boundary(line.start + loc.column)
@@ -89,7 +89,7 @@ priv fn HeadingTarget.preview_in(h: HeadingTarget, store: marrow.buffers.Store, 
     preview_source_row(source, source.line_of(h.offset), rows, buffer.dirty(), true)?
 }
 
-fn preview_source_row(source: marrow.text_store.Text, focus: u64, rows: u64, modified: bool,
+priv fn preview_source_row(source: marrow.text_store.Text, focus: u64, rows: u64, modified: bool,
     clip: bool = false) -> Preview fails { Error } {
     let count = std.num.min(rows, MAX_PREVIEW_ROWS)
     let first = focus.saturating_sub(count / 2)
@@ -110,7 +110,7 @@ fn preview_source_row(source: marrow.text_store.Text, focus: u64, rows: u64, mod
     Preview { lines: move lines, first, focus: .Some(focus), modified }
 }
 
-fn render_preview(target: Target, snapshot: Snapshot, rows: u64) -> Preview fails { Error } {
+priv fn render_preview(target: Target, snapshot: Snapshot, rows: u64) -> Preview fails { Error } {
     let focus = if target.location() is .Some(loc) {
         let _ = checked_offset(loc, snapshot.text)?
         Option<u64>.Some(loc.line)
@@ -179,27 +179,27 @@ pub fn Landing.is_current(landing: Landing, store: marrow.buffers.Store, ids: [m
     landing.disk == .Some(meta)
 }
 
-fn checked_offset(loc: Location, text: str) -> u64 fails { Error } {
+priv fn checked_offset(loc: Location, text: str) -> u64 fails { Error } {
     let .Some(offset) = loc.offset(text) else { fail Error { message: "Location changed; refresh the results" } }
     offset
 }
 
-struct Snapshot {
-    text: str,
-    modified: bool = false,
-    buffer: Option<marrow.buffers.Id> = .None,
-    revision: Option<u64> = .None,
-    disk: Option<std.sys.Stat> = .None,
+priv struct Snapshot {
+    priv text: str,
+    priv modified: bool = false,
+    priv buffer: Option<marrow.buffers.Id> = .None,
+    priv revision: Option<u64> = .None,
+    pub disk: Option<std.sys.Stat> = .None,
 }
 
-fn target_path(target: view Target) -> Option<view std.path.OsPath> from { target } {
+pub fn target_path(target: view Target) -> Option<view std.path.OsPath> from { target } {
     if target is .File(path) { return .Some(path) }
     if target is .Bookmark(path) { return .Some(path) }
     if target.location() is .Some(loc) { return .Some(loc.path) }
     .None
 }
 
-fn live_id(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
+priv fn live_id(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
     if target is .Buffer(id) { return if store.get(id).is_some() { .Some(id) } else { .None } }
     for id in ids {
         if store.get(id) is .Some(buffer) && exact_buffer_path(target, buffer) { return .Some(id) }
@@ -212,13 +212,13 @@ fn live_id(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id]
     .None
 }
 
-fn exact_buffer_path(target: Target, buffer: marrow.buffers.Buffer) -> bool {
+priv fn exact_buffer_path(target: Target, buffer: marrow.buffers.Buffer) -> bool {
     if target is .Buffer(_) { return true }
     let .Some(path) = target_path(target) else { return false }
     buffer.matches_raw(path) || path.eq_bytes(buffer.path())
 }
 
-fn canonical_target(target: Target) -> Option<str> needs { std.sys.Fs } {
+priv fn canonical_target(target: Target) -> Option<str> needs { std.sys.Fs } {
     let .Some(path) = target_path(target) else { return .None }
     // A name without a UTF-8 canonical identity can still be read by raw path.
     try { .Some(std.sys.Fs.resolve(path.to_str()?)?) } catch {
@@ -227,7 +227,7 @@ fn canonical_target(target: Target) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-fn snapshot(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id], limit: u64) -> Snapshot
+priv fn snapshot(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id], limit: u64) -> Snapshot
     needs { std.sys.Fs } fails { Error } {
     if target is .Terminal(_) { fail Error { message: "Terminal jobs are not files" } }
     if target_path(target) is .Some(path) && (!path.is_absolute() || path.has_nul()) {
@@ -253,17 +253,17 @@ priv fn bookmark_snapshot(target: marrow.files.FollowTarget, limit: u64) -> Snap
     move saved
 }
 
-fn bookmark_preview(move text: str, rows: u64) -> Preview {
+pub fn bookmark_preview(move text: str, rows: u64) -> Preview {
     // The target has no captured line, so the saved preview starts at the top.
     file_preview(Snapshot { text: move text }, .None, rows)
 }
 
-fn bookmark_text(target: marrow.files.FollowTarget, limit: u64) -> str needs { std.sys.Fs } fails { Error } {
+pub fn bookmark_text(target: marrow.files.FollowTarget, limit: u64) -> str needs { std.sys.Fs } fails { Error } {
     let Snapshot { text, .. } = move bookmark_snapshot(target, limit)?
     move text
 }
 
-fn disk_snapshot(path: std.path.OsPath, limit: u64, follow: bool = true) -> Snapshot needs { std.sys.Fs } fails { Error } {
+priv fn disk_snapshot(path: std.path.OsPath, limit: u64, follow: bool = true) -> Snapshot needs { std.sys.Fs } fails { Error } {
     try {
         let stat = std.sys.Fs.stat_follow_os(path)?
         if stat.kind != .File { fail Error { message: "Picker target is not a regular file" } }
@@ -287,20 +287,20 @@ fn disk_snapshot(path: std.path.OsPath, limit: u64, follow: bool = true) -> Snap
     }
 }
 
-fn snapshot_limit() -> Error { Error { message: "Picker target exceeds the read limit" } }
-fn changed_file() -> Error { Error { message: "Picker target changed during read" } }
+priv fn snapshot_limit() -> Error { Error { message: "Picker target exceeds the read limit" } }
+priv fn changed_file() -> Error { Error { message: "Picker target changed during read" } }
 
-fn row_start(text: str, row: u64) -> Option<u64> {
+priv fn row_start(text: str, row: u64) -> Option<u64> {
     let start = 0u64
     for _ in 0..row { start = following_row(text, start)? }
     .Some(start)
 }
 
-fn following_row(text: str, start: u64) -> Option<u64> {
+priv fn following_row(text: str, start: u64) -> Option<u64> {
     try { .Some(text.find_from("\n", start)? + 1) } catch { std.NotFound {} => .None }
 }
 
-fn row_end(text: str, start: u64) -> u64 {
+priv fn row_end(text: str, start: u64) -> u64 {
     let .Some(next) = following_row(text, start) else { return text.len() }
     let end = next - 1
     if end > start && text.byte(end - 1) == 13 { end - 1 } else { end }

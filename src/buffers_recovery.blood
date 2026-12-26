@@ -1,25 +1,25 @@
 namespace marrow.buffers
 
 @derive(Copy)
-struct CompareStamp { id: Id, revision: u64, baseline: u64 }
+pub struct CompareStamp { priv id: Id, priv revision: u64, priv baseline: u64 }
 
-fn Buffer.disk_stamp(b: Buffer) -> CompareStamp {
+pub fn Buffer.disk_stamp(b: Buffer) -> CompareStamp {
     CompareStamp { id: b.id, revision: b.revision(), baseline: b.file.baseline_version }
 }
 
-struct Refresh {
-    disk: marrow.files.DiskSnapshot,
+pub struct Refresh {
+    pub disk: marrow.files.DiskSnapshot,
     priv prepared: Option<marrow.editing.Editor>,
 }
 
 // Hash and index clean replacements on the reader worker. Keep the two
 // copies together until the owner revalidates the file and buffer stamps.
-fn Refresh.new(move disk: marrow.files.DiskSnapshot, clean: bool) -> Refresh {
+pub fn Refresh.new(move disk: marrow.files.DiskSnapshot, clean: bool) -> Refresh {
     let prepared: Option<marrow.editing.Editor> = if clean { .Some(reload_editor(disk.path(), disk.text)) } else { .None }
     Refresh { disk: move disk, prepared: move prepared }
 }
 
-fn Store.refresh_snapshot(mut s: Store, stamp: CompareStamp, move refresh: Refresh)
+pub fn Store.refresh_snapshot(mut s: Store, stamp: CompareStamp, move refresh: Refresh)
     needs { std.sys.Fs } fails { Error }
 {
     let Refresh { disk, prepared } = move refresh
@@ -37,17 +37,17 @@ fn Store.refresh_snapshot(mut s: Store, stamp: CompareStamp, move refresh: Refre
     let _ = s.entries[i].file.accept_disk(move disk)
 }
 
-struct CompareRequest {
-    stamp: CompareStamp,
+pub struct CompareRequest {
+    priv stamp: CompareStamp,
     priv target: marrow.files.DiskTarget,
     priv text: str,
 }
 
 @derive(Copy, Eq)
-enum DiskChoice { Mine, Disk }
+priv enum DiskChoice { Mine, Disk }
 
-struct DiskReview {
-    stamp: CompareStamp,
+pub struct DiskReview {
+    priv stamp: CompareStamp,
     priv mine: str,
     priv disk: marrow.files.DiskSnapshot,
     priv a: CompareLines,
@@ -57,14 +57,14 @@ struct DiskReview {
     priv unresolved: u64,
 }
 
-struct DiskResolution {
-    stamp: CompareStamp,
+pub struct DiskResolution {
+    priv stamp: CompareStamp,
     priv disk: marrow.files.DiskSnapshot,
     priv edits: Vec<marrow.editing.RangeEdit>,
     priv matches_disk: bool,
 }
 
-fn Store.compare_request(s: Store, id: Id) -> CompareRequest fails { Error } {
+pub fn Store.compare_request(s: Store, id: Id) -> CompareRequest fails { Error } {
     let buffer = s.get(id) ?? fail .Gone
     if buffer.read_only() || buffer.pi_private() || buffer.path().is_empty() { fail .Path(":compare needs a backed file") }
     let editor = buffer.editor()
@@ -79,13 +79,13 @@ fn Store.compare_request(s: Store, id: Id) -> CompareRequest fails { Error } {
         target: buffer.file.disk_target(), text: editor.text() }
 }
 
-fn Store.compare_current(s: Store, stamp: CompareStamp) -> bool {
+pub fn Store.compare_current(s: Store, stamp: CompareStamp) -> bool {
     let .Some(b) = s.get(stamp.id) else { return false }
     !b.read_only() && !b.pi_private() && b.revision() == stamp.revision && b.file.baseline_version == stamp.baseline &&
         b.editor().mode() == .Normal && b.editor().pending().is_empty() && b.editor().recording_macro().is_none()
 }
 
-fn CompareRequest.read(move r: CompareRequest) -> DiskReview needs { std.sys.Fs } fails { Error } {
+pub fn CompareRequest.read(move r: CompareRequest) -> DiskReview needs { std.sys.Fs } fails { Error } {
     let CompareRequest { stamp, target, text } = move r
     let disk = try { marrow.files.DiskTarget.read(move target)? } catch { e => fail .File(move e) }
     let a = compare_lines(text)?
@@ -98,34 +98,34 @@ fn CompareRequest.read(move r: CompareRequest) -> DiskReview needs { std.sys.Fs 
         blocks: move blocks, choices: move choices, unresolved }
 }
 
-fn DiskReview.count(r: DiskReview) -> u64 { r.blocks.len() }
-fn DiskReview.block(r: DiskReview, index: u64) -> DiskBlock { r.blocks[index] }
-fn DiskReview.choice(r: DiskReview, index: u64) -> Option<DiskChoice> { r.choices[index] }
-fn DiskReview.path(r: DiskReview) -> view str { r.disk.path() }
-fn DiskReview.unresolved(r: DiskReview) -> u64 { r.unresolved }
+pub fn DiskReview.count(r: DiskReview) -> u64 { r.blocks.len() }
+pub fn DiskReview.block(r: DiskReview, index: u64) -> DiskBlock { r.blocks[index] }
+pub fn DiskReview.choice(r: DiskReview, index: u64) -> Option<DiskChoice> { r.choices[index] }
+pub fn DiskReview.path(r: DiskReview) -> view str { r.disk.path() }
+pub fn DiskReview.unresolved(r: DiskReview) -> u64 { r.unresolved }
 
-fn DiskReview.first_unresolved(r: DiskReview) -> Option<u64> {
+pub fn DiskReview.first_unresolved(r: DiskReview) -> Option<u64> {
     if r.unresolved != 0 {
         for i in 0..r.count() { if r.choices[i].is_none() { return .Some(i) } }
     }
     .None
 }
 
-fn DiskReview.line(r: DiskReview, index: u64, side: DiskChoice, row: u64) -> Option<view str> from r {
+pub fn DiskReview.line(r: DiskReview, index: u64, side: DiskChoice, row: u64) -> Option<view str> from r {
     let block = r.blocks[index]
     let span = if side == .Mine { block.mine } else { block.disk }
     if row >= span.end - span.start { return .None }
     .Some(if side == .Mine { r.a.line(r.mine, span.start + row) } else { r.b.line(r.disk.text, span.start + row) })
 }
 
-fn DiskReview.choose(mut r: DiskReview, index: u64, side: DiskChoice) {
+pub fn DiskReview.choose(mut r: DiskReview, index: u64, side: DiskChoice) {
     if r.choices[index].is_none() { r.unresolved -= 1 }
     r.choices[index] = .Some(side)
 }
 
 /// The worker rechecks the exact observation; never substitute bytes from a
 /// fresh read for the source that was on screen.
-fn DiskReview.resolve(move r: DiskReview) -> DiskResolution needs { std.sys.Fs } fails { Error } {
+pub fn DiskReview.resolve(move r: DiskReview) -> DiskResolution needs { std.sys.Fs } fails { Error } {
     if r.unresolved != 0 { fail .Path("Choose mine or disk for every change first") }
     try { r.disk.check_bytes()? } catch { e => fail .File(move e) }
     let edits: Vec<marrow.editing.RangeEdit> = []
@@ -144,7 +144,7 @@ fn DiskReview.resolve(move r: DiskReview) -> DiskResolution needs { std.sys.Fs }
 
 /// Either install the entire checked edit and its baseline, or change neither.
 /// A mixed result cannot keep the old saved node if the backing bytes changed.
-fn Store.apply_disk_review(mut s: Store, move result: DiskResolution) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Store.apply_disk_review(mut s: Store, move result: DiskResolution) -> bool needs { std.sys.Fs } fails { Error } {
     if !s.compare_current(result.stamp) { fail .Path("Comparison expired; use :compare again") }
     let DiskResolution { stamp, disk, edits, matches_disk } = move result
     let .Some(i) = s.index(stamp.id) else { fail .Gone }
@@ -159,7 +159,7 @@ fn Store.apply_disk_review(mut s: Store, move result: DiskResolution) -> bool ne
     matches_disk
 }
 
-fn Store.recreate(mut s: Store, id: Id) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn Store.recreate(mut s: Store, id: Id) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let .Some(i) = s.index(id) else { fail .Gone }
     let b = s.entries[i]
     if b.read_only() || b.pi_private() || b.path().is_empty() { fail .Path(":recreate needs a previously existing backing file") }

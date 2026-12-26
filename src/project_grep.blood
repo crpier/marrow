@@ -14,7 +14,7 @@ pub struct Grep {
     pub disk_only: bool = false,
 }
 
-fn Grep.has_pattern(req: Grep) -> bool { req.pattern is .Todo || !req.query.is_empty() }
+pub fn Grep.has_pattern(req: Grep) -> bool { req.pattern is .Todo || !req.query.is_empty() }
 
 /// The caller supplies immutable snapshots of dirty named buffers; capture the
 /// canonical absolute path used by the buffer store, not its display label.
@@ -29,8 +29,8 @@ pub struct Hit {
     pub modified: bool,
 }
 
-const MAX_OVERLAYS: u64 = 64;
-const MAX_OVERLAY_BYTES: u64 = 32 * 1024 * 1024;
+priv const MAX_OVERLAYS: u64 = 64;
+priv const MAX_OVERLAY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// One row per matching line, at its first matching UTF-8 byte column (both
 /// coordinates zero based). Eligible dirty snapshots replace disk hits rather
@@ -71,13 +71,13 @@ pub fn Grep.run(req: Grep, overlays: [Overlay]) -> Vec<Hit> needs { std.sys.Proc
     move hits
 }
 
-fn time_remaining(started: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+priv fn time_remaining(started: u64) -> u64 needs { std.sys.Clock } fails { Error } {
     let elapsed = std.sys.Clock.now().saturating_sub(started)
     if elapsed >= COMMAND_NS { fail Error { message: "Project grep timed out" } }
     COMMAND_NS - elapsed
 }
 
-fn eligible_paths(req: Grep, overlays: [Overlay], started: u64) -> Map<std.path.OsPath, u64>
+priv fn eligible_paths(req: Grep, overlays: [Overlay], started: u64) -> Map<std.path.OsPath, u64>
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let scope = req.scope
     let dirty = Map.new<std.path.OsPath, u64>()
@@ -125,7 +125,7 @@ priv fn Grep.path_flags(req: Grep, mut args: Vec<str>) {
     }
 }
 
-fn grep_command(req: Grep, operand: str, started: u64) -> std.sys.Command needs { std.sys.Clock } fails { Error } {
+priv fn grep_command(req: Grep, operand: str, started: u64) -> std.sys.Command needs { std.sys.Clock } fails { Error } {
     let args: Vec<str> = ["--no-config", "--color=never", "--no-heading", "--with-filename", "--null",
         "--line-number", "--column", "--sort=path", "--encoding=none", "--crlf"]
     req.path_flags(mut args)
@@ -145,11 +145,11 @@ fn grep_command(req: Grep, operand: str, started: u64) -> std.sys.Command needs 
     move cmd
 }
 
-fn check_grep(out: std.sys.BytesOutput) fails { Error } {
+priv fn check_grep(out: std.sys.BytesOutput) fails { Error } {
     if !exit_code(out, 0) && !exit_code(out, 1) { fail command_error("Project grep", out) }
 }
 
-fn capture_snapshot(cmd: std.sys.Command, input: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+priv fn capture_snapshot(cmd: std.sys.Command, input: str, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { Error } {
     try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
@@ -166,7 +166,7 @@ fn capture_snapshot(cmd: std.sys.Command, input: str, limit: u64) -> Vec<u8> nee
     } catch { std.sys.IoError { kind, .. } => fail Error { message: "Modified-buffer grep: ${kind.message()}" }, _ => ? }
 }
 
-fn feed_snapshot(mut child: std.sys.IoChild, input: str, limit: u64, mut output: std.bytes.Bytes)
+priv fn feed_snapshot(mut child: std.sys.IoChild, input: str, limit: u64, mut output: std.bytes.Bytes)
     needs { std.sys.Process } fails { Error, std.sys.IoError } {
     let bytes: [u8] = input
     let at = 0u64
@@ -188,9 +188,9 @@ fn feed_snapshot(mut child: std.sys.IoChild, input: str, limit: u64, mut output:
     while child.read_stdout_some(mut output)? != 0 { if output.len() > limit { fail grep_limit() } }
 }
 
-fn grep_limit() -> Error { Error { message: "Project grep exceeded its combined output limit" } }
+priv fn grep_limit() -> Error { Error { message: "Project grep exceeded its combined output limit" } }
 
-fn parse_hits(dir: std.path.OsPath, bytes: [u8], override_path: Option<std.path.OsPath>,
+priv fn parse_hits(dir: std.path.OsPath, bytes: [u8], override_path: Option<std.path.OsPath>,
     excluded: Map<std.path.OsPath, u64>, mut hits: Vec<Hit>) fails { Error } {
     let at = 0u64
     while at < bytes.len {
@@ -216,7 +216,7 @@ fn parse_hits(dir: std.path.OsPath, bytes: [u8], override_path: Option<std.path.
     }
 }
 
-fn positive(bytes: [u8]) -> u64 fails { Error } {
+priv fn positive(bytes: [u8]) -> u64 fails { Error } {
     if bytes.len == 0 || bytes.len > 20 { fail malformed("ripgrep coordinate") }
     let value = try { std.num.parse_u64(std.text.from_utf8_slice(bytes)?)? } catch {
         _ => fail malformed("ripgrep coordinate"),

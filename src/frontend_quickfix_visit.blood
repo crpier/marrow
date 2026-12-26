@@ -1,50 +1,50 @@
 namespace marrow.frontend
 
-const QUICKFIX_BATCH_BYTES: u64 = 64 * 1024 * 1024
+priv const QUICKFIX_BATCH_BYTES: u64 = 64 * 1024 * 1024
 
 @derive(Copy, Eq)
-struct QuickfixVisit {
-    tab: marrow.windows.TabId,
-    origin: marrow.windows.DocumentOrigin,
-    pane: marrow.layout.PaneId,
-    item: marrow.buffers.Id,
-    pane_revision: u64,
-    reader_row: Option<u64>,
-    epoch: u64,
-    mode: marrow.picker.OpenMode,
-}
-
-@derive(Copy, Eq)
-struct QuickfixProof {
-    row: u64,
-    moved: Option<u64>,
-    offset: u64,
-    live: Option<FollowBuffer>,
-    disk: std.sys.Stat,
+pub struct QuickfixVisit {
+    priv tab: marrow.windows.TabId,
+    priv origin: marrow.windows.DocumentOrigin,
+    priv pane: marrow.layout.PaneId,
+    priv item: marrow.buffers.Id,
+    priv pane_revision: u64,
+    priv reader_row: Option<u64>,
+    priv epoch: u64,
+    priv mode: marrow.picker.OpenMode,
 }
 
 @derive(Eq)
-struct QuickfixOffer { visit: QuickfixVisit, proofs: Vec<QuickfixProof> }
+priv struct QuickfixProof {
+    priv row: u64,
+    priv moved: Option<u64>,
+    priv offset: u64,
+    priv live: Option<FollowBuffer>,
+    priv disk: std.sys.Stat,
+}
 
-struct QuickfixSelection { row: u64, direct: Option<FollowBuffer> }
-struct QuickfixCheck { row: u64, target: marrow.files.FollowTarget, file: u64 }
-struct QuickfixFile { check: u64, live: Option<FollowBuffer>, read: Option<marrow.buffers.LspFile> = .None }
-struct QuickfixBatch { checks: Vec<QuickfixCheck>, files: Vec<QuickfixFile> }
-struct QuickfixRead { index: u64, target: marrow.files.FollowTarget }
-struct QuickfixPrepared { index: u64, file: marrow.buffers.LspFile }
+@derive(Eq)
+pub struct QuickfixOffer { priv visit: QuickfixVisit, priv proofs: Vec<QuickfixProof> }
 
-struct QuickfixWork { serial: u64, request: QuickfixRequest }
+pub struct QuickfixSelection { priv row: u64, priv direct: Option<FollowBuffer> }
+priv struct QuickfixCheck { priv row: u64, priv target: marrow.files.FollowTarget, priv file: u64 }
+priv struct QuickfixFile { priv check: u64, priv live: Option<FollowBuffer>, priv read: Option<marrow.buffers.LspFile> = .None }
+pub struct QuickfixBatch { priv checks: Vec<QuickfixCheck>, pub files: Vec<QuickfixFile> }
+pub struct QuickfixRead { priv index: u64, priv target: marrow.files.FollowTarget }
+priv struct QuickfixPrepared { priv index: u64, priv file: marrow.buffers.LspFile }
 
-enum QuickfixRequest {
+pub struct QuickfixWork { pub serial: u64, pub request: QuickfixRequest }
+
+pub enum QuickfixRequest {
     Resolve(Vec<(str, bool)>),
     Review(marrow.files.ReviewPath),
     Read { reads: Vec<QuickfixRead>, state: Option<str> },
 }
 
-enum QuickfixResult { Resolved(Vec<marrow.files.FollowTarget>), Read(Vec<QuickfixPrepared>) }
-struct QuickfixReply { serial: u64, result: Result<QuickfixResult, marrow.files.Error> }
+priv enum QuickfixResult { Resolved(Vec<marrow.files.FollowTarget>), Read(Vec<QuickfixPrepared>) }
+pub struct QuickfixReply { priv serial: u64, priv result: Result<QuickfixResult, marrow.files.Error> }
 
-fn QuickfixWork.run(move work: QuickfixWork) -> QuickfixReply needs { std.sys.Fs, std.os.Libc } {
+pub fn QuickfixWork.run(move work: QuickfixWork) -> QuickfixReply needs { std.sys.Fs, std.os.Libc } {
     let QuickfixWork { serial, request } = move work
     let result: Result<QuickfixResult, marrow.files.Error> = try {
         match move request {
@@ -88,12 +88,12 @@ fn QuickfixWork.run(move work: QuickfixWork) -> QuickfixReply needs { std.sys.Fs
     QuickfixReply { serial, result: move result }
 }
 
-fn Session.quickfix_visit(mut s: Session, row: u64, reader: bool, body: marrow.layout.Area, now: u64) {
+pub fn Session.quickfix_visit(mut s: Session, row: u64, reader: bool, body: marrow.layout.Area, now: u64) {
     try { s.start_quickfix_visit([row], reader, .Current, body)? }
     catch { marrow.picker.Error { message } => s.report_notice("Quickfix: $message", "Quickfix visit failed", now) }
 }
 
-fn Session.open_quickfix_picker(mut s: Session, move h: marrow.picker_ui.Handoff, body: marrow.layout.Area, now: u64) {
+pub fn Session.open_quickfix_picker(mut s: Session, move h: marrow.picker_ui.Handoff, body: marrow.layout.Area, now: u64) {
     try {
         if !s.picker.control.can_commit(h, s.document_origin(), picker_rows(body, s.picker.control)) {
             fail picker_open_error("Selection no longer visible or current")
@@ -114,7 +114,7 @@ fn Session.open_quickfix_picker(mut s: Session, move h: marrow.picker_ui.Handoff
     s.quickfix.handoff = .Some(move h)
 }
 
-fn Session.start_quickfix_visit(mut s: Session, rows: [u64], reader: bool, mode: marrow.picker.OpenMode,
+priv fn Session.start_quickfix_visit(mut s: Session, rows: [u64], reader: bool, mode: marrow.picker.OpenMode,
     body: marrow.layout.Area) fails { marrow.picker.Error } {
     if rows.len == 0 || rows.len > 64 || s.quickfix.opening.visit.is_some() { fail picker_open_error("Invalid Quickfix batch") }
     let q = s.workspace.quickfix()
@@ -150,13 +150,13 @@ fn Session.start_quickfix_visit(mut s: Session, rows: [u64], reader: bool, mode:
     s.quickfix.opening.start(visit, move selection, if move review is .Some(path) { .Review(move path) } else { .Resolve(move paths) })
 }
 
-fn Session.cancel_quickfix_visit(mut s: Session, now: u64) {
+pub fn Session.cancel_quickfix_visit(mut s: Session, now: u64) {
     s.finish_quickfix_visit(.Some("Quickfix visit canceled"), now)
     s.quickfix.opening.dismiss()
     s.quickfix.draining = true
 }
 
-fn Session.finish_quickfix_visit(mut s: Session, move problem: Option<str>, now: u64) {
+priv fn Session.finish_quickfix_visit(mut s: Session, move problem: Option<str>, now: u64) {
     s.quickfix.opening.finish()
     if move s.quickfix.handoff.take() is .Some(handoff) {
         let _ = s.picker.control.finish(handoff, problem.clone())
@@ -172,7 +172,7 @@ fn Session.finish_quickfix_visit(mut s: Session, move problem: Option<str>, now:
     }
 }
 
-fn Session.quickfix_visit_current(s: Session, visit: QuickfixVisit, t: TerminalUi) -> bool {
+priv fn Session.quickfix_visit_current(s: Session, visit: QuickfixVisit, t: TerminalUi) -> bool {
     if t.jobs.focused().is_some() || t.confirm.is_some() || s.workspace.active_tab() != visit.tab ||
         !visit.origin.same_caret(s.document_origin()) || s.quickfix.search.is_some() || s.command.is_some() ||
         s.search.prompt.is_some() || s.review.is_some() || s.refactor.phase.is_some() ||
@@ -193,7 +193,7 @@ fn Session.quickfix_visit_current(s: Session, visit: QuickfixVisit, t: TerminalU
         (s.buffers.get(visit.item) is .Some(b) && b.revision() == visit.pane_revision)
 }
 
-fn Session.finish_quickfix_work(mut s: Session, t: TerminalUi, now: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+pub fn Session.finish_quickfix_work(mut s: Session, t: TerminalUi, now: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
     let .Some(reply) = move s.quickfix.opening.take_ready() else { return false }
     let .Some(visit) = s.quickfix.opening.visit else { return false }
     try {
@@ -232,7 +232,7 @@ fn Session.finish_quickfix_work(mut s: Session, t: TerminalUi, now: u64) -> bool
     true
 }
 
-fn Session.prepare_quickfix_batch(s: Session, move targets: Vec<marrow.files.FollowTarget>)
+priv fn Session.prepare_quickfix_batch(s: Session, move targets: Vec<marrow.files.FollowTarget>)
     -> (QuickfixBatch, Vec<QuickfixRead>) fails { marrow.picker.Error } {
     let checks = Vec.with_capacity<QuickfixCheck>(targets.len())
     let files: Vec<QuickfixFile> = []
@@ -255,7 +255,7 @@ fn Session.prepare_quickfix_batch(s: Session, move targets: Vec<marrow.files.Fol
     (QuickfixBatch { checks: move checks, files: move files }, move reads)
 }
 
-fn Session.check_quickfix_batch(s: Session, batch: QuickfixBatch) -> Vec<QuickfixProof>
+priv fn Session.check_quickfix_batch(s: Session, batch: QuickfixBatch) -> Vec<QuickfixProof>
     needs { std.sys.Fs, std.os.Libc } fails { marrow.picker.Error } {
     let .Some(list) = s.workspace.quickfix().list else { fail picker_open_error("List changed") }
     let checked = Set.new<str>()
@@ -300,7 +300,7 @@ fn Session.check_quickfix_batch(s: Session, batch: QuickfixBatch) -> Vec<Quickfi
     move proofs
 }
 
-fn Session.land_quickfix(mut s: Session, visit: QuickfixVisit, move batch: QuickfixBatch,
+priv fn Session.land_quickfix(mut s: Session, visit: QuickfixVisit, move batch: QuickfixBatch,
     body: marrow.layout.Area, now: u64) needs { std.sys.Fs, std.os.Libc } fails { marrow.picker.Error } {
     let axis = picker_open_axis(visit.mode)
     let adds = batch.files.any(|f| !(f.live is .Some(source) && s.workspace.has_item(source.id)))

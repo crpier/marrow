@@ -1,61 +1,61 @@
 namespace marrow.frontend
 
 @derive(Copy)
-enum ExSource { Synthetic, Interactive, Coached }
+pub enum ExSource { Synthetic, Interactive, Coached }
 
-fn ExSource.audited(source: ExSource) -> bool { !(source is .Synthetic) }
-fn ExSource.coached(source: ExSource) -> bool { source is .Coached }
+pub fn ExSource.audited(source: ExSource) -> bool { !(source is .Synthetic) }
+pub fn ExSource.coached(source: ExSource) -> bool { source is .Coached }
 
-struct Usage {
-    uid: Option<u32> = .None,
-    delta: marrow.usage.Counts = marrow.usage.Counts.new(),
-    baseline: Option<Result<marrow.usage.Counts, marrow.usage.StateError>> = .None,
+priv struct Usage {
+    priv uid: Option<u32> = .None,
+    priv delta: marrow.usage.Counts = marrow.usage.Counts.new(),
+    priv baseline: Option<Result<marrow.usage.Counts, marrow.usage.StateError>> = .None,
 }
 
-fn Session.hit(mut s: Session, context: marrow.usage.Context, keys: u64, mode: u8 = 0) {
+pub fn Session.hit(mut s: Session, context: marrow.usage.Context, keys: u64, mode: u8 = 0) {
     s.usage.delta.hit(context, keys, mode)
 }
 
-fn Session.hit_document(mut s: Session, keys: u64) {
+pub fn Session.hit_document(mut s: Session, keys: u64) {
     s.hit(.Document, keys, s.document_mode().usage_mode())
 }
 
-fn Session.hit_key(mut s: Session, context: marrow.usage.Context, code: u32, mods: u8, prefix: u64 = 0, mode: u8 = 0) {
+pub fn Session.hit_key(mut s: Session, context: marrow.usage.Context, code: u32, mods: u8, prefix: u64 = 0, mode: u8 = 0) {
     let token = marrow.usage.event_token(code, mods)
     if token != 0 { s.hit(context, marrow.usage.append(prefix, token), mode) }
 }
 
-fn Session.hit_ex(mut s: Session, name: str, interactive: bool) {
+pub fn Session.hit_ex(mut s: Session, name: str, interactive: bool) {
     if interactive && marrow.usage.ex(name) is .Some(id) { s.usage.delta.add(id) }
 }
 
-fn Session.hit_editor(mut s: Session, id: marrow.buffers.Id) {
+pub fn Session.hit_editor(mut s: Session, id: marrow.buffers.Id) {
     // Routine text input (including paste) never reaches a counter or lookup.
     if s.buffers.get(id) is .Some(buffer) && buffer.editor().binding() is .Some(binding) {
         s.usage.delta.add(binding)
     }
 }
 
-fn Session.hit_prompt(mut s: Session, p: marrow.prompt.Prompt, context: marrow.usage.Context) {
+pub fn Session.hit_prompt(mut s: Session, p: marrow.prompt.Prompt, context: marrow.usage.Context) {
     if p.binding() is .Some(binding) {
         if binding.context == .Prompt { s.hit(context, binding.keys) }
         else { s.usage.delta.add(binding) }
     }
 }
 
-fn Session.hit_picker(mut s: Session, id: Option<marrow.usage.Binding>) {
+pub fn Session.hit_picker(mut s: Session, id: Option<marrow.usage.Binding>) {
     if id is .Some(binding) { s.usage.delta.add(binding) }
 }
 
-fn persist_usage(delta: marrow.usage.Counts, owner: Option<u32>, root: str) -> Option<str>
+priv fn persist_usage(delta: marrow.usage.Counts, owner: Option<u32>, root: str) -> Option<str>
     needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let uid = owner?
     try { marrow.usage.save(root, delta, uid)?; .None } catch { e => .Some(e.message()) }
 }
 
-struct UsageRow { label: str, count: u64 }
+priv struct UsageRow { priv label: str, priv count: u64 }
 
-fn usage_rows(inv: marrow.usage.Inventory, baseline: marrow.usage.Counts, delta: marrow.usage.Counts,
+priv fn usage_rows(inv: marrow.usage.Inventory, baseline: marrow.usage.Counts, delta: marrow.usage.Counts,
     unavailable: bool = false) -> (Vec<str>, u64) {
     let rows: Vec<UsageRow> = []
     let unused: u64 = 0
@@ -92,18 +92,18 @@ fn usage_rows(inv: marrow.usage.Inventory, baseline: marrow.usage.Counts, delta:
     (move source, unused + 2)
 }
 
-fn Session.usage_load_pending(s: Session) -> bool {
+pub fn Session.usage_load_pending(s: Session) -> bool {
     s.usage.baseline.is_none() && !(s.worker.running is .Usage) && s.usage.uid.is_some() && s.navigation.root.is_some() &&
         s.reports.open is .Some(report) && report.kind is .Usage(_)
 }
 
-fn Session.open_usage(mut s: Session) {
+pub fn Session.open_usage(mut s: Session) {
     if s.usage.baseline.is_none() && s.usage.uid.is_some() && s.navigation.root.is_some() {
         s.reports.open = .Some(Report { kind: .Usage(0), source: ["Reading saved usage counts…"] })
     } else { s.display_usage() }
 }
 
-fn Session.display_usage(mut s: Session) {
+pub fn Session.display_usage(mut s: Session) {
     let inv = marrow.usage.inventory()
     let empty = marrow.usage.Counts.new()
     let (source, used) = if s.usage.baseline is .Some(.Ok(saved)) {

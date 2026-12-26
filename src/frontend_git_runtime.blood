@@ -1,19 +1,19 @@
 namespace marrow.frontend.git
 
-const POLL_NS: u64 = 20_000_000
-const IDLE_NS: u64 = 180_000_000
-const INDEX_NS: u64 = 900_000_000
+priv const POLL_NS: u64 = 20_000_000
+pub const IDLE_NS: u64 = 180_000_000
+priv const INDEX_NS: u64 = 900_000_000
 
-struct Comparison {
-    revision: u64,
-    version: u64,
-    hunks: Vec<marrow.git.Hunk>,
-    stops: Vec<u64>,
+priv struct Comparison {
+    priv revision: u64,
+    priv version: u64,
+    priv hunks: Vec<marrow.git.Hunk>,
+    priv stops: Vec<u64>,
 }
 
 // All jobs use one worker. Discovery and comparison refer to its current
 // file, while writes and explicit reads can wait behind a background job.
-struct Runtime {
+pub struct Runtime {
     priv writes: Writes = Writes.new(),
     priv busy: bool = false,
     priv due: u64 = 0,
@@ -35,19 +35,19 @@ struct Runtime {
     priv epoch: u64 = 0,
 }
 
-fn Runtime.new() -> Runtime { Runtime {} }
+pub fn Runtime.new() -> Runtime { Runtime {} }
 
-fn Runtime.queue_write(mut r: Runtime, move request: Write) {
+pub fn Runtime.queue_write(mut r: Runtime, move request: Write) {
     r.cancel_read()
     r.writes.queue(move request)
 }
 
-fn Runtime.cancel_read(mut r: Runtime) {
+pub fn Runtime.cancel_read(mut r: Runtime) {
     if r.intent.is_some() || r.reading { r.epoch += 1 }
     r.intent = .None
 }
 
-fn Runtime.request(mut r: Runtime, origin: marrow.windows.DocumentOrigin, action: marrow.frontend.GitAction,
+pub fn Runtime.request(mut r: Runtime, origin: marrow.windows.DocumentOrigin, action: marrow.frontend.GitAction,
     move parent: Option<marrow.git.Attribution> = .None) -> bool {
     let .Some(map) = r.map else { return false }
     if r.id != origin.item || map.revision != origin.revision || r.writes.active() { return false }
@@ -55,7 +55,7 @@ fn Runtime.request(mut r: Runtime, origin: marrow.windows.DocumentOrigin, action
     true
 }
 
-fn Runtime.take_request(mut r: Runtime, origin: marrow.windows.DocumentOrigin, buffer: marrow.buffers.Buffer,
+pub fn Runtime.take_request(mut r: Runtime, origin: marrow.windows.DocumentOrigin, buffer: marrow.buffers.Buffer,
     owner: bool) -> Option<marrow.frontend.GitRequest> {
     let .Some(request) = move r.intent.take() else { return .None }
     if !owner || !request.origin.same_caret(origin) || !(r.map is .Some(m) && m.version == request.version) ||
@@ -64,14 +64,14 @@ fn Runtime.take_request(mut r: Runtime, origin: marrow.windows.DocumentOrigin, b
     .Some(move request)
 }
 
-fn Runtime.hunks(r: Runtime, id: marrow.buffers.Id, revision: u64) -> Option<[marrow.git.Hunk]> from { r } {
+pub fn Runtime.hunks(r: Runtime, id: marrow.buffers.Id, revision: u64) -> Option<[marrow.git.Hunk]> from { r } {
     if r.id == .Some(id) && r.map is .Some(map) && map.revision == revision {
         return .Some(map.hunks.view_of())
     }
     .None
 }
 
-fn Runtime.receive(mut r: Runtime, reply: marrow.frontend.GitReply) {
+pub fn Runtime.receive(mut r: Runtime, reply: marrow.frontend.GitReply) {
     r.busy = false
     r.due = 0
     r.reading = false
@@ -84,7 +84,7 @@ fn Runtime.receive(mut r: Runtime, reply: marrow.frontend.GitReply) {
     }
 }
 
-fn Runtime.compared(mut r: Runtime, version: u64, revision: u64, tracked: bool, move hunks: Vec<marrow.git.Hunk>) -> bool {
+pub fn Runtime.compared(mut r: Runtime, version: u64, revision: u64, tracked: bool, move hunks: Vec<marrow.git.Hunk>) -> bool {
     if version != r.serial || r.sent != .Some(revision) { return false }
     if !tracked { r.map = .None; return true }
     let stops: Vec<u64> = []
@@ -97,13 +97,13 @@ fn Runtime.compared(mut r: Runtime, version: u64, revision: u64, tracked: bool, 
 
 // Return true if a job already owns the worker, including a queued write
 // just promoted to the worker. Idle callers may then schedule lower priorities.
-fn Runtime.poll(mut r: Runtime, work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) -> bool {
+pub fn Runtime.poll(mut r: Runtime, work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) -> bool {
     if !r.busy { r.busy = r.writes.submit(work) }
     r.due = if r.busy { now + POLL_NS } else { 0 }
     r.busy
 }
 
-fn Runtime.submit(mut r: Runtime, move job: marrow.frontend.GitJob, work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) {
+pub fn Runtime.submit(mut r: Runtime, move job: marrow.frontend.GitJob, work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) {
     assert !r.busy
     if job is .Act(request) {
         if request.action is .Stage(_) { r.writes.stage() }
@@ -114,13 +114,13 @@ fn Runtime.submit(mut r: Runtime, move job: marrow.frontend.GitJob, work: std.sy
     r.due = now + POLL_NS
 }
 
-fn Runtime.check_index(mut r: Runtime) { r.probe = true }
-fn Runtime.refresh(mut r: Runtime) { r.sent = .None }
-fn Runtime.pause(mut r: Runtime) { r.discovery_for = .None }
+pub fn Runtime.check_index(mut r: Runtime) { r.probe = true }
+pub fn Runtime.refresh(mut r: Runtime) { r.sent = .None }
+pub fn Runtime.pause(mut r: Runtime) { r.discovery_for = .None }
 
-enum Focus { Waiting, Changed, Current }
+priv enum Focus { Waiting, Changed, Current }
 
-fn Runtime.focus(mut r: Runtime, buffer: marrow.buffers.Buffer, work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) -> Focus {
+pub fn Runtime.focus(mut r: Runtime, buffer: marrow.buffers.Buffer, work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) -> Focus {
     if r.id != .Some(buffer.id) || r.path != buffer.path() {
         if r.busy { return .Waiting }
         if r.discovery_for != .Some(buffer.id) {
@@ -149,7 +149,7 @@ fn Runtime.focus(mut r: Runtime, buffer: marrow.buffers.Buffer, work: std.sync.C
     .Current
 }
 
-fn Runtime.compare(mut r: Runtime, buffer: marrow.buffers.Buffer, renamed_from: view str, review: bool,
+pub fn Runtime.compare(mut r: Runtime, buffer: marrow.buffers.Buffer, renamed_from: view str, review: bool,
     work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) {
     if r.busy || !r.found || r.id != .Some(buffer.id) || r.path != buffer.path() { return }
     let revision = buffer.revision()

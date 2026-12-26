@@ -2,6 +2,12 @@
 
 Use [the verifier](../scripts/verify.sh) to check Marrow in a controlling PTY with disposable user directories. Tests distinguish what appeared during input from the final frame. See [visual comparison and evidence](#visual-comparison-and-evidence) for offscreen Ghostty checks.
 
+## Blood visibility and ownership audit
+
+The hand-written files directly under `src/` now declare visibility explicitly. The generated grammar tables retain their generator's output. Blood 0.0.23 allows sibling files in a namespace to share private helpers, but a private companion method is file-local. For example, the frontend can call the [Quickfix opening](../src/frontend_quickfix_open.blood) transitions while `Opening.queue` stays private. All 19 attempted writes described below were rejected again with `sealed_field_write` in a disposable copy.
+
+`blood lint --frozen --dead --json` identified 24 unused definitions outside the benchmark files in `src/`. After removal, only benchmark code remained on that list for Marrow. All 86 remaining `unwired_export` warnings matched definitions the compiler classified as test-only. The verifier still reports them. The audit removed eight needless clones and dropped implicit copying from eight large structs. The [workflow tests](../src/frontend_workflow_tests.blood) check that taking a pending chord allocates nothing.
+
 ## Linux Blood 0.0.23 upgrade, release `7f81813cf7ce`
 
 The local verifier passed 765 Blood tests (four cached) and 106/106 archived Rust comparisons. The release passed the real Blood 0.0.23 language-server smoke test. All 19 private-field probes described below still failed with `sealed_field_write` in a disposable copy. The compiler reported the same 93 advisory `unwired_export` warnings as 0.0.22. macOS remains unverified.

@@ -2,10 +2,10 @@ namespace marrow.git;
 
 pub struct Error { pub message: str }
 
-const TEXT_LIMIT: u64 = 1024 * 1024;
-const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
-const PATH_LIMIT: u64 = 16 * 1024;
-const JOB_NS: u64 = 5 * 1000 * 1000 * 1000;
+pub const TEXT_LIMIT: u64 = 1024 * 1024;
+priv const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
+priv const PATH_LIMIT: u64 = 16 * 1024;
+priv const JOB_NS: u64 = 5 * 1000 * 1000 * 1000;
 
 pub struct Repository { priv directory: str }
 
@@ -105,23 +105,23 @@ pub fn resolve_file(path: str) -> Option<File>
 pub fn File.path(file: File) -> view std.path.OsPath { file.full_path }
 pub fn File.relative(file: File) -> view std.path.OsPath { file.name }
 
-fn git_metadata(part: [u8]) -> bool {
+priv fn git_metadata(part: [u8]) -> bool {
     part.len == 4 && part[0] == 46 && (part[1] == 103 || part[1] == 71)
         && (part[2] == 105 || part[2] == 73) && (part[3] == 116 || part[3] == 84)
 }
 
-fn io_error(label: str, kind: std.sys.IoKind) -> Error { Error { message: "$label: ${kind.message()}" } }
-fn malformed(label: str) -> Error { Error { message: "Malformed $label output" } }
-fn utf8(bytes: [u8], label: str) -> str fails { Error } {
+priv fn io_error(label: str, kind: std.sys.IoKind) -> Error { Error { message: "$label: ${kind.message()}" } }
+priv fn malformed(label: str) -> Error { Error { message: "Malformed $label output" } }
+priv fn utf8(bytes: [u8], label: str) -> str fails { Error } {
     try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail Error { message: "$label is not UTF-8" } }
 }
 
-fn lf_record(bytes: [u8]) -> [u8] fails { Error } {
+priv fn lf_record(bytes: [u8]) -> [u8] fails { Error } {
     if bytes.len < 2 || bytes[bytes.len - 1] != 10 { fail malformed("Git record") }
     bytes[0..bytes.len - 1]
 }
 
-fn command(dir: str, args: [str], now: u64) -> std.sys.Command
+priv fn command(dir: str, args: [str], now: u64) -> std.sys.Command
     needs { std.sys.Env, std.sys.Clock } fails { Error } {
     let elapsed = std.sys.Clock.now().saturating_sub(now)
     if elapsed >= JOB_NS { fail Error { message: "Git operation timed out" } }
@@ -144,32 +144,32 @@ fn command(dir: str, args: [str], now: u64) -> std.sys.Command
     move cmd
 }
 
-fn run(dir: str, args: [str], limit: u64, now: u64) -> std.sys.BytesOutput
+priv fn run(dir: str, args: [str], limit: u64, now: u64) -> std.sys.BytesOutput
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     run_command(command(dir, args, now)?, limit)?
 }
 
-fn run_command(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
+priv fn run_command(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
     let out = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { kind, .. } => fail io_error("Git", kind) }
     if out.truncated { fail Error { message: "Git exceeded its output limit" } }
     if out.timed_out { fail Error { message: "Git operation timed out" } }
     move out
 }
 
-fn exited(out: std.sys.BytesOutput, want: u8) -> bool { out.status is .Code { code } && code == want }
-fn git_error(task: str, out: std.sys.BytesOutput) -> Error {
+priv fn exited(out: std.sys.BytesOutput, want: u8) -> bool { out.status is .Code { code } && code == want }
+priv fn git_error(task: str, out: std.sys.BytesOutput) -> Error {
     let end = std.bytes.find_byte(out.stderr, 0, out.stderr.len(), 10)
     let detail = std.path.OsPath.from_bytes(out.stderr.view_of()[0..std.num.min(end, 200u64)])
     let label = marrow.project.path_label(detail)
     Error { message: if label.is_empty() { "$task failed" } else { "$task failed: $label" } }
 }
 
-fn checked(task: str, out: std.sys.BytesOutput) -> Vec<u8> fails { Error } {
+priv fn checked(task: str, out: std.sys.BytesOutput) -> Vec<u8> fails { Error } {
     if !exited(out, 0) { fail git_error(task, out) }
     out.stdout.clone()
 }
 
-fn valid_oid(raw: [u8]) -> bool {
+priv fn valid_oid(raw: [u8]) -> bool {
     if raw.len != 40 && raw.len != 64 { return false }
     for byte in raw {
         if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return false }
@@ -177,13 +177,13 @@ fn valid_oid(raw: [u8]) -> bool {
     true
 }
 
-fn check_worktree(repo: Repository, now: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn check_worktree(repo: Repository, now: u64) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let out = run(repo.directory, ["rev-parse", "--show-toplevel"], PATH_LIMIT + 1, now)?
     if !exited(out, 0) { fail git_error("Git worktree", out) }
     if !std.bytes.eq(lf_record(out.stdout)?, repo.directory) { fail Error { message: "Git worktree changed" } }
 }
 
-fn head(repo: Repository, now: u64) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn head(repo: Repository, now: u64) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let out = run(repo.directory, ["rev-parse", "--verify", "--quiet", "HEAD"], PATH_LIMIT, now)?
     if exited(out, 1) { return .None }
     if !exited(out, 0) { fail git_error("Git HEAD", out) }
@@ -193,15 +193,15 @@ fn head(repo: Repository, now: u64) -> Option<str> needs { std.sys.Env, std.sys.
 }
 
 @derive(Eq)
-struct Entry { mode: str, oid: str, flags: u64 = 0 }
+priv struct Entry { priv mode: str, priv oid: str, priv flags: u64 = 0 }
 
-const INTENT_TO_ADD: u64 = 0x20000000;
-const SKIP_WORKTREE: u64 = 0x40000000;
-const ASSUME_UNCHANGED: u64 = 0x8000;
+priv const INTENT_TO_ADD: u64 = 0x20000000;
+priv const SKIP_WORKTREE: u64 = 0x40000000;
+priv const ASSUME_UNCHANGED: u64 = 0x8000;
 
-fn is_intent(e: Option<Entry>) -> bool { e is .Some(item) && (item.flags & INTENT_TO_ADD) != 0 }
+priv fn is_intent(e: Option<Entry>) -> bool { e is .Some(item) && (item.flags & INTENT_TO_ADD) != 0 }
 
-fn entry(mode: [u8], oid: [u8], flags: u64) -> Entry fails { Error } {
+priv fn entry(mode: [u8], oid: [u8], flags: u64) -> Entry fails { Error } {
     if !std.bytes.eq(mode, "100644") && !std.bytes.eq(mode, "100755") {
         fail Error { message: "Git text comparison requires a regular file" }
     }
@@ -211,7 +211,7 @@ fn entry(mode: [u8], oid: [u8], flags: u64) -> Entry fails { Error } {
 
 // v0.0.20 has no deadline on RawCommand. For non-UTF-8 filenames, use a
 // bounded, NUL-delimited listing and match exact bytes instead of lossy argv.
-fn index_entry(file: File, alternate: Option<str>, now: u64, reject_directory: bool = true) -> Option<Entry>
+priv fn index_entry(file: File, alternate: Option<str>, now: u64, reject_directory: bool = true) -> Option<Entry>
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let cmd = command(file.repo.directory, ["--literal-pathspecs", "ls-files", "--stage", "--debug", "-z", "--"], now)?
     if file.name.is_valid_utf8() { cmd.args.push(utf8(file.name.view_of(), "Git file path")?) }
@@ -221,7 +221,7 @@ fn index_entry(file: File, alternate: Option<str>, now: u64, reject_directory: b
     parse_index(file.name, out.stdout, reject_directory)?
 }
 
-fn parse_index(name: std.path.OsPath, raw: [u8], reject_directory: bool = true) -> Option<Entry> fails { Error } {
+priv fn parse_index(name: std.path.OsPath, raw: [u8], reject_directory: bool = true) -> Option<Entry> fails { Error } {
     let at = 0u64
     let found: Option<Entry> = .None
     while at < raw.len {
@@ -261,7 +261,7 @@ fn parse_index(name: std.path.OsPath, raw: [u8], reject_directory: bool = true) 
     move found
 }
 
-fn tree_entry(file: File, commit: str, now: u64) -> Option<Entry>
+priv fn tree_entry(file: File, commit: str, now: u64) -> Option<Entry>
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let args: Vec<str> = ["--literal-pathspecs", "ls-tree", "-r", "-z", commit.clone(), "--"]
     if file.name.is_valid_utf8() { args.push(utf8(file.name.view_of(), "Git file path")?) }
@@ -286,7 +286,7 @@ fn tree_entry(file: File, commit: str, now: u64) -> Option<Entry>
     .None
 }
 
-fn blob(repo: Repository, item: Option<Entry>, now: u64) -> str
+priv fn blob(repo: Repository, item: Option<Entry>, now: u64) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let .Some(e) = item else { return "" }
     let out = run(repo.directory, ["cat-file", "blob", e.oid.clone()], TEXT_LIMIT, now)?
@@ -295,12 +295,12 @@ fn blob(repo: Repository, item: Option<Entry>, now: u64) -> str
     utf8(out.stdout, "Git blob")?
 }
 
-fn require_text(raw: [u8]) fails { Error } {
+priv fn require_text(raw: [u8]) fails { Error } {
     if raw.len > TEXT_LIMIT { fail Error { message: "Git text comparison is limited to 1 MiB per side" } }
     if std.bytes.find_byte(raw, 0, raw.len, 0) != raw.len { fail Error { message: "Git text comparison does not support binary files" } }
 }
 
-fn with_private_index(mut cmd: std.sys.Command, path: str) {
+priv fn with_private_index(mut cmd: std.sys.Command, path: str) {
     // All callers construct an explicit, sanitized environment first.
     let env = cmd.env.take() ?? Vec.new<str>()
     env.push("GIT_INDEX_FILE=$path")

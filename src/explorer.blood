@@ -1,78 +1,69 @@
 namespace marrow.explorer
 
-const ROW_LIMIT: u64 = 8192
-const DEPTH_LIMIT: u64 = 32
-const PATH_LIMIT: u64 = 4096
-const READ_LIMIT: u64 = 32 * 1024 * 1024
-const PLAN_LIMIT: u64 = 128
+pub const ROW_LIMIT: u64 = 8192
+pub const DEPTH_LIMIT: u64 = 32
+priv const PATH_LIMIT: u64 = 4096
+priv const READ_LIMIT: u64 = 32 * 1024 * 1024
+pub const PLAN_LIMIT: u64 = 128
 
-struct Error { message: str }
-
-@derive(Copy, Eq)
-struct Identity { device: u64, inode: u64 }
-
-struct Root { scope: marrow.project.Scope, identity: Identity }
-
-fn Root.path(root: Root) -> view str { root.scope.directory() }
+pub struct Error { pub message: str }
 
 @derive(Copy, Eq)
-enum Mark { Clean, Untracked, Deleted, Modified, Staged, Conflict }
+pub struct Identity { pub device: u64, pub inode: u64 }
+
+pub struct Root { priv scope: marrow.project.Scope, priv identity: Identity }
+
+pub fn Root.path(root: Root) -> view str { root.scope.directory() }
 
 @derive(Copy, Eq)
-enum Creation { File, Directory }
+pub enum Mark { Clean, Untracked, Deleted, Modified, Staged, Conflict }
 
-struct Entry {
-    path: str,
-    name_at: u64,
-    depth: u64,
-    directory: bool,
-    identity: Identity,
-    parent: Identity,
-    observed: Option<std.sys.Stat> = .None,
-    creation: Option<Creation> = .None,
+@derive(Copy, Eq)
+pub enum Creation { File, Directory }
+
+pub struct Entry {
+    pub path: str,
+    pub name_at: u64,
+    pub depth: u64,
+    pub directory: bool,
+    pub identity: Identity,
+    pub parent: Identity,
+    pub observed: Option<std.sys.Stat> = .None,
+    pub creation: Option<Creation> = .None,
 }
 
-fn Entry.name(entry: Entry) -> view str { if entry.creation.is_some() { "" } else { entry.path[entry.name_at..] } }
+pub fn Entry.name(entry: Entry) -> view str { if entry.creation.is_some() { "" } else { entry.path[entry.name_at..] } }
 
-struct Row {
-    entry: Entry,
-    expanded: bool,
-    mark: Mark,
+pub struct Row {
+    pub entry: Entry,
+    pub expanded: bool,
+    pub mark: Mark,
 }
 
 // Only the projection changes when expanding, refreshing, or revealing a new
 // branch. Motion, selection, search and registers use the ordinary text engine.
-struct Listing {
-    rows: Vec<Row> = [],
-    by_path: Map<str, u64> = Map.new(),
+pub struct Listing {
+    pub rows: Vec<Row> = [],
+    pub by_path: Map<str, u64> = Map.new(),
 }
 
-fn Listing.row(list: Listing, path: str) -> Option<u64> { if list.by_path.get_view_str(path) is .Some(i) { .Some(i.to_owned()) } else { .None } }
+pub fn Listing.row(list: Listing, path: str) -> Option<u64> { if list.by_path.get_view_str(path) is .Some(i) { .Some(i.to_owned()) } else { .None } }
 
-fn Listing.project(list: Listing) -> str {
-    let text = std.text.with_capacity(list.rows.len() * 20)
-    for i in 0..list.rows.len() {
-        if i != 0 { text.push("\n") }
-        text.push(list.rows[i].entry.name())
-    }
-    move text
-}
-
-fn relative(root: str, absolute: str) -> Option<view str> from { absolute } {
+pub fn relative(root: str, absolute: str) -> Option<view str> from { absolute } {
     if absolute.len() <= root.len() || !absolute.starts_with(root) { return .None }
     if root == "/" { return .Some(absolute[1..]) }
     if absolute.byte(root.len()) != '/' { return .None }
     .Some(absolute[root.len() + 1..])
 }
 
-fn absolute(root: str, path: str) -> str { if root == "/" { "/$path" } else { "$root/$path" } }
+priv fn absolute(root: str, path: str) -> str { if root == "/" { "/$path" } else { "$root/$path" } }
 
-fn safe_component(name: str) -> bool {
+pub fn safe_component(name: str) -> bool {
     !name.is_empty() && name.len() <= 255 && !name.contains(marrow.editing.EXPLORER_TRASH) && name != "." && name != ".." && !name.eq_ignore_ascii_case(".git") &&
         !name.contains("/") && !terminal.has_term_hazard(name)
 }
 
-fn safe_relative(path: str) -> bool {
+pub fn safe_relative(path: str) -> bool {
     if path.is_empty() || path.len() > PATH_LIMIT { return false }
     let components = std.text.split_views(path, "/")
     if components.len() > DEPTH_LIMIT + 1 { return false }
@@ -80,9 +71,9 @@ fn safe_relative(path: str) -> bool {
     true
 }
 
-fn path_error() -> Error { Error { message: "Explorer path changed or is unsafe; refresh with :e" } }
+pub fn path_error() -> Error { Error { message: "Explorer path changed or is unsafe; refresh with :e" } }
 
-fn order(a: Entry, b: Entry) -> Ordering {
+priv fn order(a: Entry, b: Entry) -> Ordering {
     if a.directory != b.directory { return if a.directory { .Less } else { .Greater } }
     std.text.cmp(a.name(), b.name())
 }

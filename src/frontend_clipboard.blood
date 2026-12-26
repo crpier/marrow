@@ -1,30 +1,30 @@
 namespace marrow.frontend
 
-const CLIPBOARD_READ_NS: u64 = 3_000_000_000
-const CLIPBOARD_POLL_NS: u64 = 4_000_000
+priv const CLIPBOARD_READ_NS: u64 = 3_000_000_000
+priv const CLIPBOARD_POLL_NS: u64 = 4_000_000
 
 @derive(Copy)
-struct ClipboardOrigin {
-    document: marrow.windows.DocumentOrigin,
-    pi: bool = false,
+priv struct ClipboardOrigin {
+    priv document: marrow.windows.DocumentOrigin,
+    priv pi: bool = false,
 }
 
-struct ClipboardRead {
-    child: std.sys.IoChild,
-    origin: ClipboardOrigin,
-    id: u64,
-    deadline: u64,
-    output: std.bytes.Bytes = std.bytes.Bytes.new(),
-    eof: bool = false,
+priv struct ClipboardRead {
+    priv child: std.sys.IoChild,
+    priv origin: ClipboardOrigin,
+    priv id: u64,
+    priv deadline: u64,
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv eof: bool = false,
 }
 
-struct ClipboardIo {
-    reader: Option<ClipboardRead> = .None,
-    poll_at: u64 = 0,
-    stale: bool = false,
+pub struct ClipboardIo {
+    priv reader: Option<ClipboardRead> = .None,
+    priv poll_at: u64 = 0,
+    priv stale: bool = false,
 }
 
-fn ClipboardIo.close(move io: ClipboardIo) needs { std.sys.Process } {
+pub fn ClipboardIo.close(move io: ClipboardIo) needs { std.sys.Process } {
     let ClipboardIo { reader, .. } = move io
     if move reader is .Some(read) {
         let ClipboardRead { child, .. } = move read
@@ -32,13 +32,13 @@ fn ClipboardIo.close(move io: ClipboardIo) needs { std.sys.Process } {
     }
 }
 
-fn paste_tool() -> str needs { std.sys.Env } {
+priv fn paste_tool() -> str needs { std.sys.Env } {
     if std.os.macos() { "pbpaste" }
     else if std.os.env_bytes("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty() { "wl-paste" }
     else { "xclip" }
 }
 
-fn paste_command() -> std.sys.Command needs { std.sys.Env } {
+priv fn paste_command() -> std.sys.Command needs { std.sys.Env } {
     let tool = paste_tool()
     let cmd = std.sys.command(tool)
     if tool == "wl-paste" { cmd.args = ["--no-newline", "--type", "text"] }
@@ -47,7 +47,7 @@ fn paste_command() -> std.sys.Command needs { std.sys.Env } {
     move cmd
 }
 
-fn ClipboardIo.start(mut io: ClipboardIo, id: u64, origin: ClipboardOrigin, now: u64)
+priv fn ClipboardIo.start(mut io: ClipboardIo, id: u64, origin: ClipboardOrigin, now: u64)
     needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     // A read job can only originate from the single-flight workspace bank.
@@ -72,11 +72,11 @@ fn ClipboardIo.start(mut io: ClipboardIo, id: u64, origin: ClipboardOrigin, now:
 }
 
 @derive(Copy)
-enum ClipboardDelivery { Ready, AwaitingInput, Stale }
+priv enum ClipboardDelivery { Ready, AwaitingInput, Stale }
 
 // Read at most a fixed number of chunks per turn. While terminal input may
 // still be queued, enforce the budget but don't deliver successful text.
-fn ClipboardRead.poll(mut read: ClipboardRead, now: u64, delivery: ClipboardDelivery) -> Option<marrow.clipboard.Completion>
+priv fn ClipboardRead.poll(mut read: ClipboardRead, now: u64, delivery: ClipboardDelivery) -> Option<marrow.clipboard.Completion>
     fails { std.sys.IoError }
 {
     if now >= read.deadline { return .Some(.Failed("clipboard helper timed out")) }
@@ -101,7 +101,7 @@ fn ClipboardRead.poll(mut read: ClipboardRead, now: u64, delivery: ClipboardDeli
     }
 }
 
-fn ClipboardIo.pump(mut io: ClipboardIo, mut s: Session, t: TerminalUi, input_idle: bool, now: u64) -> bool
+pub fn ClipboardIo.pump(mut io: ClipboardIo, mut s: Session, t: TerminalUi, input_idle: bool, now: u64) -> bool
     needs { std.sys.Process }
 {
     if io.poll_at == 0 || now < io.poll_at { return false }
@@ -123,7 +123,7 @@ fn ClipboardIo.pump(mut io: ClipboardIo, mut s: Session, t: TerminalUi, input_id
     false
 }
 
-fn Session.clipboard_command(mut s: Session, command: str, now: u64) {
+pub fn Session.clipboard_command(mut s: Session, command: str, now: u64) {
     let id = s.active.id
     let .Some(buffer) = s.buffers.get(id) else { return }
     let generation = buffer.editor().text_revision()
@@ -134,7 +134,7 @@ fn Session.clipboard_command(mut s: Session, command: str, now: u64) {
 
 // Paths are buffer metadata, not editor text or a register value. The input
 // loop drains the encoded transaction immediately after this command returns.
-fn Session.copy_file_path(mut s: Session, now: u64) {
+pub fn Session.copy_file_path(mut s: Session, now: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     if buffer.read_only() || buffer.pi_private() || s.active_diff().is_some() {
         s.notify("Path copy needs a focused local file document", now)
@@ -159,7 +159,7 @@ fn Session.copy_file_path(mut s: Session, now: u64) {
     } catch { marrow.clipboard.EncodeError.TooLarge => s.notify("Clipboard copy exceeds 64 KiB", now) }
 }
 
-fn Session.finish_clipboard_read(mut s: Session, t: TerminalUi, origin: ClipboardOrigin, stale: bool, id: u64,
+priv fn Session.finish_clipboard_read(mut s: Session, t: TerminalUi, origin: ClipboardOrigin, stale: bool, id: u64,
     completion: marrow.clipboard.Completion, now: u64) {
     let .Some(target) = origin.document.item else { return }
     let current = !stale && origin.document.same_revision(s.document_origin()) &&
@@ -199,13 +199,13 @@ fn Session.finish_clipboard_read(mut s: Session, t: TerminalUi, origin: Clipboar
     }
 }
 
-fn write_clipboard_packet(mut host: terminal.Host, wire: str) -> marrow.clipboard.Completion
+priv fn write_clipboard_packet(mut host: terminal.Host, wire: str) -> marrow.clipboard.Completion
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 {
     if host.write(wire) { .Done } else { .Failed("terminal write failed") }
 }
 
-fn Session.dispatch_clipboard(mut s: Session, mut io: ClipboardIo, mut host: terminal.Host, now: u64)
+pub fn Session.dispatch_clipboard(mut s: Session, mut io: ClipboardIo, mut host: terminal.Host, now: u64)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 {
     if move s.direct_copy_packet.take() is .Some(wire) {

@@ -11,27 +11,27 @@ pub struct Target { pub span: Span, pub cursor: u64 }
 @derive(Copy, Eq)
 pub struct Position { pub current: Option<u64>, pub total: u64 }
 
-struct Accepted { query: Query, direction: Direction }
+priv struct Accepted { priv query: Query, priv direction: Direction }
 
 /// Keep one per workspace. Only the accepted pattern travels between windows and buffers.
 pub struct RepeatSearch { priv accepted: Option<Accepted> = .None }
 
 pub fn RepeatSearch.new() -> RepeatSearch { RepeatSearch {} }
 
-struct RecordedSearch { query: Query, direction: Direction, count: u64, reverse: bool, reuse: bool }
+pub struct RecordedSearch { pub query: Query, pub direction: Direction, pub count: u64, pub reverse: bool, pub reuse: bool }
 
-fn RepeatSearch.recorded(repeat: RepeatSearch, count: u64, reverse: bool, reuse: bool) -> Option<RecordedSearch> {
+pub fn RepeatSearch.recorded(repeat: RepeatSearch, count: u64, reverse: bool, reuse: bool) -> Option<RecordedSearch> {
     let saved = repeat.accepted?
     .Some(RecordedSearch { query: saved.query.clone(), direction: saved.direction, count, reverse, reuse })
 }
 
-struct PlaybackSearch { state: SearchView, repeat: RepeatSearch }
+pub struct PlaybackSearch { pub state: SearchView, pub repeat: RepeatSearch }
 
-fn RecordedSearch.cached(search: RecordedSearch, prior: Option<PlaybackSearch>, revision: u64) -> bool {
+pub fn RecordedSearch.cached(search: RecordedSearch, prior: Option<PlaybackSearch>, revision: u64) -> bool {
     prior is .Some(previous) && cache_is_current(previous.state.accepted, search.query, revision)
 }
 
-fn RecordedSearch.play(search: RecordedSearch, text: marrow.text_store.Text, revision: u64, cursor: u64, move prior: Option<PlaybackSearch>)
+pub fn RecordedSearch.play(search: RecordedSearch, text: marrow.text_store.Text, revision: u64, cursor: u64, move prior: Option<PlaybackSearch>)
     -> (PlaybackSearch, Option<Target>) fails { SearchError }
 {
     let state = if move prior is .Some(previous) { move previous.state } else { SearchView.new() }
@@ -42,7 +42,7 @@ fn RecordedSearch.play(search: RecordedSearch, text: marrow.text_store.Text, rev
     (PlaybackSearch { state: move state, repeat: move repeat }, hit)
 }
 
-fn PlaybackSearch.rebase(mut result: PlaybackSearch, base: u64) {
+pub fn PlaybackSearch.rebase(mut result: PlaybackSearch, base: u64) {
     if result.state.accepted.take() is .Some(matches) {
         matches.revision += base
         result.state.accepted = .Some(move matches)
@@ -54,21 +54,21 @@ pub fn RepeatSearch.query(repeat: RepeatSearch) -> Option<view Query> {
 }
 
 @derive(Copy)
-struct Landing { rank: u64, target: Target }
+priv struct Landing { priv rank: u64, priv target: Target }
 
-struct Matches {
-    query: Query,
-    revision: u64,
-    hits: Hits,
-    landing: Option<Landing> = .None,
+priv struct Matches {
+    priv query: Query,
+    priv revision: u64,
+    priv hits: Hits,
+    priv landing: Option<Landing> = .None,
 }
 
-struct Draft {
-    query: Query,
-    origin: u64,
-    direction: Direction,
-    count: u64,
-    ready: Option<Matches> = .None,
+priv struct Draft {
+    priv query: Query,
+    priv origin: u64,
+    priv direction: Direction,
+    priv count: u64,
+    priv ready: Option<Matches> = .None,
 }
 
 /// Keep one per window/buffer view. Pass the current buffer revision to every operation;
@@ -168,18 +168,18 @@ pub fn SearchView.repeat(mut view_state: SearchView, text: str, revision: u64, c
     view_state.navigate(saved.query, text, revision, cursor, saved.direction_for(reverse), count, true)?
 }
 
-fn Accepted.direction_for(saved: Accepted, reverse: bool) -> Direction {
+priv fn Accepted.direction_for(saved: Accepted, reverse: bool) -> Direction {
     if !reverse { saved.direction } else if saved.direction == .Forward { .Backward } else { .Forward }
 }
 
-fn SearchView.repeat_in(mut view_state: SearchView, text: marrow.text_store.Text, revision: u64,
+pub fn SearchView.repeat_in(mut view_state: SearchView, text: marrow.text_store.Text, revision: u64,
     cursor: u64, count: u64, reverse: bool, repeat: RepeatSearch) -> Option<Target> fails { SearchError } {
     if view_state.draft.is_some() { return .None }
     let .Some(saved) = repeat.accepted else { fail SearchError { message: "No previous search" } }
     view_state.navigate_store(saved.query, text, revision, cursor, saved.direction_for(reverse), count, true)?
 }
 
-fn SearchView.navigate_store(mut view_state: SearchView, query: Query, text: marrow.text_store.Text,
+priv fn SearchView.navigate_store(mut view_state: SearchView, query: Query, text: marrow.text_store.Text,
     revision: u64, cursor: u64, direction: Direction, count: u64, reuse: bool) -> Option<Target> fails { SearchError } {
     if !cache_is_current(view_state.accepted, query, revision) {
         enforce_limits(text.len(), query.text)?
@@ -206,7 +206,7 @@ pub fn SearchView.word(mut view_state: SearchView, text: str, revision: u64, cur
 /// Hide painted matches without forgetting the accepted search or last landing.
 pub fn SearchView.hide(mut view_state: SearchView) { view_state.highlighted = false }
 
-fn SearchView.needs_refresh(view_state: SearchView, revision: u64) -> bool {
+pub fn SearchView.needs_refresh(view_state: SearchView, revision: u64) -> bool {
     view_state.highlighted && view_state.draft.is_none() &&
         view_state.accepted is .Some(saved) && saved.revision != revision
 }
@@ -244,7 +244,7 @@ pub fn SearchView.forget_landing(mut view_state: SearchView) {
     }
 }
 
-fn SearchView.visible(view_state: SearchView, revision: u64) -> Option<view Matches> {
+priv fn SearchView.visible(view_state: SearchView, revision: u64) -> Option<view Matches> {
     if view_state.draft is .Some(draft) {
         if draft.ready is .Some(matches) && matches.revision == revision { return .Some(matches) }
     } else if view_state.highlighted && view_state.accepted is .Some(matches) && matches.revision == revision {
@@ -253,15 +253,15 @@ fn SearchView.visible(view_state: SearchView, revision: u64) -> Option<view Matc
     .None
 }
 
-fn scan_query(query: Query, text: str, revision: u64) -> Matches fails { SearchError } {
+priv fn scan_query(query: Query, text: str, revision: u64) -> Matches fails { SearchError } {
     Matches { query: query.clone(), revision, hits: query.scan(text)? }
 }
 
-fn cache_is_current(cache: Option<Matches>, query: Query, revision: u64) -> bool {
+priv fn cache_is_current(cache: Option<Matches>, query: Query, revision: u64) -> bool {
     cache is .Some(m) && m.revision == revision && m.query == query
 }
 
-fn SearchView.navigate(mut view_state: SearchView, query: Query, text: str, revision: u64, cursor: u64,
+priv fn SearchView.navigate(mut view_state: SearchView, query: Query, text: str, revision: u64, cursor: u64,
     direction: Direction, count: u64, continue_hit: bool) -> Option<Target> fails { SearchError } {
     if !cache_is_current(view_state.accepted, query, revision) {
         view_state.accepted = .Some(scan_query(query, text, revision)?)
@@ -269,7 +269,7 @@ fn SearchView.navigate(mut view_state: SearchView, query: Query, text: str, revi
     view_state.jump(cursor, direction, count, continue_hit, { at => normal_search_cursor(text, at) })
 }
 
-fn SearchView.jump(mut view_state: SearchView, cursor: u64, direction: Direction, count: u64,
+priv fn SearchView.jump(mut view_state: SearchView, cursor: u64, direction: Direction, count: u64,
     continue_hit: bool, align: u64 -> u64) -> Option<Target> {
     view_state.highlighted = true
     let .Some(matches) = move view_state.accepted.take() else { return .None }
@@ -279,7 +279,7 @@ fn SearchView.jump(mut view_state: SearchView, cursor: u64, direction: Direction
 }
 
 // Number of hits strictly before `at` (backward) or at/before it (forward).
-fn Hits.boundary(hits: Hits, at: u64, include_equal: bool) -> u64 {
+priv fn Hits.boundary(hits: Hits, at: u64, include_equal: bool) -> u64 {
     let low = 0u64
     let high = hits.spans.len()
     while low < high {
@@ -290,7 +290,7 @@ fn Hits.boundary(hits: Hits, at: u64, include_equal: bool) -> u64 {
     low
 }
 
-fn Hits.rank_at(hits: Hits, at: u64) -> Option<u64> {
+priv fn Hits.rank_at(hits: Hits, at: u64) -> Option<u64> {
     let boundary = hits.boundary(at, true)
     if boundary == 0 { return .None }
     let index = boundary - 1
@@ -299,7 +299,7 @@ fn Hits.rank_at(hits: Hits, at: u64) -> Option<u64> {
     .Some(if hits.ranks.is_empty() { index } else { hits.ranks[index] })
 }
 
-fn Matches.jump(mut matches: Matches, cursor: u64, direction: Direction,
+priv fn Matches.jump(mut matches: Matches, cursor: u64, direction: Direction,
     requested: u64, continue_hit: bool, align: u64 -> u64) -> Option<Target> {
     let hits = matches.hits
     let len = hits.spans.len()

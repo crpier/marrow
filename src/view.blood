@@ -1,13 +1,13 @@
 namespace marrow.view
 
-fn grid_color(color: marrow.theme.ThemeColor) -> terminal.Color {
+pub fn grid_color(color: marrow.theme.ThemeColor) -> terminal.Color {
     match color {
         .Terminal => .Default,
         .Rgb { r, g, b } => terminal.rgb(r, g, b),
     }
 }
 
-fn style(fg: marrow.theme.ThemeColor, bg: marrow.theme.ThemeColor) -> terminal.Style {
+pub fn style(fg: marrow.theme.ThemeColor, bg: marrow.theme.ThemeColor) -> terminal.Style {
     terminal.style_fg_bg(grid_color(fg), grid_color(bg))
 }
 
@@ -100,17 +100,17 @@ pub fn InputStatus.from_editor(editor: marrow.editing.Editor) -> InputStatus {
     InputStatus { mode: move mode, pending: move pending, recording: editor.recording_macro() }
 }
 
-fn editor_shape(editor: marrow.editing.Editor, pending: str) -> terminal.CursorShape {
+pub fn editor_shape(editor: marrow.editing.Editor, pending: str) -> terminal.CursorShape {
     if editor.awaiting_surround_delimiter() { .Underline } else { cursor_shape(editor.mode(), pending) }
 }
 
-fn bounded_area(g: terminal.Grid, a: marrow.layout.Area) -> marrow.layout.Area {
+priv fn bounded_area(g: terminal.Grid, a: marrow.layout.Area) -> marrow.layout.Area {
     let x = std.num.min(a.x, g.cols)
     let y = std.num.min(a.y, g.rows)
     marrow.layout.Area { x, y, width: std.num.min(a.width, g.cols - x), height: std.num.min(a.height, g.rows - y) }
 }
 
-fn grid_rect(a: marrow.layout.Area) -> ui.tokens.Area { terminal.rect(a.x, a.y, a.width, a.height) }
+priv fn grid_rect(a: marrow.layout.Area) -> ui.tokens.Area { terminal.rect(a.x, a.y, a.width, a.height) }
 
 /// Reserve the final row of an already bounded frame for the workspace status.
 pub fn body_area(frame: marrow.layout.Area) -> marrow.layout.Area {
@@ -119,7 +119,7 @@ pub fn body_area(frame: marrow.layout.Area) -> marrow.layout.Area {
 
 // Grid writes repair wide glyphs crossing an edge, including their cells outside
 // the clip. When scissoring existing content, leave a crossing glyph intact.
-fn scissor_row(g: terminal.Grid, y: u64) -> ui.tokens.Area {
+priv fn scissor_row(g: terminal.Grid, y: u64) -> ui.tokens.Area {
     let clip = terminal.clip_rect(g)
     let left = clip.x.to_u64()
     let right = left + clip.w.to_u64()
@@ -131,7 +131,7 @@ fn scissor_row(g: terminal.Grid, y: u64) -> ui.tokens.Area {
     terminal.rect(left, y, right - left, 1)
 }
 
-fn fill_clip(mut g: terminal.Grid, ch: std.text.Char, ink: terminal.Style) {
+priv fn fill_clip(mut g: terminal.Grid, ch: std.text.Char, ink: terminal.Style) {
     let clip = terminal.clip_rect(g)
     if clip.x == 0 && clip.w.to_u64() == g.cols {
         terminal.fill_rect(mut g, clip, ch, ink)
@@ -179,12 +179,12 @@ pub fn draw_separators_themed(mut g: terminal.Grid, body: marrow.layout.Area, ge
     }
 }
 
-fn visible_label(text: view str) -> str {
+priv fn visible_label(text: view str) -> str {
     if terminal.has_term_hazard(text) { terminal.sanitize_visible(text) } else { text.to_owned() }
 }
 
 // Find the rightmost complete graphemes without inserting a truncation marker.
-fn pending_suffix(g: terminal.Grid, pending: str, budget: u64) -> (u64, u64) {
+priv fn pending_suffix(g: terminal.Grid, pending: str, budget: u64) -> (u64, u64) {
     let start = pending.len()
     let cells: u64 = 0
     while start > 0 {
@@ -197,9 +197,9 @@ fn pending_suffix(g: terminal.Grid, pending: str, budget: u64) -> (u64, u64) {
     (start, cells)
 }
 
-fn one_based(n: u64) -> u64 { if n == std.u64.MAX { n } else { n + 1 } }
+priv fn one_based(n: u64) -> u64 { if n == std.u64.MAX { n } else { n + 1 } }
 
-fn compact_mode(mode: str, budget: u64) -> str {
+priv fn compact_mode(mode: str, budget: u64) -> str {
     if mode.len() <= budget { return mode.clone() }
     match mode {
         "VISUAL LINE" => if budget >= 6 { "V-LINE" } else { "VL" },
@@ -209,7 +209,7 @@ fn compact_mode(mode: str, budget: u64) -> str {
     }
 }
 
-fn search_label(position: Option<marrow.search.Position>) -> str {
+priv fn search_label(position: Option<marrow.search.Position>) -> str {
     if position is .Some(hit) && hit.total > 0 {
         if hit.current is .Some(n) { return "${n}/${hit.total}" }
         return "–/${hit.total}"
@@ -274,7 +274,7 @@ priv fn paint_status_path(mut g: terminal.Grid, x: u64, y: u64, width: u64, data
     terminal.put_str_fit(mut g, start, y, file_room, if file_room <= file_need { basename } else { path }, ink, .Left)
 }
 
-fn draw_status(mut g: terminal.Grid, area: marrow.layout.Area, data: Status, input: InputStatus,
+priv fn draw_status(mut g: terminal.Grid, area: marrow.layout.Area, data: Status, input: InputStatus,
     feedback: str, theme: marrow.theme.Theme)
 {
     terminal.push_clip(mut g, grid_rect(area))
@@ -370,7 +370,7 @@ pub fn prompt_suggestion_capacity(body: marrow.layout.Area, avoid: Option<Screen
     count
 }
 
-fn prompt_geometry(body: marrow.layout.Area, wanted: u64, avoid: Option<ScreenCaret>) -> (u64, bool, u64) {
+priv fn prompt_geometry(body: marrow.layout.Area, wanted: u64, avoid: Option<ScreenCaret>) -> (u64, bool, u64) {
     let width = std.num.min(52, body.width)
     let boxed = width >= 6 && body.height >= 3
     let border_height = if boxed { 3u64 } else { 1u64 }
@@ -392,12 +392,12 @@ fn prompt_geometry(body: marrow.layout.Area, wanted: u64, avoid: Option<ScreenCa
     (y, boxed, rows)
 }
 
-fn prompt_draws_badge(body: marrow.layout.Area, input: Prompt) -> bool {
+priv fn prompt_draws_badge(body: marrow.layout.Area, input: Prompt) -> bool {
     let (_, boxed, _) = prompt_geometry(body, input.rows.len(), input.avoid)
     boxed && std.num.min(52u64, body.width) >= input.badge.len() + 6
 }
 
-fn paint_prompt(mut g: terminal.Grid, body: marrow.layout.Area, input: Prompt, theme: marrow.theme.Theme)
+priv fn paint_prompt(mut g: terminal.Grid, body: marrow.layout.Area, input: Prompt, theme: marrow.theme.Theme)
     -> Option<ScreenCaret>
 {
     let draft = input.draft
@@ -452,7 +452,7 @@ fn paint_prompt(mut g: terminal.Grid, body: marrow.layout.Area, input: Prompt, t
     if terminal.rect_contains(clip, caret_x, row) { .Some(ScreenCaret { x: caret_x, y: row }) } else { .None }
 }
 
-fn paint_modal_prompt(mut g: terminal.Grid, editor: marrow.editing.Editor, row: Row, ink: terminal.Style,
+priv fn paint_modal_prompt(mut g: terminal.Grid, editor: marrow.editing.Editor, row: Row, ink: terminal.Style,
     theme: marrow.theme.Theme) -> u64
 {
     let text = editor.source()
@@ -472,7 +472,7 @@ fn paint_modal_prompt(mut g: terminal.Grid, editor: marrow.editing.Editor, row: 
     row.x + used - left
 }
 
-fn paint_prompt_suggestions(mut g: terminal.Grid, input: Prompt, x: u64, y: u64, width: u64, count: u64,
+priv fn paint_prompt_suggestions(mut g: terminal.Grid, input: Prompt, x: u64, y: u64, width: u64, count: u64,
     theme: marrow.theme.Theme)
 {
     terminal.push_clip(mut g, terminal.rect(x, y, width, count))
@@ -496,7 +496,7 @@ fn paint_prompt_suggestions(mut g: terminal.Grid, input: Prompt, x: u64, y: u64,
     }
 }
 
-fn toast_slot(body: marrow.layout.Area, caret: Option<ScreenCaret>, desired: u64) -> Option<ui.tokens.Area> {
+priv fn toast_slot(body: marrow.layout.Area, caret: Option<ScreenCaret>, desired: u64) -> Option<ui.tokens.Area> {
     if body.height == 0 || body.width < 18 { return .None }
     let left: u64 = 0
     let right = body.width
@@ -511,7 +511,7 @@ fn toast_slot(body: marrow.layout.Area, caret: Option<ScreenCaret>, desired: u64
     .Some(terminal.rect(x, body.y, width, 1))
 }
 
-fn toast(mut g: terminal.Grid, body: marrow.layout.Area, caret: Option<ScreenCaret>, text: str,
+priv fn toast(mut g: terminal.Grid, body: marrow.layout.Area, caret: Option<ScreenCaret>, text: str,
     theme: marrow.theme.Theme) -> bool
 {
     if text.is_empty() { return false }
@@ -539,7 +539,7 @@ priv fn paint_toast(mut g: terminal.Grid, box: ui.tokens.Area, safe: str, theme:
 
 // Keep ordinary notice placement unchanged if the complete combined toast
 // won't fit. Never cover the visible caret, paired bracket, or yank highlight.
-fn paint_coaching(mut g: terminal.Grid, content: marrow.layout.Area, caret: Option<ScreenCaret>,
+pub fn paint_coaching(mut g: terminal.Grid, content: marrow.layout.Area, caret: Option<ScreenCaret>,
     feedback: str, tip: str, theme: marrow.theme.Theme, compact_write: bool = false) -> bool
 {
     if tip.is_empty() { return false }
@@ -636,7 +636,7 @@ pub fn draw_chrome_themed(mut g: terminal.Grid, frame: marrow.layout.Area, data:
 }
 
 // Read the first command key after a count and optional register prefix.
-fn pending_command(pending: str) -> u8 {
+priv fn pending_command(pending: str) -> u8 {
     let i: u64 = 0
     while i < pending.len() {
         let key = pending.byte(i)

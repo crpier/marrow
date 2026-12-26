@@ -1481,10 +1481,19 @@ def quote_selection(binary, parent):
             marrow.see("Accepted; newer draft kept")
             marrow.send(ESC + b"  i")
             marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
-            marrow.send(b"GkK")
-            marrow.see("Independent body")
-            marrow.send(ESC)
-            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            def inspect_transcript_quote():
+                # The transcript already shows the body and the underlying
+                # prompt can still say NORMAL while the overlay is open.
+                marrow.send(b"GkK")
+                marrow.see("Pi quote · read-only")
+                marrow.wait(lambda: any("│" in row and "Independent body" in row
+                                        for row in marrow.screen.display), "quoted transcript body")
+                marrow.send(ESC)
+                marrow.wait(lambda: all("Pi quote · read-only" not in row for row in marrow.screen.display),
+                            "quote overlay closed")
+                marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+
+            inspect_transcript_quote()
             transcript_label = f"Pi transcript {TICKET} / conversation-{TICKET} (displayed):{line}"
             exact = edited + "\n\n" + quote(transcript_label, "Independent body")
             marrow.send(b"\x07")
@@ -1492,10 +1501,7 @@ def quote_selection(binary, parent):
             assert actions(marrow, root, 5)[-1] == wanted
             receipt(root, 2, "error")
             marrow.see("Send not confirmed")
-            marrow.send(b"GkK")
-            marrow.see("Independent body")
-            marrow.send(ESC)
-            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            inspect_transcript_quote()
             assert not routes(root, "abort")
 
             # Normal's identical chord is still Stop, but never on a repeat.

@@ -2,13 +2,13 @@ namespace marrow.files;
 
 pub struct File {
     priv location: str,
-    raw: Option<std.path.OsPath> = .None,
+    priv raw: Option<std.path.OsPath> = .None,
     priv saved_text: str,
     priv existed: bool,
-    identity: Option<std.sys.FileId> = .None,
+    priv identity: Option<std.sys.FileId> = .None,
     priv parent: Option<std.sys.FileId>,
-    baseline_version: u64 = 0,
-    observed: Option<std.sys.Stat> = .None,
+    priv baseline_version: u64 = 0,
+    priv observed: Option<std.sys.Stat> = .None,
 }
 
 pub struct Error {
@@ -21,14 +21,14 @@ pub fn Error.message(e: Error) -> str { e.description.clone() }
 pub fn File.text(f: File) -> view str { f.saved_text }
 /// UTF-8 backing path. Empty for scratch and byte-only names.
 pub fn File.path(f: File) -> view str { f.location }
-fn unnamed() -> File { File { location: "", saved_text: "", existed: false, parent: .None } }
-fn File.has_baseline(f: File) -> bool { f.existed }
+pub fn unnamed() -> File { File { location: "", saved_text: "", existed: false, parent: .None } }
+pub fn File.has_baseline(f: File) -> bool { f.existed }
 
-fn problem(path: str, reason: str) -> Error {
+priv fn problem(path: str, reason: str) -> Error {
     Error { description: "$reason: $path" }
 }
 
-fn io_problem(path: str, kind: std.sys.IoKind) -> Error { problem(path, kind.message()) }
+priv fn io_problem(path: str, kind: std.sys.IoKind) -> Error { problem(path, kind.message()) }
 
 priv fn stat_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
     try {
@@ -67,7 +67,7 @@ priv fn resolve_entry(path: str) -> str needs { std.sys.Fs } fails { Error } {
     std.path.join_in(flavor, dir, leaf)
 }
 
-fn open_disk(path: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs }
+priv fn open_disk(path: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs }
     fails { std.sys.IoError, Error }
 {
     let .Some(entry) = stat_entry(path)? else { return .None }
@@ -83,7 +83,7 @@ fn open_disk(path: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs 
     .Some((move fd, entry))
 }
 
-fn verify_disk(path: str, meta: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+priv fn verify_disk(path: str, meta: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let .Some(after) = stat_entry(path)? else { fail problem(path, "File removed during read") }
     if after != meta { fail problem(path, "File changed during read") }
 }
@@ -194,7 +194,7 @@ priv fn observed_file(move location: str, move saved_text: str, meta: std.sys.St
 
 /// Capture the parent before a specialized worker reads an already resolved
 /// regular file. Do not resolve or open the leaf here.
-fn checked_source(path: str, observed: std.sys.Stat) -> Source needs { std.sys.Fs } fails { Error } {
+pub fn checked_source(path: str, observed: std.sys.Stat) -> Source needs { std.sys.Fs } fails { Error } {
     if observed.kind != .File { fail problem(path, "Not a regular file") }
     let parent = directory_identity(path)?
     require_directory(path, parent, "File directory changed during open")?
@@ -209,7 +209,7 @@ priv fn check_observation(path: str, observed: std.sys.Stat) needs { std.sys.Fs 
 
 /// Adopt bytes from the worker's checked read. Recheck both the observation
 /// and the original parent; never infer a new parent from the finished read.
-fn Source.capture(move source: Source, move text: str) -> File needs { std.sys.Fs } fails { Error } {
+pub fn Source.capture(move source: Source, move text: str) -> File needs { std.sys.Fs } fails { Error } {
     let Source { location, observed, parent } = move source
     let .Some(meta) = observed else { fail problem(location, "No existing file was observed") }
     check_observation(location, meta)?
@@ -245,7 +245,7 @@ priv fn directory_identity(path: str) -> Option<std.sys.FileId> needs { std.sys.
     } catch { std.sys.IoError { kind, .. } => fail io_problem(path, kind), _ => ? }
 }
 
-fn require_directory(path: str, expected: Option<std.sys.FileId>, message: str = "File directory changed")
+pub fn require_directory(path: str, expected: Option<std.sys.FileId>, message: str = "File directory changed")
     needs { std.sys.Fs } fails { Error }
 {
     if resolve_entry(path)? != path || directory_identity(path)? != expected {
@@ -253,7 +253,7 @@ fn require_directory(path: str, expected: Option<std.sys.FileId>, message: str =
     }
 }
 
-const COMPARE_WINDOW: u64 = 256 * 1024
+priv const COMPARE_WINDOW: u64 = 256 * 1024
 
 priv fn compare_window(remaining: u64) -> u64 {
     // After matching the final byte, still probe for EOF; a matching prefix
@@ -280,7 +280,7 @@ priv fn matches_disk(fd: std.os.Fd, expected: [u8], mut chunk: std.bytes.Bytes)
     }
 }
 
-fn check_baseline(path: str, expected: str, mut chunk: std.bytes.Bytes)
+priv fn check_baseline(path: str, expected: str, mut chunk: std.bytes.Bytes)
     -> std.sys.Stat needs { std.sys.Fs } fails { Error }
 {
     check_directory(path)?
@@ -299,14 +299,14 @@ fn check_baseline(path: str, expected: str, mut chunk: std.bytes.Bytes)
 
 /// Verify exact bytes of an existing backing file, with the same identity and
 /// no-follow checks used immediately before an ordinary save.
-fn verify_baseline(path: str, expected: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+pub fn verify_baseline(path: str, expected: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
     let scratch = std.bytes.Bytes.new()
     check_baseline(path, expected, mut scratch)?
 }
 
 /// Refactor preflight already has bytes. Capturing them requires proving they
 /// still match the checked disk file in the same directory.
-fn capture_baseline(path: str, move text: str) -> (File, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+pub fn capture_baseline(path: str, move text: str) -> (File, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
     let parent = directory_identity(path)?
     let meta = verify_baseline(path, text)?
     let source = Source { location: path.clone(), observed: .Some(meta), parent }
@@ -321,7 +321,7 @@ priv fn remove_stage(path: std.path.OsPath) needs { std.sys.Fs } {
 }
 
 @derive(Copy)
-enum WriteSource { Flat(view str), Pieces(view marrow.text_store.Text) }
+priv enum WriteSource { Flat(view str), Pieces(view marrow.text_store.Text) }
 
 priv fn publish(path: str, text: WriteSource, baseline: Option<view str>) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
     let chunk = std.bytes.Bytes.new()
@@ -363,7 +363,7 @@ priv fn publish(path: str, text: WriteSource, baseline: Option<view str>) -> Opt
     }
 }
 
-fn flush_stage(move fd: std.os.Fd, path: str, text: WriteSource, prior: Option<std.sys.Stat>)
+priv fn flush_stage(move fd: std.os.Fd, path: str, text: WriteSource, prior: Option<std.sys.Stat>)
     -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError, Error }
 {
     defer std.sys.Fs.close(move fd)?
@@ -382,7 +382,7 @@ fn flush_stage(move fd: std.os.Fd, path: str, text: WriteSource, prior: Option<s
     std.sys.Fs.stat_fd(fd)?
 }
 
-fn remember_baseline(mut baseline: str, text: str) {
+priv fn remember_baseline(mut baseline: str, text: str) {
     if baseline == text { return }
     // Reuse the old allocation for ordinary edits. Release it after a large
     // deletion instead of keeping a large retired snapshot indefinitely.
@@ -395,7 +395,7 @@ fn remember_baseline(mut baseline: str, text: str) {
 
 // A display label may collide with a real UTF-8 name. Only the original
 // OS path can identify a byte-only picker target, including during save.
-fn open_raw(path: std.path.OsPath) -> File needs { std.sys.Fs } fails { Error } {
+pub fn open_raw(path: std.path.OsPath) -> File needs { std.sys.Fs } fails { Error } {
     let label = marrow.project.path_label(path)
     if !path.is_absolute() || path.has_nul() || (try path.to_str()).is_ok() { fail problem(label, "Invalid raw path") }
     let .Some(dir) = path.parent() else { fail problem(label, "Missing parent") }
@@ -484,7 +484,7 @@ pub fn File.save(mut f: File, path: str, text: str) needs { std.sys.Fs } fails {
     f.save_named(path, .Flat(text))?
 }
 
-fn File.save_named(mut f: File, path: str, text: WriteSource) needs { std.sys.Fs } fails { Error } {
+pub fn File.save_named(mut f: File, path: str, text: WriteSource) needs { std.sys.Fs } fails { Error } {
     assert f.raw.is_none()
     if path.is_empty() && f.location.is_empty() {
         fail Error { description: "No file name" }

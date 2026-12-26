@@ -1,36 +1,35 @@
 namespace marrow.frontend
 
-const REVIEW_WAIT_NS: u64 = 45_000_000_000
-const REVIEW_REPORT_PAGE_BYTES: u64 = 16 * 1024
+priv const REVIEW_WAIT_NS: u64 = 45_000_000_000
+priv const REVIEW_REPORT_PAGE_BYTES: u64 = 16 * 1024
 
-@derive(Copy)
-struct ReviewPinRequest {
-    origin: marrow.windows.DocumentOrigin,
-    epoch: u64,
-    list: u64,
-    row: Option<u64>,
-    all: bool,
-    deadline: u64,
+priv struct ReviewPinRequest {
+    priv origin: marrow.windows.DocumentOrigin,
+    priv epoch: u64,
+    priv list: u64,
+    priv row: Option<u64>,
+    priv all: bool,
+    priv deadline: u64,
 }
 
-struct ReviewLive { scope: marrow.quickfix.ReviewScope, snapshot: marrow.roam.ReviewSnapshot }
-struct ReviewReport {
-    pin: marrow.quickfix.ReviewPin,
-    reader: Inspection,
-    text: str = "",
-    pages: Vec<u64> = [],
-    page: u64 = 0,
-    toward_end: bool = false,
+priv struct ReviewLive { priv scope: marrow.quickfix.ReviewScope, priv snapshot: marrow.roam.ReviewSnapshot }
+priv struct ReviewReport {
+    priv pin: marrow.quickfix.ReviewPin,
+    priv reader: Inspection,
+    priv text: str = "",
+    priv pages: Vec<u64> = [],
+    priv page: u64 = 0,
+    priv toward_end: bool = false,
 }
-struct ReviewInbox {
-    lifetime: u64 = 0,
-    unavailable: bool = false,
-    live: Option<ReviewLive> = .None,
-    pin: Option<ReviewPinRequest> = .None,
-    report: Option<ReviewReport> = .None,
+priv struct ReviewInbox {
+    priv lifetime: u64 = 0,
+    priv unavailable: bool = false,
+    priv live: Option<ReviewLive> = .None,
+    priv pin: Option<ReviewPinRequest> = .None,
+    priv report: Option<ReviewReport> = .None,
 }
 
-fn Session.retire_review(mut s: Session, renew: bool) {
+pub fn Session.retire_review(mut s: Session, renew: bool) {
     s.inbox.live = .None
     s.inbox.unavailable = false
     s.inbox.pin = .None
@@ -38,7 +37,7 @@ fn Session.retire_review(mut s: Session, renew: bool) {
     if renew { s.inbox.lifetime += 1 }
 }
 
-fn Session.start_review_pin(mut s: Session, t: TerminalUi, mut roam: marrow.roam.Client, all: bool, now: u64)
+pub fn Session.start_review_pin(mut s: Session, t: TerminalUi, mut roam: marrow.roam.Client, all: bool, now: u64)
     needs { std.sys.Clock } {
     try {
         if !s.review_editor(t) { fail marrow.roam.Error { message: "Open the review inbox from an editing tab" } }
@@ -56,14 +55,14 @@ fn Session.start_review_pin(mut s: Session, t: TerminalUi, mut roam: marrow.roam
     } catch { marrow.roam.Error { message } => s.notify(move message, now) }
 }
 
-fn Session.review_editor(s: Session, t: TerminalUi) -> bool {
+priv fn Session.review_editor(s: Session, t: TerminalUi) -> bool {
     t.jobs.focused().is_none() && t.confirm.is_none() && !s.pi_tab() &&
         !s.diff_list_focused() && !s.read_only() && !s.picker.active() && s.quickfix.search.is_none() &&
         s.quickfix.opening.visit.is_none() && s.search.prompt.is_none() && s.review.is_none() &&
         s.refactor.phase.is_none() && s.navigation.list.is_none()
 }
 
-fn Session.install_review(mut s: Session, roam: marrow.roam.Client, move snapshot: marrow.roam.ReviewSnapshot, now: u64)
+pub fn Session.install_review(mut s: Session, roam: marrow.roam.Client, move snapshot: marrow.roam.ReviewSnapshot, now: u64)
     -> bool needs { std.os.Libc } {
     let .Some(a) = roam.attachment() else { return false }
     if a.epoch != snapshot.epoch || s.pi.connection.epoch != .Some(a.epoch) { return false }
@@ -95,7 +94,7 @@ fn Session.install_review(mut s: Session, roam: marrow.roam.Client, move snapsho
     true
 }
 
-fn Session.finish_review_pin(mut s: Session, t: TerminalUi, now: u64) -> bool {
+pub fn Session.finish_review_pin(mut s: Session, t: TerminalUi, now: u64) -> bool {
     let .Some(pending) = s.inbox.pin else { return false }
     if !s.review_editor(t) || !pending.origin.same_caret(s.document_origin()) || s.workspace.quickfix().epoch != pending.list ||
         s.workspace.quickfix().focused != pending.row.is_some() || s.pi.connection.epoch != .Some(pending.epoch) ||
@@ -148,7 +147,7 @@ fn Session.finish_review_pin(mut s: Session, t: TerminalUi, now: u64) -> bool {
     true
 }
 
-fn Session.review_index(s: Session, pin: marrow.quickfix.ReviewPin) -> Option<u64> {
+pub fn Session.review_index(s: Session, pin: marrow.quickfix.ReviewPin) -> Option<u64> {
     if !(s.pi.connection.phase is .Idle | .Running) { return .None }
     let .Some(live) = s.inbox.live else { return .None }
     if s.pi.connection.epoch != .Some(live.snapshot.epoch) || live.scope != pin.scope { return .None }
@@ -157,7 +156,7 @@ fn Session.review_index(s: Session, pin: marrow.quickfix.ReviewPin) -> Option<u6
     .Some(i.to_owned())
 }
 
-fn Session.review_selection(s: Session, body: marrow.layout.Area) -> Option<marrow.quickfix.ReviewPin> {
+priv fn Session.review_selection(s: Session, body: marrow.layout.Area) -> Option<marrow.quickfix.ReviewPin> {
     let q = s.workspace.quickfix()
     let .Some(list) = q.list else { return .None }
     let row = if q.focused {
@@ -172,9 +171,9 @@ fn Session.review_selection(s: Session, body: marrow.layout.Area) -> Option<marr
     match entry.review { .Some(pin) => .Some(pin.clone()), .None => .None }
 }
 
-fn review_command_name(name: str) -> bool { name is "pireview" | "pithread" | "piask" | "pireply" | "piresolve" | "pireopen" }
+priv fn review_command_name(name: str) -> bool { name is "pireview" | "pithread" | "piask" | "pireply" | "piresolve" | "pireopen" }
 
-fn Session.review_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, name: str, arg: str,
+pub fn Session.review_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, name: str, arg: str,
     now: u64) needs { std.sys.Clock, std.os.Libc } {
     if name == "pireview" && arg.trim_view() is "" | "all" {
         s.start_review_pin(t, mut roam, arg.trim_view() == "all", now)
@@ -305,7 +304,7 @@ priv fn ReviewReport.show_page(mut report: ReviewReport, page: u64, toward_end: 
     report.reader.content = .Symbol(report.text[report.pages[page]..report.pages[page + 1]].clone())
 }
 
-fn Session.review_report_input(mut s: Session, event: terminal.Event) {
+pub fn Session.review_report_input(mut s: Session, event: terminal.Event) {
     if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
         if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
             if kind == terminal.KEY_PRESS { s.inbox.report = .None; s.pi_fence() }
@@ -323,7 +322,7 @@ fn Session.review_report_input(mut s: Session, event: terminal.Event) {
     }
 }
 
-fn Session.paint_review_report(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area) {
+pub fn Session.paint_review_report(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area) {
     let .Some(report) = s.inbox.report.take() else { return }
     let width = std.num.min(body.width, 88)
     if width >= 12 && body.height >= 4 {

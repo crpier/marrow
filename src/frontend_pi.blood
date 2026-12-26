@@ -1,74 +1,74 @@
 namespace marrow.frontend
 
-const PI_POLL_NS: u64 = 20_000_000
+pub const PI_POLL_NS: u64 = 20_000_000
 
 @derive(Copy)
-struct PiTab {
-    tab: marrow.windows.TabId,
-    reader: marrow.buffers.Id,
-    reader_pane: marrow.layout.PaneId,
-    prompt: marrow.buffers.Id,
-    prompt_pane: Option<marrow.layout.PaneId> = .None,
-    return_tab: marrow.windows.TabId,
+priv struct PiTab {
+    priv tab: marrow.windows.TabId,
+    priv reader: marrow.buffers.Id,
+    priv reader_pane: marrow.layout.PaneId,
+    priv prompt: marrow.buffers.Id,
+    priv prompt_pane: Option<marrow.layout.PaneId> = .None,
+    priv return_tab: marrow.windows.TabId,
 }
 
 @derive(Copy, Eq)
-enum PiChord { Idle, Normal, Visual }
+priv enum PiChord { Idle, Normal, Visual }
 
-struct PiUi {
-    tab: Option<PiTab> = .None,
-    connection: marrow.frontend.pi.Connection = marrow.frontend.pi.Connection.new(),
-    recipient: str = "",
-    target_label: str = "",
-    directory: str = "",
-    subagents: u64 = 0,
-    agents_working: u64 = 0,
-    sessions: Option<PiSessions> = .None,
-    agent_picker: Option<PiAgents> = .None,
-    choices: Option<PiOptions> = .None,
-    commands: Option<marrow.picker.Ticket> = .None,
-    templates: Vec<str> = [],
-    discovered: bool = false,
-    drafts: marrow.frontend.pi.Drafts = marrow.frontend.pi.Drafts.new(),
-    chord: PiChord = .Idle,
-    stash_from: Option<marrow.windows.DocumentOrigin> = .None,
-    annotation: Option<AnnotationChoice> = .None,
-    annotation_keys: u8 = 0,
-    quote: Option<QuoteOverlay> = .None,
-    quote_keys: marrow.interaction.RepeatGuard = marrow.interaction.RepeatGuard.new(),
-    draining: bool = false,
-    queue: PiQueue = PiQueue {},
-    follow_tail: bool = true,
-    stops: Vec<PiStop> = [],
-    entries: Vec<PiEntry> = [],
-    expanded: Vec<str> = [],
-    projection: u64 = 0,
-    thinking: bool = false,
-    refresh: bool = false,
-    painted: Option<str> = .None,
-    marks: Vec<marrow.markdown.StyleSpan> = [],
-    syntax: Vec<marrow.syntax.Span> = [],
-    steering: u64 = 0,
-    follow_up: u64 = 0,
-    delivery: str = "",
+pub struct PiUi {
+    priv tab: Option<PiTab> = .None,
+    priv connection: marrow.frontend.pi.Connection = marrow.frontend.pi.Connection.new(),
+    priv recipient: str = "",
+    priv target_label: str = "",
+    priv directory: str = "",
+    priv subagents: u64 = 0,
+    priv agents_working: u64 = 0,
+    priv sessions: Option<PiSessions> = .None,
+    priv agent_picker: Option<PiAgents> = .None,
+    priv choices: Option<PiOptions> = .None,
+    priv commands: Option<marrow.picker.Ticket> = .None,
+    priv templates: Vec<str> = [],
+    priv discovered: bool = false,
+    priv drafts: marrow.frontend.pi.Drafts = marrow.frontend.pi.Drafts.new(),
+    priv chord: PiChord = .Idle,
+    priv stash_from: Option<marrow.windows.DocumentOrigin> = .None,
+    priv annotation: Option<AnnotationChoice> = .None,
+    priv annotation_keys: u8 = 0,
+    priv quote: Option<QuoteOverlay> = .None,
+    priv quote_keys: marrow.interaction.RepeatGuard = marrow.interaction.RepeatGuard.new(),
+    priv draining: bool = false,
+    priv queue: PiQueue = PiQueue {},
+    priv follow_tail: bool = true,
+    priv stops: Vec<PiStop> = [],
+    priv entries: Vec<PiEntry> = [],
+    priv expanded: Vec<str> = [],
+    priv projection: u64 = 0,
+    priv thinking: bool = false,
+    priv refresh: bool = false,
+    priv painted: Option<str> = .None,
+    priv marks: Vec<marrow.markdown.StyleSpan> = [],
+    priv syntax: Vec<marrow.syntax.Span> = [],
+    priv steering: u64 = 0,
+    priv follow_up: u64 = 0,
+    priv delivery: str = "",
 }
 
-fn PiUi.attaching(pi: PiUi) -> bool { pi.connection.phase is .Connecting | .Switching | .AwaitingSnapshot }
+pub fn PiUi.attaching(pi: PiUi) -> bool { pi.connection.phase is .Connecting | .Switching | .AwaitingSnapshot }
 
-fn Session.pi_tab(s: Session) -> bool {
+pub fn Session.pi_tab(s: Session) -> bool {
     s.pi.tab is .Some(pi) && pi.tab == s.workspace.active_tab()
 }
 
-fn Session.pi_bytes(s: Session) -> u64 {
+pub fn Session.pi_bytes(s: Session) -> u64 {
     if s.pi.tab is .Some(tab) && s.buffers.get(tab.prompt) is .Some(buffer) { buffer.editor().draft_len() }
     else { 0 }
 }
 
-fn Session.pi_has_work(s: Session) -> bool {
+priv fn Session.pi_has_work(s: Session) -> bool {
     s.pi_bytes() != 0 || s.pi.drafts.retained()
 }
 
-fn Session.pi_quit_guard(mut s: Session, now: u64) -> bool {
+pub fn Session.pi_quit_guard(mut s: Session, now: u64) -> bool {
     if s.pi.connection.pending {
         s.notify("Waiting for Pi Roam receipt; :qa! abandons without Stop", now)
     } else if s.pi_has_work() {
@@ -79,18 +79,18 @@ fn Session.pi_quit_guard(mut s: Session, now: u64) -> bool {
     true
 }
 
-const PI_COMMAND_NAMES: [str; 26] = ["piattach", "pipaste", "pihistory", "picommands", "pimodel", "pimodelnext", "pithinking", "pithinkingnext", "piname", "picompact",
+priv const PI_COMMAND_NAMES: [str; 26] = ["piattach", "pipaste", "pihistory", "picommands", "pimodel", "pimodelnext", "pithinking", "pithinkingnext", "piname", "picompact",
     "pifind", "pitools", "pithinkingview", "pi", "piprompt", "piqueue", "piabort", "piclose", "piclose!", "pirecover",
     "pisessions", "pisession", "piagents", "pimain", "pinew", "pistash"]
 
-fn pi_command_name(name: str) -> bool { has_command(PI_COMMAND_NAMES[..], name) }
+priv fn pi_command_name(name: str) -> bool { has_command(PI_COMMAND_NAMES[..], name) }
 
-fn private_pi_command(draft: str) -> bool {
+priv fn private_pi_command(draft: str) -> bool {
     let text = draft.trim_start_view()
     text[0..marrow.prompt.command_name_end(text)].starts_with("pi")
 }
 
-fn Session.pi_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, name: str, arg: str, now: u64,
+pub fn Session.pi_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, name: str, arg: str, now: u64,
     coaching: bool) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
@@ -149,12 +149,12 @@ fn Session.pi_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
     true
 }
 
-fn Session.pi_fence(mut s: Session) {
+pub fn Session.pi_fence(mut s: Session) {
     s.keys.discard_tail()
     s.pi.draining = true
 }
 
-fn Session.pi_open(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, requested: str, now: u64)
+pub fn Session.pi_open(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, requested: str, now: u64)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
     if requested.is_empty() && roam.phase() != .Detached {
@@ -185,7 +185,7 @@ fn Session.pi_open(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
     s.pi_open_at(mut t, mut roam, directory, .None, .None, now)
 }
 
-fn pi_config() -> marrow.roam.BridgeConfig needs { std.sys.Env } fails { marrow.roam.Error } {
+priv fn pi_config() -> marrow.roam.BridgeConfig needs { std.sys.Env } fails { marrow.roam.Error } {
     let cfg = marrow.roam.BridgeConfig.with_override("")
     let path = std.path.OsPath.from_str(cfg.script)
     if !path.is_absolute() || path.has_nul() {
@@ -194,13 +194,13 @@ fn pi_config() -> marrow.roam.BridgeConfig needs { std.sys.Env } fails { marrow.
     move cfg
 }
 
-fn pi_directory_without_git(facts: marrow.project.Facts) -> str {
+priv fn pi_directory_without_git(facts: marrow.project.Facts) -> str {
     if !facts.pin.is_empty() { facts.pin.clone() }
     else if !facts.source.is_empty() { std.path.parent(facts.source) ?? facts.launch.clone() }
     else { facts.launch.clone() }
 }
 
-fn Session.pi_open_at(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, directory: str,
+pub fn Session.pi_open_at(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, directory: str,
     id: Option<str>, expected: Option<str>, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
     if s.pi.tab.is_none() && !s.workspace.can_add_tab() {
@@ -245,13 +245,13 @@ fn Session.pi_open_at(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
     if initial { s.pi_focus(mut t, true, now) }
 }
 
-fn Session.pi_history(mut s: Session, mut t: TerminalUi, arg: str, now: u64) {
+pub fn Session.pi_history(mut s: Session, mut t: TerminalUi, arg: str, now: u64) {
     if arg == "live" { s.pi_focus(mut t, false, now) }
     else if arg is "" | "older" | "newer" { s.notify("Open older history in Pi Roam", now) }
     else { s.notify("Usage: :pihistory [older|newer|live]", now) }
 }
 
-fn Session.pi_focus(mut s: Session, mut t: TerminalUi, prompt: bool, now: u64) {
+pub fn Session.pi_focus(mut s: Session, mut t: TerminalUi, prompt: bool, now: u64) {
     let .Some(pi) = s.pi.tab else { s.notify("Use :pi to open the Pi tab", now); return }
     t.show_document()
     s.prepare_workspace()
@@ -274,7 +274,7 @@ fn Session.pi_focus(mut s: Session, mut t: TerminalUi, prompt: bool, now: u64) {
     s.keys.discard_tail()
 }
 
-fn Session.pi_send(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, intent: marrow.roam.Intent, now: u64)
+pub fn Session.pi_send(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, intent: marrow.roam.Intent, now: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let .Some(epoch) = s.pi.connection.epoch else { s.notify("Pi conversation is not ready; draft kept", now); return }
     if !(s.pi.connection.phase is .Idle | .Running) {
@@ -293,7 +293,7 @@ fn Session.pi_send(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
     } catch { e => s.notify(safe_inspection_text(e.message, false), now) }
 }
 
-fn Session.pi_abort(mut s: Session, mut roam: marrow.roam.Client, now: u64, coach: bool = false) needs { std.sys.Clock } {
+pub fn Session.pi_abort(mut s: Session, mut roam: marrow.roam.Client, now: u64, coach: bool = false) needs { std.sys.Clock } {
     let .Some(epoch) = s.pi.connection.epoch else { s.notify("Pi conversation is not ready to Stop", now); return }
     try {
         let _ = roam.abort(epoch)?
@@ -303,7 +303,7 @@ fn Session.pi_abort(mut s: Session, mut roam: marrow.roam.Client, now: u64, coac
     } catch { e => s.notify(safe_inspection_text(e.message, false), now) }
 }
 
-fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, discard: bool, now: u64,
+pub fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, discard: bool, now: u64,
     tip: Option<marrow.interaction.Shortcut> = .None) needs { std.sys.Process, std.sys.Fs } {
     let .Some(pi) = s.pi.tab else { s.notify("No Pi tab to detach", now); return }
     if s.pi.connection.pending { s.notify("Wait for pending Pi Roam requests before detaching", now); return }
@@ -347,7 +347,7 @@ fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Cli
     if !discard && tip is .Some(shortcut) { s.feedback.show(shortcut, now, true) }
 }
 
-fn Session.pi_detach_keep(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Process } {
+priv fn Session.pi_detach_keep(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Process } {
     if s.pi.connection.pending { s.notify("Wait for pending Pi Roam requests before detaching", now); return }
     if s.pi.tab.is_none() { s.notify("No Pi tab to detach", now); return }
     s.pi_disconnected(mut roam)
@@ -355,12 +355,12 @@ fn Session.pi_detach_keep(mut s: Session, mut roam: marrow.roam.Client, now: u64
     s.notify("Pi detached; drafts kept in memory (no Stop sent)", now)
 }
 
-fn Session.pi_disconnected(mut s: Session, mut roam: marrow.roam.Client) needs { std.sys.Process } {
+priv fn Session.pi_disconnected(mut s: Session, mut roam: marrow.roam.Client) needs { std.sys.Process } {
     let _ = roam.detach()
     s.pi_detached()
 }
 
-fn Session.pi_detached(mut s: Session) {
+pub fn Session.pi_detached(mut s: Session) {
     s.retire_review(true)
     s.pi.connection.disconnected()
     s.pi.steering = 0
@@ -369,7 +369,7 @@ fn Session.pi_detached(mut s: Session) {
     s.pi_queue_clear("Pi queue · detached; reattach to review drafts and pending work")
 }
 
-fn Session.pi_cancel_open(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Process } {
+pub fn Session.pi_cancel_open(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Process } {
     if roam.cancel_open() {
         if roam.phase() == .Detached { s.pi_disconnected(mut roam) }
         s.pi.connection.refused(roam.phase())
@@ -380,7 +380,7 @@ fn Session.pi_cancel_open(mut s: Session, mut roam: marrow.roam.Client, now: u64
     }
 }
 
-fn Session.pi_recover(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
+priv fn Session.pi_recover(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
     // A queued send must not land on either a newly restored draft or the
     // old editor after a refused recovery.
     s.pi_fence()
@@ -431,7 +431,7 @@ fn Session.pi_recover(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
     }
     try {
         let attempt = roam.recover(epoch, identity, roam.draft().revision, id, submitted)?
-        s.pi_load_draft(roam.draft(), true)
+        s.pi_load_draft(roam.draft(), .Recovery)
         if s.pi.drafts.observe(roam) { s.pi.queue.dirty = true }
         s.pi.delivery = "Recovered; check Roam before resending (${pi_send_intent(attempt.intent)} rev ${attempt.revision})"
         s.pi_focus(mut t, true, now)

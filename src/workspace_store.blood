@@ -1,9 +1,9 @@
 namespace marrow.workspace
 
 @derive(Copy)
-enum Error { Invalid, Limit, Unsafe, Changed, Io(std.sys.IoKind) }
+pub enum Error { Invalid, Limit, Unsafe, Changed, Io(std.sys.IoKind) }
 
-fn Error.message(e: Error) -> str {
+pub fn Error.message(e: Error) -> str {
     match e {
         .Invalid => "invalid or unsupported workspace snapshot",
         .Limit => "workspace limit exceeded (64 files, 512 KiB of layout metadata)",
@@ -16,18 +16,18 @@ fn Error.message(e: Error) -> str {
 @derive(Eq)
 priv struct Stamp { stat: std.sys.Stat, digest: [u8; 32] }
 
-struct Store {
-    state: str,
-    root: str,
-    root_id: std.sys.FileId,
-    leaf: str,
+pub struct Store {
+    priv state: str,
+    priv root: str,
+    priv root_id: std.sys.FileId,
+    priv leaf: str,
     priv directory: Option<std.sys.FileId>,
     priv original: Option<Stamp>,
 }
 
 // Marker discovery is opt-in. The .git file used by a linked worktree is
 // only a marker: never follow its contents or run Git to resolve the scope.
-fn launch_root(launch: str) -> str needs { std.sys.Fs } {
+priv fn launch_root(launch: str) -> str needs { std.sys.Fs } {
     let path = launch.clone()
     for _ in 0..128 {
         let marker = try std.sys.Fs.lstat(std.path.join(path, ".git"))
@@ -68,7 +68,7 @@ priv fn open_child(dir: std.os.DirFd, name: str, create: bool, private_dir: bool
     move child
 }
 
-fn open_state_child(state: str, leaf: str, create: bool) -> Option<std.os.DirFd> from {}
+pub fn open_state_child(state: str, leaf: str, create: bool) -> Option<std.os.DirFd> from {}
     needs { std.os.Libc } fails { Error, std.os.Errno } {
     try {
         let base = open_base(state, create)?
@@ -79,7 +79,7 @@ fn open_state_child(state: str, leaf: str, create: bool) -> Option<std.os.DirFd>
     } catch { std.os.Errno { code } if !create && code == std.os.ENOENT => .None, _ => ? }
 }
 
-fn require_private(st: std.sys.Stat) fails { Error } {
+pub fn require_private(st: std.sys.Stat) fails { Error } {
     if st.kind != .File || st.mode & 0o077u16 != 0 || st.nlink != 1 { fail Error.Unsafe }
 }
 
@@ -99,7 +99,7 @@ priv fn read_snapshot(dir: std.os.DirFd, leaf: str) -> Option<(Stamp, std.bytes.
     .Some((Stamp { stat: before, digest }, move bytes))
 }
 
-fn Store.open(state_base: str, launch: str) -> (Store, Snapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn Store.open(state_base: str, launch: str) -> (Store, Snapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let end = state_base.len()
     while end > 1 && state_base.byte(end - 1) == '/' { end -= 1 }
     let state = state_base[0..end].clone()
@@ -125,7 +125,7 @@ fn Store.open(state_base: str, launch: str) -> (Store, Snapshot) needs { std.sys
     }
 }
 
-fn lock_snapshot(dir: std.os.DirFd, lock: str) -> std.os.Fd from {}
+pub fn lock_snapshot(dir: std.os.DirFd, lock: str) -> std.os.Fd from {}
     needs { std.sys.Fs, std.os.Libc } fails { Error, std.os.Errno, std.sys.IoError } {
     if marrow.files.at_stat(dir, lock)? is .Some(entry) { require_private(entry)? }
     let fd = dir.open_at_bytes(lock, std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0o600u32)?
@@ -136,7 +136,7 @@ fn lock_snapshot(dir: std.os.DirFd, lock: str) -> std.os.Fd from {}
     move fd
 }
 
-fn clean_stage(dir: std.os.DirFd, name: str, fd: std.os.Fd) needs { std.sys.Fs, std.os.Libc } {
+pub fn clean_stage(dir: std.os.DirFd, name: str, fd: std.os.Fd) needs { std.sys.Fs, std.os.Libc } {
     // Never unlink an entry that another process substituted for the stage.
     let .Ok(opened) = try std.sys.Fs.stat_fd(fd) else { return }
     let .Some(identity) = opened.file_id() else { return }
@@ -145,7 +145,7 @@ fn clean_stage(dir: std.os.DirFd, name: str, fd: std.os.Fd) needs { std.sys.Fs, 
     }
 }
 
-fn Store.save(s: Store, snap: Snapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn Store.save(s: Store, snap: Snapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let bytes = snap.encode()
     if bytes.len() > MAX_STATE { fail .Limit }
     try {

@@ -1,14 +1,14 @@
 namespace marrow.editing
 
-const OBJECT_LOOKAHEAD: u64 = 10
+priv const OBJECT_LOOKAHEAD: u64 = 10
 
 @derive(Copy)
-struct Delimiter {
-    open: u8,
-    close: u8,
+pub struct Delimiter {
+    priv open: u8,
+    priv close: u8,
 }
 
-fn Delimiter.parse(symbol: str) -> Option<Delimiter> {
+pub fn Delimiter.parse(symbol: str) -> Option<Delimiter> {
     let bytes: (u8, u8) = match symbol {
         "(" | ")" => (40, 41), "[" | "]" => (91, 93),
         "{" | "}" => (123, 125), "<" | ">" => (60, 62),
@@ -19,15 +19,15 @@ fn Delimiter.parse(symbol: str) -> Option<Delimiter> {
 }
 
 @derive(Copy)
-enum ObjectKind {
+priv enum ObjectKind {
     Word(bool), Delimited(Delimiter), Paragraph, IdentifierPart, Line, NearEnd, RestOfParagraph,
     Structural(StructuralObject),
 }
 
 @derive(Copy)
-struct TextObject { kind: ObjectKind, around: bool }
+pub struct TextObject { priv kind: ObjectKind, priv around: bool }
 
-fn TextObject.parse(symbol: str, around: bool) -> Option<TextObject> {
+pub fn TextObject.parse(symbol: str, around: bool) -> Option<TextObject> {
     let kind: ObjectKind = match symbol {
         "w" | "W" => .Word(symbol == "W"),
         "p" => .Paragraph, "s" => .IdentifierPart, "_" => .Line,
@@ -42,7 +42,7 @@ fn TextObject.parse(symbol: str, around: bool) -> Option<TextObject> {
     .Some(TextObject { kind, around })
 }
 
-fn TextObject.span(object: TextObject, text: marrow.text_store.Text, at: u64, count: u64) -> Option<Span> {
+pub fn TextObject.span(object: TextObject, text: marrow.text_store.Text, at: u64, count: u64) -> Option<Span> {
     let row = text.row_start(at)
     let around = object.around
     match object.kind {
@@ -61,11 +61,11 @@ fn TextObject.span(object: TextObject, text: marrow.text_store.Text, at: u64, co
     }
 }
 
-fn Editor.has_structural_objects(e: Editor) -> bool {
+pub fn Editor.has_structural_objects(e: Editor) -> bool {
     (e.file_kind.js_family() || e.file_kind is .Blood | .Rust | .Python) && e.storage.len() <= STRUCTURAL_MAX_BYTES
 }
 
-fn Editor.object_span(e: Editor, object: TextObject, count: u64) -> Option<Span> {
+pub fn Editor.object_span(e: Editor, object: TextObject, count: u64) -> Option<Span> {
     if object.kind is .Structural(kind) {
         if count != 1 || !e.has_structural_objects() { return .None }
         let text = e.text()
@@ -74,7 +74,7 @@ fn Editor.object_span(e: Editor, object: TextObject, count: u64) -> Option<Span>
     object.span(e.storage, e.cursor(), count)
 }
 
-fn Editor.operator_target(mut e: Editor, operator: Operator, motion: Motion, count: u64) -> Option<Span> {
+pub fn Editor.operator_target(mut e: Editor, operator: Operator, motion: Motion, count: u64) -> Option<Span> {
     if motion is .Object(object) { return e.object_span(object, count_or_one(count)) }
     if motion is .FunctionBoundary { backward, edge } {
         let at = e.cursor()
@@ -88,7 +88,7 @@ fn Editor.operator_target(mut e: Editor, operator: Operator, motion: Motion, cou
     operator_span(e.storage, e.cursor(), operator, motion, count)
 }
 
-fn object_word_at_caret(text: marrow.text_store.Text, at: u64) -> Option<Span> {
+priv fn object_word_at_caret(text: marrow.text_store.Text, at: u64) -> Option<Span> {
     object_word(text, at, text.row_start(at), false, false, 1, false)
 }
 
@@ -128,7 +128,7 @@ priv fn object_word(text: marrow.text_store.Text, origin: u64, row: u64, around:
     .Some(Span { start, end })
 }
 
-fn Delimiter.find(delimiter: Delimiter, text: marrow.text_store.Text, at: u64, row: u64, count: u64, seek: bool) -> Option<Span> {
+pub fn Delimiter.find(delimiter: Delimiter, text: marrow.text_store.Text, at: u64, row: u64, count: u64, seek: bool) -> Option<Span> {
     if delimiter.open == delimiter.close {
         if count != 1 { return .None }
         let last = if seek { text.step_lines(row, true, OBJECT_LOOKAHEAD) } else { row }
@@ -140,7 +140,7 @@ fn Delimiter.find(delimiter: Delimiter, text: marrow.text_store.Text, at: u64, r
     next_pair(text, at, delimiter, limit)
 }
 
-fn enclosing_pair(text: marrow.text_store.Text, at: u64, delimiter: Delimiter, count: u64) -> Option<Span> {
+priv fn enclosing_pair(text: marrow.text_store.Text, at: u64, delimiter: Delimiter, count: u64) -> Option<Span> {
     // Include a current opener in the left scan and a current closer in the right.
     let split = if at < text.len() && text.byte(at) == delimiter.open { text.next(at) } else { at }
     // Scan the shorter side first; if it has no candidate we need not scan both.
@@ -152,7 +152,7 @@ fn enclosing_pair(text: marrow.text_store.Text, at: u64, delimiter: Delimiter, c
     .Some(Span { start: left, end: text.next(right) })
 }
 
-fn unmatched_pair_side(text: marrow.text_store.Text, split: u64, delimiter: Delimiter, count: u64, backward: bool) -> Option<u64> {
+priv fn unmatched_pair_side(text: marrow.text_store.Text, split: u64, delimiter: Delimiter, count: u64, backward: bool) -> Option<u64> {
     let wanted = if backward { delimiter.open } else { delimiter.close }
     let nested = if backward { delimiter.close } else { delimiter.open }
     let depth: u64 = 0
@@ -174,7 +174,7 @@ fn unmatched_pair_side(text: marrow.text_store.Text, split: u64, delimiter: Deli
     .None
 }
 
-fn next_pair(text: marrow.text_store.Text, origin: u64, delimiter: Delimiter, limit: u64) -> Option<Span> {
+priv fn next_pair(text: marrow.text_store.Text, origin: u64, delimiter: Delimiter, limit: u64) -> Option<Span> {
     if origin >= limit { return .None }
     let openers: Vec<u64> = []
     let outside_depth: u64 = 0
@@ -201,7 +201,7 @@ fn next_pair(text: marrow.text_store.Text, origin: u64, delimiter: Delimiter, li
     best
 }
 
-fn quote_pair(text: marrow.text_store.Text, origin: u64, first: u64, last: u64, quote: u8, seek: bool) -> Option<Span> {
+priv fn quote_pair(text: marrow.text_store.Text, origin: u64, first: u64, last: u64, quote: u8, seek: bool) -> Option<Span> {
     let row = first
     loop {
         let at = row

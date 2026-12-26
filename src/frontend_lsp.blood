@@ -1,37 +1,37 @@
 namespace marrow.frontend
 
-struct SemanticColors { source: LspRevision, path: str, spans: Vec<marrow.syntax.Span> }
+priv struct SemanticColors { priv source: LspRevision, priv path: str, priv spans: Vec<marrow.syntax.Span> }
 
-fn LspUi.colors(ui: LspUi, id: marrow.buffers.Id, revision: u64, path: str) -> Option<[marrow.syntax.Span]> from { ui } {
+pub fn LspUi.colors(ui: LspUi, id: marrow.buffers.Id, revision: u64, path: str) -> Option<[marrow.syntax.Span]> from { ui } {
     for batch in ui.semantic {
         if batch.source.id == id && batch.source.revision == revision && batch.path == path { return .Some(batch.spans.view_of()) }
     }
     .None
 }
 
-struct LspUi {
-    tasks: Vec<marrow.lsp.Task> = [],
-    semantic: Vec<SemanticColors> = [],
-    outline: Option<CodeOutline> = .None,
-    enabled: bool = true,
-    prefix: bool = false,
-    runtime: marrow.frontend.language.Runtime = marrow.frontend.language.Runtime.new(),
-    occurrence_due: u64 = 0,
-    occurrences: Option<OccurrenceRing> = .None,
-    choices: Vec<LspRow> = [],
-    files: Vec<Option<marrow.buffers.LspFile>> = [],
-    inspection: Option<Inspection> = .None,
-    diagnostics: Vec<DocumentFindings> = [],
-    finding_serial: u64 = 0,
+pub struct LspUi {
+    priv tasks: Vec<marrow.lsp.Task> = [],
+    priv semantic: Vec<SemanticColors> = [],
+    priv outline: Option<CodeOutline> = .None,
+    priv enabled: bool = true,
+    priv prefix: bool = false,
+    priv runtime: marrow.frontend.language.Runtime = marrow.frontend.language.Runtime.new(),
+    priv occurrence_due: u64 = 0,
+    priv occurrences: Option<OccurrenceRing> = .None,
+    priv choices: Vec<LspRow> = [],
+    priv files: Vec<Option<marrow.buffers.LspFile>> = [],
+    priv inspection: Option<Inspection> = .None,
+    priv diagnostics: Vec<DocumentFindings> = [],
+    priv finding_serial: u64 = 0,
 }
 
-fn Session.cancel_lsp_lookup(mut s: Session, generation: std.sync.Atomic<u64>) {
+pub fn Session.cancel_lsp_lookup(mut s: Session, generation: std.sync.Atomic<u64>) {
     if s.lsp.runtime.current().is_none() { return }
     s.lsp.runtime.invalidate()
     s.lsp.runtime.publish(generation)
 }
 
-fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pending: str, now: u64) -> bool
+pub fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pending: str, now: u64) -> bool
     needs { std.sys.Fs } {
     if s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().discarding_clipboard_change() { return false }
     if s.lsp.prefix {
@@ -80,7 +80,7 @@ fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pendi
     false
 }
 
-fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64) {
+pub fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     if !s.lsp.enabled || marrow.lsp.Language.for_path(buffer.path()).is_none() {
         s.recall_notice("No language server for this file", now)
@@ -95,7 +95,7 @@ fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64) {
     s.notify("Waiting for language server…", now)
 }
 
-fn Session.return_definition(mut s: Session, now: u64) needs { std.sys.Fs } {
+priv fn Session.return_definition(mut s: Session, now: u64) needs { std.sys.Fs } {
     s.navigation.jumps.end_run(s.active.pane)
     let .Some(origin) = s.navigation.jumps.pop_definition(s.active.pane) else {
         s.recall_notice("No definition to return from", now)
@@ -109,12 +109,12 @@ fn Session.return_definition(mut s: Session, now: u64) needs { std.sys.Fs } {
     s.bind_navigation(landing.item)
 }
 
-fn Session.lsp_can_start(s: Session, t: TerminalUi) -> bool {
+pub fn Session.lsp_can_start(s: Session, t: TerminalUi) -> bool {
     s.lsp.enabled && t.jobs.focused().is_none() && s.buffers.get(s.active.id) is .Some(buffer)
         && marrow.lsp.Language.for_path(buffer.path()).is_some()
 }
 
-fn Session.lsp_focus(mut s: Session, terminal_focused: bool, work: std.sync.Channel<LspWork>) {
+priv fn Session.lsp_focus(mut s: Session, terminal_focused: bool, work: std.sync.Channel<LspWork>) {
     let buffer = s.buffers.get(s.active.id)
     let wanted: view str = if !terminal_focused && buffer is .Some(b) && marrow.lsp.Language.for_path(b.path()).is_some() {
         b.path()
@@ -125,7 +125,7 @@ fn Session.lsp_focus(mut s: Session, terminal_focused: bool, work: std.sync.Chan
     }
 }
 
-fn Session.pump_lsp(mut s: Session, t: TerminalUi, now: u64, idle: bool, work: std.sync.Channel<LspWork>,
+pub fn Session.pump_lsp(mut s: Session, t: TerminalUi, now: u64, idle: bool, work: std.sync.Channel<LspWork>,
     replies: std.sync.Channel<LspReply>, generation: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs } {
     if !s.lsp.enabled { return false }
     let shell = t.jobs.focused().is_some()
@@ -291,19 +291,18 @@ fn Session.pump_lsp(mut s: Session, t: TerminalUi, now: u64, idle: bool, work: s
         }
         if !(s.refactor.phase is .Some(.Preview(_) | .Checking { .. })) { s.lsp.runtime.sync(s.active.id, s.buffers, s.navigation, s.refactor.name, now, work) }
     }
-    s.lsp.runtime.set_deadline(now, s.refactor.phase is .Some(.Checking { .. }),
-        s.refactor.phase is .Some(.Preview(_)), s.occurrence_preview_at(t))
+    s.lsp.runtime.set_deadline(now, s.refactor.phase, s.occurrence_preview_at(t))
     changed
 }
 
-fn Session.finish_completion_query(mut s: Session, query: LspQuery, epoch: u64, shell: bool) -> bool {
+priv fn Session.finish_completion_query(mut s: Session, query: LspQuery, epoch: u64, shell: bool) -> bool {
     if !s.lsp.runtime.finish(query) { return false }
     s.lsp.runtime.workspace is .Some(space) && space.epoch == epoch && s.lsp.runtime.epoch == epoch &&
         s.completion_owner(shell) && query.origin.same_caret(s.document_origin()) &&
         s.buffers.get(s.active.id) is .Some(buffer) && buffer.path() == s.lsp.runtime.path
 }
 
-fn Session.expire_completion_server(mut s: Session) -> bool {
+priv fn Session.expire_completion_server(mut s: Session) -> bool {
     if s.completion.menu is .Some(menu) && menu.server is .Some(server) &&
         (server.epoch != s.lsp.runtime.epoch || s.lsp.runtime.workspace.is_none()) {
         let .Some(current) = s.completion.menu.take() else { return false }
@@ -315,12 +314,12 @@ fn Session.expire_completion_server(mut s: Session) -> bool {
     false
 }
 
-fn Session.finish_inspection(mut s: Session, query: LspQuery, shell: bool) -> bool {
+pub fn Session.finish_inspection(mut s: Session, query: LspQuery, shell: bool) -> bool {
     if !s.lsp.runtime.finish(query) { return false }
     s.inspection_owner(shell) && query.origin.same_caret(s.document_origin())
 }
 
-fn Session.install_lsp_rows(mut s: Session, kind: marrow.lsp.Navigation, move rows: Vec<LspRow>,
+priv fn Session.install_lsp_rows(mut s: Session, kind: marrow.lsp.Navigation, move rows: Vec<LspRow>,
     move files: Vec<marrow.buffers.LspFile>, problem: str, now: u64) needs { std.sys.Fs } {
     if !problem.is_empty() { s.report_notice(problem.clone(), "Language server request failed", now); return }
     if rows.is_empty() { s.recall_notice("No usable language server results", now); return }
@@ -348,7 +347,7 @@ fn Session.install_lsp_rows(mut s: Session, kind: marrow.lsp.Navigation, move ro
     assert s.picker.control.install(work.ticket, move picker_rows)
 }
 
-fn lsp_row_detail(row: LspRow, kind: marrow.lsp.Navigation) -> str {
+priv fn lsp_row_detail(row: LspRow, kind: marrow.lsp.Navigation) -> str {
     let ellipsis = if row.location.complete { "" } else { "…" }
     if kind == .Symbols { return "${row.location.expected}$ellipsis" }
     let path = marrow.project.path_label(row.location.path)
@@ -356,16 +355,16 @@ fn lsp_row_detail(row: LspRow, kind: marrow.lsp.Navigation) -> str {
 }
 
 @derive(Copy, Eq)
-enum LspDestination { Live(marrow.buffers.Id), Disk(u64) }
+priv enum LspDestination { Live(marrow.buffers.Id), Disk(u64) }
 
-fn LspUi.disk_index(ui: LspUi, path: std.path.OsPath) -> Option<u64> {
+pub fn LspUi.disk_index(ui: LspUi, path: std.path.OsPath) -> Option<u64> {
     for i in 0..ui.files.len() {
         if ui.files[i] is .Some(prepared) && path.eq_bytes(prepared.file.path()) { return .Some(i) }
     }
     .None
 }
 
-fn Session.lsp_destination(s: Session, row: LspRow) -> (LspDestination, u64)
+pub fn Session.lsp_destination(s: Session, row: LspRow) -> (LspDestination, u64)
     needs { std.sys.Fs } fails { marrow.picker.Error } {
     let path = try { row.location.path.to_str()? } catch { _ => fail picker_open_error("Invalid language server destination") }
     for entry in s.navigation.loaded {
@@ -384,7 +383,7 @@ fn Session.lsp_destination(s: Session, row: LspRow) -> (LspDestination, u64)
     fail picker_open_error("Language server destination changed")
 }
 
-fn Session.adopt_lsp_destination(mut s: Session, destination: LspDestination) -> marrow.buffers.Id fails { marrow.picker.Error } {
+priv fn Session.adopt_lsp_destination(mut s: Session, destination: LspDestination) -> marrow.buffers.Id fails { marrow.picker.Error } {
     match destination {
         .Live(id) => id,
         .Disk(index) => {
@@ -394,7 +393,7 @@ fn Session.adopt_lsp_destination(mut s: Session, destination: LspDestination) ->
     }
 }
 
-fn Session.open_lsp_pick(mut s: Session, kind: marrow.lsp.Navigation, plan: marrow.picker.OpenPlan, body: marrow.layout.Area)
+pub fn Session.open_lsp_pick(mut s: Session, kind: marrow.lsp.Navigation, plan: marrow.picker.OpenPlan, body: marrow.layout.Area)
     needs { std.sys.Fs } fails { marrow.picker.Error } {
     let selected: Vec<LspDestination> = []
     let first: Option<u64> = .None
@@ -431,7 +430,7 @@ fn Session.open_lsp_pick(mut s: Session, kind: marrow.lsp.Navigation, plan: marr
     if kind == .Definition && origin != s.here() { s.navigation.jumps.push_definition(s.active.pane, origin.clone()) }
 }
 
-fn lsp_choice(choices: [LspRow], location: marrow.picker.Location) -> Option<view LspRow> from choices {
+priv fn lsp_choice(choices: [LspRow], location: marrow.picker.Location) -> Option<view LspRow> from choices {
     for row in choices { if row.location == location { return .Some(row) } }
     .None
 }

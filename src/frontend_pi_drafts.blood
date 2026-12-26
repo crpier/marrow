@@ -2,7 +2,7 @@ namespace marrow.frontend.pi
 
 // The last verified recipient remains the owner of the prompt after a
 // disconnect. An attachment epoch, by contrast, expires on disconnect.
-struct Drafts {
+pub struct Drafts {
     priv identity: Option<marrow.roam.Identity> = .None,
     priv synced: u64 = 0,
     priv parked: Vec<ParkedPiEditor> = [],
@@ -11,10 +11,10 @@ struct Drafts {
     priv retained_attempt: bool = false,
 }
 
-fn Drafts.new() -> Drafts { Drafts {} }
-fn Drafts.retained(d: Drafts) -> bool { d.inactive != 0 || d.recovery != 0 || d.retained_attempt }
+pub fn Drafts.new() -> Drafts { Drafts {} }
+pub fn Drafts.retained(d: Drafts) -> bool { d.inactive != 0 || d.recovery != 0 || d.retained_attempt }
 
-fn Drafts.observe(mut d: Drafts, roam: marrow.roam.Client) -> bool {
+pub fn Drafts.observe(mut d: Drafts, roam: marrow.roam.Client) -> bool {
     let inactive = roam.inactive_drafts().len
     let recovery = roam.recoveries().len
     let changed = d.inactive != inactive || d.recovery != recovery
@@ -24,7 +24,7 @@ fn Drafts.observe(mut d: Drafts, roam: marrow.roam.Client) -> bool {
     changed
 }
 
-fn Drafts.sync(mut d: Drafts, buffer: marrow.buffers.Buffer, mut roam: marrow.roam.Client) -> bool fails { marrow.roam.Error } {
+pub fn Drafts.sync(mut d: Drafts, buffer: marrow.buffers.Buffer, mut roam: marrow.roam.Client) -> bool fails { marrow.roam.Error } {
     if buffer.revision() == d.synced { return false }
     let live = buffer.editor().draft_view()
     let notes: Vec<marrow.annotation.Note> = if live.notes is .Some(q) { q.to_vec() } else { [] }
@@ -33,33 +33,36 @@ fn Drafts.sync(mut d: Drafts, buffer: marrow.buffers.Buffer, mut roam: marrow.ro
     d.observe(roam)
 }
 
+@derive(Copy)
+pub enum DraftSource { Receipt, Recovery }
+
 // Same-recipient receipts may preserve Insert and undo. Explicit recovery
 // replaces the prompt even when its text happens to match.
-fn Drafts.load(mut d: Drafts, draft: marrow.roam.Draft, mut buffers: marrow.buffers.Store,
-    prompt: marrow.buffers.Id, focused: bool, recover: bool) -> bool {
+pub fn Drafts.load(mut d: Drafts, draft: marrow.roam.Draft, mut buffers: marrow.buffers.Store,
+    prompt: marrow.buffers.Id, focused: bool, source: DraftSource) -> bool {
     let .Some(buffer) = buffers.get(prompt) else { return false }
-    if !recover && pi_matches_draft(buffer.editor(), draft) {
+    if source is .Receipt && pi_matches_draft(buffer.editor(), draft) {
         d.synced = buffer.revision()
         return false
     }
-    let inserting = focused && !recover && buffer.editor().mode() is .Insert
+    let inserting = focused && source is .Receipt && buffer.editor().mode() is .Insert
     buffers.replace_pi_prompt(prompt, draft.text.clone(), draft.notes.view_of())
     if inserting { let _ = buffers.handle(prompt, .Text("i")) }
     if buffers.get(prompt) is .Some(next) { d.synced = next.revision() }
     true
 }
 
-struct ParkedPiEditor {
-    home: marrow.roam.Identity,
-    editor: marrow.editing.Editor,
-    position: marrow.windows.Position,
+priv struct ParkedPiEditor {
+    priv home: marrow.roam.Identity,
+    pub editor: marrow.editing.Editor,
+    priv position: marrow.windows.Position,
 }
 
 // The client alone decides which draft belongs to this attachment. Park the
 // modal editor (not a clone of its history), and resume it only if the client's
 // verified draft still has those exact bytes. Recovery and delivery continue
 // to use the client's ordinary revision and receipt checks.
-fn Drafts.handoff(mut d: Drafts, roam: marrow.roam.Client, identity: marrow.roam.Identity,
+pub fn Drafts.handoff(mut d: Drafts, roam: marrow.roam.Client, identity: marrow.roam.Identity,
     mut buffers: marrow.buffers.Store, prompt: marrow.buffers.Id, viewport: marrow.view.Viewport) -> marrow.windows.Position {
     let .Some(buffer) = buffers.get(prompt) else { return marrow.windows.Position {} }
     let prior = std.mem.replace(mut d.identity, .Some(identity.clone()))
@@ -103,20 +106,20 @@ priv fn pi_matches_draft(editor: marrow.editing.Editor, draft: marrow.roam.Draft
 
 namespace marrow.frontend
 
-fn Session.pi_sync(mut s: Session, mut roam: marrow.roam.Client) fails { marrow.roam.Error } {
+pub fn Session.pi_sync(mut s: Session, mut roam: marrow.roam.Client) fails { marrow.roam.Error } {
     let .Some(tab) = s.pi.tab else { return }
     let .Some(buffer) = s.buffers.get(tab.prompt) else { return }
     if s.pi.drafts.sync(buffer, mut roam)? { s.pi.queue.dirty = true }
 }
 
-fn Session.pi_load_draft(mut s: Session, draft: marrow.roam.Draft, recover: bool = false) {
+pub fn Session.pi_load_draft(mut s: Session, draft: marrow.roam.Draft, source: marrow.frontend.pi.DraftSource = .Receipt) {
     let .Some(tab) = s.pi.tab else { return }
-    if s.pi.drafts.load(draft, mut s.buffers, tab.prompt, s.active.id == tab.prompt, recover) {
+    if s.pi.drafts.load(draft, mut s.buffers, tab.prompt, s.active.id == tab.prompt, source) {
         s.restore_pi_position(tab, marrow.windows.Position {})
     }
 }
 
-fn Session.pi_handoff_draft(mut s: Session, roam: marrow.roam.Client, identity: marrow.roam.Identity) {
+pub fn Session.pi_handoff_draft(mut s: Session, roam: marrow.roam.Client, identity: marrow.roam.Identity) {
     let .Some(tab) = s.pi.tab else { return }
     let viewport = if s.active.id == tab.prompt { s.active.viewport }
         else if tab.prompt_pane is .Some(pane) && s.workspace.window(pane) is .Some(w) && w.current.item == tab.prompt {

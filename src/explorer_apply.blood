@@ -1,25 +1,25 @@
 namespace marrow.explorer
 
-const APPLY_NS: u64 = 8_000_000_000
-const GIO_NS: u64 = 2_000_000_000
+priv const APPLY_NS: u64 = 8_000_000_000
+priv const GIO_NS: u64 = 2_000_000_000
 
 @derive(Copy, Eq)
-enum Operation { Create(Creation), Rename, Trash }
+pub enum Operation { Create(Creation), Rename, Trash }
 
-struct Change {
+pub struct Change {
     // Stable projection identity, including for a not-yet-named creation.
-    key: str,
-    parent: str,
-    lineage: Vec<Identity>,
-    leaf: str,
-    target: str,
-    operation: Operation,
-    observed: Option<std.sys.Stat>,
+    pub key: str,
+    pub parent: str,
+    pub lineage: Vec<Identity>,
+    pub leaf: str,
+    pub target: str,
+    pub operation: Operation,
+    pub observed: Option<std.sys.Stat>,
 }
 
-fn Change.path(c: Change, leaf: str) -> str { if c.parent.is_empty() { leaf.clone() } else { "${c.parent}/$leaf" } }
+pub fn Change.path(c: Change, leaf: str) -> str { if c.parent.is_empty() { leaf.clone() } else { "${c.parent}/$leaf" } }
 
-fn Change.caption(c: Change) -> str {
+pub fn Change.caption(c: Change) -> str {
     let target = review_path(c.path(c.target))
     match c.operation {
         .Create(.File) => "Create file  $target",
@@ -29,7 +29,7 @@ fn Change.caption(c: Change) -> str {
     }
 }
 
-fn review_path(path: str) -> str {
+priv fn review_path(path: str) -> str {
     if path == path.trim_view() && !path.contains("→") && !path.contains("\"") && !path.contains("\\") { return path.clone() }
     let label = "\""
     for ch in path.chars() {
@@ -40,18 +40,18 @@ fn review_path(path: str) -> str {
     move label
 }
 
-struct Blocker { path: str, identity: Option<std.sys.FileId>, raw: Option<std.path.OsPath> = .None }
+pub struct Blocker { pub path: str, pub identity: Option<std.sys.FileId>, pub raw: Option<std.path.OsPath> = .None }
 
-struct Apply {
-    root: Root,
-    changes: Vec<Change>,
-    blocked: Vec<Blocker>,
+pub struct Apply {
+    pub root: Root,
+    pub changes: Vec<Change>,
+    pub blocked: Vec<Blocker>,
 }
 
-struct Completed { key: str, entry: Option<Entry>, needs_refresh: bool }
-struct Applied { done: Vec<Completed> = [], failure: str = "" }
+priv struct Completed { priv key: str, priv entry: Option<Entry>, priv needs_refresh: bool }
+pub struct Applied { priv done: Vec<Completed> = [], priv failure: str = "" }
 
-fn Change.pin_parent(c: Change, root: Root) -> std.os.DirFd from {}
+priv fn Change.pin_parent(c: Change, root: Root) -> std.os.DirFd from {}
     needs { std.os.Libc } fails { Error }
 {
     try {
@@ -64,7 +64,7 @@ fn Change.pin_parent(c: Change, root: Root) -> std.os.DirFd from {}
 
 // Check each ancestor, not just the immediate parent: the original directory
 // can have been moved intact under a substituted ancestor since the scan.
-fn descend_lineage(move dir: std.os.DirFd, parts: [view str], expected: [Identity]) -> std.os.DirFd from {}
+priv fn descend_lineage(move dir: std.os.DirFd, parts: [view str], expected: [Identity]) -> std.os.DirFd from {}
     needs { std.os.Libc } fails { std.os.Errno, Error }
 {
     if parts.len == 0 { return move dir }
@@ -76,12 +76,12 @@ fn descend_lineage(move dir: std.os.DirFd, parts: [view str], expected: [Identit
     descend_lineage(move sub, parts[1..], expected[1..])?
 }
 
-fn observe_child(dir: std.os.DirFd, name: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
+priv fn observe_child(dir: std.os.DirFd, name: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
     try { .Some(std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)) }
     catch { std.os.Errno { code } if code == std.os.ENOENT => .None, _ => ? }
 }
 
-fn Change.check(c: Change, parent: std.os.DirFd) needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn Change.check(c: Change, parent: std.os.DirFd) needs { std.os.Libc } fails { Error, std.os.Errno } {
     if !(c.operation is .Create(_)) {
         if !safe_component(c.leaf) || !safe_relative(c.path(c.leaf)) { fail path_error() }
         let .Some(snapshot) = c.observed else { fail path_error() }
@@ -96,7 +96,7 @@ fn Change.check(c: Change, parent: std.os.DirFd) needs { std.os.Libc } fails { E
     }
 }
 
-fn Apply.preflight(job: Apply, deadline: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc }
+priv fn Apply.preflight(job: Apply, deadline: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { Error }
 {
     if job.changes.is_empty() || job.changes.len() > PLAN_LIMIT { fail Error { message: "Invalid Explorer plan size" } }
@@ -133,7 +133,7 @@ fn Apply.preflight(job: Apply, deadline: u64) -> str needs { std.sys.Fs, std.sys
 
 // The store is fenced while publishing. Re-observe dirty aliases before
 // each operation because their backing names could still be rebound outside Marrow.
-fn Apply.check_buffers(job: Apply, changes: [Change], sources: [std.sys.FileId], deadline: u64)
+priv fn Apply.check_buffers(job: Apply, changes: [Change], sources: [std.sys.FileId], deadline: u64)
     needs { std.sys.Fs, std.sys.Clock } fails { Error }
 {
     for b in job.blocked {
@@ -155,7 +155,7 @@ fn Apply.check_buffers(job: Apply, changes: [Change], sources: [std.sys.FileId],
     }
 }
 
-fn run_gio(program: str, move args: Vec<str>, deadline: u64)
+priv fn run_gio(program: str, move args: Vec<str>, deadline: u64)
     needs { std.sys.Process, std.sys.Clock } fails { Error }
 {
     let remaining = deadline.saturating_sub(std.sys.Clock.now())
@@ -172,13 +172,13 @@ fn run_gio(program: str, move args: Vec<str>, deadline: u64)
     if !(result.status is .Code { code: 0 }) { fail Error { message: "gio refused Trash" } }
 }
 
-fn apply_budget() -> Error { Error { message: "Explorer apply exceeded its time budget" } }
+priv fn apply_budget() -> Error { Error { message: "Explorer apply exceeded its time budget" } }
 
-fn change_errno(c: Change, code: i32) -> Error {
+priv fn change_errno(c: Change, code: i32) -> Error {
     Error { message: "${c.caption()}: ${std.sys.io_of(code, "").kind.message()}" }
 }
 
-fn Change.publish(c: Change, root: Root, gio: str, deadline: u64) -> Completed
+pub fn Change.publish(c: Change, root: Root, gio: str, deadline: u64) -> Completed
     needs { std.os.Libc, std.sys.Clock, std.sys.Process, RenameSys } fails { Error }
 {
     if std.sys.Clock.now() >= deadline { fail apply_budget() }
@@ -202,7 +202,7 @@ fn Change.publish(c: Change, root: Root, gio: str, deadline: u64) -> Completed
     } catch { std.os.Errno { code } => fail change_errno(c, code), _ => ? }
 }
 
-fn Change.create(c: Change, parent: std.os.DirFd, kind: Creation, root: Identity) -> Option<Entry>
+pub fn Change.create(c: Change, parent: std.os.DirFd, kind: Creation, root: Identity) -> Option<Entry>
     needs { std.os.Libc } fails { std.os.Errno }
 {
     let st: Option<std.sys.Stat> = if kind == .Directory {
@@ -227,7 +227,7 @@ fn Change.create(c: Change, parent: std.os.DirFd, kind: Creation, root: Identity
     .None
 }
 
-fn Apply.run(job: Apply) -> Applied needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, RenameSys } {
+pub fn Apply.run(job: Apply) -> Applied needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, RenameSys } {
     let deadline = std.sys.Clock.now().saturating_add(APPLY_NS)
     let result = Applied {}
     let gio = try { job.preflight(deadline)? } catch { e => { result.failure = e.message.clone(); return move result } }

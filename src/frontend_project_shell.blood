@@ -4,53 +4,53 @@ namespace marrow.frontend
 // keeps the original visit (including its caret and dirty buffer) available on
 // hide or successful exit, without introducing fake editor text for a PTY.
 @derive(Copy, Eq)
-struct ProjectShellView {
-    pane: marrow.layout.PaneId,
-    document: marrow.buffers.Id,
-    job: marrow.terminals.TerminalId,
+priv struct ProjectShellView {
+    priv pane: marrow.layout.PaneId,
+    priv document: marrow.buffers.Id,
+    priv job: marrow.terminals.TerminalId,
 }
 
 @derive(Eq)
-struct ProjectShellRoot { path: str, identity: marrow.explorer.Identity }
-struct ProjectShellJob {
-    id: marrow.terminals.TerminalId,
-    root: ProjectShellRoot,
+pub struct ProjectShellRoot { priv path: str, priv identity: marrow.explorer.Identity }
+priv struct ProjectShellJob {
+    priv id: marrow.terminals.TerminalId,
+    priv root: ProjectShellRoot,
     // Hiding a view keeps tab membership. :bd or closing the tab releases
     // it; :stop deliberately ends the job everywhere.
-    tabs: Vec<marrow.windows.TabId> = [],
+    priv tabs: Vec<marrow.windows.TabId> = [],
 }
 
-struct ProjectShells {
-    views: Vec<ProjectShellView> = [],
-    alternates: Vec<ProjectShellView> = [],
-    jobs: Vec<ProjectShellJob> = [],
-    focused: Option<ProjectShellView> = .None,
-    prefix: u8 = 0,
-    serial: u64 = 0,
-    pending: Option<ProjectShellRequest> = .None,
-    resolve: Option<ProjectShellResolve> = .None,
-    ready: Option<ProjectShellResolved> = .None,
-    spawn: Option<ProjectShellSpawn> = .None,
+pub struct ProjectShells {
+    priv views: Vec<ProjectShellView> = [],
+    priv alternates: Vec<ProjectShellView> = [],
+    priv jobs: Vec<ProjectShellJob> = [],
+    priv focused: Option<ProjectShellView> = .None,
+    priv prefix: u8 = 0,
+    priv serial: u64 = 0,
+    priv pending: Option<ProjectShellRequest> = .None,
+    priv resolve: Option<ProjectShellResolve> = .None,
+    priv ready: Option<ProjectShellResolved> = .None,
+    priv spawn: Option<ProjectShellSpawn> = .None,
 }
 
-struct ProjectShellRequest {
-    serial: u64,
-    tab: marrow.windows.TabId,
-    origin: marrow.windows.DocumentOrigin,
-    owner: TerminalOwner,
-    kind: marrow.terminals.Kind,
-    restart: Option<marrow.terminals.TerminalId> = .None,
+priv struct ProjectShellRequest {
+    priv serial: u64,
+    priv tab: marrow.windows.TabId,
+    priv origin: marrow.windows.DocumentOrigin,
+    priv owner: TerminalOwner,
+    priv kind: marrow.terminals.Kind,
+    priv restart: Option<marrow.terminals.TerminalId> = .None,
 }
 
-struct ProjectShellResolve { serial: u64, facts: marrow.project.Facts, expected: Option<marrow.explorer.Identity> }
-struct ProjectShellResolved { serial: u64, result: Result<ProjectShellRoot, marrow.project.Error> }
-struct ProjectShellSpawn {
-    serial: u64, root: ProjectShellRoot, config: marrow.config.Config, launch: str, size: vt.GridSize, kind: marrow.terminals.Kind,
+pub struct ProjectShellResolve { priv serial: u64, priv facts: marrow.project.Facts, priv expected: Option<marrow.explorer.Identity> }
+priv struct ProjectShellResolved { priv serial: u64, priv result: Result<ProjectShellRoot, marrow.project.Error> }
+pub struct ProjectShellSpawn {
+    priv serial: u64, priv root: ProjectShellRoot, priv config: marrow.config.Config, priv launch: str, priv size: vt.GridSize, priv kind: marrow.terminals.Kind,
 }
-struct ProjectShellSpawned { serial: u64, root: ProjectShellRoot, result: Result<marrow.shell.Session, marrow.project.Error> }
-enum ProjectShellTask { Spawn(ProjectShellSpawn), Stop(marrow.shell.Session) }
+pub struct ProjectShellSpawned { priv serial: u64, priv root: ProjectShellRoot, priv result: Result<marrow.shell.Session, marrow.project.Error> }
+pub enum ProjectShellTask { Spawn(ProjectShellSpawn), Stop(marrow.shell.Session) }
 
-fn ProjectShellTask.run(requests: std.sync.Channel<ProjectShellTask>, done: std.sync.Atomic<bool>) -> Option<ProjectShellSpawned>
+pub fn ProjectShellTask.run(requests: std.sync.Channel<ProjectShellTask>, done: std.sync.Atomic<bool>) -> Option<ProjectShellSpawned>
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } {
     defer done.store(true, .Release)
     match move requests.try_recv() {
@@ -60,24 +60,24 @@ fn ProjectShellTask.run(requests: std.sync.Channel<ProjectShellTask>, done: std.
     }
 }
 
-fn ProjectShellTask.reap(move work: ProjectShellTask) needs { std.os.Libc, pty.PtySys } {
+pub fn ProjectShellTask.reap(move work: ProjectShellTask) needs { std.os.Libc, pty.PtySys } {
     match move work {
         .Spawn(_) => {},
         .Stop(session) => { let _ = marrow.shell.Session.shutdown(move session) },
     }
 }
 
-fn ProjectShellResolve.run(move work: ProjectShellResolve) -> ProjectShellResolved needs { std.sys.Fs, std.os.Libc } {
+pub fn ProjectShellResolve.run(move work: ProjectShellResolve) -> ProjectShellResolved needs { std.sys.Fs, std.os.Libc } {
     ProjectShellResolved { serial: work.serial, result: try project_shell_root(work.facts, work.expected) }
 }
 
-fn ProjectShellSpawn.run(move work: ProjectShellSpawn) -> ProjectShellSpawned
+pub fn ProjectShellSpawn.run(move work: ProjectShellSpawn) -> ProjectShellSpawned
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } {
     let result = try spawn_terminal(work.root, work.config, work.launch, work.size, work.kind)
     ProjectShellSpawned { serial: work.serial, root: move work.root, result: move result }
 }
 
-fn ProjectShellSpawned.reap(move reply: ProjectShellSpawned) needs { std.os.Libc, pty.PtySys } {
+pub fn ProjectShellSpawned.reap(move reply: ProjectShellSpawned) needs { std.os.Libc, pty.PtySys } {
     let ProjectShellSpawned { result, .. } = move reply
     match move result {
         .Ok(session) => { let _ = marrow.shell.Session.shutdown(move session) },
@@ -85,7 +85,7 @@ fn ProjectShellSpawned.reap(move reply: ProjectShellSpawned) needs { std.os.Libc
     }
 }
 
-fn ProjectShellRoot.pin(root: ProjectShellRoot) -> std.os.DirFd from {}
+pub fn ProjectShellRoot.pin(root: ProjectShellRoot) -> std.os.DirFd from {}
     needs { std.os.Libc } fails { marrow.project.Error } {
     try {
         let dir = marrow.explorer.pin_root(root.path)?
@@ -98,7 +98,7 @@ fn ProjectShellRoot.pin(root: ProjectShellRoot) -> std.os.DirFd from {}
 priv fn project_replaced() -> marrow.project.Error { marrow.project.Error { message: "Project directory was replaced" } }
 priv fn project_unavailable() -> marrow.project.Error { marrow.project.Error { message: "Project directory changed or is inaccessible" } }
 
-fn project_shell_root(facts: marrow.project.Facts, expected: Option<marrow.explorer.Identity>) -> ProjectShellRoot
+priv fn project_shell_root(facts: marrow.project.Facts, expected: Option<marrow.explorer.Identity>) -> ProjectShellRoot
     needs { std.sys.Fs, std.os.Libc } fails { marrow.project.Error } {
     try {
         let path = facts.local_directory()?
@@ -114,7 +114,7 @@ fn project_shell_root(facts: marrow.project.Facts, expected: Option<marrow.explo
     }
 }
 
-fn spawn_terminal(root: ProjectShellRoot, config: marrow.config.Config, launch: str, size: vt.GridSize,
+priv fn spawn_terminal(root: ProjectShellRoot, config: marrow.config.Config, launch: str, size: vt.GridSize,
     kind: marrow.terminals.Kind) -> marrow.shell.Session
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } fails { marrow.project.Error } {
     let program = if kind == .LazyGit {
@@ -131,12 +131,12 @@ fn spawn_terminal(root: ProjectShellRoot, config: marrow.config.Config, launch: 
         catch { e => fail marrow.project.Error { message: "Cannot start ${kind.label()}: ${e.kind.message()}" } }
 }
 
-fn ProjectShells.view_for(p: ProjectShells, pane: marrow.layout.PaneId, document: marrow.buffers.Id) -> Option<ProjectShellView> {
+pub fn ProjectShells.view_for(p: ProjectShells, pane: marrow.layout.PaneId, document: marrow.buffers.Id) -> Option<ProjectShellView> {
     for shown in p.views { if shown.pane == pane && shown.document == document { return .Some(shown) } }
     .None
 }
 
-fn ProjectShells.hide(mut p: ProjectShells, pane: marrow.layout.PaneId, target: Option<marrow.buffers.Id> = .None) {
+pub fn ProjectShells.hide(mut p: ProjectShells, pane: marrow.layout.PaneId, target: Option<marrow.buffers.Id> = .None) {
     for i in 0..p.views.len() {
         if p.views[i].pane == pane && p.views.try_remove(i) is .Some(view) {
             p.alternates.retain(|v| v.pane != pane)
@@ -146,7 +146,7 @@ fn ProjectShells.hide(mut p: ProjectShells, pane: marrow.layout.PaneId, target: 
     }
 }
 
-fn ProjectShells.show(mut p: ProjectShells, v: ProjectShellView, w: marrow.windows.Workspace) {
+priv fn ProjectShells.show(mut p: ProjectShells, v: ProjectShellView, w: marrow.windows.Workspace) {
     for job in mut p.jobs {
         if job.id != v.job { continue }
         job.tabs.retain(|tab| w.tab_index(tab).is_some())
@@ -164,7 +164,7 @@ fn ProjectShells.show(mut p: ProjectShells, v: ProjectShellView, w: marrow.windo
 }
 
 // Return true only if another live tab still holds this job.
-fn ProjectShells.close_in_tab(mut p: ProjectShells, id: marrow.terminals.TerminalId, w: marrow.windows.Workspace) -> bool {
+pub fn ProjectShells.close_in_tab(mut p: ProjectShells, id: marrow.terminals.TerminalId, w: marrow.windows.Workspace) -> bool {
     for job in mut p.jobs {
         if job.id != id { continue }
         let current = w.active_tab()
@@ -178,7 +178,7 @@ fn ProjectShells.close_in_tab(mut p: ProjectShells, id: marrow.terminals.Termina
     false
 }
 
-fn ProjectShells.forget(mut p: ProjectShells, id: marrow.terminals.TerminalId) {
+pub fn ProjectShells.forget(mut p: ProjectShells, id: marrow.terminals.TerminalId) {
     p.views.retain(|v| v.job != id)
     p.alternates.retain(|v| v.job != id)
     for at in 0..p.jobs.len() {
@@ -186,7 +186,7 @@ fn ProjectShells.forget(mut p: ProjectShells, id: marrow.terminals.TerminalId) {
     }
 }
 
-fn ProjectShells.prune(mut p: ProjectShells, w: marrow.windows.Workspace, terms: marrow.terminals.Terminals) -> Vec<marrow.terminals.TerminalId> {
+priv fn ProjectShells.prune(mut p: ProjectShells, w: marrow.windows.Workspace, terms: marrow.terminals.Terminals) -> Vec<marrow.terminals.TerminalId> {
     let i = p.views.len()
     while i != 0 {
         i -= 1
@@ -204,37 +204,37 @@ fn ProjectShells.prune(mut p: ProjectShells, w: marrow.windows.Workspace, terms:
     move orphaned
 }
 
-fn ProjectShells.tab_jobs(p: ProjectShells, tab: marrow.windows.TabId) -> Vec<marrow.terminals.TerminalId> {
+pub fn ProjectShells.tab_jobs(p: ProjectShells, tab: marrow.windows.TabId) -> Vec<marrow.terminals.TerminalId> {
     [job.id for job in p.jobs if job.tabs.contains(tab)]
 }
 
-fn ProjectShells.tab_job_count(p: ProjectShells, tab: marrow.windows.TabId) -> u64 {
+pub fn ProjectShells.tab_job_count(p: ProjectShells, tab: marrow.windows.TabId) -> u64 {
     let count = 0u64
     for job in p.jobs { if job.tabs.contains(tab) { count += 1 } }
     count
 }
 
-fn ProjectShells.owns_job(p: ProjectShells, tab: marrow.windows.TabId, id: marrow.terminals.TerminalId) -> bool {
+pub fn ProjectShells.owns_job(p: ProjectShells, tab: marrow.windows.TabId, id: marrow.terminals.TerminalId) -> bool {
     for job in p.jobs { if job.id == id { return job.tabs.contains(tab) } }
     false
 }
 
-fn ProjectShells.has_job(p: ProjectShells, id: marrow.terminals.TerminalId) -> bool {
+pub fn ProjectShells.has_job(p: ProjectShells, id: marrow.terminals.TerminalId) -> bool {
     for job in p.jobs { if job.id == id { return !job.tabs.is_empty() } }
     false
 }
 
-fn ProjectShells.alternate(p: ProjectShells, pane: marrow.layout.PaneId) -> Option<marrow.terminals.TerminalId> {
+pub fn ProjectShells.alternate(p: ProjectShells, pane: marrow.layout.PaneId) -> Option<marrow.terminals.TerminalId> {
     for v in p.alternates { if v.pane == pane { return .Some(v.job) } }
     .None
 }
 
-fn ProjectShells.root_for(p: ProjectShells, id: marrow.terminals.TerminalId) -> Option<view ProjectShellRoot> from { p } {
+pub fn ProjectShells.root_for(p: ProjectShells, id: marrow.terminals.TerminalId) -> Option<view ProjectShellRoot> from { p } {
     for job in p.jobs { if job.id == id { return .Some(job.root) } }
     .None
 }
 
-fn ProjectShells.reusable(p: ProjectShells, terms: marrow.terminals.Terminals, root: ProjectShellRoot) -> Option<marrow.terminals.TerminalId> {
+pub fn ProjectShells.reusable(p: ProjectShells, terms: marrow.terminals.Terminals, root: ProjectShellRoot) -> Option<marrow.terminals.TerminalId> {
     let failed: Option<marrow.terminals.TerminalId> = .None
     for job in p.jobs {
         if job.root != root || terms.kind(job.id) != .Some(.ProjectShell) { continue }
@@ -247,7 +247,7 @@ fn ProjectShells.reusable(p: ProjectShells, terms: marrow.terminals.Terminals, r
     failed
 }
 
-fn TerminalUi.sync_project(mut t: TerminalUi, mut s: Session) {
+pub fn TerminalUi.sync_project(mut t: TerminalUi, mut s: Session) {
     if !t.projects.jobs.is_empty() { for id in t.projects.prune(s.workspace, t.jobs) { t.retire_job(id) } }
     s.workspace.reserve_auxiliary_item_row(s.terminal_item_row(t.projects))
     if t.projects.jobs.is_empty() && t.projects.focused.is_none() { return }
@@ -262,7 +262,7 @@ fn TerminalUi.sync_project(mut t: TerminalUi, mut s: Session) {
     else if !bottom { let _ = t.jobs.focus(.None) }
 }
 
-fn Session.project_shell_views(s: Session, t: TerminalUi, body: marrow.layout.Area) -> Vec<ProjectShellView> {
+pub fn Session.project_shell_views(s: Session, t: TerminalUi, body: marrow.layout.Area) -> Vec<ProjectShellView> {
     let visible: Vec<ProjectShellView> = []
     if t.projects.views.is_empty() { return move visible }
     for pane in s.workspace.geometry(body).panes {
@@ -273,7 +273,7 @@ fn Session.project_shell_views(s: Session, t: TerminalUi, body: marrow.layout.Ar
     move visible
 }
 
-fn Session.begin_project_shell(mut s: Session, mut t: TerminalUi, now: u64,
+pub fn Session.begin_project_shell(mut s: Session, mut t: TerminalUi, now: u64,
     kind: marrow.terminals.Kind = .ProjectShell, restart: Option<marrow.terminals.TerminalId> = .None) {
     if kind != .BottomShell && (s.pi_tab() || s.staged_active() || s.active_diff().is_some()) {
         s.recall_notice("Focus a document window to open a terminal", now)
@@ -310,7 +310,7 @@ fn Session.begin_project_shell(mut s: Session, mut t: TerminalUi, now: u64,
     s.recall_notice(terminal_opening(kind), now)
 }
 
-fn Session.cancel_project_shell(mut s: Session, mut t: TerminalUi, now: u64) {
+pub fn Session.cancel_project_shell(mut s: Session, mut t: TerminalUi, now: u64) {
     let .Some(wanted) = move t.projects.pending.take() else { return }
     t.projects.resolve = .None
     t.projects.ready = .None
@@ -319,7 +319,7 @@ fn Session.cancel_project_shell(mut s: Session, mut t: TerminalUi, now: u64) {
     s.recall_notice(if wanted.kind == .ProjectShell { "Project shell canceled" } else { "Terminal launch canceled" }, now)
 }
 
-fn Session.show_project_shell(mut s: Session, mut t: TerminalUi, id: marrow.terminals.TerminalId, now: u64) {
+pub fn Session.show_project_shell(mut s: Session, mut t: TerminalUi, id: marrow.terminals.TerminalId, now: u64) {
     if t.jobs.kind(id) == .Some(.BottomShell) { t.projects.focused = .None }
     else {
         let v = ProjectShellView { pane: s.active.pane, document: s.active.id, job: id }
@@ -333,14 +333,14 @@ fn Session.show_project_shell(mut s: Session, mut t: TerminalUi, id: marrow.term
     s.feedback.clear_notice()
 }
 
-fn terminal_opening(kind: marrow.terminals.Kind) -> str { "Opening ${kind.label()}… · Esc cancels" }
+priv fn terminal_opening(kind: marrow.terminals.Kind) -> str { "Opening ${kind.label()}… · Esc cancels" }
 
-fn TerminalUi.retire_job(mut t: TerminalUi, id: marrow.terminals.TerminalId) {
+pub fn TerminalUi.retire_job(mut t: TerminalUi, id: marrow.terminals.TerminalId) {
     match move t.jobs.detach(id) { .Some(session) => t.jobs.retire(move session), .None => {} }
     t.projects.forget(id)
 }
 
-fn Session.project_shell_key(mut s: Session, mut t: TerminalUi, event: terminal.Event, now: u64) -> bool
+pub fn Session.project_shell_key(mut s: Session, mut t: TerminalUi, event: terminal.Event, now: u64) -> bool
     needs { std.sys.Fs } {
     let .Some(v) = t.projects.focused else { return false }
     if t.jobs.focused() != .Some(v.job) || t.jobs.mode() != .Some(.Normal) { return false }
@@ -382,13 +382,13 @@ fn Session.project_shell_key(mut s: Session, mut t: TerminalUi, event: terminal.
     false
 }
 
-struct TerminalLanding {
-    area: marrow.layout.Area,
-    kind: marrow.terminals.Kind,
-    restart: Option<marrow.terminals.TerminalId>,
+priv struct TerminalLanding {
+    priv area: marrow.layout.Area,
+    priv kind: marrow.terminals.Kind,
+    priv restart: Option<marrow.terminals.TerminalId>,
 }
 
-fn Session.terminal_landing(mut s: Session, mut t: TerminalUi, serial: u64, now: u64) -> Option<TerminalLanding> {
+priv fn Session.terminal_landing(mut s: Session, mut t: TerminalUi, serial: u64, now: u64) -> Option<TerminalLanding> {
     let .Some(wanted) = t.projects.pending else { return .None }
     if wanted.serial != serial { return .None }
     if wanted.tab != s.workspace.active_tab() || !wanted.origin.same_caret(s.document_origin()) ||
@@ -414,7 +414,7 @@ fn Session.terminal_landing(mut s: Session, mut t: TerminalUi, serial: u64, now:
     .None
 }
 
-fn Session.finish_project_resolution(mut s: Session, mut t: TerminalUi, now: u64) -> bool {
+pub fn Session.finish_project_resolution(mut s: Session, mut t: TerminalUi, now: u64) -> bool {
     let .Some(reply) = move t.projects.ready.take() else { return false }
     let .Some(landing) = s.terminal_landing(mut t, reply.serial, now) else { return true }
     let TerminalLanding { area, kind, restart } = landing
@@ -441,7 +441,7 @@ fn Session.finish_project_resolution(mut s: Session, mut t: TerminalUi, now: u64
     true
 }
 
-fn Session.queue_project_shell_task(mut s: Session, mut t: TerminalUi, requests: std.sync.Channel<ProjectShellTask>, now: u64) -> bool
+pub fn Session.queue_project_shell_task(mut s: Session, mut t: TerminalUi, requests: std.sync.Channel<ProjectShellTask>, now: u64) -> bool
     needs { std.os.Libc, pty.PtySys } {
     let next: Option<ProjectShellTask> = match move t.jobs.take_retired() {
         .Some(session) => .Some(.Stop(move session)),
@@ -465,7 +465,7 @@ fn Session.queue_project_shell_task(mut s: Session, mut t: TerminalUi, requests:
     false
 }
 
-fn Session.finish_project_spawn(mut s: Session, mut t: TerminalUi, move reply: ProjectShellSpawned, now: u64) {
+pub fn Session.finish_project_spawn(mut s: Session, mut t: TerminalUi, move reply: ProjectShellSpawned, now: u64) {
     let .Some(landing) = s.terminal_landing(mut t, reply.serial, now) else {
         let ProjectShellSpawned { result, .. } = move reply
         match move result {

@@ -2,43 +2,43 @@ namespace marrow.frontend
 
 // Deliberate allowlist: operands may contain API keys, review prose, URLs,
 // replacement text or private paths. None is needed for command-name recall.
-const SAFE_COMMANDS: [str; 28] = ["e", "edit", "e!", "edit!", "enew", "w", "write", "wq", "wa", "wall",
+priv const SAFE_COMMANDS: [str; 28] = ["e", "edit", "e!", "edit!", "enew", "w", "write", "wq", "wa", "wall",
     "q", "quit", "q!", "quit!", "qa", "qall", "qa!", "qall!", "term", "terminal",
     "bn", "bnext", "bp", "bprevious", "bd", "bdelete", "bd!", "bdelete!"]
-const DOCUMENT_COMMANDS: [str; 41] = ["coverage", "blame", "gitblame", "Git blame", "qolder", "qnewer", "qswap", "files", "buffers", "noh", "nohlsearch", "jumps", "nearback", "project", "project!",
+priv const DOCUMENT_COMMANDS: [str; 41] = ["coverage", "blame", "gitblame", "Git blame", "qolder", "qnewer", "qswap", "files", "buffers", "noh", "nohlsearch", "jumps", "nearback", "project", "project!",
     "sp", "split", "vs", "vsplit", "new", "vnew", "close", "only", "tabnew", "tabedit", "tabclose",
     "copy", "copypath", "paste", "copyfile", "retrycut", "putcut", "renamereview", "gitdiff", "gitdiffall", "gitdiffrefresh", "render", "registers", "reg", "explore", "exploreleft"]
-const TERMINAL_COMMANDS: [str; 2] = ["hide", "stop"]
+priv const TERMINAL_COMMANDS: [str; 2] = ["hide", "stop"]
 
 @derive(Copy, Eq)
-enum CommandRecall { Unrequested, Ready }
+priv enum CommandRecall { Unrequested, Ready }
 
-fn remember_command(mut commands: marrow.prompt.Commands, draft: str) {
+priv fn remember_command(mut commands: marrow.prompt.Commands, draft: str) {
     let name = draft.trim_view()
     if safe_command(name) {
         commands.record(name, .Accepted)
     } else { commands.record(draft, .Sensitive) }
 }
 
-fn save_quit_alias(name: str) -> bool { name is "x" | "xit" }
+priv fn save_quit_alias(name: str) -> bool { name is "x" | "xit" }
 
-fn safe_command(name: str) -> bool {
+priv fn safe_command(name: str) -> bool {
     name is "history" | "compare" | "copylink" || save_quit_alias(name) || has_command(SAFE_COMMANDS, name) || has_command(DOCUMENT_COMMANDS, name) || has_command(TERMINAL_COMMANDS, name)
 }
 
-fn has_command(commands: [str], name: str) -> bool {
+priv fn has_command(commands: [str], name: str) -> bool {
     for command in commands { if command == name { return true } }
     false
 }
 
-fn load_commands(root: str) -> Result<marrow.prompt.Commands, str> needs { std.sys.Fs } {
+priv fn load_commands(root: str) -> Result<marrow.prompt.Commands, str> needs { std.sys.Fs } {
     try { .Ok(marrow.prompt.Commands.load(root)?) } catch {
         std.sys.IoError { kind, .. } => .Err(kind.message()),
         e => .Err(e.message()),
     }
 }
 
-fn Session.install_commands(mut s: Session, move result: Result<marrow.prompt.Commands, str>, terminal_focused: bool, now: u64) {
+pub fn Session.install_commands(mut s: Session, move result: Result<marrow.prompt.Commands, str>, terminal_focused: bool, now: u64) {
     s.command_recall = .Ready
     match move result {
         .Ok(saved) => {
@@ -52,14 +52,14 @@ fn Session.install_commands(mut s: Session, move result: Result<marrow.prompt.Co
     }
 }
 
-fn persist_commands(commands: marrow.prompt.Commands, root: str) -> Option<str> needs { std.sys.Fs } {
+priv fn persist_commands(commands: marrow.prompt.Commands, root: str) -> Option<str> needs { std.sys.Fs } {
     try { commands.save(root)?; .None } catch {
         std.sys.IoError { kind, .. } => .Some(kind.message()),
         e => .Some(e.message()),
     }
 }
 
-fn Session.repeat_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64)
+pub fn Session.repeat_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     let .Some(last) = s.commands.last() else { s.notify("No previous colon command", now); return }
@@ -67,17 +67,17 @@ fn Session.repeat_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.ro
     let _ = s.submit(mut t, mut roam, command, now)
 }
 
-fn Session.attach_prompt(mut s: Session, mut p: marrow.prompt.Prompt) {
+pub fn Session.attach_prompt(mut s: Session, mut p: marrow.prompt.Prompt) {
     let bank = s.buffers.take_prompt_bank()
     let _ = p.swap_bank(move bank)
 }
 
-fn Session.detach_prompt(mut s: Session, mut p: marrow.prompt.Prompt) {
+pub fn Session.detach_prompt(mut s: Session, mut p: marrow.prompt.Prompt) {
     let bank = p.swap_bank(marrow.editing.Bank.new())
     s.buffers.return_prompt_bank(move bank)
 }
 
-fn Session.begin_command(mut s: Session, seed: str) {
+pub fn Session.begin_command(mut s: Session, seed: str) {
     s.close_command()
     let p = marrow.prompt.Prompt.new(.Command, seed)
     s.attach_prompt(mut p)
@@ -86,17 +86,17 @@ fn Session.begin_command(mut s: Session, seed: str) {
     s.command = .Some(move p)
 }
 
-fn Session.begin_document_command(mut s: Session, seed: str) {
+pub fn Session.begin_document_command(mut s: Session, seed: str) {
     s.begin_command(seed)
     s.set_substitute_target()
 }
 
-fn Session.close_command(mut s: Session) {
+pub fn Session.close_command(mut s: Session) {
     s.substitute.close()
     if move s.command.take() is .Some(p) { s.detach_prompt(mut p) }
 }
 
-fn Session.command_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, now: u64)
+pub fn Session.command_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     let .Some(p) = move s.command.take() else { return }
@@ -153,12 +153,12 @@ fn Session.command_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
     s.command = .Some(move p)
 }
 
-fn Session.save_quit_aliases(s: Session, terminal_focused: bool) -> bool {
+priv fn Session.save_quit_aliases(s: Session, terminal_focused: bool) -> bool {
     !terminal_focused && !s.pi_tab() && !s.workspace.quickfix().focused && !s.diff_list_focused() &&
         (s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && !buffer.pi_private())
 }
 
-fn Session.refresh_commands(s: Session, mut p: marrow.prompt.Prompt, terminal_focused: bool) {
+priv fn Session.refresh_commands(s: Session, mut p: marrow.prompt.Prompt, terminal_focused: bool) {
     if s.workspace.quickfix().focused {
         p.refresh_suggestions([], ["q", "close", "qa", "qa!", "qolder", "qnewer", "qswap", "noh",
             "pireview", "pithread", "piask", "pireply", "piresolve", "pireopen", "messages", "health", "usage"])
@@ -188,7 +188,7 @@ fn Session.refresh_commands(s: Session, mut p: marrow.prompt.Prompt, terminal_fo
     p.refresh_suggestions(s.commands.entries(), names.view_of())
 }
 
-fn Session.prompt_paste(mut s: Session, bytes: [u8], now: u64) {
+pub fn Session.prompt_paste(mut s: Session, bytes: [u8], now: u64) {
     if move s.command.take() is .Some(p) {
         match move p.paste(bytes) {
             .Refused(message) => { s.substitute.clear_draft(); s.notify(move message, now) },

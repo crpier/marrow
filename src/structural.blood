@@ -1,19 +1,19 @@
 namespace marrow.editing
 
 @derive(Copy)
-enum StructuralObject { Function, Argument, Class, Docstring }
+priv enum StructuralObject { Function, Argument, Class, Docstring }
 
 // Bound work admitted to the input thread, including recovery.
 // Tables and current bytes are loaded
 // only on explicit structural commands, not on buffer open or ordinary edits.
-const STRUCTURAL_MAX_BYTES: u64 = 512 * 1024
+pub const STRUCTURAL_MAX_BYTES: u64 = 512 * 1024
 priv const STRUCTURAL_BUDGET_NS: u64 = 15 * 1000 * 1000
 priv const SMALL_SNAPSHOT: u64 = 8 * 1024
 
 // For larger inputs also bound the density of potential tokens and nesting
 // before entering the parser. Count punctuation even in
 // strings and comments; this is a conservative admission check, not a lexer.
-fn structural_admitted(text: str) -> bool {
+priv fn structural_admitted(text: str) -> bool {
     if text.len() <= SMALL_SNAPSHOT { return true }
     if text.len() > STRUCTURAL_MAX_BYTES { return false }
     let units = 0u64
@@ -39,16 +39,16 @@ fn structural_admitted(text: str) -> bool {
     true
 }
 
-struct StructuralSyntax {
-    lang: tree_sitter.Language,
-    tree: tree_sitter.Tree,
-    started: u64,
-    timed: bool,
-    budget: u64,
-    inserted: Vec<u64>,
+pub struct StructuralSyntax {
+    priv lang: tree_sitter.Language,
+    priv tree: tree_sitter.Tree,
+    priv started: u64,
+    priv timed: bool,
+    priv budget: u64,
+    priv inserted: Vec<u64>,
 }
 
-fn structural_span(text: str, at: u64, kind: FileKind, object: StructuralObject, around: bool) -> Option<Span> {
+priv fn structural_span(text: str, at: u64, kind: FileKind, object: StructuralObject, around: bool) -> Option<Span> {
     if at >= text.len() || text.len() > STRUCTURAL_MAX_BYTES { return .None }
     let .Some(syntax) = move structural_parse(text, at, kind) else { return .None }
     let limit = line_after(text, step_lines(text, line_start(text, at), true, OBJECT_LOOKAHEAD))
@@ -88,7 +88,7 @@ priv fn structural_parse(text: str, at: u64, kind: FileKind) -> Option<Structura
     .Some(move syntax)
 }
 
-fn StructuralSyntax.reparse(mut syntax: StructuralSyntax, text: str, at: u64, kind: FileKind) -> bool {
+pub fn StructuralSyntax.reparse(mut syntax: StructuralSyntax, text: str, at: u64, kind: FileKind) -> bool {
     if syntax.expired() || !structural_admitted(text) { return false }
     syntax.inserted = []
     let .Some(input) = move structural_input(text, at, kind, mut syntax.inserted) else { return false }
@@ -140,7 +140,7 @@ priv fn table_language(bytes: [u8], size: u64) -> Option<tree_sitter.Language> {
     }
 }
 
-fn StructuralSyntax.expired(syntax: StructuralSyntax) -> bool {
+pub fn StructuralSyntax.expired(syntax: StructuralSyntax) -> bool {
     // As with Den's small Rust objects, avoid a scheduling-sensitive miss for
     // tiny inputs. Larger requests also check the clock between bounded phases.
     syntax.timed && std.perf.now_ns() - syntax.started >= syntax.budget
@@ -161,14 +161,14 @@ priv fn StructuralSyntax.complete(syntax: StructuralSyntax, text: str, root: str
     structural_space(text[0..range.start]) && structural_space(text[range.end..text.len()])
 }
 
-fn StructuralSyntax.query(syntax: StructuralSyntax, pattern: str) -> Option<tree_sitter.Query> {
+pub fn StructuralSyntax.query(syntax: StructuralSyntax, pattern: str) -> Option<tree_sitter.Query> {
     // Only fixed, trusted query literals; source bytes are never query input.
     let key = std.crypto.SipKey.from_bytes([0u8; 16])
     try { .Some(tree_sitter.query_new_with_key(syntax.lang, pattern, key)?) }
     catch { tree_sitter.BadQuery { .. } => .None }
 }
 
-fn StructuralSyntax.cursor(syntax: StructuralSyntax, start: u64, end: u64) -> tree_sitter.QueryCursor {
+pub fn StructuralSyntax.cursor(syntax: StructuralSyntax, start: u64, end: u64) -> tree_sitter.QueryCursor {
     let cursor = tree_sitter.query_cursor_new()
     tree_sitter.query_cursor_exec_root(mut cursor, syntax.tree)
     let offsets = syntax.inserted.view_of()
@@ -187,27 +187,27 @@ priv fn structural_children(syntax: StructuralSyntax, node: tree_sitter.QueryNod
     cursor
 }
 
-fn StructuralSyntax.next(syntax: StructuralSyntax, mut cursor: tree_sitter.QueryCursor,
+pub fn StructuralSyntax.next(syntax: StructuralSyntax, mut cursor: tree_sitter.QueryCursor,
                          query: tree_sitter.Query) -> Option<tree_sitter.QueryMatch> {
     tree_sitter.query_cursor_next_match(mut cursor, query, syntax.tree, syntax.lang)
 }
 
-fn structural_range(node: tree_sitter.QueryNode) -> Span {
+priv fn structural_range(node: tree_sitter.QueryNode) -> Span {
     Span { start: node.start_byte.to_u64(), end: node.end_byte.to_u64() }
 }
 
-fn structural_checked_node(text: str, node: tree_sitter.QueryNode) -> Option<Span> {
+priv fn structural_checked_node(text: str, node: tree_sitter.QueryNode) -> Option<Span> {
     checked_range(text, node, structural_range(node))
 }
 
-fn StructuralSyntax.range(syntax: StructuralSyntax, node: tree_sitter.QueryNode) -> Span {
+pub fn StructuralSyntax.range(syntax: StructuralSyntax, node: tree_sitter.QueryNode) -> Span {
     let span = structural_range(node)
     let offsets = syntax.inserted.view_of()
     Span { start: span.start - insertion_count(offsets, span.start, true),
         end: span.end - insertion_count(offsets, span.end, true) }
 }
 
-fn StructuralSyntax.checked(syntax: StructuralSyntax, text: str, node: tree_sitter.QueryNode) -> Option<Span> {
+pub fn StructuralSyntax.checked(syntax: StructuralSyntax, text: str, node: tree_sitter.QueryNode) -> Option<Span> {
     checked_range(text, node, syntax.range(node))
 }
 
@@ -218,13 +218,13 @@ priv fn checked_range(text: str, node: tree_sitter.QueryNode, span: Span) -> Opt
     .Some(span)
 }
 
-fn structural_contains(span: Span, at: u64) -> bool { span.start <= at && at < span.end }
+priv fn structural_contains(span: Span, at: u64) -> bool { span.start <= at && at < span.end }
 
-fn structural_space(text: str) -> bool {
+priv fn structural_space(text: str) -> bool {
     let bytes: [u8] = text
     std.bytes.trim_ascii(bytes).len() == 0
 }
 
-fn structural_name(syntax: StructuralSyntax, node: tree_sitter.QueryNode, name: [u8]) -> bool {
+priv fn structural_name(syntax: StructuralSyntax, node: tree_sitter.QueryNode, name: [u8]) -> bool {
     tree_sitter.lang_symbol_name(syntax.lang, node.kind_symbol()) is .Some(kind) && kind == name
 }

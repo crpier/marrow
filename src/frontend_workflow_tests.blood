@@ -34,12 +34,12 @@ test "ownership: input worker polls until receipt then honors the next deadline"
 
 test "ownership: a deferred picker open keeps the first destination until canceled or retried" {
     let p = marrow.interaction.PickerInput.new()
-    assert !p.defer_open(.Control('s'), true, true)
-    assert !p.defer_open(.Control('v'), false, false)
-    assert p.defer_open(.Control('v'), false, true)
-    assert p.defer_open(.Edit(.Enter), false, true)
+    assert !p.defer_open(.Control('s'), true, .Insert)
+    assert !p.defer_open(.Control('v'), false, .Normal)
+    assert p.defer_open(.Control('v'), false, .Insert)
+    assert p.defer_open(.Edit(.Enter), false, .Insert)
     assert p.retry() is .Some(.Control('v')) && p.retry().is_none()
-    assert p.defer_open(.Edit(.Enter), true, false)
+    assert p.defer_open(.Edit(.Enter), true, .Normal)
     p.close()
     assert p.needs_idle() && p.retry().is_none()
     p.idle()
@@ -63,12 +63,12 @@ test "ownership: a Pi receipt preserves matching prompt history while recovery r
     let prompt = store.insert_pi_prompt()
     let drafts = marrow.frontend.pi.Drafts.new()
     let draft = marrow.roam.Draft { text: "retained" }
-    assert drafts.load(draft, mut store, prompt, true, false)
+    assert drafts.load(draft, mut store, prompt, true, .Receipt)
     let revision = drafts.synced
     let _ = store.handle(prompt, .Text("i"))
-    assert !drafts.load(draft, mut store, prompt, true, false) && drafts.synced == revision
+    assert !drafts.load(draft, mut store, prompt, true, .Receipt) && drafts.synced == revision
     assert store.get(prompt) is .Some(b) && b.editor().mode() == .Insert
-    assert drafts.load(draft, mut store, prompt, true, true)
+    assert drafts.load(draft, mut store, prompt, true, .Recovery)
     assert drafts.synced > revision && store.get(prompt) is .Some(b) && b.editor().mode() == .Normal
 }
 
@@ -307,7 +307,7 @@ test "workflow: a stale language reply cannot consume a newer debounced lookup" 
         ui.applied(first.epoch)
         ui.request(.Complete { start: 0, trigger: .Invoked }, origin, 10, false)
         assert !ui.finish(old)
-        ui.set_deadline(2, false, false, 0)
+        ui.set_deadline(2, .None, 0)
         assert ui.poll_at == 10
         ui.sync(s.active.id, s.buffers, s.navigation, "", 9, work)
         assert work.try_recv().is_err()
@@ -349,6 +349,11 @@ test "workflow: language focus retries only the latest destination under backpre
     assert !ui.can_complete("c.rs", false)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn consume_chord(mut keys: marrow.interaction.Keys) -> (u8, u8, Option<u64>) {
+    keys.take()
+}
+
 test "ownership: canceling a counted option leaves no count and preserves the repeat guard" {
     let k = marrow.interaction.Keys.new()
     k.begin_option('[', .Some(4))
@@ -357,7 +362,7 @@ test "ownership: canceling a counted option leaves no count and preserves the re
     k.cancel()
     k.begin('z')
     assert k.echo("5") == "5z"
-    let (prefix, option, count) = k.take()
+    let (prefix, option, count) = consume_chord(mut k)
     assert prefix == 'z' && option == 0 && count.is_none()
     assert k.suppress('w', terminal.KEY_REPEAT)
     assert !k.suppress('w', terminal.KEY_PRESS)
