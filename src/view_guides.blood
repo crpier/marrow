@@ -63,6 +63,20 @@ pub fn guide_sample_changed(editor: marrow.editing.Editor, previous: u64) -> boo
     true
 }
 
+// We already know each sample row's start. Finding both line boundaries by
+// rank for every row rescans the piece prefix twice. Borrow the common case;
+// let the index handle rows crossing pieces, including split CRLF.
+priv fn sample_line(doc: DocumentText, index: u64, start: u64) -> marrow.text_store.Line {
+    if doc.indexed {
+        let chunk = doc.storage.chunk(start, doc.len())
+        let lf = line_feed(chunk, 0)
+        if lf < chunk.len() {
+            return marrow.text_store.Line { start, end: start + line_content_end(chunk, 0, lf), next: start + lf + 1 }
+        }
+    }
+    doc.line(index, start)
+}
+
 priv fn detect_guide_unit(doc: DocumentText, language: marrow.syntax.Language) -> GuideUnit {
     let votes: [u64; 9] = [0; 9]
     let tabs: u64 = 0
@@ -71,7 +85,7 @@ priv fn detect_guide_unit(doc: DocumentText, language: marrow.syntax.Language) -
     let start: u64 = 0
     for i in 0..INDENT_SAMPLE {
         if start >= doc.len() { break }
-        let line = doc.line(i, start)
+        let line = sample_line(doc, i, start)
         let row = indentation(doc, line)
         if !row.blank {
             if doc.byte(start) == '\t' { tabs += 1; previous = 0 }

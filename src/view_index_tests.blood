@@ -112,3 +112,24 @@ test "view runs stop at search and style edges without splitting a grapheme or e
     assert terminal.cell_text(edge, 6, 0) == "e\u{301}"
     assert terminal.verify_invariants(edge)
 }
+
+test "indexed guide sampling matches flat rows across a split CRLF and long unterminated line" {
+    let prefix = "root\r\n    child\r\n        nested\r\n"
+    let text = prefix.clone()
+    text.push(std.text.repeat(" ", 8191 - prefix.len()))
+    text.push("\r\n    child\r\n")
+    text.push(std.text.repeat("x", 17000))
+    let editor = marrow.editing.Editor.new(text.clone())
+    let spans: [marrow.syntax.Span; 0] = []
+    let indexed = SourcePaint { spans: spans[..], language: .Lua, guides: .Focused, guide_unit: .Some(guide_unit_for(editor.source(), .Lua)) }
+    let flat = SourcePaint { guide_unit: .Some(indent_unit(text, .Lua)), ..indexed }
+    let area = marrow.layout.Area { width: 40, height: 6 }
+    let theme = marrow.theme.Theme.macchiato()
+    let actual = terminal.new_grid(40, 6)
+    let expected = terminal.new_grid(40, 6)
+    let viewport = Viewport.new()
+    let reference = Viewport.new()
+    let _ = draw_editor_with_syntax(mut actual, area, mut viewport, editor, theme, .None, indexed)
+    let _ = draw_editor_with_syntax(mut expected, area, mut reference, editor, theme, .None, flat)
+    check_projection(actual, expected)
+}
