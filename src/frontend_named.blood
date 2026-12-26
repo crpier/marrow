@@ -1,0 +1,46 @@
+namespace marrow.frontend
+
+pub fn named_command(name: str) -> bool {
+    name is "qname" | "qnew" | "qlists" | "qopen" | "qdelete" | "qunname"
+}
+
+pub fn Session.named_ex(mut s: Session, name: str, arg: str, body: marrow.layout.Area, now: u64,
+    interactive: bool) -> bool needs { std.sys.Fs }
+{
+    let target = arg.trim_view()
+    if name is "qlists" | "qunname" {
+        if !target.is_empty() { s.recall_notice(":$name takes no arguments", now); return false }
+    } else if target.is_empty() {
+        s.recall_notice(":$name needs a Quickfix list name", now)
+        return false
+    }
+    try {
+        match name {
+            "qlists" => s.open_named_picker(now),
+            "qname" => {
+                let _ = s.workspace.named_name(target)?
+                s.recall_notice("Quickfix named $target", now)
+            },
+            "qunname" => {
+                s.workspace.named_unname()?
+                s.recall_notice("Quickfix name removed", now)
+            },
+            "qdelete" => {
+                let id = s.workspace.named_find(target) ?? fail marrow.windows.NamedError.Missing
+                s.workspace.named_delete(id)?
+                s.recall_notice("Deleted Quickfix list $target", now)
+            },
+            _ => {
+                let id = if name == "qnew" { s.workspace.named_create(target)? }
+                    else { s.workspace.named_find(target) ?? fail marrow.windows.NamedError.Missing }
+                s.workspace.named_activate(id)?
+                if s.workspace.quickfix().list is .Some(list) && list.entries.is_empty() {
+                    s.recall_notice("Quickfix $target is empty", now)
+                } else { let _ = s.show_quickfix(body, now) }
+            },
+        }
+        s.hit_ex(name, interactive)
+        s.quickfix.opening.dismiss()
+        true
+    } catch { e => { s.recall_notice(e.message(), now); false } }
+}
