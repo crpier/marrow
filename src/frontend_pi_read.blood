@@ -301,6 +301,7 @@ pub fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
                     s.pi.steering = 0
                     s.pi.follow_up = 0
                     let focus = s.pi.connection.attached(epoch, s.document_origin()) && t.jobs.focused().is_none()
+                    s.pi_info_reset()
                     s.pi_queue_clear("Pi queue · waiting for the selected conversation")
                     if changed {
                         // Retire any unread suffix around the owner change;
@@ -330,8 +331,10 @@ pub fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
                 }
             },
             .Snapshot { epoch } => if s.pi.connection.epoch == .Some(epoch) && roam.snapshot() is .Some(snapshot) {
+                let stats = if snapshot.stats_json is .Some(raw) { pi_stats(raw) } else { PiStats {} }
                 redraw = redraw || (s.pi_tab() &&
-                    (s.pi.steering != snapshot.steering.len() || s.pi.follow_up != snapshot.follow_up.len()))
+                    (s.pi.stats.context(true) != stats.context(true) || s.pi.steering != snapshot.steering.len() || s.pi.follow_up != snapshot.follow_up.len()))
+                s.pi.stats = move stats
                 s.pi.steering = snapshot.steering.len()
                 s.pi.follow_up = snapshot.follow_up.len()
                 s.pi.refresh = true
@@ -427,11 +430,13 @@ pub fn Session.pi_status(s: Session, name: str, width: u64) -> str {
         .Detached => "detached", .Connecting | .Switching => "connecting", .AwaitingSnapshot => "attaching",
         .Idle => "idle", .Running => "running",
     }
+    let context = if width >= 38 && s.pi.connection.phase is .Idle | .Running { " · ctx ${s.pi.stats.context(true)}" } else { "" }
     if s.pi_queue_focused() {
         let label = if width >= 84 { "Pi queue · read-only · Esc returns · :pirecover on local draft" }
             else if width >= 42 { "Pi queue · read-only" } else { "Pi queue" }
-        return label.clone()
+        return "$label$context"
     }
+    if s.pi_info_focused() { return "$name$context · read-only · q returns" }
     let size = s.pi_bytes()
     let remaining = marrow.roam.MAX_SEND_BYTES.saturating_sub(size)
     if width < 65 {
@@ -439,8 +444,8 @@ pub fn Session.pi_status(s: Session, name: str, width: u64) -> str {
             else if size > marrow.roam.MAX_SEND_BYTES { " · >8 KiB" }
             else if size > 0 { " · $size B" } else { "" }
         let recipient = if s.pi.recipient.is_empty() { "" } else { " ${s.pi.recipient}" }
-        return if width < 50 && !recipient.is_empty() { "${s.pi.recipient} · $name$compact" }
-            else { "$name · $phase$recipient$compact" }
+        return if width < 50 && !recipient.is_empty() { "${s.pi.recipient} · $name$compact$context" }
+            else { "$name · $phase$recipient$compact$context" }
     }
     let draft = if size > marrow.roam.MAX_SEND_BYTES { "$size B / 65536 B draft (>8192 B send limit)" }
         else if remaining <= 1024 { "$remaining B to send limit" }
@@ -455,7 +460,10 @@ pub fn Session.pi_status(s: Session, name: str, width: u64) -> str {
     let target = if s.pi.target_label.is_empty() { "" } else { " [${s.pi.target_label}]" }
     let recipient = if s.pi.recipient.is_empty() { "" } else { " ${s.pi.recipient}$target" }
     let reviews = if s.inbox.live is .Some(live) { " · ${live.snapshot.open_count} open review(s)" } else { "" }
-    "$name · $phase$recipient$reviews$limits$retained$delivery$queue"
+    // The status path clips in the middle. Protect the byte count near the
+    // send limit instead of letting a receipt or long session ID displace it.
+    if remaining <= 1024 { "$name$context$limits · $phase$recipient$reviews$retained$delivery$queue" }
+    else { "$name$context · $phase$recipient$reviews$limits$retained$delivery$queue" }
 }
 
 pub fn PiUi.agent_activity(pi: PiUi) -> str {

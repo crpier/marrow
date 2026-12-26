@@ -5,7 +5,7 @@ namespace marrow.buffers;
 pub struct Id { priv serial: u64 }
 
 @derive(Copy)
-priv enum SnapshotKind { Git, Markdown, Web, Pi, PiQueue, Explorer }
+priv enum SnapshotKind { Git, Markdown, Web, Pi, PiQueue, PiInfo, Explorer }
 
 priv struct WebInfo { priv url: std.url.Url, priv fetched: std.time.Timestamp }
 
@@ -42,13 +42,14 @@ pub fn Buffer.web_info(b: Buffer) -> Option<view WebInfo> { if b.web is .Some(we
 pub fn Buffer.syntax_path(b: Buffer) -> view str {
     if !b.markdown_reader() && b.web is .Some(web) { web.url.path } else { b.path() }
 }
-pub fn Buffer.pi_private(b: Buffer) -> bool { b.pi_prompt || b.snapshot_kind is .Some(.Pi | .PiQueue) }
+pub fn Buffer.pi_private(b: Buffer) -> bool { b.pi_prompt || b.snapshot_kind is .Some(.Pi | .PiQueue | .PiInfo) }
 pub fn Buffer.pi_transcript(b: Buffer) -> bool { b.snapshot_kind is .Some(.Pi) }
 pub fn Buffer.markdown_source(b: Buffer) -> bool { markdown_path(b.syntax_path()) }
 pub fn Buffer.read_only_message(b: Buffer) -> str {
     if b.explorer() { "Explorer has no backing text file · :w reviews the plan" }
     else if b.markdown_reader() { "Rendered Markdown is read-only · gm returns to source" }
     else if b.pi_transcript() { "Pi transcript is read-only" }
+    else if b.snapshot_kind is .Some(.PiInfo) { "Pi session info is read-only" }
     else if b.snapshot_kind is .Some(.PiQueue) { "Pi queue is read-only" }
     else if b.web.is_some() { "Web documents are read-only" }
     else { "Git snapshot is read-only" }
@@ -346,6 +347,10 @@ pub fn Store.insert_pi_transcript(mut s: Store) -> Id {
     s.insert_snapshot(marrow.files.unnamed(), "Pi transcript", marrow.editing.Editor.reader("", []), .Pi)
 }
 
+pub fn Store.insert_pi_info(mut s: Store) -> Id {
+    s.insert_snapshot(marrow.files.unnamed(), "Pi session info", marrow.editing.Editor.reader("", []), .PiInfo)
+}
+
 pub fn Store.insert_pi_queue(mut s: Store) -> Id {
     s.insert_snapshot(marrow.files.unnamed(), "Pi queue", marrow.editing.Editor.reader("", []), .PiQueue)
 }
@@ -381,7 +386,7 @@ pub fn Store.swap_pi_prompt(mut s: Store, id: Id, move editor: marrow.editing.Ed
 
 pub fn Store.replace_pi_reader(mut s: Store, id: Id, move editor: marrow.editing.Editor, reset: bool) {
     let .Some(i) = s.index(id) else { return }
-    assert s.entries[i].snapshot_kind is .Some(.Pi | .PiQueue)
+    assert s.entries[i].snapshot_kind is .Some(.Pi | .PiQueue | .PiInfo)
     if !reset {
         let bank = s.entries[i].edit.swap_bank(marrow.editing.Bank.new())
         let _ = editor.swap_bank(move bank)

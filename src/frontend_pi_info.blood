@@ -1,0 +1,117 @@
+namespace marrow.frontend
+
+// A missing ledger is not zero usage. Decode fields independently so a
+// partial snapshot (notably just after compaction) keeps its known values.
+pub struct PiStats {
+    priv model: str = "",
+    priv thinking: str = "",
+    priv name: str = "",
+    priv used: Option<u64> = .None,
+    priv window: Option<u64> = .None,
+    priv estimated: bool = false,
+    priv input: Option<u64> = .None,
+    priv output: Option<u64> = .None,
+    priv read: Option<u64> = .None,
+    priv write: Option<u64> = .None,
+    priv total: Option<u64> = .None,
+    priv cost: Option<f64> = .None,
+}
+
+priv fn pi_count(node: std.json.DocNode, key: str) -> Option<u64> { node.get(key)?.as_u64() }
+
+pub fn pi_stats(raw: str) -> PiStats {
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return PiStats {} }
+    let root = doc.root()
+    let stats = PiStats { model: pi_json_text(root, "model"), thinking: pi_json_text(root, "thinking"), name: pi_json_text(root, "name") }
+    if root.get("context") is .Some(ctx) {
+        stats.used = pi_count(ctx, "used")
+        stats.window = pi_count(ctx, "window")
+        stats.estimated = ctx.get("estimated") is .Some(flag) && flag.as_bool() == .Some(true)
+    }
+    if root.get("tokens") is .Some(tokens) {
+        stats.input = pi_count(tokens, "input")
+        stats.output = pi_count(tokens, "output")
+        stats.read = pi_count(tokens, "cacheRead")
+        stats.write = pi_count(tokens, "cacheWrite")
+        stats.total = pi_count(tokens, "total")
+    }
+    if root.get("cost") is .Some(node) && node.as_f64() is .Some(cost) && cost >= 0.0 && std.f64.is_finite(cost) {
+        stats.cost = .Some(cost)
+    }
+    move stats
+}
+
+priv fn pi_tokens(count: Option<u64>) -> str { if count is .Some(n) { "$n" } else { "Unknown" } }
+
+pub fn PiStats.context(stats: PiStats, compact: bool) -> str {
+    let used = if stats.used is .Some(n) {
+        if !stats.estimated { "$n" } else if compact { "~$n" } else { "~$n (estimated)" }
+    } else if compact { "?" } else { "Unknown" }
+    if stats.window is .Some(limit) && limit != 0 {
+        if compact { "$used/$limit" } else { "$used / $limit tokens" }
+    } else if !compact && stats.used.is_some() { "$used tokens" } else { move used }
+}
+
+priv fn pi_field(value: str) -> str { if value.is_empty() { "Unknown" } else { report_text(value, 4096) } }
+
+priv fn Session.pi_info_text(s: Session, roam: marrow.roam.Client, a: marrow.roam.Attachment) -> str {
+    let stats = s.pi.stats
+    let model = if roam.settings() is .Some(state) && state.model is .Some(m) { "${m.provider}/${m.id}" } else { stats.model.clone() }
+    let thinking = if roam.settings() is .Some(state) && state.thinking is .Some(level) { level.clone() } else { stats.thinking.clone() }
+    let name = if a.name.is_empty() { pi_field(stats.name) } else { pi_field(a.name) }
+    let state = if roam.delivery_pending() { "Sending" } else if roam.phase() == .Running { "Working" } else { "Idle" }
+    let cost = if stats.cost is .Some(amount) {
+        let price = "$"
+        std.text.push_f64(mut price, amount, 6)
+        move price
+    } else { "Unknown" }
+    let unsent = if s.pi_bytes() > 0 { "yes" } else { "no" }
+    let rows: Vec<str> = ["Pi session info (snapshot)", "", "Name: $name", "Conversation: ${pi_field(a.agent_name ?? "Main")}",
+        "ID: ${pi_field(a.identity.session)}", "Working directory: ${pi_field(a.directory)}", "Model: ${pi_field(model)}",
+        "Thinking effort: ${pi_field(thinking)}", "Context: ${stats.context(false)}", "State: $state", "", "Session usage",
+        "Input tokens: ${pi_tokens(stats.input)}", "Output tokens: ${pi_tokens(stats.output)}",
+        "Cache read tokens: ${pi_tokens(stats.read)}", "Cache write tokens: ${pi_tokens(stats.write)}",
+        "Total tokens: ${pi_tokens(stats.total)}", "Estimated cost (USD): $cost", "", "Pending work",
+        "Steers (Pi): ${s.pi.steering}", "Follow-ups (Pi): ${s.pi.follow_up}",
+        "Recoverable, not queued (Marrow): ${s.pi.drafts.recovery}", "Inactive unsent drafts (Marrow): ${s.pi.drafts.inactive}",
+        "Unsent draft: $unsent", "", "Ctrl-6 or q: transcript · Space Space S: refresh snapshot"]
+    std.text.join(rows, "\n")
+}
+
+pub fn Session.pi_info_focused(s: Session) -> bool { s.pi_tab() && s.pi.info == .Some(s.active.id) }
+
+pub fn Session.pi_info_reset(mut s: Session) {
+    s.pi.stats = PiStats {}
+    // A snapshot belongs to one attachment only. Closing it restores the
+    // reader's alternate (the transcript), even in a background Pi tab.
+    let .Some(id) = s.pi.info.take() else { return }
+    let .Some(tab) = s.pi.tab else { return }
+    let focused = s.active.id == id
+    if focused { s.pi_discard_route() }
+    let prior = s.workspace.active_tab()
+    assert s.workspace.focus_tab(tab.tab)
+    assert s.workspace.close_item(id, .None) is .Ok(true)
+    assert s.workspace.focus_tab(prior)
+    if focused { s.activate_document() }
+    s.release_buffer(id, true)
+}
+
+pub fn Session.pi_info(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) {
+    let .Some(a) = roam.attachment() else { s.notify("Attach a Pi session to read its information", now); return }
+    if !(roam.phase() is .Idle | .Running) || s.pi.connection.epoch != .Some(a.epoch) {
+        s.notify("Wait for the Pi session to attach", now)
+        return
+    }
+    let .Some(tab) = s.pi.tab else { return }
+    let text = s.pi_info_text(roam, a)
+    t.show_document()
+    if !s.focus_window(tab.reader_pane, .Some(tab.tab), true) { return }
+    let id = s.pi.info ?? s.buffers.insert_pi_info()
+    s.pi.info = .Some(id)
+    s.select_visit(marrow.windows.Visit { item: id })
+    s.buffers.replace_pi_reader(id, marrow.editing.Editor.reader(move text, []), false)
+    s.active.viewport = marrow.windows.Position {}.viewport
+    s.reset_search_view()
+    s.park_document()
+    s.pi_fence()
+}

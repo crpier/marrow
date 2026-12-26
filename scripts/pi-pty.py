@@ -177,7 +177,8 @@ def view(busy, state=None):
     state = state or queue_state()
     steering = state['steering'] if state else []
     follow_up = state['followUp'] if state else ['pending'] if busy else []
-    emit(type='view', busy=busy, messages=recent, steering=steering, followUp=follow_up, stats={})
+    emit(type='view', busy=busy, messages=recent, steering=steering, followUp=follow_up,
+         stats=state.get('stats') if state else {})
 
 
 def attach(fresh):
@@ -293,7 +294,7 @@ for line in sys.stdin.buffer:
         level = action.get('level', 'low' if kind == 'cycleThinking' else 'medium')
         emit(type='state', action=kind, id=action['id'] + 100, model=None)
         emit(type='state', action=kind, id=action['id'], model=model, thinking=level,
-             models=models, levels=['low','medium','high'])
+             name=action.get('name'), models=models, levels=['low','medium','high'])
     elif kind == 'compact':
         emit(type='result', action=kind, id=action['id'])
     elif kind == 'abort':
@@ -539,6 +540,15 @@ def settings(binary, parent):
             marrow.see("Pi fixture/one · low")
             marrow.send(b"  Nprivate name\r")
             marrow.see("Pi session renamed")
+            marrow.send(b"  S")
+            marrow.see("Name: private name")
+            marrow.see("Model: fixture/one")
+            marrow.see("Thinking effort: medium")
+            marrow.see("Context: Unknown")
+            marrow.send(b"q")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"  i")
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
             command(marrow, "picompact keep context")
             marrow.see("Pi conversation compacted")
             marrow.see("unchanged draft")
@@ -1249,11 +1259,11 @@ def agent_choices(binary, parent):
             assert routes(root, "abort") == [(REVIEW_A, 3)]
 
 
-def queue_state(root, version, recipient, steering=(), follow_up=()):
+def queue_state(root, version, recipient, steering=(), follow_up=(), *, stats=None):
     target = root / "queue.json"
     next_state = root / "queue.next"
     next_state.write_text(json.dumps({"version": version, "recipient": recipient,
-                                      "steering": steering, "followUp": follow_up}))
+                                      "steering": steering, "followUp": follow_up, "stats": stats}))
     next_state.replace(target)
 
 
@@ -1266,6 +1276,70 @@ def choose_agent(marrow, key):
     marrow.see("Pi agents")
     marrow.send(key.encode() + b"\r" + b"\x19" + REPEAT_SEND)
     marrow.see("Fixture transcript for " + key)
+
+
+def session_info(binary, parent):
+    with case(parent, "session-info") as root:
+        (root / "watch-queue").touch()
+        recipient = "conversation-" + TICKET
+        stats = {"context": {"used": 2718, "window": 32000, "estimated": True},
+                 "tokens": {"input": 17, "output": 23, "cacheRead": 7, "cacheWrite": 0, "total": 47},
+                 "cost": 0.125, "model": "fixture/fallback", "thinking": "low"}
+        queue_state(root, 1, recipient, ["pending"], stats=stats)
+        with start(binary, root, columns=max(150, len(str(root)) + 40), rows=34) as marrow:
+            marrow.send(b"  S")
+            marrow.see("Attach a Pi session")
+            assert not wire(root)
+            command(marrow, "pi")
+            marrow.see("ctx ~2718/32000")
+            marrow.send(b"ikept draft" + ESC + b"  S")
+            marrow.status("NORMAL", dirty=False, buffer="Pi session info")
+            for field in ["Pi session info (snapshot)", "Name: Ticket", "ID: " + TICKET,
+                          "Working directory: " + str(root / "work"), "Model: fixture/fallback",
+                          "Thinking effort: low", "Context: ~2718 (estimated) / 32000 tokens", "State: Working",
+                          "Input tokens: 17", "Output tokens: 23", "Cache read tokens: 7", "Cache write tokens: 0",
+                          "Total tokens: 47", "Estimated cost (USD): $0.125000", "kept draft"]:
+                marrow.see(field)
+            marrow.see("q returns")
+            marrow.send(b"/Total tokens\rvll")
+            marrow.status("VISUAL", dirty=False, buffer="Pi session info")
+            # The live status updates without replacing the snapshot or its selection.
+            queue_state(root, 2, recipient, stats={"context": {"used": 400, "window": None, "estimated": False}})
+            marrow.see("ctx 400")
+            marrow.status("VISUAL", dirty=False, buffer="Pi session info")
+            marrow.see("Total tokens: 47")
+            after = len(marrow.output)
+            marrow.send(b'"+y')
+            marrow.wait(lambda: b64encode(b"Tot") in marrow.output[after:], "session info Visual yank")
+            marrow.send(b"dd")
+            marrow.see("Pi session info is read-only")
+            marrow.send(b"G")
+            marrow.see("Steers (Pi): 1")
+            marrow.see("Unsent draft: yes")
+            marrow.send(b"  S")
+            marrow.see("Context: 400 tokens")
+            marrow.see("Total tokens: Unknown")
+            marrow.see("Estimated cost (USD): Unknown")
+            marrow.send(b"\x1b[54;5u")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.see("Independent body")
+            marrow.send(b"gt")
+            marrow.wait(lambda: "Pi transcript" not in marrow.screen.display[-1], "file tab")
+            assert "ctx 400" not in marrow.screen.display[-1]
+            marrow.send(b"  S")
+            marrow.see("Pi session info (snapshot)")
+            marrow.send(b"q")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.see("kept draft")
+            assert len(wire(root)) == 1
+            marrow.send(b"  S")
+            marrow.see("Context: 400 tokens")
+            choose_agent(marrow, REVIEW_B)
+            marrow.see("ctx ?")
+            assert not any("Context: 400" in line for line in marrow.screen.display)
+            command(marrow, "qa!")
+            marrow.finish()
+        reaped(marrow, root)
 
 
 def queue_reader(binary, parent):
@@ -2568,7 +2642,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="marrow-pi-offline.") as directory:
         parent = Path(directory).resolve()
         tests = (availability, shortcut_coaching, sends, settings, slash_actions, transcript_find, transcript_follow, switching, shutdown, limits, resize, session_choices,
-                     staged_session_switch, agent_choices, queue_reader, queue_recovery,
+                     staged_session_switch, agent_choices, session_info, queue_reader, queue_recovery,
                      quote_selection, quote_choices, quote_stale_choices, quote_overlay, draft_images,
                      plain_register_picker, stashed_draft_register, full_draft_registers, review_inbox, review_guards)
         selected = sys.argv[2] if len(sys.argv) > 2 else None
