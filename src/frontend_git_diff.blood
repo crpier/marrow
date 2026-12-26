@@ -1,58 +1,54 @@
 namespace marrow.frontend
 
 @derive(Copy)
-enum DiffLayout { Auto, Unified, Split }
+priv enum DiffLayout { Auto, Unified, Split }
 
 @derive(Copy)
-struct DiffOptions { here: bool = false, layout: DiffLayout = .Auto, show_list: bool = true, staged: bool = false,
-    hierarchy: bool = false, explore: bool = false }
+priv struct DiffOptions { priv here: bool = false, priv layout: DiffLayout = .Auto, priv show_list: bool = true, priv staged: bool = false,
+    priv hierarchy: bool = false, priv explore: bool = false }
 
-struct DiffView {
-    pane: marrow.layout.PaneId,
-    id: marrow.buffers.Id,
-    path: str,
-    root: str,
-    layout: DiffLayout,
-    return_tab: Option<marrow.windows.TabId>,
-    list: Option<DiffList> = .None,
-    staged_rows: Option<StagedRows> = .None,
-    staged_outdated: bool = false,
+pub struct DiffView {
+    priv pane: marrow.layout.PaneId,
+    priv id: marrow.buffers.Id,
+    priv path: str,
+    priv root: str,
+    priv layout: DiffLayout,
+    priv return_tab: Option<marrow.windows.TabId>,
+    priv list: Option<DiffList> = .None,
+    priv staged_rows: Option<StagedRows> = .None,
+    priv staged_outdated: bool = false,
 }
 
-struct DiffSnapshot {
-    id: marrow.buffers.Id,
-    revision: u64,
-    patch: Option<marrow.git.ReviewPatch>,
+priv struct DiffSnapshot {
+    priv id: marrow.buffers.Id,
+    priv revision: u64,
+    priv patch: Option<marrow.git.ReviewPatch>,
 }
 
-struct DiffUi {
-    hunk: Option<HunkReader> = .None,
-    views: Vec<DiffView> = [],
-    snapshots: Vec<DiffSnapshot> = [],
-    queued: Option<GitJob> = .None,
-    initial: Option<DiffList> = .None,
-    pending: bool = false,
-    epoch: u64 = 0,
-    draining: bool = false,
+pub struct DiffUi {
+    priv hunk: Option<HunkReader> = .None,
+    priv views: Vec<DiffView> = [],
+    priv snapshots: Vec<DiffSnapshot> = [],
+    priv load: marrow.frontend.git.DiffLoad = marrow.frontend.git.DiffLoad.new(),
+    priv draining: bool = false,
 }
 
-struct DiffOpen {
-    stage: u8 = 0,
-    renamed_from: str = "",
-    path: str,
-    root: str = "",
-    live: Option<str>,
-    target: Option<marrow.buffers.Id>,
-    revision: u64,
-    origin: marrow.picker_ui.Origin,
-    epoch: u64,
-    options: DiffOptions,
-    switching: bool = false,
+priv struct DiffOpen {
+    priv stage: u8 = 0,
+    priv renamed_from: str = "",
+    priv path: str,
+    priv root: str = "",
+    priv live: Option<str>,
+    priv target: Option<marrow.buffers.Id>,
+    priv revision: u64,
+    priv origin: marrow.windows.DocumentOrigin,
+    priv options: DiffOptions,
+    priv switching: bool = false,
 }
 
-enum OpenedReview { Working(marrow.git.ReviewFile), Snapshot(marrow.git.Inspection, StagedProjection) }
+priv enum OpenedReview { Working(marrow.git.ReviewFile), Snapshot(marrow.git.Inspection, StagedProjection) }
 
-fn open_review(request: DiffOpen) -> OpenedReview
+priv fn open_review(request: DiffOpen) -> OpenedReview
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.git.Error }
 {
     match move marrow.git.review_file(request.path, request.root, request.live, request.stage, request.renamed_from)? {
@@ -61,7 +57,7 @@ fn open_review(request: DiffOpen) -> OpenedReview
     }
 }
 
-fn Session.diff_view(s: Session, pane: marrow.layout.PaneId, id: marrow.buffers.Id) -> Option<u64> {
+pub fn Session.diff_view(s: Session, pane: marrow.layout.PaneId, id: marrow.buffers.Id) -> Option<u64> {
     if s.diff.views.is_empty() { return .None }
     let buffer = s.buffers.get(id)?
     for i in 0..s.diff.views.len() {
@@ -71,9 +67,9 @@ fn Session.diff_view(s: Session, pane: marrow.layout.PaneId, id: marrow.buffers.
     .None
 }
 
-fn Session.active_diff(s: Session) -> Option<u64> { s.diff_view(s.active.pane, s.active.id) }
+pub fn Session.active_diff(s: Session) -> Option<u64> { s.diff_view(s.active.pane, s.active.id) }
 
-fn Session.prune_diffs(mut s: Session) {
+pub fn Session.prune_diffs(mut s: Session) {
     let i = s.diff.views.len()
     while i != 0 {
         i -= 1
@@ -96,19 +92,19 @@ fn Session.prune_diffs(mut s: Session) {
     }
 }
 
-fn DiffUi.follows(d: DiffUi, id: marrow.buffers.Id) -> bool {
+pub fn DiffUi.follows(d: DiffUi, id: marrow.buffers.Id) -> bool {
     for view in d.views { if view.id == id && view.staged_rows.is_none() { return true } }
     false
 }
 
-fn DiffUi.set_patch(mut d: DiffUi, id: marrow.buffers.Id, revision: u64, move patch: Option<marrow.git.ReviewPatch>) {
+priv fn DiffUi.set_patch(mut d: DiffUi, id: marrow.buffers.Id, revision: u64, move patch: Option<marrow.git.ReviewPatch>) {
     for latest in mut d.snapshots {
         if latest.id == id { latest.revision = revision; latest.patch = move patch; return }
     }
     d.snapshots.push(DiffSnapshot { id, revision, patch })
 }
 
-fn Session.git_diff_command(mut s: Session, name: str, args: str, launch: str, now: u64, coach: bool = false) -> Option<bool> {
+pub fn Session.git_diff_command(mut s: Session, name: str, args: str, launch: str, now: u64, coach: bool = false) -> Option<bool> {
     if name is "diffbase" | "diffours" | "difftheirs" {
         if !args.trim_view().is_empty() || !(s.active_diff() is .Some(i) && s.diff.views[i].staged_rows is .Some(rows) &&
             rows.inspection is .Some(info) && info.stage != 0) {
@@ -166,7 +162,7 @@ fn Session.git_diff_command(mut s: Session, name: str, args: str, launch: str, n
                 s.scan_diff_list(path, launch, options, true, now)
             }
         }
-        if s.diff.views[i].staged_rows.is_none() { s.git.probe = true }
+        if s.diff.views[i].staged_rows.is_none() { s.git.check_index() }
         return .Some(true)
     }
     if options.here && s.active_diff().is_some() {
@@ -181,69 +177,59 @@ fn Session.git_diff_command(mut s: Session, name: str, args: str, launch: str, n
     }
     if all || options.hierarchy {
         s.scan_diff_list(path, launch, options, false, now, move revision)
-        if coach && args.trim_view().is_empty() && s.diff.queued is .Some(.ScanDiff { .. }) {
-            s.coaching.deferred = .Some(.Changes)
+        if coach && args.trim_view().is_empty() && s.diff.load.queued is .Some(.ScanDiff { .. }) {
+            s.feedback.await_success(.Changes)
         }
     } else if path.is_empty() { s.recall_notice("Git diff requires a named text file up to 1 MiB", now) }
     else { s.queue_diff_open(move path, "", options, false, now) }
     .Some(true)
 }
 
-fn Session.queue_diff_open(mut s: Session, move path: str, move root: str, options: DiffOptions,
-    switching: bool, now: u64, stage: u8 = 0, move renamed_from: str = "")
+pub fn Session.queue_diff_open(mut s: Session, move path: str, move root: str, options: DiffOptions,
+    switching: bool, now: u64, stage: u8 = 0, move renamed_from: str = "", move initial: Option<DiffList> = .None)
 {
     let target = s.buffers.by_path(path)
     let live: Option<str> = .None
     let revision = 0u64
     if target is .Some(id) && s.buffers.get(id) is .Some(buffer) {
         if buffer.editor().source().len() > marrow.git.LIVE_LIMIT {
-            s.cancel_diff()
+            s.diff.load.cancel()
             s.recall_notice("Git diff requires a text file up to 1 MiB", now)
             return
         }
         revision = buffer.revision()
         live = .Some(buffer.editor().text())
     }
-    s.begin_diff_load()
-    s.diff.queued = .Some(.OpenDiff(DiffOpen { path, root, live, target, revision, switching, stage, renamed_from,
-        origin: s.picker_origin(), epoch: s.diff.epoch, options }))
+    s.begin_diff_load(.OpenDiff(DiffOpen { path, root, live, target, revision, switching, stage, renamed_from,
+        origin: s.document_origin(), options }), move initial)
     s.notify("Opening Git diff…", now)
 }
 
-fn Session.begin_diff_load(mut s: Session) {
-    s.diff.epoch += 1
-    s.diff.pending = true
+pub fn Session.begin_diff_load(mut s: Session, move job: GitJob, move initial: Option<DiffList> = .None) {
+    s.diff.load.start(move job, move initial)
     s.completion.menu = .None
-    s.git.intent = .None
-    s.git.preview = .None
+    s.git.cancel_read()
+    s.git_preview = .None
 }
 
-fn Session.cancel_diff(mut s: Session) {
-    s.diff.epoch += 1
-    s.diff.pending = false
-    s.diff.queued = .None
-    s.diff.initial = .None
-}
-
-fn Session.diff_pending_input(mut s: Session, event: terminal.Event, now: u64) -> bool {
-    if !s.diff.pending { return false }
+pub fn Session.diff_pending_input(mut s: Session, event: terminal.Event, now: u64) -> bool {
+    if !s.diff.load.pending() { return false }
     if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
-        s.cancel_diff()
+        s.diff.load.cancel()
         s.diff.draining = true
         s.recall_notice("Git diff canceled", now)
     }
     true
 }
 
-fn Session.finish_diff_open(mut s: Session, move request: DiffOpen,
+pub fn Session.finish_diff_open(mut s: Session, move request: DiffOpen,
     move result: Result<OpenedReview, marrow.git.Error>, now: u64) needs { std.sys.Fs }
 {
-    if !s.diff.pending || request.epoch != s.diff.epoch { return }
-    let initial = s.diff.initial.take()
+    let .Some(loaded) = move s.diff.load.finish() else { return }
+    let initial = move loaded.initial
     let changes = initial.is_some()
-    s.diff.pending = false
     let DiffOpen { path, origin, options, target, revision, switching, .. } = move request
-    if origin != s.picker_origin() { s.recall_notice("Git diff target changed", now); return }
+    if !origin.same_caret(s.document_origin()) { s.recall_notice("Git diff target changed", now); return }
     let file = match move result {
         .Ok(.Working(file)) => move file,
         .Ok(.Snapshot(info, patch)) => {
@@ -330,10 +316,10 @@ fn Session.finish_diff_open(mut s: Session, move request: DiffOpen,
     s.notify("", now)
     s.finish_review_visit(now)
     if options.explore { s.scan_review_visits(.None, now) }
-    if changes && !switching { s.coaching.finish(.Changes, now) }
+    if changes && !switching { s.feedback.finish(.Changes, now) }
 }
 
-fn Session.update_diff_patch(mut s: Session, id: marrow.buffers.Id, path: str, revision: u64, move patch: Option<marrow.git.ReviewPatch>) {
+pub fn Session.update_diff_patch(mut s: Session, id: marrow.buffers.Id, path: str, revision: u64, move patch: Option<marrow.git.ReviewPatch>) {
     if !s.diff.follows(id) || !(s.buffers.get(id) is .Some(b) && b.path() == path && b.revision() == revision) { return }
     if patch is .Some(current) {
         for v in mut s.diff.views {
@@ -350,7 +336,7 @@ fn Session.update_diff_patch(mut s: Session, id: marrow.buffers.Id, path: str, r
     }
 }
 
-fn DiffUi.paint(d: DiffUi, id: marrow.buffers.Id, revision: u64, split: bool, renamed_from: str) -> Option<marrow.view.DiffPaint> from { d } {
+pub fn DiffUi.paint(d: DiffUi, id: marrow.buffers.Id, revision: u64, split: bool, renamed_from: str) -> Option<marrow.view.DiffPaint> from { d } {
     for i in 0..d.snapshots.len() {
         if d.snapshots[i].id == id && d.snapshots[i].revision == revision && d.snapshots[i].patch is .Some(patch) &&
             patch.renamed_from == renamed_from {
@@ -360,7 +346,7 @@ fn DiffUi.paint(d: DiffUi, id: marrow.buffers.Id, revision: u64, split: bool, re
     .None
 }
 
-fn Session.diff_screen_motion(mut s: Session, code: u32, count: u64, body: marrow.layout.Area) {
+pub fn Session.diff_screen_motion(mut s: Session, code: u32, count: u64, body: marrow.layout.Area) {
     let .Some(i) = s.active_diff() else { return }
     let .Some(pane) = pane_area(s.workspace.geometry(body), s.active.pane) else { return }
     if pane.height <= 1 { return }
@@ -386,15 +372,15 @@ fn Session.diff_screen_motion(mut s: Session, code: u32, count: u64, body: marro
     let caret = text.nonblank(line.start, line.end)
     let _ = s.buffers.jump_to(s.active.id, caret)
     s.navigation.jumps.end_run(s.active.pane)
-    s.search.view_state.forget_landing()
+    s.search.document.forget_landing()
     s.park_document()
 }
 
-fn review_split(layout: DiffLayout, width: u64) -> bool {
+priv fn review_split(layout: DiffLayout, width: u64) -> bool {
     match layout { .Unified => false, .Auto => width >= 100, .Split => width >= 36 }
 }
 
-fn paint_diff_header(mut grid: terminal.Grid, area: marrow.layout.Area, diff: Option<marrow.view.DiffPaint>, theme: marrow.theme.Theme,
+priv fn paint_diff_header(mut grid: terminal.Grid, area: marrow.layout.Area, diff: Option<marrow.view.DiffPaint>, theme: marrow.theme.Theme,
     view: DiffView) {
     if area.height == 0 || area.width == 0 { return }
     let ink = marrow.view.style(theme.status_foreground, theme.status_background)
@@ -415,16 +401,14 @@ fn paint_diff_header(mut grid: terminal.Grid, area: marrow.layout.Area, diff: Op
     }
 }
 
-fn Session.close_in_place_diff(mut s: Session) -> bool {
+pub fn Session.close_in_place_diff(mut s: Session) -> bool {
     let .Some(i) = s.active_diff() else { return false }
     if s.diff.views[i].return_tab.is_some() || !s.workspace.end_review() { return false }
     if s.diff.views[i].staged_rows.is_none() { let _ = s.diff.views.try_remove(i) }
     s.prune_diffs()
-    s.git.preview = .None
+    s.git_preview = .None
     s.reset_search_view()
     s.activate_document()
-    let window = s.workspace.active()
-    s.active.viewport = window.current.position.viewport
-    let _ = s.buffers.jump_to(s.active.id, window.current.position.cursor)
+    s.active = s.workspace.active().resume(mut s.buffers)
     true
 }

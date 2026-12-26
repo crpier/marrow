@@ -294,7 +294,7 @@ def blood_peer(root, opening):
     caps = dict(positionEncoding="utf-16", textDocumentSync={"openClose": True, "change": 1,
                 "save": {"includeText": False}}, definitionProvider=True, hoverProvider=True,
                 documentSymbolProvider=True, workspaceSymbolProvider=root.name != "nested", foldingRangeProvider=True)
-    respond(opening, {"capabilities": caps, "serverInfo": {"name": "blood", "version": "0.0.22"}})
+    respond(opening, {"capabilities": caps, "serverInfo": {"name": "blood", "version": "0.0.23"}})
     sources = {}
     prior_version = 0
     awaiting_publish = None
@@ -980,7 +980,7 @@ def occurrences(Pty, binary, root):
         assert requests()[-1]["position"] == {"line": 0, "character": 6}
         assert marrow.screen.cursor.x == gutter + 6 and marrow.screen.cursor.y == 0
         marrow.cursor_on("f")
-        for keys, position in [(b"2" + next_, positions[2]), (b"3" + previous, positions[4]),
+        for keys, position in [(b"2\x1b[O\x1b[I" + next_, positions[2]), (b"3" + previous, positions[4]),
                                (next_, origin), (previous, positions[4]), (b"5" + next_, positions[4])]:
             marrow.send(keys)
             at(position)
@@ -1049,7 +1049,6 @@ def occurrences(Pty, binary, root):
             (b"lh", "NORMAL", origin, "const found = 1;"),
             (b"iX", "INSERT", None, "const Xfound = 1;"),
             (b":", "PROMPT", None, None),
-            (b"\x1b[O", "NORMAL", origin, "const found = 1;"),
             (b":e typed.ts\r", "SWITCH", "1:1", "value + value"),
         ):
             reply("hold")
@@ -1088,8 +1087,6 @@ def occurrences(Pty, binary, root):
                 marrow.send(b"\x1b[27uu")  # undo only X, not the earlier unsaved reference
             elif mode == "PROMPT":
                 marrow.send(CTRL_C)
-            elif keys == b"\x1b[O":
-                marrow.send(b"\x1b[I")
             elif mode == "SWITCH":
                 marrow.send(b":e main.jsx\r")
             go()

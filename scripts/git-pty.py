@@ -189,7 +189,11 @@ def project_stage(binary, r):
         assert r.staged() == r.path.read_bytes() == bytes_of(SAVED)
         assert r.git("show", ":0::(exclude)*") == extra.read_bytes()
         later.unlink()
-        marrow.send(b"u:project!\rgA")
+        # Clear the earlier identical success notice before waiting for this
+        # deletion. Git can update the index before the editor gets its reply.
+        marrow.send(b"u:project!\r")
+        marrow.see("Project scope follows the focused document")
+        marrow.send(b"gA")
         marrow.see("Staged saved project changes")
         marrow.wait(lambda: b"added after review" not in r.git("ls-files", "-z"), "staged deletion")
         marrow.send(b"gA")

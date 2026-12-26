@@ -1,0 +1,40 @@
+namespace marrow.frontend.git
+
+// The Git worker accepts one job at a time. A canceled job still owns its
+// reply, while the replacement can already own a different Changes list.
+pub struct DiffLoad {
+    priv epoch: u64 = 0,
+    priv submitted: Option<u64> = .None,
+    priv queued: Option<marrow.frontend.GitJob> = .None,
+    priv initial: Option<marrow.frontend.DiffList> = .None,
+}
+
+pub fn DiffLoad.new() -> DiffLoad { DiffLoad {} }
+
+pub fn DiffLoad.pending(d: DiffLoad) -> bool { d.queued.is_some() || d.submitted == .Some(d.epoch) }
+
+pub fn DiffLoad.start(mut d: DiffLoad, move job: marrow.frontend.GitJob, move initial: Option<marrow.frontend.DiffList>) {
+    d.epoch += 1
+    d.queued = .Some(move job)
+    d.initial = move initial
+}
+
+pub fn DiffLoad.cancel(mut d: DiffLoad) {
+    d.epoch += 1
+    d.queued = .None
+    d.initial = .None
+}
+
+pub fn DiffLoad.submit(mut d: DiffLoad, mut r: Runtime, work: std.sync.Channel<marrow.frontend.GitJob>, now: u64) {
+    if r.busy || d.submitted.is_some() { return }
+    let .Some(job) = move d.queued.take() else { return }
+    r.submit(move job, work, now)
+    d.submitted = .Some(d.epoch)
+}
+
+priv struct Loaded { priv initial: Option<marrow.frontend.DiffList> }
+
+pub fn DiffLoad.finish(mut d: DiffLoad) -> Option<Loaded> {
+    if d.submitted.take() != .Some(d.epoch) { return .None }
+    .Some(Loaded { initial: move d.initial.take() })
+}

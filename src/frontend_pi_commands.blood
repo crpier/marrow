@@ -1,18 +1,18 @@
 namespace marrow.frontend
 
-const PI_ACTIONS: [(str, str); 6] = [
+priv const PI_ACTIONS: [(str, str); 6] = [
     ("/model", "Choose a model"), ("/resume", "Find a saved conversation"),
     ("/thinking", "Choose thinking effort"), ("/new", "Start a fresh conversation"),
     ("/name", "Name this conversation"), ("/compact", "Compact after pending work"),
 ]
 
-fn native_pi_action(name: str) -> bool {
+priv fn native_pi_action(name: str) -> bool {
     name is "/settings" | "/scoped-models" | "/login" | "/logout" | "/llama" | "/session" |
         "/tree" | "/fork" | "/clone" | "/import" | "/copy" | "/export" | "/share" | "/bug" | "/trust" |
         "/mcp" | "/reload" | "/hotkeys" | "/changelog" | "/quit"
 }
 
-fn pi_command_rows(templates: [marrow.roam.Template]) -> Vec<marrow.picker.Candidate> {
+priv fn pi_command_rows(templates: [marrow.roam.Template]) -> Vec<marrow.picker.Candidate> {
     let rows: Vec<marrow.picker.Candidate> = []
     for (name, detail) in PI_ACTIONS {
         rows.push(marrow.picker.Candidate { target: .PiChoice { key: name.clone(), accent: true },
@@ -29,7 +29,7 @@ fn pi_command_rows(templates: [marrow.roam.Template]) -> Vec<marrow.picker.Candi
 
 // Keep explicit actions out of agent messages. A draft action remains
 // editable; only an acknowledged submission can clear the sent revision.
-fn Session.pi_route_action(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, steer: bool, now: u64) -> bool
+pub fn Session.pi_route_action(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, steer: bool, now: u64) -> bool
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
 {
     let text = roam.draft().text
@@ -55,9 +55,9 @@ fn Session.pi_route_action(mut s: Session, mut t: TerminalUi, mut roam: marrow.r
     true
 }
 
-fn Session.pi_complete(mut s: Session, source: marrow.text_store.Text, origin: marrow.picker_ui.Origin,
+pub fn Session.pi_complete(mut s: Session, source: marrow.text_store.Text, origin: marrow.windows.DocumentOrigin,
     previous: Option<InsertMenu>, explicit: bool) -> bool {
-    let .Some(epoch) = s.pi.epoch else { return false }
+    let .Some(epoch) = s.pi.connection.epoch else { return false }
     if origin.cursor == 0 || origin.cursor > 4096 || source.byte(0) != '/' || origin.cursor != source.len() { return false }
     let prefix = source.slice(0, origin.cursor)
     if prefix.contains(" ") || prefix.contains("\n") { return false }
@@ -76,18 +76,18 @@ fn Session.pi_complete(mut s: Session, source: marrow.text_store.Text, origin: m
     true
 }
 
-fn Session.pi_accept_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64)
+pub fn Session.pi_accept_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
 {
     let .Some(menu) = s.completion.menu.take() else { return }
-    if menu.origin != s.picker_origin() || menu.slash != s.pi.epoch || s.pi.attaching() { return }
+    if !menu.origin.same_caret(s.document_origin()) || menu.slash != s.pi.connection.epoch || s.pi.attaching() { return }
     let .Word(index) = menu.ranked[menu.selected] else { return }
     let word = menu.words[index]
     if !pi_action(word.label) {
         let _ = s.accept_word(menu, "${word.label} ", now)
         return
     }
-    if s.pi.pending { s.notify("Wait for the pending Pi request; draft kept", now); return }
+    if s.pi.connection.pending { s.notify("Wait for the pending Pi request; draft kept", now); return }
     s.document_input(.Escape, now, .None, .None, .None, false)
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     if buffer.editor().text() != menu.prefix.text ||
@@ -97,23 +97,23 @@ fn Session.pi_accept_command(mut s: Session, mut t: TerminalUi, mut roam: marrow
     s.pi_fence()
 }
 
-fn pi_action(label: str) -> bool {
+priv fn pi_action(label: str) -> bool {
     for (name, _) in PI_ACTIONS { if label == name { return true } }
     false
 }
 
-fn Session.pi_commands(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
-    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to Pi first", now); return }
+pub fn Session.pi_commands(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
+    let .Some(epoch) = s.pi.connection.epoch else { s.notify("Attach to Pi first", now); return }
     if !s.pi_tab() || s.pi_queue_focused() { s.notify("Open the Pi prompt or transcript first", now); return }
     let id = try { roam.discover(epoch)? } catch { e => { s.notify(safe_inspection_text(e.message, false), now); return } }
     s.begin_picker_input(now)
-    let pick = s.picker.control.begin(.PiCommands(epoch, id), s.pi_picker_origin())
+    let pick = s.picker.control.begin(.PiCommands(epoch, id), s.pi_document_origin())
     s.pi.commands = .Some(pick.ticket)
     let _ = s.picker.control.install(pick.ticket, pi_command_rows([]))
-    s.pi.poll_at = now
+    s.pi.connection.wake(now)
 }
 
-fn Session.pi_choose_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, key: str, now: u64)
+pub fn Session.pi_choose_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, key: str, now: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
 {
     match key {

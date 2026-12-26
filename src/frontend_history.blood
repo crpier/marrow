@@ -1,26 +1,20 @@
 namespace marrow.frontend
 
-struct HistoryBrowser {
-    pane: marrow.layout.PaneId,
-    buffer: marrow.buffers.Id,
-    generation: u64,
-    current: u64,
-    saved: u64,
-    count: u64,
-    selected: u64,
-    first: u64 = 0,
-    shown: bool = false,
-    previewed: bool = false,
-    difference: Option<marrow.history.Difference> = .None,
+priv struct HistoryBrowser {
+    priv pane: marrow.layout.PaneId,
+    priv buffer: marrow.buffers.Id,
+    priv generation: u64,
+    priv current: u64,
+    priv saved: u64,
+    priv count: u64,
+    priv selected: u64,
+    priv first: u64 = 0,
+    priv shown: bool = false,
+    priv previewed: bool = false,
+    priv difference: Option<marrow.history.Difference> = .None,
 }
 
-fn Session.ordinary_document(s: Session) -> bool {
-    if s.pi_tab() || s.workspace.quickfix().focused || s.active_diff().is_some() { return false }
-    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
-    !buffer.pi_private() && !buffer.read_only()
-}
-
-fn Session.history_buffer(s: Session, browser: HistoryBrowser) -> Option<view marrow.buffers.Buffer> from s {
+priv fn Session.history_buffer(s: Session, browser: HistoryBrowser) -> Option<view marrow.buffers.Buffer> from s {
     if s.active.pane != browser.pane || s.active.id != browser.buffer || !s.ordinary_document() { return .None }
     let buffer = s.buffers.get(browser.buffer)?
     let editor = buffer.editor()
@@ -31,7 +25,7 @@ fn Session.history_buffer(s: Session, browser: HistoryBrowser) -> Option<view ma
     .Some(buffer)
 }
 
-fn Session.open_history(mut s: Session, terminal_focused: bool, now: u64) -> bool {
+pub fn Session.open_history(mut s: Session, terminal_focused: bool, now: u64) -> bool {
     if terminal_focused || !s.ordinary_document() {
         s.recall_notice(":history needs a focused file or scratch pane", now)
         return false
@@ -46,11 +40,11 @@ fn Session.open_history(mut s: Session, terminal_focused: bool, now: u64) -> boo
     let selected = tree.current_id()
     s.history = .Some(HistoryBrowser { pane: s.active.pane, buffer: s.active.id, generation: buffer.revision(),
         current: selected, selected, saved: tree.saved_id(), count: tree.len() })
-    s.navigation.fence = true
+    s.keys.discard_tail()
     true
 }
 
-fn Session.history_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) {
+pub fn Session.history_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) {
     let .Key { code, mods, kind, .. } = event else { return }
     if kind == terminal.KEY_RELEASE { return }
     if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
@@ -77,7 +71,6 @@ fn Session.history_input(mut s: Session, t: TerminalUi, event: terminal.Event, n
             return
         }
         s.finish_external_edit(before, now)
-        s.park_document()
         return
     }
     let selected = match code {
@@ -99,20 +92,20 @@ fn Session.history_input(mut s: Session, t: TerminalUi, event: terminal.Event, n
     s.history = .Some(move browser)
 }
 
-fn Session.close_history(mut s: Session, code: u32) {
+priv fn Session.close_history(mut s: Session, code: u32) {
     s.history = .None
-    s.consumed_suffix = .Some(code)
-    s.navigation.fence = true
+    s.keys.consume(code)
+    s.keys.discard_tail()
 }
 
-fn Session.invalidate_history_frame(mut s: Session) {
+pub fn Session.invalidate_history_frame(mut s: Session) {
     if move s.history.take() is .Some(browser) {
         browser.shown = false
         s.history = .Some(move browser)
     }
 }
 
-fn Session.paint_history(mut s: Session, mut grid: terminal.Grid, area: marrow.layout.Area) {
+pub fn Session.paint_history(mut s: Session, mut grid: terminal.Grid, area: marrow.layout.Area) {
     let .Some(browser) = move s.history.take() else { return }
     let .Some(buffer) = s.history_buffer(browser) else {
         browser.shown = false

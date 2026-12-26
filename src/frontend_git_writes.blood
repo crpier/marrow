@@ -1,0 +1,47 @@
+namespace marrow.frontend.git
+
+// A branch switch or project stage owns input even while waiting behind
+// a read. Hunk staging claims input only after its document was rechecked.
+priv enum Write { Switch(marrow.git.Branch), Project(marrow.git.ProjectStage) }
+priv enum Flight { Switch, Project, Hunk }
+pub struct Writes {
+    priv queued: Option<Write> = .None,
+    priv flight: Option<Flight> = .None,
+}
+
+pub fn Writes.new() -> Writes { Writes {} }
+pub fn Writes.active(w: Writes) -> bool { w.queued.is_some() || w.flight.is_some() }
+pub fn Writes.switching(w: Writes) -> bool { w.queued is .Some(.Switch(_)) || w.flight is .Some(.Switch) }
+
+pub fn Writes.queue(mut w: Writes, move request: Write) {
+    assert !w.active()
+    w.queued = .Some(move request)
+}
+
+pub fn Writes.submit(mut w: Writes, work: std.sync.Channel<marrow.frontend.GitJob>) -> bool {
+    let .Some(request) = move w.queued.take() else { return false }
+    match move request {
+        .Switch(branch) => {
+            assert work.try_send(.Switch(move branch)).is_ok()
+            w.flight = .Some(.Switch)
+        },
+        .Project(stage) => {
+            assert work.try_send(.StageProject(move stage)).is_ok()
+            w.flight = .Some(.Project)
+        },
+    }
+    true
+}
+
+pub fn Writes.stage(mut w: Writes) {
+    assert !w.active()
+    w.flight = .Some(.Hunk)
+}
+
+pub fn Writes.receive(mut w: Writes, reply: marrow.frontend.GitReply) {
+    if (w.flight is .Some(.Switch) && reply is .Switched(_, _)) ||
+        (w.flight is .Some(.Project) && reply is .ProjectStaged(_)) ||
+        (w.flight is .Some(.Hunk) && reply is .Acted(request, _) && request.action is .Stage(_)) {
+        w.flight = .None
+    }
+}

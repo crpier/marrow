@@ -1,0 +1,389 @@
+namespace marrow.frontend
+
+test "ownership: discarding one read leaves the next read and repeat guard independent" {
+    let keys = marrow.interaction.Keys.new()
+    keys.consume('q')
+    keys.discard_tail()
+    keys.cancel()
+    assert keys.discarded
+    keys.begin_read()
+    assert !keys.discarded && keys.suppress('q', terminal.KEY_REPEAT)
+}
+
+test "ownership: input worker polls until receipt then honors the next deadline" {
+    provide { std.sys.Host } {
+        let worker = marrow.frontend.input.Worker.new()
+        let requests = std.sync.Channel.new<InputWork>(1)
+        let replies = std.sync.Channel.new<InputReply>(1)
+        defer requests.release()
+        defer replies.release()
+        worker.submit(requests, .Image("one"))
+        assert requests.try_recv() is .Ok(.Image(_))
+        assert worker.receive(replies).is_none() && !worker.idle()
+        worker.schedule(1, 2)
+        worker.wake(3)
+        assert worker.due == 1 + INPUT_WORK_POLL_NS
+        assert replies.try_send(.Image(.Err(ImageError { message: "missing" }))).is_ok()
+        assert worker.receive(replies) is .Some(.Image(.Err(_))) && worker.idle()
+        worker.schedule(4, 8)
+        assert worker.due == 8
+        worker.wake(5)
+        assert worker.due == 5
+    }
+}
+
+test "ownership: a deferred picker open keeps the first destination until canceled or retried" {
+    let p = marrow.interaction.PickerInput.new()
+    assert !p.defer_open(.Control('s'), true, .Insert)
+    assert !p.defer_open(.Control('v'), false, .Normal)
+    assert p.defer_open(.Control('v'), false, .Insert)
+    assert p.defer_open(.Edit(.Enter), false, .Insert)
+    assert p.retry() is .Some(.Control('v')) && p.retry().is_none()
+    assert p.defer_open(.Edit(.Enter), true, .Normal)
+    p.close()
+    assert p.needs_idle() && p.retry().is_none()
+    p.idle()
+    assert !p.needs_idle()
+}
+
+test "ownership: a held key needs a matching fresh press after a change of input owner" {
+    let guard = marrow.interaction.RepeatGuard.new()
+    assert !guard.suppress('x', 0, terminal.KEY_REPEAT)
+    guard.arm()
+    assert guard.suppress('x', 0, terminal.KEY_REPEAT)
+    assert !guard.suppress('x', 0, terminal.KEY_PRESS)
+    assert !guard.suppress('x', 0, terminal.KEY_REPEAT)
+    assert guard.suppress('x', terminal.MOD_CTRL, terminal.KEY_REPEAT)
+    guard.forget()
+    assert guard.suppress('x', 0, terminal.KEY_REPEAT)
+}
+
+test "ownership: a Pi receipt preserves matching prompt history while recovery replaces it" {
+    let store = marrow.buffers.Store.new()
+    let prompt = store.insert_pi_prompt()
+    let drafts = marrow.frontend.pi.Drafts.new()
+    let draft = marrow.roam.Draft { text: "retained" }
+    assert drafts.load(draft, mut store, prompt, true, .Receipt)
+    let revision = drafts.synced
+    let _ = store.handle(prompt, .Text("i"))
+    assert !drafts.load(draft, mut store, prompt, true, .Receipt) && drafts.synced == revision
+    assert store.get(prompt) is .Some(b) && b.editor().mode() == .Insert
+    assert drafts.load(draft, mut store, prompt, true, .Recovery)
+    assert drafts.synced > revision && store.get(prompt) is .Some(b) && b.editor().mode() == .Normal
+}
+
+test "ownership: a canceled diff reply leaves the replacement Changes list intact" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let work = std.sync.Channel.new<GitJob>(1)
+        defer work.release()
+        s.queue_diff_open("old", "", DiffOptions {}, false, 1)
+        s.diff.load.submit(mut s.git, work, 1)
+        assert work.try_recv() is .Ok(.OpenDiff(_))
+        s.diff.load.cancel()
+        s.queue_diff_open("next", "", DiffOptions {}, false, 2, 0, "", .Some(DiffList { paths: [], visible: true }))
+        s.git.receive(.Unchanged)
+        assert s.diff.load.finish().is_none() && s.diff.load.pending()
+        s.diff.load.submit(mut s.git, work, 2)
+        assert work.try_recv() is .Ok(.OpenDiff(request)) && request.path == "next"
+        assert s.diff.load.finish() is .Some(loaded) && loaded.initial is .Some(list) && list.visible
+        assert !s.diff.load.pending() && s.diff.load.finish().is_none()
+    }
+}
+
+test "ownership: Git index probes reuse snapshots and edits wait for the quiet deadline" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let work = std.sync.Channel.new<GitJob>(1)
+        defer work.release()
+        let .Some(b) = s.buffers.get(s.active.id) else { assert false; return }
+        let now = 1 + marrow.frontend.git.IDLE_NS
+        assert s.git.focus(b, work, 1) is .Waiting
+        assert s.git.focus(b, work, now) is .Changed
+        assert work.try_recv() is .Ok(.Discover(_))
+        s.git.receive(.Discovered(true))
+        assert s.git.focus(b, work, now) is .Current
+        s.git.compare(b, "", false, work, now)
+        let .Ok(.Compare { version, update, .. }) = move work.try_recv() else { assert false; return }
+        assert update.is_some()
+        s.git.receive(.Unchanged)
+        s.git.check_index()
+        s.git.compare(b, "", false, work, now + 1)
+        assert work.try_recv() is .Ok(.Compare { update: .None, .. })
+        assert !s.git.compared(version, b.revision(), true, [])
+        s.git.receive(.Unchanged)
+        assert s.buffers.replace_range(s.active.id, 0, 0, 0, "edit", 0)
+        let .Some(next) = s.buffers.get(s.active.id) else { assert false; return }
+        assert s.git.focus(next, work, now + 2) is .Current
+        s.git.compare(next, "", false, work, now + 2)
+        assert work.try_recv().is_err() && s.git.due == now + 2 + marrow.frontend.git.IDLE_NS
+        s.git.compare(next, "", false, work, s.git.due)
+        assert work.try_recv() is .Ok(.Compare { update: .Some(snapshot), .. }) && snapshot.text == "edit"
+    }
+}
+
+test "ownership: a background Git reply cannot release a queued branch switch" {
+    let writes = marrow.frontend.git.Writes.new()
+    let work = std.sync.Channel.new<GitJob>(1)
+    defer work.release()
+    writes.queue(.Switch(marrow.git.Branch { root: "/", name: "next", oid: "abc", current: false,
+        marker: marrow.explorer.Identity { device: 1, inode: 2 } }))
+    writes.receive(.Unchanged)
+    assert writes.active() && writes.switching() && writes.submit(work)
+    assert !writes.submit(work) && writes.switching()
+    let .Ok(.Switch(branch)) = move work.try_recv() else { assert false; return }
+    assert branch.name == "next"
+    writes.receive(.Switched("next", .Ok(())))
+    assert !writes.active() && !writes.switching()
+}
+
+test "ownership: Pi attachment consumes focus once and disconnect retires the pending receipt" {
+    let c = marrow.frontend.pi.Connection.new()
+    let origin = marrow.windows.DocumentOrigin { pane: marrow.layout.PaneId { value: 1 } }
+    c.start(.Connecting, .Some(origin), 10)
+    assert c.attached(1, origin) && !c.attached(1, origin)
+    c.start(.Switching, .Some(origin), 12)
+    c.refused(.Idle)
+    assert c.epoch == .Some(1) && c.open_from.is_none()
+    c.await_receipt(13)
+    assert c.pending && c.poll_at == 13
+    c.disconnected()
+    assert !c.pending && c.poll_at == 0 && c.epoch.is_none() && c.phase == .Detached
+}
+
+test "ownership: a canceled Explorer read cannot retire the next request" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let work = std.sync.Channel.new<ExplorerWork>(1)
+        defer work.release()
+        s.queue_explorer(.Resolve(marrow.project.Facts { launch: "/" }), .Show { left: true }, NAV_TEST_BODY, 1)
+        s.explorer.requests.submit(work)
+        let .Ok(old) = move work.try_recv() else { assert false; return }
+        s.cancel_explorer(2)
+        s.queue_explorer(.Resolve(marrow.project.Facts { launch: "/" }), .Show { left: false }, NAV_TEST_BODY, 3)
+        s.explorer.requests.submit(work)
+        assert work.try_recv().is_err()
+        assert s.explorer.requests.receive(old.serial).is_none()
+        s.explorer.requests.submit(work)
+        let .Ok(next) = move work.try_recv() else { assert false; return }
+        assert s.explorer.requests.receive(old.serial).is_none()
+        assert s.explorer.requests.receive(next.serial) is .Some(intent) && intent.action is .Show { left: false }
+    }
+}
+
+test "ownership: returning to a picker target rejects an earlier disk preview" {
+    let cache = marrow.frontend.previews.Selection.new()
+    let path = std.path.OsPath.from_str("/notes")
+    let target = marrow.picker.Target.Bookmark(path.clone())
+    cache.load(PickerPreview { target: target.clone(), height: 5 }, .Bookmark(path.clone()))
+    let .Some(old) = move cache.take_work() else { assert false; return }
+    cache.clear()
+    cache.load(PickerPreview { target: target.clone(), height: 8 }, .Bookmark(path.clone()))
+    let .Some(next) = move cache.take_work() else { assert false; return }
+    assert cache.receive(old.serial, target).is_none()
+    assert cache.receive(next.serial, target) is .Some(entry) && entry.height == 8
+    assert cache.receive(next.serial, target).is_none()
+}
+
+test "ownership: Explorer can cancel an apply only before worker submission" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-apply-owner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = fixture("")?
+        let work = std.sync.Channel.new<ExplorerWork>(1)
+        defer work.release()
+        let root = marrow.explorer.Root.resolve(marrow.project.Facts { launch: dir.path().clone() })?
+        for submit in [false, true] {
+            let job = marrow.explorer.Apply { root: root.clone(), changes: [], blocked: [] }
+            s.queue_explorer(.Apply(move job), .Apply(s.active.id), NAV_TEST_BODY, 1)
+            if submit { s.explorer.requests.submit(work) }
+            s.cancel_explorer(2)
+            assert s.explorer.applying() == submit
+        }
+        let .Ok(job) = move work.try_recv() else { assert false; return }
+        assert s.explorer.requests.receive(job.serial).is_some() && !s.explorer.applying()
+    }
+}
+
+test "workflow: spelling refreshes accepted search and undo preserves the other window" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-edit-effects")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = navigation_edit_fixture(dir.join("notes.md")?, "wrld wrld end")?
+        let t = TerminalUi { launch_dir: "", config: marrow.config.Config.load()?, frame: NAV_TEST_BODY }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let id = s.active.id
+        let pane = s.active.pane
+        assert s.buffers.jump_to(id, 10)
+        s.window_command(.Split(.Columns), NAV_TEST_BODY, 1)
+        s.begin_search(.Forward, 1)
+        s.search_paste(std.bytes.of_str("wrld"), 1)
+        s.preview_search(1)
+        s.accept_search(2)
+        assert s.search_highlights().len() == 2 && s.document_cursor() == 0
+        let before = s.document_origin()
+        let version = SpellVersion { id, revision: before.revision, prose: .Markdown }
+        let span = marrow.search.Span { start: 0, end: 4 }
+        s.finish_spell(t, .Check(SpellCheck { version, result: .Ok([span]) }), 3)
+        s.begin_spell(t, false, 4)
+        let .Some(.Suggest(serial, word)) = move s.spell.queued.take() else { assert false; return }
+        s.finish_spell(t, .Suggest(serial, move word, .Ok(["world"])), 5)
+        let .Some(menu) = move s.spell.menu.take() else { assert false; return }
+        menu.shown = true
+        s.spell.menu = .Some(move menu)
+        assert s.spell_input(t, .Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, 6)
+        assert text_at(s, id) == "world wrld end"
+        assert s.search.document.refresh_at == 6 + marrow.interaction.SEARCH_REFRESH_NS
+        s.refresh_search(6 + marrow.interaction.SEARCH_REFRESH_NS)
+        assert s.search_highlights().len() == 1 && s.search_highlights()[0].start == 6
+        assert_parked(s, pane, 11, 0)
+        s.document_input(.Text("u"), 7 + marrow.interaction.SEARCH_REFRESH_NS)
+        assert text_at(s, id) == "wrld wrld end"
+        assert_parked(s, pane, 10, 0)
+        assert !s.apply_document_edit(before, .Replace { start: 0, end: 4, text: "late", caret: 0 }, 8 + marrow.interaction.SEARCH_REFRESH_NS)
+        assert text_at(s, id) == "wrld wrld end"
+    }
+}
+
+test "workflow: focus validates the destination before disturbing a search or a parked caret" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.replace_range(id, 0, 0, 0, "abcd", 1)
+        let original = s.document_origin()
+        s.window_command(.Split(.Columns), NAV_TEST_BODY, 1)
+        let second = s.document_origin()
+        assert !original.same_document(second)
+        assert s.buffers.jump_to(id, 3)
+        let moved = s.document_origin()
+        assert second.same_revision(moved) && !second.same_caret(moved)
+        s.begin_search(.Forward, 1)
+        assert !s.focus_window(marrow.layout.PaneId { value: 9999 })
+        assert s.search.prompt.is_some() && moved.same_caret(s.document_origin())
+        assert s.focus_window(original.pane)
+        assert s.search.prompt.is_none() && original.same_caret(s.document_origin())
+        assert s.focus_window(second.pane) && moved.same_caret(s.document_origin())
+    }
+}
+
+test "workflow: pending chords allow discovery while blocking idle commands" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let s = fixture("")?
+        let t = TerminalUi { launch_dir: "", config: marrow.config.Config.load()?, frame: NAV_TEST_BODY }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        assert s.idle_document(t) && s.format_owner(t)
+        s.keys.begin('z')
+        assert s.discovery_owner(t) && !s.idle_document(t) && !s.format_owner(t)
+        s.keys.cancel()
+        s.picker.input.drain()
+        assert !s.can_present_frame()
+        assert !s.discovery_owner(t) && !s.document_input_available(t) && !s.format_owner(t)
+        s.picker.input.idle()
+        assert s.can_present_frame()
+        s.document_input(.Text("i"), 1)
+        assert s.completion_owner(false) && !s.idle_document(t)
+        assert !s.completion_owner(true)
+    }
+}
+
+test "workflow: a stale language reply cannot consume a newer debounced lookup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-request")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sample.js")?
+        let s = navigation_edit_fixture(path, "value")?
+        let origin = s.document_origin()
+        let ui = marrow.frontend.language.Runtime.new()
+        let work = std.sync.Channel.new<LspWork>(1)
+        defer work.release()
+        assert ui.focus(path, work)
+        let _ = work.try_recv()
+        assert ui.opened(LspWorkspace { epoch: ui.epoch, root: dir.path().clone(), language: .JsTs,
+            sent: [], completion: true, triggers: [], references: true }, 1)
+        ui.request(.Hover, origin, 1)
+        ui.sync(s.active.id, s.buffers, s.navigation, "", 1, work)
+        let .Ok(.Update(first)) = move work.try_recv() else { assert false; return }
+        let .Some(old) = first.query else { assert false; return }
+        ui.applied(first.epoch)
+        ui.request(.Complete { start: 0, trigger: .Invoked }, origin, 10, false)
+        assert !ui.finish(old)
+        ui.set_deadline(2, .None, 0)
+        assert ui.poll_at == 10
+        ui.sync(s.active.id, s.buffers, s.navigation, "", 9, work)
+        assert work.try_recv().is_err()
+        ui.sync(s.active.id, s.buffers, s.navigation, "", 10, work)
+        let .Ok(.Update(second)) = move work.try_recv() else { assert false; return }
+        let .Some(next) = second.query else { assert false; return }
+        assert next.command is .Complete { .. } && second.snapshots.is_empty()
+        ui.applied(second.epoch)
+        ui.sync(s.active.id, s.buffers, s.navigation, "", 11, work)
+        assert work.try_recv().is_err()
+        assert ui.finish(next) && !ui.finish(next)
+        ui.request(.Hover, origin, 12)
+        let .Some(last) = ui.current() else { assert false; return }
+        ui.invalidate()
+        assert !ui.finish(last)
+    }
+}
+
+test "workflow: language focus retries only the latest destination under backpressure" {
+    let ui = marrow.frontend.language.Runtime.new()
+    let work = std.sync.Channel.new<LspWork>(1)
+    defer work.release()
+    assert ui.focus("a.rs", work)
+    assert !ui.focus("b.rs", work)
+    let first = work.try_recv()
+    assert first is .Ok(.Focus { epoch: 1, path: "a.rs" })
+    assert ui.focus("c.rs", work)
+    let second = work.try_recv()
+    assert second is .Ok(.Focus { epoch: 2, path: "c.rs" })
+    assert !ui.focus("c.rs", work)
+    assert work.try_recv().is_err()
+    assert !ui.opened(LspWorkspace { epoch: 1, root: "/", language: .Rust,
+        sent: [], completion: true, triggers: [], references: true }, 1)
+    assert ui.opened(LspWorkspace { epoch: 2, root: "/", language: .Rust,
+        sent: [], completion: true, triggers: [], references: true }, 2)
+    ui.failed(1)
+    assert ui.can_complete("c.rs", false)
+    ui.failed(2)
+    assert !ui.can_complete("c.rs", false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn consume_chord(mut keys: marrow.interaction.Keys) -> (u8, u8, Option<u64>) {
+    keys.take()
+}
+
+test "ownership: canceling a counted option leaves no count and preserves the repeat guard" {
+    let k = marrow.interaction.Keys.new()
+    k.begin_option('[', .Some(4))
+    assert k.echo("") == "[o"
+    k.consume('w')
+    k.cancel()
+    k.begin('z')
+    assert k.echo("5") == "5z"
+    let (prefix, option, count) = consume_chord(mut k)
+    assert prefix == 'z' && option == 0 && count.is_none()
+    assert k.suppress('w', terminal.KEY_REPEAT)
+    assert !k.suppress('w', terminal.KEY_PRESS)
+    assert !k.suppress('w', terminal.KEY_REPEAT)
+}
+
+test "ownership: replacing a notice retires its old deadline and cancels a visible tip" {
+    let f = marrow.interaction.Feedback.new()
+    f.notify("one", 10)
+    f.show(.Save, 11, true)
+    f.notify("two", 12)
+    assert !f.expire(10 + marrow.interaction.NOTICE_NS)
+    assert f.notice == "two" && f.toast.is_none()
+    assert f.expire(12 + marrow.interaction.NOTICE_NS)
+    assert f.notice.is_empty() && f.deadline() == 0
+    f.notify("saved", 20)
+    f.show(.Save, 20, true)
+    assert f.expire(20 + marrow.interaction.NOTICE_NS)
+    assert f.notice.is_empty() && f.toast.is_none() && f.deadline() == 0
+    f.await_success(.Render)
+    let _ = f.next_input()
+    f.finish(.Render, 100)
+    assert f.toast.is_none()
+}

@@ -16,7 +16,7 @@ test "Quickfix cold split refuses at publication after a resize" {
         let buffers = marrow.buffers.Store.new()
         let id = buffers.open("")?
         let s = Session.new(move buffers, id)
-        let origin = s.picker_origin()
+        let origin = s.document_origin()
         let q = s.workspace.take_quickfix()
         q.pin([marrow.quickfix.Entry { path: path.clone(), label: "destination.txt", line: 1, captured: .Some("target") }])
         s.workspace.put_quickfix(move q)
@@ -29,16 +29,19 @@ test "Quickfix cold split refuses at publication after a resize" {
         let .Commit(h) = move s.picker.control.handle(.Control('v'), picker_rows(body, s.picker.control), origin)
             else { assert false; return }
         s.open_quickfix_picker(move h, body, 10)
-        let .Some(resolve) = move s.quickfix.queued.take() else { assert false; return }
-        s.quickfix.ready = .Some(resolve.run())
+        let .Some(resolve) = move s.quickfix.opening.take_work() else { assert false; return }
+        let first = resolve.serial
+        s.quickfix.opening.receive(resolve.run())
         assert s.finish_quickfix_work(t, 11)
-        let .Some(read) = move s.quickfix.queued.take() else { assert false; return }
-        s.quickfix.ready = .Some(read.run())
+        let .Some(read) = move s.quickfix.opening.take_work() else { assert false; return }
+        s.quickfix.opening.receive(QuickfixReply { serial: first, result: .Ok(.Resolved([])) })
+        assert !s.finish_quickfix_work(t, 11)
+        s.quickfix.opening.receive(read.run())
         t.frame.width = 8
         assert s.finish_quickfix_work(t, 12)
         assert s.picker.active() && !s.picker.control.has_pending_open()
-        assert s.notice.contains("Not enough room")
-        assert s.picker_origin() == origin && s.workspace.pane_count() == 1
+        assert s.feedback.notice.contains("Not enough room")
+        assert s.document_origin() == origin && s.workspace.pane_count() == 1
         assert s.workspace.open_items(s.workspace.active_tab()) == [id]
         assert s.buffers.by_path(path).is_none()
         assert s.workspace.quickfix().list is .Some(list) && list.current is .First && list.row() == 0
@@ -52,7 +55,7 @@ test "Quickfix retains its list on a cramped pin and refuses an oversized replac
         let buffers = marrow.buffers.Store.new()
         let id = buffers.open("")?
         let s = Session.new(move buffers, id)
-        let origin = s.picker_origin()
+        let origin = s.document_origin()
         let room = marrow.layout.Area { width: 80, height: 24 }
         let cramped = marrow.layout.Area { width: 20, height: 1 }
         let initial = s.picker.control.begin(.Buffers, origin)
@@ -63,7 +66,7 @@ test "Quickfix retains its list on a cramped pin and refuses an oversized replac
         s.pin_quickfix(plan, cramped, "/checkout", 10)?
         assert s.workspace.quickfix().list is .Some(list) && list.entries.len() == 1
         assert !s.workspace.quickfix().visible && !s.workspace.quickfix().focused
-        assert s.picker_origin() == origin
+        assert s.document_origin() == origin
         assert s.show_quickfix(room, 20)
         assert s.workspace.quickfix().visible && s.workspace.quickfix().focused
         assert s.workspace.quickfix_area(cramped) == .Some(cramped)
@@ -79,6 +82,6 @@ test "Quickfix retains its list on a cramped pin and refuses an oversized replac
         assert s.picker.control.install(oversize.ticket, move rows)
         let .Some(too_many) = s.picker.control.picker().plan_pin() else { assert false; return }
         let rejected = try s.pin_quickfix(too_many, room, "/checkout", 30)
-        assert rejected is .Err(_) && s.workspace.quickfix().epoch == epoch && s.picker_origin() == origin
+        assert rejected is .Err(_) && s.workspace.quickfix().epoch == epoch && s.document_origin() == origin
     }
 }

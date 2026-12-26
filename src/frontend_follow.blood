@@ -1,47 +1,47 @@
 namespace marrow.frontend
 
-const FOLLOW_POLL_NS: u64 = 8_000_000
+priv const FOLLOW_POLL_NS: u64 = 8_000_000
 
-struct FollowUi {
-    pending: Option<FollowIntent> = .None,
-    queued: Option<FollowWork> = .None,
-    serial: u64 = 0,
-    busy: bool = false,
-    draining: bool = false,
+pub struct FollowUi {
+    priv pending: Option<FollowIntent> = .None,
+    priv queued: Option<FollowWork> = .None,
+    priv serial: u64 = 0,
+    priv busy: bool = false,
+    priv draining: bool = false,
 }
 
-struct FollowIntent {
-    serial: u64,
-    origin: marrow.picker_ui.Origin,
-    from_reader: bool,
-    landing: marrow.follow.Landing,
+priv struct FollowIntent {
+    priv serial: u64,
+    priv origin: marrow.windows.DocumentOrigin,
+    priv from_reader: bool,
+    priv landing: marrow.follow.Landing,
 }
 
 @derive(Copy, Eq)
-struct FollowBuffer { id: marrow.buffers.Id, revision: u64 }
+priv struct FollowBuffer { priv id: marrow.buffers.Id, priv revision: u64 }
 
-struct FollowDestination {
-    disk: marrow.files.FollowTarget,
-    live: Option<FollowBuffer>,
-    reader: Option<FollowBuffer>,
-    render: bool,
+priv struct FollowDestination {
+    priv disk: marrow.files.FollowTarget,
+    priv live: Option<FollowBuffer>,
+    priv reader: Option<FollowBuffer>,
+    priv render: bool,
 }
 
-struct FollowPrepared {
-    destination: FollowDestination,
-    file: Option<marrow.buffers.LspFile> = .None,
-    projection: Option<MarkdownProjection> = .None,
+priv struct FollowPrepared {
+    priv destination: FollowDestination,
+    priv file: Option<marrow.buffers.LspFile> = .None,
+    priv projection: Option<MarkdownProjection> = .None,
 }
 
-enum FollowRequest {
+pub enum FollowRequest {
     Resolve { primary: str, fallback: str },
     Prepare { destination: FollowDestination, text: Option<str>, previous: Option<str> },
 }
-struct FollowWork { serial: u64, request: FollowRequest }
-enum FollowResult { Resolved(marrow.files.FollowTarget), Prepared(FollowPrepared) }
-struct FollowReply { serial: u64, result: Result<FollowResult, marrow.follow.Error> }
+priv struct FollowWork { priv serial: u64, priv request: FollowRequest }
+priv enum FollowResult { Resolved(marrow.files.FollowTarget), Prepared(FollowPrepared) }
+priv struct FollowReply { priv serial: u64, priv result: Result<FollowResult, marrow.follow.Error> }
 
-fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowResult
+pub fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowResult
     needs { std.sys.Fs, std.os.Libc } fails { marrow.follow.Error }
 {
     try {
@@ -68,7 +68,7 @@ fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowResul
     }
 }
 
-fn follow_worker(work: std.sync.Channel<FollowWork>, replies: std.sync.Channel<FollowReply>, state: Option<str>)
+priv fn follow_worker(work: std.sync.Channel<FollowWork>, replies: std.sync.Channel<FollowReply>, state: Option<str>)
     needs { std.sys.Fs, std.os.Libc }
 {
     loop {
@@ -80,7 +80,7 @@ fn follow_worker(work: std.sync.Channel<FollowWork>, replies: std.sync.Channel<F
     }
 }
 
-fn follow_operands(path: str, source: str, launch: str, reader: bool) -> (str, str)
+priv fn follow_operands(path: str, source: str, launch: str, reader: bool) -> (str, str)
     needs { std.sys.Env } fails { marrow.follow.Error }
 {
     if std.path.is_abs(path) { return (path.clone(), "") }
@@ -102,7 +102,7 @@ fn follow_operands(path: str, source: str, launch: str, reader: bool) -> (str, s
     (std.path.join(parent, path), if reader { "" } else { std.path.join(launch, path) })
 }
 
-fn Session.follow_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, launch: str, now: u64) -> bool
+pub fn Session.follow_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, launch: str, now: u64) -> bool
     needs { std.sys.Env }
 {
     if !no_modifier(mods) || !(code is 'f' | 'F') || !pending.ends_with("g") { return false }
@@ -117,11 +117,11 @@ fn Session.follow_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: st
     true
 }
 
-fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u64)
+pub fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u64)
     needs { std.sys.Env } fails { marrow.follow.Error }
 {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     let reader = s.markdown.by_reader(s.active.id)
     let web: Option<view std.url.Url> = if buffer.web_info() is .Some(meta) { .Some(meta.url) } else { .None }
     let reference = if reader is .Some(i) {
@@ -157,7 +157,7 @@ fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u64)
     s.follow.queued = .Some(FollowWork { serial, request: .Resolve { primary: move primary, fallback: move fallback } })
 }
 
-fn Session.cancel_follow(mut s: Session, now: u64) {
+pub fn Session.cancel_follow(mut s: Session, now: u64) {
     if s.follow.pending.is_none() { return }
     s.follow.pending = .None
     s.follow.queued = .None
@@ -165,19 +165,19 @@ fn Session.cancel_follow(mut s: Session, now: u64) {
     s.recall_notice("File follow canceled", now)
 }
 
-fn FollowUi.deadline(f: FollowUi, now: u64) -> u64 {
+pub fn FollowUi.deadline(f: FollowUi, now: u64) -> u64 {
     if f.draining || (f.pending.is_some() && !f.busy) { now }
     else if f.pending.is_some() { now + FOLLOW_POLL_NS }
     else { 0 }
 }
 
-fn Session.pump_follow(mut s: Session, work: std.sync.Channel<FollowWork>, replies: std.sync.Channel<FollowReply>,
+pub fn Session.pump_follow(mut s: Session, work: std.sync.Channel<FollowWork>, replies: std.sync.Channel<FollowReply>,
     document_focused: bool, now: u64) -> bool needs { std.sys.Fs }
 {
     if s.follow.busy && move replies.try_recv() is .Ok(reply) {
         s.follow.busy = false
         if s.follow.pending is .Some(intent) && intent.serial == reply.serial {
-            if !document_focused || s.document_mode() != .Normal || intent.origin != s.picker_origin() {
+            if !document_focused || s.document_mode() != .Normal || !intent.origin.same_caret(s.document_origin()) {
                 s.cancel_follow(now)
                 return true
             }
@@ -205,13 +205,13 @@ fn Session.pump_follow(mut s: Session, work: std.sync.Channel<FollowWork>, repli
     false
 }
 
-fn Session.follow_loaded(s: Session, path: str) -> Option<FollowBuffer> {
+pub fn Session.follow_loaded(s: Session, path: str) -> Option<FollowBuffer> {
     let id = s.buffers.by_path(path)?
     let buffer = s.buffers.get(id)?
     .Some(FollowBuffer { id, revision: buffer.revision() })
 }
 
-fn Session.follow_reader(s: Session, path: str, live: Option<FollowBuffer>) -> Option<FollowBuffer> {
+priv fn Session.follow_reader(s: Session, path: str, live: Option<FollowBuffer>) -> Option<FollowBuffer> {
     for reader in s.markdown.readers {
         let corresponds = if live is .Some(source) { source.id == reader.source }
             else { reader.path == path && s.buffers.get(reader.source).is_none() }
@@ -222,9 +222,9 @@ fn Session.follow_reader(s: Session, path: str, live: Option<FollowBuffer>) -> O
     .None
 }
 
-fn changed_follow() -> marrow.follow.Error { marrow.follow.Error { message: "File follow canceled: destination changed" } }
+priv fn changed_follow() -> marrow.follow.Error { marrow.follow.Error { message: "File follow canceled: destination changed" } }
 
-fn Session.prepare_follow(mut s: Session, move target: marrow.files.FollowTarget, now: u64)
+priv fn Session.prepare_follow(mut s: Session, move target: marrow.files.FollowTarget, now: u64)
     needs { std.sys.Fs } fails { marrow.follow.Error }
 {
     let .Some(intent) = s.follow.pending else { return }
@@ -260,9 +260,9 @@ fn Session.prepare_follow(mut s: Session, move target: marrow.files.FollowTarget
 }
 
 @derive(Copy)
-struct FollowPoint { offset: Option<u64> = .None, clamped: Option<marrow.follow.Cells> = .None }
+priv struct FollowPoint { priv offset: Option<u64> = .None, priv clamped: Option<marrow.follow.Cells> = .None }
 
-fn follow_point(text: marrow.text_store.Text, metadata: Option<view marrow.markdown.ReaderMetadata>, landing: marrow.follow.Landing,
+priv fn follow_point(text: marrow.text_store.Text, metadata: Option<view marrow.markdown.ReaderMetadata>, landing: marrow.follow.Landing,
     width: ui.tokens.WidthMethod) -> FollowPoint fails { marrow.follow.Error }
 {
     match landing {
@@ -287,16 +287,16 @@ fn follow_point(text: marrow.text_store.Text, metadata: Option<view marrow.markd
     }
 }
 
-fn Session.report_follow_clamp(mut s: Session, point: FollowPoint, now: u64) {
+pub fn Session.report_follow_clamp(mut s: Session, point: FollowPoint, now: u64) {
     if point.clamped is .Some(at) { s.notify("File reference clamped to ${at.line}:${at.column}", now) }
 }
 
-fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
+priv fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
     needs { std.sys.Fs } fails { marrow.follow.Error }
 {
     let FollowPrepared { destination, file, projection } = move data
     let .Some(intent) = s.follow.pending else { return }
-    if intent.origin != s.picker_origin() || s.document_mode() != .Normal { fail changed_follow() }
+    if !intent.origin.same_caret(s.document_origin()) || s.document_mode() != .Normal { fail changed_follow() }
     let path = destination.disk.canonical
     let live = destination.live
     let reader = destination.reader
@@ -335,7 +335,5 @@ fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
     s.select_visit(if destination.render { marrow.windows.Visit { item } } else { visit })
     if point.offset is .Some(offset) { s.land_navigation(marrow.windows.Visit { item, position: marrow.windows.Position { cursor: offset } }) }
     s.record_jump(origin)
-    // Work is published only on input-idle; never fence the next burst.
-    s.navigation.fence = false
     s.report_follow_clamp(point, now)
 }

@@ -1,10 +1,10 @@
 namespace marrow.picker;
 
-fn draft_slot(mode: marrow.search.Mode) -> u64 { match mode { .Fuzzy => 0, .Regex => 1, .Exact => 2 } }
+priv fn draft_slot(mode: marrow.search.Mode) -> u64 { match mode { .Fuzzy => 0, .Regex => 1, .Exact => 2 } }
 
 // Appending to a plain term cannot bring back a rejected row. Do not reuse
 // results across grammar changes, smart-case changes, undo, or filter modes.
-fn narrows_filter(mode: marrow.search.Mode, old: str, query: str) -> bool {
+priv fn narrows_filter(mode: marrow.search.Mode, old: str, query: str) -> bool {
     if mode == .Regex || old.is_empty() || !query.starts_with(old) || !query.is_ascii() { return false }
     if mode == .Exact && query.starts_with("\\") { return false }
     let bytes: [u8] = query
@@ -17,7 +17,7 @@ fn narrows_filter(mode: marrow.search.Mode, old: str, query: str) -> bool {
     fuzzy.fold_of(.Smart, old) == fuzzy.fold_of(.Smart, bytes)
 }
 
-fn Picker.refilter(mut p: Picker, narrow: bool) {
+pub fn Picker.refilter(mut p: Picker, narrow: bool) {
     if p.rejected_query { return }
     p.cursor = 0
     p.first = 0
@@ -39,23 +39,23 @@ fn Picker.refilter(mut p: Picker, narrow: bool) {
     p.rank_marks()
 }
 
-fn source_order(mut matches: Vec<u64>, count: u64) {
+priv fn source_order(mut matches: Vec<u64>, count: u64) {
     matches.clear()
     matches.reserve(count)
     for id in 0..count { matches.push(id) }
 }
 
 @derive(Copy, Eq, Ord)
-struct FuzzyRank { cost: i64, length: u64, id: u64 }
+priv struct FuzzyRank { priv cost: i64, priv length: u64, priv id: u64 }
 
-struct FuzzyTerm {
-    pattern: FuzzyPattern,
-    negate: bool,
+priv struct FuzzyTerm {
+    priv pattern: FuzzyPattern,
+    priv negate: bool,
 }
 
-enum FuzzyPattern { Loose(str, fuzzy.CaseFold), Anchored(fuzzy.AnchorSlot, fuzzy.Anchor) }
+priv enum FuzzyPattern { Loose(str, fuzzy.CaseFold), Anchored(fuzzy.AnchorSlot, fuzzy.Anchor) }
 
-fn prepare_terms(query: str) -> Vec<FuzzyTerm> {
+priv fn prepare_terms(query: str) -> Vec<FuzzyTerm> {
     let parsed = fuzzy.parse_terms(query, .Fuzzy)
     let terms = Vec.with_capacity<FuzzyTerm>(parsed.len())
     for term in move parsed {
@@ -77,7 +77,7 @@ fn prepare_terms(query: str) -> Vec<FuzzyTerm> {
     move terms
 }
 
-fn fuzzy_score(mut matcher: fuzzy.Matcher, terms: [FuzzyTerm], field: [u8]) -> Option<i64> {
+priv fn fuzzy_score(mut matcher: fuzzy.Matcher, terms: [FuzzyTerm], field: [u8]) -> Option<i64> {
     let total = 0i64
     for term in terms {
         let score = match term.pattern {
@@ -95,7 +95,7 @@ fn fuzzy_score(mut matcher: fuzzy.Matcher, terms: [FuzzyTerm], field: [u8]) -> O
     .Some(total)
 }
 
-fn fuzzy_rows(rows: Vec<Candidate>, search_bytes: u64, query: str, narrow: bool,
+priv fn fuzzy_rows(rows: Vec<Candidate>, search_bytes: u64, query: str, narrow: bool,
     mut ranks: Vec<FuzzyRank>, mut matches: Vec<u64>) fails { Error } {
     // Keep the work limit on the full source, even when reusing survivors.
     if search_bytes > (256u64 * 1024 * 1024) / query.len() {
@@ -130,7 +130,7 @@ fn fuzzy_rows(rows: Vec<Candidate>, search_bytes: u64, query: str, narrow: bool,
     order_fuzzy(ranks.view_of(), mut matches)
 }
 
-fn order_fuzzy(ranks: [FuzzyRank], mut matches: Vec<u64>) {
+priv fn order_fuzzy(ranks: [FuzzyRank], mut matches: Vec<u64>) {
     matches.clear()
     if ranks.len == 0 { return }
     let min_cost = ranks[0].cost
@@ -174,7 +174,7 @@ fn order_fuzzy(ranks: [FuzzyRank], mut matches: Vec<u64>) {
     }
 }
 
-fn exact_rows(rows: Vec<Candidate>, query: str, narrow: bool, mut matches: Vec<u64>) fails { Error } {
+priv fn exact_rows(rows: Vec<Candidate>, query: str, narrow: bool, mut matches: Vec<u64>) fails { Error } {
     let rule = marrow.search.Query.typed(.Exact, query, .Default)
     let insensitive = try { rule.is_case_insensitive()? } catch {
         marrow.search.SearchError { message } => fail Error { message: message.clone() },
@@ -199,7 +199,7 @@ fn exact_rows(rows: Vec<Candidate>, query: str, narrow: bool, mut matches: Vec<u
     matches.truncate(kept)
 }
 
-fn regex_rows(rows: Vec<Candidate>, query: str, mut matches: Vec<u64>) fails { Error } {
+priv fn regex_rows(rows: Vec<Candidate>, query: str, mut matches: Vec<u64>) fails { Error } {
     let matcher = try { regex.compile_pcre_with(query, regex.PcreOptions { need_captures: false })? } catch {
         regex.Refused { from, why, .. } => fail Error { message: "Invalid filter at byte $from: $why" },
     }
@@ -215,10 +215,10 @@ fn regex_rows(rows: Vec<Candidate>, query: str, mut matches: Vec<u64>) fails { E
     }
 }
 
-struct Trail { source: Source, anchors: Anchors, query: str, mode: marrow.search.Mode }
-struct Anchors { selected: Option<Target>, first: Option<Target>, marks: Vec<Target>, check: bool }
+priv struct Trail { priv source: Source, priv anchors: Anchors, priv query: str, priv mode: marrow.search.Mode }
+priv struct Anchors { priv selected: Option<Target>, priv first: Option<Target>, priv marks: Vec<Target>, priv check: bool }
 
-fn Picker.anchors(p: Picker) -> Anchors {
+pub fn Picker.anchors(p: Picker) -> Anchors {
     if p.restore is .Some(saved) { return saved.clone() }
     let selected = if p.review { p.filtered_cursor } else { p.cursor }
     let first = if p.review { p.filtered_first } else { p.first }
@@ -227,12 +227,12 @@ fn Picker.anchors(p: Picker) -> Anchors {
     Anchors { selected: anchor_at(p, selected), first: anchor_at(p, first), marks: move marks, check: p.anchor_check }
 }
 
-fn anchor_at(p: Picker, i: u64) -> Option<Target> {
+priv fn anchor_at(p: Picker, i: u64) -> Option<Target> {
     let .Some(id) = p.matches.get_cloned(i) else { return .None }
     .Some(p.rows[id].target.clone())
 }
 
-fn Picker.restore_anchors(mut p: Picker) {
+pub fn Picker.restore_anchors(mut p: Picker) {
     let .Some(saved) = std.mem.replace(mut p.restore, Option<Anchors>.None) else { return }
     let selected = ranked_identity(p, saved.selected)
     let first = ranked_identity(p, saved.first)
@@ -255,14 +255,14 @@ fn Picker.restore_anchors(mut p: Picker) {
     }
 }
 
-fn ranked_identity(p: Picker, target: Option<Target>) -> Option<u64> {
+priv fn ranked_identity(p: Picker, target: Option<Target>) -> Option<u64> {
     let .Some(t) = target else { return .None }
     let .Some(id) = unique_id(p.rows, t) else { return .None }
     for i in 0..p.matches.len() { if p.matches[i] == id { return .Some(i) } }
     .None
 }
 
-fn unique_id(rows: Vec<Candidate>, target: Target) -> Option<u64> {
+priv fn unique_id(rows: Vec<Candidate>, target: Target) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..rows.len() {
         if !rows[i].anchor_missing && same_identity(rows[i].target, target) {

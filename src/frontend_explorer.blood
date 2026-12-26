@@ -1,74 +1,71 @@
 namespace marrow.frontend
 
-struct ExplorerTree {
-    tab: marrow.windows.TabId,
-    item: marrow.buffers.Id,
-    root: marrow.explorer.Root,
-    list: marrow.explorer.Listing,
-    git: marrow.explorer.GitSnapshot,
-    expanded: Set<str>,
-    highlighted: str = "",
-    edited: Set<u64> = Set.new(),
-    naming: Option<str> = .None,
+pub struct ExplorerTree {
+    priv tab: marrow.windows.TabId,
+    priv item: marrow.buffers.Id,
+    priv root: marrow.explorer.Root,
+    priv list: marrow.explorer.Listing,
+    priv git: marrow.explorer.GitSnapshot,
+    priv expanded: Set<str>,
+    priv highlighted: str = "",
+    priv edited: Set<u64> = Set.new(),
+    priv naming: Option<str> = .None,
 }
 
 @derive(Copy, Eq)
-struct ExplorerFocus { tab: marrow.windows.TabId, pane: marrow.layout.PaneId, item: marrow.buffers.Id, body: marrow.layout.Area }
+pub struct ExplorerFocus { priv tab: marrow.windows.TabId, priv pane: marrow.layout.PaneId, priv item: marrow.buffers.Id, priv body: marrow.layout.Area }
 
-struct ExplorerUi {
-    trees: Vec<ExplorerTree> = [],
-    serial: u64 = 0,
-    pending: Option<ExplorerIntent> = .None,
-    queued: Option<ExplorerWork> = .None,
-    busy: bool = false,
-    last: Option<ExplorerFocus> = .None,
-    changes_leader: bool = false,
-    review: Option<ExplorerReview> = .None,
-    release_drain: bool = false,
+pub struct ExplorerUi {
+    priv trees: Vec<ExplorerTree> = [],
+    priv requests: marrow.frontend.explorer.Requests = marrow.frontend.explorer.Requests.new(),
+    priv draft_serial: u64 = 0,
+    priv last: Option<ExplorerFocus> = .None,
+    priv changes_leader: bool = false,
+    priv review: Option<ExplorerReview> = .None,
+    priv release_drain: bool = false,
 }
 
 @derive(Copy)
-struct ExplorerLanding { pane: marrow.layout.PaneId, item: marrow.buffers.Id, revision: u64 }
+priv struct ExplorerLanding { priv pane: marrow.layout.PaneId, priv item: marrow.buffers.Id, priv revision: u64 }
 
 @derive(Copy)
-enum ExplorerAction { Show { left: bool }, Update(marrow.buffers.Id), Reveal(marrow.buffers.Id), Open(ExplorerLanding), Apply(marrow.buffers.Id) }
+pub enum ExplorerAction { Show { left: bool }, Update(marrow.buffers.Id), Reveal(marrow.buffers.Id), Open(ExplorerLanding), Apply(marrow.buffers.Id) }
 
-@derive(Copy)
-struct ExplorerIntent {
-    serial: u64,
-    focus: ExplorerFocus,
-    origin: marrow.picker_ui.Origin,
-    action: ExplorerAction,
+pub struct ExplorerIntent {
+    pub serial: u64,
+    pub focus: ExplorerFocus,
+    pub origin: marrow.windows.DocumentOrigin,
+    pub action: ExplorerAction,
 }
 
-fn ExplorerIntent.passive(intent: ExplorerIntent) -> bool { intent.action is .Reveal(_) }
+pub fn ExplorerIntent.passive(intent: ExplorerIntent) -> bool { intent.action is .Reveal(_) }
 
-fn ExplorerUi.index(ui: ExplorerUi, id: marrow.buffers.Id) -> Option<u64> {
+pub fn ExplorerUi.index(ui: ExplorerUi, id: marrow.buffers.Id) -> Option<u64> {
     for i in 0..ui.trees.len() { if ui.trees[i].item == id { return .Some(i) } }
     .None
 }
 
-fn ExplorerUi.forget(mut ui: ExplorerUi, id: marrow.buffers.Id) {
+pub fn ExplorerUi.forget(mut ui: ExplorerUi, id: marrow.buffers.Id) {
     if ui.index(id) is .Some(i) { let _ = ui.trees.try_remove(i) }
 }
 
-fn ExplorerUi.applying(ui: ExplorerUi) -> bool {
-    ui.pending is .Some(intent) && intent.action is .Apply(_)
+pub fn ExplorerUi.applying(ui: ExplorerUi) -> bool {
+    ui.requests.pending is .Some(intent) && intent.action is .Apply(_)
 }
 
-fn ExplorerUi.approval_wait(ui: ExplorerUi) -> bool {
+pub fn ExplorerUi.approval_wait(ui: ExplorerUi) -> bool {
     ui.release_drain || (ui.review is .Some(review) && review.consent is .Drain | .Approved)
 }
 
-fn ExplorerUi.deadline(ui: ExplorerUi, now: u64) -> u64 {
-    if ui.busy || ui.pending.is_some() { now + EXPLORER_POLL_NS } else { 0 }
+pub fn ExplorerUi.deadline(ui: ExplorerUi, now: u64) -> u64 {
+    if ui.requests.active() { now + EXPLORER_POLL_NS } else { 0 }
 }
 
-fn Session.explorer_focus(s: Session, body: marrow.layout.Area) -> ExplorerFocus {
+pub fn Session.explorer_focus(s: Session, body: marrow.layout.Area) -> ExplorerFocus {
     ExplorerFocus { tab: s.workspace.active_tab(), pane: s.active.pane, item: s.active.id, body }
 }
 
-fn Session.project_explorer(s: Session) -> Option<u64> {
+pub fn Session.project_explorer(s: Session) -> Option<u64> {
     if s.explorer.trees.is_empty() { return .None }
     if s.explorer.index(s.active.id) is .Some(i) { return .Some(i) }
     if s.workspace.explorer_sidebar() is .Some(pane) && s.workspace.window(pane) is .Some(window) &&
@@ -81,7 +78,7 @@ fn Session.project_explorer(s: Session) -> Option<u64> {
     .None
 }
 
-fn Session.visible_explorer(s: Session, body: marrow.layout.Area) -> Option<u64> {
+pub fn Session.visible_explorer(s: Session, body: marrow.layout.Area) -> Option<u64> {
     let geometry = s.workspace.geometry(body)
     let sidebar = s.workspace.explorer_sidebar()
     let first: Option<u64> = .None
@@ -95,29 +92,18 @@ fn Session.visible_explorer(s: Session, body: marrow.layout.Area) -> Option<u64>
     first
 }
 
-fn Session.queue_explorer(mut s: Session, move job: ExplorerJob, action: ExplorerAction, body: marrow.layout.Area, now: u64) {
-    s.explorer.serial += 1
-    let serial = s.explorer.serial
-    s.explorer.pending = .Some(ExplorerIntent { serial, action, focus: s.explorer_focus(body), origin: s.picker_origin() })
-    s.explorer.queued = .Some(ExplorerWork { serial, job: move job })
+pub fn Session.queue_explorer(mut s: Session, move job: ExplorerJob, action: ExplorerAction, body: marrow.layout.Area, now: u64) {
+    s.explorer.requests.queue(move job, action, s.explorer_focus(body), s.document_origin())
     if !(action is .Reveal(_) | .Apply(_)) { s.notify("Reading Explorer…", now) }
 }
 
-fn Session.cancel_explorer(mut s: Session, now: u64) {
-    if s.explorer.applying() {
-        // A queued Apply has not entered the worker. Once handed off, do
-        // not lose its report or pretend an irreversible call can cancel.
-        if s.explorer.queued.is_none() { return }
-        s.explorer.release_drain = true
-    }
-    if s.explorer.pending is .Some(intent) {
-        if !intent.passive() { s.recall_notice("Explorer request canceled", now) }
-        s.explorer.pending = .None
-        s.explorer.queued = .None
-    }
+pub fn Session.cancel_explorer(mut s: Session, now: u64) {
+    let .Some(intent) = s.explorer.requests.cancel() else { return }
+    if intent.action is .Apply(_) { s.explorer.release_drain = true }
+    if !intent.passive() { s.recall_notice("Explorer request canceled", now) }
 }
 
-fn Session.explore(mut s: Session, left: bool, launch: str, body: marrow.layout.Area, now: u64) {
+pub fn Session.explore(mut s: Session, left: bool, launch: str, body: marrow.layout.Area, now: u64) {
     let facts = s.project_facts(launch)
     // Opening from a file should follow that file's checkout, not the old
     // sidebar's root; a pin always wins. On a non-file item reuse its scope.
@@ -127,7 +113,7 @@ fn Session.explore(mut s: Session, left: bool, launch: str, body: marrow.layout.
     s.queue_explorer(.Resolve(move facts), .Show { left }, body, now)
 }
 
-fn Session.explorer_refresh(mut s: Session, discard: bool, body: marrow.layout.Area, now: u64) {
+pub fn Session.explorer_refresh(mut s: Session, discard: bool, body: marrow.layout.Area, now: u64) {
     let .Some(i) = s.explorer.index(s.active.id) else { return }
     let tree = s.explorer.trees[i]
     if !discard && !tree.edited.is_empty() { s.recall_notice("Explorer has a pending plan · :w review · :e! discard", now); return }
@@ -135,7 +121,7 @@ fn Session.explorer_refresh(mut s: Session, discard: bool, body: marrow.layout.A
     s.queue_explorer(.Scan(move request), .Update(s.active.id), body, now)
 }
 
-fn Session.explorer_right(s: Session, body: marrow.layout.Area) -> Option<marrow.layout.PaneId> {
+pub fn Session.explorer_right(s: Session, body: marrow.layout.Area) -> Option<marrow.layout.PaneId> {
     let geometry = s.workspace.geometry(body)
     let area = pane_area(geometry, s.active.pane)?
     let caret = s.focus_caret(body)
@@ -153,7 +139,7 @@ fn Session.explorer_right(s: Session, body: marrow.layout.Area) -> Option<marrow
     best
 }
 
-fn Session.explorer_enter(mut s: Session, body: marrow.layout.Area, now: u64) {
+pub fn Session.explorer_enter(mut s: Session, body: marrow.layout.Area, now: u64) {
     let .Some(i) = s.explorer.index(s.active.id) else { return }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let row = buffer.editor().source().line_of(buffer.editor().cursor())
@@ -183,7 +169,7 @@ fn Session.explorer_enter(mut s: Session, body: marrow.layout.Area, now: u64) {
     s.queue_explorer(.Open { file: move file, live }, .Open(landing), body, now)
 }
 
-fn Session.explorer_gf(mut s: Session, now: u64) {
+pub fn Session.explorer_gf(mut s: Session, now: u64) {
     let .Some(i) = s.explorer.index(s.active.id) else { return }
     let tree = s.explorer.trees[i]
     let .Some(row) = tree.list.row(tree.highlighted) else { s.recall_notice("No file revealed in Explorer", now); return }
@@ -192,10 +178,10 @@ fn Session.explorer_gf(mut s: Session, now: u64) {
     s.land_navigation(marrow.windows.Visit { item: s.active.id, position: marrow.windows.Position { cursor: start } })
 }
 
-fn Session.explorer_follow_focus(mut s: Session, t: TerminalUi) -> bool {
+pub fn Session.explorer_follow_focus(mut s: Session, t: TerminalUi) -> bool {
     if s.explorer.trees.is_empty() || t.jobs.focused().is_some() || s.workspace.quickfix().focused || s.diff_list_focused() ||
         s.picker.active() || s.command.is_some() || s.search.prompt.is_some() || s.close_ui.review.is_some() ||
-        s.explorer.pending.is_some() || s.explorer.review.is_some() { return false }
+        s.explorer.requests.pending.is_some() || s.explorer.review.is_some() { return false }
     let focus = s.explorer_focus(t.frame)
     if s.explorer.last == .Some(focus) { return false }
     s.explorer.last = .Some(focus)

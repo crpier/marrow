@@ -1,18 +1,18 @@
 namespace marrow.frontend
 
-fn Session.active_source_outline(s: Session) -> Option<MarkdownSource> {
+pub fn Session.active_source_outline(s: Session) -> Option<MarkdownSource> {
     let buffer = s.buffers.get(s.active.id)?
     if !buffer.markdown_source() || s.active_diff().is_some() { return .None }
     .Some(MarkdownSource { id: s.active.id, revision: buffer.revision() })
 }
 
-fn Session.outline_space(s: Session) -> Option<marrow.markdown.Space> {
+pub fn Session.outline_space(s: Session) -> Option<marrow.markdown.Space> {
     if s.markdown_active() { .Some(.Rendered) }
     else if s.active_source_outline().is_some() { .Some(.Source) }
     else { .None }
 }
 
-fn Session.current_headings(s: Session, space: marrow.markdown.Space) -> Option<[marrow.markdown.Heading]> from { s } {
+pub fn Session.current_headings(s: Session, space: marrow.markdown.Space) -> Option<[marrow.markdown.Heading]> from { s } {
     if space is .Rendered {
         let i = s.markdown.by_reader(s.active.id)?
         return .Some(s.markdown.readers[i].metadata.headings.view_of())
@@ -27,31 +27,31 @@ fn Session.current_headings(s: Session, space: marrow.markdown.Space) -> Option<
     .None
 }
 
-fn Session.markdown_source_error(s: Session) -> Option<marrow.markdown.TooLarge> {
+pub fn Session.markdown_source_error(s: Session) -> Option<marrow.markdown.TooLarge> {
     if s.markdown.outline is .Some(cache) && s.active_source_outline() == .Some(cache.source) && cache.result is .Err(err) {
         .Some(err)
     } else { .None }
 }
 
-fn markdown_limit(err: marrow.markdown.TooLarge) -> str { "Markdown outline exceeds ${err.limit / 1024} KiB" }
+priv fn markdown_limit(err: marrow.markdown.TooLarge) -> str { "Markdown outline exceeds ${err.limit / 1024} KiB" }
 
-fn Session.open_markdown_outline(mut s: Session, now: u64) {
+pub fn Session.open_markdown_outline(mut s: Session, now: u64) {
     if s.outline_space().is_none() { return }
     s.begin_picker_input(now)
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     let .Some(item) = origin.item else { return }
     let work = s.picker.control.begin(.MarkdownHeadings(marrow.picker.HeadingOwner { pane: origin.pane, item }), origin)
     s.queue_markdown_outline(work.ticket)
 }
 
-fn Session.queue_markdown_outline(mut s: Session, ticket: marrow.picker.Ticket) {
-    s.markdown.pick = .Some(MarkdownPick { origin: s.picker_origin(), ticket })
+pub fn Session.queue_markdown_outline(mut s: Session, ticket: marrow.picker.Ticket) {
+    s.markdown.pick = .Some(MarkdownPick { origin: s.document_origin(), ticket })
     let _ = s.fill_markdown_picker()
 }
 
-fn Session.fill_markdown_picker(mut s: Session) -> bool {
+pub fn Session.fill_markdown_picker(mut s: Session) -> bool {
     let .Some(pick) = s.markdown.pick else { return false }
-    if pick.origin != s.picker_origin() || s.outline_space().is_none() {
+    if !pick.origin.same_caret(s.document_origin()) || s.outline_space().is_none() {
         s.markdown.pick = .None
         return s.picker.control.reject(pick.ticket, "Markdown window changed; reopen the outline")
     }
@@ -73,7 +73,7 @@ fn Session.fill_markdown_picker(mut s: Session) -> bool {
 
 priv fn heading_label(h: marrow.markdown.Heading) -> str { "H${h.level}  ${h.title}" }
 
-fn heading_rows(headings: [marrow.markdown.Heading], space: marrow.markdown.Space, item: marrow.buffers.Id,
+priv fn heading_rows(headings: [marrow.markdown.Heading], space: marrow.markdown.Space, item: marrow.buffers.Id,
     revision: u64) -> Vec<marrow.picker.Candidate> {
     let seen = Set.new<str>()
     let repeated = Set.new<str>()
@@ -94,7 +94,7 @@ fn heading_rows(headings: [marrow.markdown.Heading], space: marrow.markdown.Spac
     move rows
 }
 
-fn Session.markdown_trail(s: Session, cursor: u64) -> str {
+pub fn Session.markdown_trail(s: Session, cursor: u64) -> str {
     let .Some(space) = s.outline_space() else { return "" }
     let .Some(headings) = s.current_headings(space) else { return "" }
     let trail = ""
@@ -111,7 +111,7 @@ fn Session.markdown_trail(s: Session, cursor: u64) -> str {
     trail
 }
 
-fn Session.open_picked_heading(mut s: Session, plan: marrow.picker.OpenPlan, now: u64) fails { marrow.picker.Error } {
+pub fn Session.open_picked_heading(mut s: Session, plan: marrow.picker.OpenPlan, now: u64) fails { marrow.picker.Error } {
     let targets = plan.targets()
     if plan.mode != .Current || targets.len != 1 { fail picker_open_error("Choose one heading in the original window") }
     let .Heading(heading) = targets[0] else { fail picker_open_error("Not a Markdown heading") }

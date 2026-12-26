@@ -1,10 +1,10 @@
 namespace marrow.search
 
-const MAX_PATTERN_BYTES: u64 = 4096
-const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024
-const MAX_HITS: u64 = 250000
-const MAX_FUZZY_WORK: u64 = 64 * 1024 * 1024
-const WORD_ATOM: str = "[\\p{L}\\p{N}\\p{M}_]"
+pub const MAX_PATTERN_BYTES: u64 = 4096
+pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_HITS: u64 = 250000
+priv const MAX_FUZZY_WORK: u64 = 64 * 1024 * 1024
+priv const WORD_ATOM: str = "[\\p{L}\\p{N}\\p{M}_]"
 
 /// Half-open UTF-8 byte range; an empty regex match has start == end.
 @derive(Copy, Eq)
@@ -40,18 +40,15 @@ pub fn Query.literal(text: str) -> Query {
 }
 
 pub fn Query.text(q: Query) -> view str { q.text }
-pub fn Query.mode(q: Query) -> Mode { q.mode }
-pub fn Query.casing(q: Query) -> Case { q.casing }
-
 pub struct SearchError { pub message: str }
 
-fn enforce_limits(document_bytes: u64, pattern: str) fails { SearchError } {
+pub fn enforce_limits(document_bytes: u64, pattern: str) fails { SearchError } {
     if document_bytes > MAX_DOCUMENT_BYTES || pattern.len() > MAX_PATTERN_BYTES {
         fail SearchError { message: "Search limited to 4 KiB patterns and 16 MiB documents" }
     }
 }
 
-fn Query.exact_text(q: Query) -> view str {
+pub fn Query.exact_text(q: Query) -> view str {
     if !q.verbatim && q.text.starts_with("\\\\C") { return q.text[1..q.text.len()] }
     if !q.verbatim && q.text.starts_with("\\C") { return q.text[2..q.text.len()] }
     q.text
@@ -80,7 +77,7 @@ pub fn Query.is_case_insensitive(q: Query) -> bool fails { SearchError } {
     })
 }
 
-fn quote_literal(text: str) -> str {
+priv fn quote_literal(text: str) -> str {
     let pattern = std.text.with_capacity(text.len())
     for c in text.chars() {
         if c < 128 && "\\.^$|?*+()[]{}".contains(std.text.from_scalar(c)) {
@@ -91,7 +88,7 @@ fn quote_literal(text: str) -> str {
     move pattern
 }
 
-fn compile_pattern(pattern: str, options: regex.PcreOptions) -> regex.PcreMatcher fails { SearchError } {
+priv fn compile_pattern(pattern: str, options: regex.PcreOptions) -> regex.PcreMatcher fails { SearchError } {
     try {
         regex.compile_pcre_with(pattern, options)?
     } catch {
@@ -100,15 +97,15 @@ fn compile_pattern(pattern: str, options: regex.PcreOptions) -> regex.PcreMatche
 }
 
 /// Regex engine shared by local scan and per-line substitution.
-struct PatternScan {
-    matcher: regex.PcreMatcher,
-    scratch: regex.PcreScratch,
+pub struct PatternScan {
+    priv matcher: regex.PcreMatcher,
+    priv scratch: regex.PcreScratch,
 }
 
 @derive(Copy)
-enum RegexSubject { Buffer, Line }
+priv enum RegexSubject { Buffer, Line }
 
-fn PatternScan.new(pattern: str, insensitive: bool, subject: RegexSubject) -> PatternScan fails { SearchError } {
+pub fn PatternScan.new(pattern: str, insensitive: bool, subject: RegexSubject) -> PatternScan fails { SearchError } {
     let matcher = compile_pattern(pattern, regex.PcreOptions {
         case_insensitive: insensitive, multi_line: subject is .Buffer, crlf: true, need_captures: false,
     })?
@@ -116,7 +113,7 @@ fn PatternScan.new(pattern: str, insensitive: bool, subject: RegexSubject) -> Pa
     PatternScan { matcher: move matcher, scratch: move scratch }
 }
 
-fn PatternScan.find(mut scan: PatternScan, text: str, at: u64) -> Option<Span> fails { SearchError } {
+pub fn PatternScan.find(mut scan: PatternScan, text: str, at: u64) -> Option<Span> fails { SearchError } {
     let raw = try { scan.matcher.try_find_at_scratch(text, at, mut scan.scratch)? } catch {
         regex.MatchLimitExceeded {} => fail SearchError { message: "Search exceeded regex work limit" },
     }
@@ -131,24 +128,24 @@ fn PatternScan.find(mut scan: PatternScan, text: str, at: u64) -> Option<Span> f
 // A zero-width match consumes no text. Progress by one scalar without changing the subject;
 // lookbehind and anchors must still see the bytes before the scan offset. Blood 0.0.19 has
 // no PCRE2_ANCHORED | PCRE2_NOTEMPTY_ATSTART retry for a nonempty alternative at that offset.
-fn next_match_offset(text: str, hit: Span) -> u64 {
+priv fn next_match_offset(text: str, hit: Span) -> u64 {
     if hit.end != hit.start { return hit.end }
     if hit.end == text.len() { return text.len() + 1 }
     hit.end + std.text.decode_char(text, hit.end).len
 }
 
-fn Query.pattern(q: Query) -> str {
+pub fn Query.pattern(q: Query) -> str {
     if q.mode == .Regex { return q.text.clone() }
     let literal = quote_literal(q.exact_text())
     if q.keyword { return "(?<!${WORD_ATOM})${literal}(?!${WORD_ATOM})" }
     move literal
 }
 
-fn check_hit_limit(size: u64) fails { SearchError } {
+priv fn check_hit_limit(size: u64) fails { SearchError } {
     if size >= MAX_HITS { fail SearchError { message: "Search exceeded 250,000 matches" } }
 }
 
-fn literal_hits(needle: str, text: str) -> Vec<Span> fails { SearchError } {
+priv fn literal_hits(needle: str, text: str) -> Vec<Span> fails { SearchError } {
     let hits: Vec<Span> = []
     let at = 0u64
     while at < text.len() {
@@ -160,13 +157,13 @@ fn literal_hits(needle: str, text: str) -> Vec<Span> fails { SearchError } {
     move hits
 }
 
-struct Hits {
-    spans: Vec<Span> = [], // buffer order, also for ranked hits
-    order: Vec<u64> = [],  // rank to span index; empty for unranked hits
-    ranks: Vec<u64> = [],  // span index to rank
+pub struct Hits {
+    priv spans: Vec<Span> = [], // buffer order, also for ranked hits
+    priv order: Vec<u64> = [],  // rank to span index; empty for unranked hits
+    priv ranks: Vec<u64> = [],  // span index to rank
 }
 
-fn Query.scan(q: Query, text: str) -> Hits fails { SearchError } {
+pub fn Query.scan(q: Query, text: str) -> Hits fails { SearchError } {
     enforce_limits(text.len(), q.text)?
     if q.text.is_empty() || (q.mode == .Exact && q.exact_text().is_empty()) { return Hits {} }
     let insensitive = q.is_case_insensitive()?
@@ -194,30 +191,30 @@ fn Query.scan(q: Query, text: str) -> Hits fails { SearchError } {
 
 // Logical rows split on LF, omit the CR from CRLF, and preserve a lone CR as text.
 @derive(Copy)
-struct Row { start: u64, end: u64, next: u64 }
+priv struct Row { priv start: u64, priv end: u64, priv next: u64 }
 
-fn row_at(text: str, start: u64) -> Row {
+priv fn row_at(text: str, start: u64) -> Row {
     let lf = std.text.find_byte_in(text, start, text.len(), '\n')
     if lf == text.len() { return Row { start, end: lf, next: lf + 1 } }
     let end = if lf > start && text.byte(lf - 1) == '\r' { lf - 1 } else { lf }
     Row { start, end, next: lf + 1 }
 }
 
-fn containing_row(text: str, cursor: u64) -> Row {
+priv fn containing_row(text: str, cursor: u64) -> Row {
     let bytes: [u8] = text
     let at = std.num.min(cursor, text.len())
     let start = if std.bytes.rfind_byte(bytes[0..at], '\n') is .Some(lf) { lf + 1 } else { 0u64 }
     row_at(text, start)
 }
 
-fn grapheme_floor(text: str, offset: u64) -> u64 {
+priv fn grapheme_floor(text: str, offset: u64) -> u64 {
     let at = text.floor_char_boundary(offset)
     if at == 0 || at == text.len() { return at }
     let previous = text.prev_grapheme(at)
     if text.next_grapheme(previous) > at { previous } else { at }
 }
 
-fn normal_search_cursor(text: str, offset: u64) -> u64 {
+priv fn normal_search_cursor(text: str, offset: u64) -> u64 {
     let at = grapheme_floor(text, offset)
     if at == 0 || text.byte(at - 1) == '\n' { return at }
     if at == text.len() || text.byte(at) == '\n'
@@ -227,7 +224,7 @@ fn normal_search_cursor(text: str, offset: u64) -> u64 {
     at
 }
 
-fn word_class(text: str, at: u64) -> u8 {
+priv fn word_class(text: str, at: u64) -> u8 {
     let c = std.text.decode_char(text, at).c
     if std.text.is_whitespace(c) { 0 }
     else if std.text.is_alphanumeric(c) || c == 95u32 { 1 }
@@ -235,7 +232,7 @@ fn word_class(text: str, at: u64) -> u8 {
 }
 
 /// Prefer the keyword containing or following the caret; fall back to punctuation on this row.
-fn word_at(text: str, cursor: u64) -> Option<(Query, u64)> {
+priv fn word_at(text: str, cursor: u64) -> Option<(Query, u64)> {
     let row = containing_row(text, cursor)
     let at = row.start
     let punctuation: Option<Span> = .None
@@ -256,15 +253,15 @@ fn word_at(text: str, cursor: u64) -> Option<(Query, u64)> {
 
 // The first-party fuzzy scorer aligns scalar units. Encode exceptional graphemes as one
 // private-use scalar so e.g. 👩‍💻 cannot partially align with 👩‍🚀, nor e with e + acute.
-const TOKEN_BASE: u32 = 0xF0000
-const TOKEN_MISS: u32 = 0xFFFFD
+priv const TOKEN_BASE: u32 = 0xF0000
+priv const TOKEN_MISS: u32 = 0xFFFFD
 
-fn needs_token(text: str, start: u64, end: u64) -> bool {
+priv fn needs_token(text: str, start: u64, end: u64) -> bool {
     let scalar = std.text.decode_char(text, start)
     scalar.len != end - start || (scalar.c >= TOKEN_BASE && scalar.c <= TOKEN_MISS)
 }
 
-fn token_key(cluster: view str, insensitive: bool) -> str from {} {
+priv fn token_key(cluster: view str, insensitive: bool) -> str from {} {
     if !insensitive { return cluster.to_owned() }
     let key = std.text.with_capacity(cluster.len())
     let at = 0u64
@@ -276,7 +273,7 @@ fn token_key(cluster: view str, insensitive: bool) -> str from {} {
     move key
 }
 
-fn encode_needle(needle: str, insensitive: bool, mut tokens: Map<str, u32>) -> str {
+priv fn encode_needle(needle: str, insensitive: bool, mut tokens: Map<str, u32>) -> str {
     if needle.is_ascii() { return needle.clone() }
     let encoded = std.text.with_capacity(needle.len())
     let start = 0u64
@@ -300,9 +297,9 @@ fn encode_needle(needle: str, insensitive: bool, mut tokens: Map<str, u32>) -> s
 }
 
 @derive(Copy)
-struct Checkpoint { encoded: u64, original: u64 }
+priv struct Checkpoint { priv encoded: u64, priv original: u64 }
 
-fn encode_line(line: str, insensitive: bool, tokens: Map<str, u32>, mut points: Vec<Checkpoint>) -> str {
+priv fn encode_line(line: str, insensitive: bool, tokens: Map<str, u32>, mut points: Vec<Checkpoint>) -> str {
     let encoded = std.text.with_capacity(line.len())
     let start = 0u64
     while start < line.len() {
@@ -321,7 +318,7 @@ fn encode_line(line: str, insensitive: bool, tokens: Map<str, u32>, mut points: 
     move encoded
 }
 
-fn original_offset(points: Vec<Checkpoint>, at: u64) -> u64 {
+priv fn original_offset(points: Vec<Checkpoint>, at: u64) -> u64 {
     let low = 0u64
     let high = points.len()
     while low < high {
@@ -334,19 +331,19 @@ fn original_offset(points: Vec<Checkpoint>, at: u64) -> u64 {
 }
 
 @derive(Copy)
-struct Scored { span: Span, score: i64 }
+priv struct Scored { priv span: Span, priv score: i64 }
 
-struct FuzzyScan {
-    matcher: fuzzy.Matcher,
-    needle: str,
-    fold: fuzzy.CaseFold,
-    scored: Vec<Scored> = [],
-    segments: Vec<Span> = [],
-    positions: Vec<u64> = [],
-    budget: u64 = MAX_FUZZY_WORK,
+pub struct FuzzyScan {
+    priv matcher: fuzzy.Matcher,
+    priv needle: str,
+    priv fold: fuzzy.CaseFold,
+    priv scored: Vec<Scored> = [],
+    priv segments: Vec<Span> = [],
+    priv positions: Vec<u64> = [],
+    priv budget: u64 = MAX_FUZZY_WORK,
 }
 
-fn FuzzyScan.line(mut scan: FuzzyScan, line: str, base: u64, points: Vec<Checkpoint>) fails { SearchError } {
+pub fn FuzzyScan.line(mut scan: FuzzyScan, line: str, base: u64, points: Vec<Checkpoint>) fails { SearchError } {
     scan.segments.push(Span { start: 0, end: line.len() })
     while !scan.segments.is_empty() {
         let part = scan.segments.pop() ?? break
@@ -370,7 +367,7 @@ fn FuzzyScan.line(mut scan: FuzzyScan, line: str, base: u64, points: Vec<Checkpo
     }
 }
 
-fn fuzzy_hits(query: str, text: str, insensitive: bool) -> Hits fails { SearchError } {
+priv fn fuzzy_hits(query: str, text: str, insensitive: bool) -> Hits fails { SearchError } {
     let tokens: Map<str, u32> = Map.new()
     let needle = encode_needle(query, insensitive, mut tokens)
     let scan = FuzzyScan {

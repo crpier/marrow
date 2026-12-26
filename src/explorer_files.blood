@@ -1,19 +1,19 @@
 namespace marrow.explorer
 
-const ENTRY_BUDGET: u64 = 32768
-const SCAN_NS: u64 = 2_000_000_000
+priv const ENTRY_BUDGET: u64 = 32768
+priv const SCAN_NS: u64 = 2_000_000_000
 
-fn identity(stat: std.sys.CStat) -> Identity {
+priv fn identity(stat: std.sys.CStat) -> Identity {
     Identity { device: std.sys.stat_dev(stat), inode: std.sys.stat_ino(stat) }
 }
 
-fn dir_identity(dir: std.os.DirFd) -> Identity needs { std.os.Libc } fails { std.os.Errno } {
+pub fn dir_identity(dir: std.os.DirFd) -> Identity needs { std.os.Libc } fails { std.os.Errno } {
     identity(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)
 }
 
 // Walk from a trusted descriptor. Neither realpath nor a stat followed by an
 // absolute-path open can enforce no symlink traversal through all parents.
-fn descend(from_dir: std.os.DirFd, parts: [view str]) -> std.os.DirFd from {}
+priv fn descend(from_dir: std.os.DirFd, parts: [view str]) -> std.os.DirFd from {}
     needs { std.os.Libc } fails { std.os.Errno, Error }
 {
     if parts.len == 0 { return from_dir.open_dir_at_nofollow(".")? }
@@ -24,7 +24,7 @@ fn descend(from_dir: std.os.DirFd, parts: [view str]) -> std.os.DirFd from {}
     descend(next, parts[1..])?
 }
 
-fn pin_root(path: str) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno, Error } {
+pub fn pin_root(path: str) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno, Error } {
     if !path.starts_with("/") || path.len() > PATH_LIMIT { fail path_error() }
     let base = std.os.DirFd.open_dir_nofollow("/")?
     if path == "/" { return move base }
@@ -35,7 +35,7 @@ fn pin_root(path: str) -> std.os.DirFd from {} needs { std.os.Libc } fails { std
     descend(base, parts.view_of())?
 }
 
-fn Root.resolve(facts: marrow.project.Facts) -> Root
+pub fn Root.resolve(facts: marrow.project.Facts) -> Root
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { Error }
 {
     try {
@@ -47,19 +47,19 @@ fn Root.resolve(facts: marrow.project.Facts) -> Root
         std.os.Errno { .. } => fail path_error(), _ => ? }
 }
 
-fn Root.pin(root: Root) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno, Error } {
+pub fn Root.pin(root: Root) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno, Error } {
     let dir = pin_root(root.path())?
     errdefer std.os.DirFd.close_quiet(move dir)
     if dir_identity(dir)? != root.identity { fail path_error() }
     move dir
 }
 
-fn Root.check(root: Root) needs { std.os.Libc } fails { Error } {
+pub fn Root.check(root: Root) needs { std.os.Libc } fails { Error } {
     try { std.os.DirFd.close_quiet(move root.pin()?) }
     catch { std.os.Errno { .. } => fail path_error(), _ => ? }
 }
 
-fn pin_branch(root: Root, folder: Entry) -> std.os.DirFd from {}
+priv fn pin_branch(root: Root, folder: Entry) -> std.os.DirFd from {}
     needs { std.os.Libc } fails { std.os.Errno, Error }
 {
     if !folder.directory || !safe_relative(folder.path) { fail path_error() }
@@ -75,12 +75,12 @@ fn pin_branch(root: Root, folder: Entry) -> std.os.DirFd from {}
     move child
 }
 
-fn check_branch(root: Root, folder: Entry) needs { std.os.Libc } fails { Error } {
+pub fn check_branch(root: Root, folder: Entry) needs { std.os.Libc } fails { Error } {
     try { std.os.DirFd.close_quiet(move pin_branch(root, folder)?) }
     catch { std.os.Errno { .. } => fail path_error(), _ => ? }
 }
 
-fn scan_branch(root: Root, folder: Entry, expanded: Set<str>) -> Vec<Entry>
+pub fn scan_branch(root: Root, folder: Entry, expanded: Set<str>) -> Vec<Entry>
     needs { std.os.Libc, std.sys.Clock } fails { Error }
 {
     try {
@@ -95,13 +95,13 @@ fn scan_branch(root: Root, folder: Entry, expanded: Set<str>) -> Vec<Entry>
     } catch { std.os.Errno { .. } => fail path_error(), _ => ? }
 }
 
-struct Scan {
-    entries: Vec<Entry> = [],
-    seen: u64 = 0,
-    deadline: u64,
+priv struct Scan {
+    priv entries: Vec<Entry> = [],
+    priv seen: u64 = 0,
+    priv deadline: u64,
 }
 
-fn scan(root: Root, expanded: Set<str>, focus: str, git: Option<view GitSnapshot>) -> Vec<Entry>
+pub fn scan(root: Root, expanded: Set<str>, focus: str, git: Option<view GitSnapshot>) -> Vec<Entry>
     needs { std.os.Libc, std.sys.Clock } fails { Error }
 {
     try {
@@ -114,7 +114,7 @@ fn scan(root: Root, expanded: Set<str>, focus: str, git: Option<view GitSnapshot
     } catch { std.os.Errno { code } => fail Error { message: "Explorer directory read: ${std.sys.io_of(code, "").kind.message()}" }, _ => ? }
 }
 
-fn Scan.folder(mut work: Scan, dir: std.os.DirFd, prefix: str, depth: u64, expanded: Set<str>, focus: str,
+priv fn Scan.folder(mut work: Scan, dir: std.os.DirFd, prefix: str, depth: u64, expanded: Set<str>, focus: str,
     git: Option<view GitSnapshot>) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Error }
 {
     let raw = std.bytes.Bytes.with_capacity(8192)
@@ -160,7 +160,7 @@ fn Scan.folder(mut work: Scan, dir: std.os.DirFd, prefix: str, depth: u64, expan
     }
 }
 
-fn File.pin(file: File) -> std.os.Fd from {} needs { std.os.Libc } fails { Error, std.os.Errno } {
+pub fn File.pin(file: File) -> std.os.Fd from {} needs { std.os.Libc } fails { Error, std.os.Errno } {
     if file.entry.directory || !safe_relative(file.entry.path) { fail path_error() }
     let root = file.root.pin()?
     defer std.os.DirFd.close_quiet(move root)
@@ -171,11 +171,11 @@ fn File.pin(file: File) -> std.os.Fd from {} needs { std.os.Libc } fails { Error
     parent.open_at_bytes(file.entry.name(), marrow.files.LINUX_O_PATH | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
 }
 
-struct File { root: Root, entry: Entry }
+pub struct File { pub root: Root, pub entry: Entry }
 
-fn File.path(file: File) -> str { absolute(file.root.path(), file.entry.path) }
+pub fn File.path(file: File) -> str { absolute(file.root.path(), file.entry.path) }
 
-fn File.observe(file: File) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn File.observe(file: File) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
     try {
         if std.os.linux() {
             let fd = file.pin()?
@@ -194,14 +194,14 @@ fn File.observe(file: File) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fa
     } catch { std.os.Errno { .. } | std.sys.IoError { .. } => fail path_error(), _ => ? }
 }
 
-fn File.check_stat(file: File, st: std.sys.Stat) -> std.sys.Stat fails { Error } {
+priv fn File.check_stat(file: File, st: std.sys.Stat) -> std.sys.Stat fails { Error } {
     if st.kind != .File || st.file_id().is_none() || st.dev != file.entry.identity.device || st.inode != file.entry.identity.inode {
         fail path_error()
     }
     st
 }
 
-fn File.read(file: File, observed: std.sys.Stat) -> marrow.files.File needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn File.read(file: File, observed: std.sys.Stat) -> marrow.files.File needs { std.sys.Fs, std.os.Libc } fails { Error } {
     if !std.os.linux() { fail Error { message: "Safe Explorer file reads require Linux procfs" } }
     try {
         let fd = file.pin()?

@@ -1,32 +1,31 @@
 namespace marrow.frontend
 
-fn Session.new(move buffers: marrow.buffers.Store, id: marrow.buffers.Id) -> Session {
+pub fn Session.new(move buffers: marrow.buffers.Store, id: marrow.buffers.Id) -> Session {
     let buffer = buffers.get(id)
     let cursor = if buffer is .Some(entry) { entry.editor().cursor() } else { 0 }
     let workspace = marrow.windows.Workspace.new(marrow.windows.Visit { item: id,
         position: marrow.windows.Position { cursor } })
-    let active = active_document(workspace.active())
+    let active = workspace.active().active_document()
     Session { buffers: move buffers, workspace: move workspace, active }
 }
 
-fn active_document(window: marrow.windows.Window) -> ActiveDocument {
-    ActiveDocument { pane: window.id, id: window.current.item, viewport: window.current.position.viewport }
+pub fn Session.document_origin(s: Session) -> marrow.windows.DocumentOrigin {
+    s.active.capture(s.buffers)
 }
 
-fn Session.document_cursor(s: Session) -> u64 {
+pub fn Session.document_cursor(s: Session) -> u64 {
     if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().cursor() } else { 0 }
 }
 
-fn Session.document_mode(s: Session) -> marrow.editing.Mode {
+pub fn Session.document_mode(s: Session) -> marrow.editing.Mode {
     if s.buffers.get(s.active.id) is .Some(buffer) { buffer.editor().mode() } else { .Normal }
 }
 
-fn Session.park_document(mut s: Session) {
-    let cursor = s.document_cursor()
-    let _ = s.workspace.set_position(s.active.pane, marrow.windows.Position { cursor, viewport: s.active.viewport })
+pub fn Session.park_document(mut s: Session) {
+    let _ = s.workspace.park(s.active, s.buffers)
 }
 
-fn Session.prepare_workspace(mut s: Session) {
+pub fn Session.prepare_workspace(mut s: Session) {
     s.prefix_help = .None
     s.cancel_search()
     if s.review is .Some(review) { s.restore_origin(review.origin) }
@@ -36,24 +35,36 @@ fn Session.prepare_workspace(mut s: Session) {
     s.workspace.park_markdown()
 }
 
-fn Session.activate_document(mut s: Session) {
+pub fn Session.activate_document(mut s: Session) {
     let window = s.workspace.active()
     if window.id == s.active.pane && window.current.item == s.active.id { return }
     s.yank = .None
-    if s.item_prefix == 'z' { s.cancel_viewport_chord() }
-    if s.explorer.pending is .Some(intent) && intent.passive() { s.cancel_explorer(0) }
+    if s.keys.prefix == 'z' { s.cancel_viewport_chord() }
+    if s.explorer.requests.pending is .Some(intent) && intent.passive() { s.cancel_explorer(0) }
     s.departure()
     if s.active.id != window.current.item {
-        if s.markdown_active() { s.navigation.fence = true }
+        if s.markdown_active() { s.keys.discard_tail() }
         s.reset_search_view()
     }
-    else { s.search.view_state.forget_landing() }
-    s.active = active_document(window)
-    let _ = s.buffers.jump_to(s.active.id, window.current.position.cursor)
+    else { s.search.document.forget_landing() }
+    s.active = window.resume(mut s.buffers)
     s.prune_diffs()
 }
 
-fn Session.select(mut s: Session, id: marrow.buffers.Id) {
+// Validate the full destination before canceling input or parking a caret.
+pub fn Session.focus_window(mut s: Session, pane: marrow.layout.PaneId, tab: Option<marrow.windows.TabId> = .None,
+    leave_list: bool = false) -> bool {
+    let target = tab ?? s.workspace.active_tab()
+    if !s.workspace.contains_pane(target, pane) { return false }
+    s.prepare_workspace()
+    if tab.is_some() { assert s.workspace.focus_tab(target) }
+    assert s.workspace.focus(pane)
+    if leave_list && s.workspace.quickfix().focused { s.leave_quickfix(false) }
+    s.activate_document()
+    true
+}
+
+pub fn Session.select(mut s: Session, id: marrow.buffers.Id) {
     if s.active.id == id { return }
     let old = s.active.id
     let origin = s.here()
@@ -69,14 +80,14 @@ fn Session.select(mut s: Session, id: marrow.buffers.Id) {
     } else { s.record_jump(origin) }
 }
 
-fn Session.select_visit(mut s: Session, visit: marrow.windows.Visit) {
+pub fn Session.select_visit(mut s: Session, visit: marrow.windows.Visit) {
     if s.active.id == visit.item { return }
     s.prepare_workspace()
     s.workspace.select(visit)
     s.activate_document()
 }
 
-fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
+pub fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<marrow.buffers.Id> needs { std.sys.Fs } {
     if marrow.web.looks_like_url(path) {
         s.notify("Open URLs with :edit, then split the buffer", now)
         return .None
@@ -88,13 +99,13 @@ fn Session.load_document(mut s: Session, path: str, now: u64) -> Option<marrow.b
 }
 
 // Also used when opening a document from terminal inspection.
-fn Session.open(mut s: Session, path: str, now: u64) -> bool needs { std.sys.Fs } {
+pub fn Session.open(mut s: Session, path: str, now: u64) -> bool needs { std.sys.Fs } {
     let .Some(id) = s.load_document(path, now) else { return false }
     s.select(id)
     true
 }
 
-fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bool) {
+pub fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bool) {
     s.seal_visits(id)
     s.markdown.forget(id)
     s.explorer.forget(id)
@@ -102,13 +113,13 @@ fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bool) 
     let closed = s.buffers.close(id, discard)
     assert closed == .Closed
     if s.startup == .Some(id) { s.startup = .None }
-    if s.search.last_visit == .Some(id) { s.search.last_visit = .None }
+    s.search.document.release(id)
     for i in 0..s.syntax.len() {
         if s.syntax[i].id == id { let _ = s.syntax.try_remove(i); break }
     }
 }
 
-fn Session.commit_buffer_close(mut s: Session, id: marrow.buffers.Id, discard: bool, now: u64) needs { std.sys.Fs } {
+pub fn Session.commit_buffer_close(mut s: Session, id: marrow.buffers.Id, discard: bool, now: u64) needs { std.sys.Fs } {
     let items = s.workspace.open_items(s.workspace.active_tab())
     let reusable = for item in items { if item != id && s.workspace.reusable(item) { break true } } else { false }
     let fallback: Option<marrow.windows.Visit> = if !reusable {
@@ -127,7 +138,7 @@ fn Session.commit_buffer_close(mut s: Session, id: marrow.buffers.Id, discard: b
     }
 }
 
-fn Session.commit_tab_close(mut s: Session, force: bool, approved: Vec<marrow.buffers.Id>, now: u64) {
+pub fn Session.commit_tab_close(mut s: Session, force: bool, approved: Vec<marrow.buffers.Id>, now: u64) {
     let panes = s.workspace.window_ids()
     let return_tab: Option<marrow.windows.TabId> = for view in s.diff.views {
         if view.return_tab.is_some() && panes.contains(view.pane) { break view.return_tab }
@@ -143,7 +154,7 @@ fn Session.commit_tab_close(mut s: Session, force: bool, approved: Vec<marrow.bu
     }
 }
 
-fn Session.split_document(mut s: Session, path: str, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64)
+priv fn Session.split_document(mut s: Session, path: str, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64)
     needs { std.sys.Fs }
 {
     // Before reading, require room for at least a split of this item. Once
@@ -153,10 +164,15 @@ fn Session.split_document(mut s: Session, path: str, axis: marrow.layout.Axis, b
         return
     }
     let .Some(id) = s.load_document(path, now) else { return }
-    let _ = s.split_loaded(id, axis, body, now)
+    let _ = s.split_prepared(id, axis, body, now)
 }
 
-fn Session.split_loaded(mut s: Session, id: marrow.buffers.Id, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64) -> bool {
+pub fn Session.split_loaded(mut s: Session, id: marrow.buffers.Id, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64) -> bool {
+    s.prepare_workspace()
+    s.split_prepared(id, axis, body, now)
+}
+
+priv fn Session.split_prepared(mut s: Session, id: marrow.buffers.Id, axis: marrow.layout.Axis, body: marrow.layout.Area, now: u64) -> bool {
     let source = s.active.pane
     let origin = s.here()
     match s.workspace.split(axis, .After, .Some(s.resumed_visit(id)), body) {
@@ -174,7 +190,7 @@ fn Session.split_loaded(mut s: Session, id: marrow.buffers.Id, axis: marrow.layo
     }
 }
 
-fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
+pub fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
     let .Some(id) = s.load_document(path, now) else { return }
     let origin = s.here()
     match s.workspace.new_tab(s.resumed_visit(id)) {
@@ -186,7 +202,7 @@ fn Session.new_tab(mut s: Session, path: str, now: u64) needs { std.sys.Fs } {
     }
 }
 
-fn Session.window_command(mut s: Session, command: marrow.windows.Command, body: marrow.layout.Area, now: u64,
+pub fn Session.window_command(mut s: Session, command: marrow.windows.Command, body: marrow.layout.Area, now: u64,
     from_caret: Option<marrow.layout.Caret> = .None) needs { std.sys.Fs }
 {
     if s.pi_tab() && !(command is .Focus { .. } | .CycleWindow { .. } | .Edge(_) | .Previous |
@@ -246,7 +262,7 @@ fn Session.window_command(mut s: Session, command: marrow.windows.Command, body:
     }
 }
 
-fn Session.focus_caret(s: Session, body: marrow.layout.Area) -> marrow.layout.Caret {
+pub fn Session.focus_caret(s: Session, body: marrow.layout.Area) -> marrow.layout.Caret {
     if s.buffers.get(s.active.id) is .Some(buffer) {
         let geometry = s.workspace.geometry(body)
         if pane_area(geometry, s.active.pane) is .Some(area) {
@@ -261,14 +277,14 @@ fn Session.focus_caret(s: Session, body: marrow.layout.Area) -> marrow.layout.Ca
     marrow.layout.Caret {}
 }
 
-fn document_body(t: TerminalUi) -> marrow.layout.Area {
+priv fn document_body(t: TerminalUi) -> marrow.layout.Area {
     let bottom = t.jobs.visible_bottom()
     let focused = if bottom.is_some() && bottom == t.jobs.focused() { BOTTOM_PANE } else { TOP_PANE }
     let geometry = terminal_geometry(t.frame, bottom.is_some(), focused)
     pane_area(geometry, TOP_PANE) ?? marrow.layout.Area { width: 0, height: 0 }
 }
 
-fn suffix_byte(code: u32, mods: u8) -> u8 {
+priv fn suffix_byte(code: u32, mods: u8) -> u8 {
     if cancel_key(code, mods) { return 27 }
     if no_modifier(mods) {
         if code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE { return 'h' }
@@ -281,11 +297,11 @@ fn suffix_byte(code: u32, mods: u8) -> u8 {
     0
 }
 
-fn optional_count(pending: str) -> Option<u64> {
+priv fn optional_count(pending: str) -> Option<u64> {
     if pending.is_empty() { .None } else { modal_count(pending) }
 }
 
-fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, pending: str,
+pub fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, pending: str,
     now: u64) -> bool needs { std.sys.Fs, std.sys.Process }
 {
     if s.window_keys.pending() {
@@ -304,15 +320,13 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
         }
         return true
     }
-    if s.item_prefix != 0 {
+    if s.keys.prefix != 0 {
         if kind != terminal.KEY_PRESS { return true }
-        let prefix = std.mem.replace(mut s.item_prefix, 0)
-        let wrap = std.mem.replace(mut s.wrap_prefix, 0)
-        let count = s.item_count.take()
-        if wrap != 0 { s.consumed_suffix = .Some(code) }
+        let (prefix, wrap, count) = s.keys.take()
+        if wrap != 0 { s.keys.consume(code) }
         if (prefix == '[' && pending.ends_with("[")) || (prefix == ']' && pending.ends_with("]")) {
             if no_modifier(mods) && code is ' ' | 'm' | 'M' {
-                if code != ' ' { s.consumed_suffix = .Some(code) }
+                if code != ' ' { s.keys.consume(code) }
                 s.document_input(.Text(std.text.from_scalar(code)), now)
                 return true
             }
@@ -330,9 +344,7 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
                 }
             } else if code == 'o' && (prefix == '[' || prefix == ']') {
                 s.buffers.cancel_pending(s.active.id)
-                s.item_prefix = 'o'
-                s.wrap_prefix = prefix
-                s.item_count = count
+                s.keys.begin_option(prefix, count)
             } else if code == 'u' && prefix is '[' | ']' && !s.pi_tab() && (!s.read_only() || s.staged_active()) {
                 s.hit_document(marrow.usage.append(prefix.to_u64(), 'u'))
                 s.unseen(prefix == '[', now)
@@ -355,7 +367,7 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
                 s.jump_todo(prefix == '[', count ?? 1, now)
             } else if prefix == 'l' {
                 if code == 'g' && !s.pi_tab() && !s.read_only() {
-                    s.consumed_suffix = .Some(code)
+                    s.keys.consume(code)
                     s.hit_document(marrow.usage.chord(" lg"))
                     s.begin_project_shell(mut t, now, .LazyGit)
                 }
@@ -364,11 +376,11 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
             } else if prefix == 'm' || prefix == '`' {
                 if prefix == 'm' && code == 'g' && !s.pi_tab() && count.is_none() {
                     s.hit_document(marrow.usage.chord("mg"))
-                    s.consumed_suffix = .Some(code)
+                    s.keys.consume(code)
                     s.begin_project_shell(mut t, now)
                 } else if !s.pi_tab() && prefix == 'm' && bookmark_key(code) is .Some(action) {
                     s.hit_document(marrow.usage.append(marrow.usage.chord("m"), code.to_u8()))
-                    s.consumed_suffix = .Some(code)
+                    s.keys.consume(code)
                     s.begin_bookmark(action, t.launch_dir, now)
                 } else if !s.pi_tab() && !s.read_only() { s.mark_key(prefix, code.to_u8(), t.launch_dir, now) }
             } else if !s.web_active() && code == 'f' && (prefix == '[' || prefix == ']') && s.jump_diff_file(prefix == '[', count ?? 1, now) {
@@ -396,7 +408,7 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
     if no_modifier(mods) && pending == "y" && code == '!' && s.ordinary_document() {
         if kind == terminal.KEY_PRESS {
             s.buffers.cancel_pending(s.active.id)
-            s.consumed_suffix = .Some(code)
+            s.keys.consume(code)
             s.hit_document(marrow.usage.chord("y!"))
             let message = try { terminal.sanitize_visible(std.sys.Fs.resolve(".")?) } catch {
                 std.sys.IoError { kind: cause, .. } => "Cannot read working directory: ${cause.message()}",
@@ -412,9 +424,7 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
         if modal_count(lead).is_some() {
             if kind == terminal.KEY_PRESS {
                 s.buffers.cancel_pending(s.active.id)
-                s.item_prefix = 'o'
-                s.wrap_prefix = 'y'
-                s.item_count = optional_count(lead)
+                s.keys.begin_option('y', optional_count(lead))
             }
             return true
         }
@@ -439,13 +449,13 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
         if pending == " " && code == 'l' {
             if kind == terminal.KEY_PRESS {
                 s.buffers.cancel_pending(s.active.id)
-                s.item_prefix = 'l'
+                s.keys.begin('l')
             }
             return true
         }
         if pending == " " && code == 'd' {
             if kind == terminal.KEY_PRESS {
-                s.consumed_suffix = .Some(code)
+                s.keys.consume(code)
                 s.buffers.cancel_pending(s.active.id)
                 s.hit_document(marrow.usage.chord(" d"))
                 s.window_command(.CloseItem(false), document_body(t), now)
@@ -454,7 +464,7 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
         }
         if pending.is_empty() && code is 'Q' | 'Z' {
             if kind == terminal.KEY_PRESS {
-                if code == 'Z' { s.item_prefix = 'Z' }
+                if code == 'Z' { s.keys.begin('Z') }
                 else { s.hit_document(marrow.usage.chord("Q")); s.window_command(.Quit { force: false, all: false }, document_body(t), now) }
             }
             return true
@@ -500,8 +510,7 @@ fn Session.workspace_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roa
             if (code == '[' || code == ']') && !s.read_only() {
                 let _ = s.buffers.handle(s.active.id, .Text(std.text.from_scalar(code)))
             } else { let _ = s.buffers.handle(s.active.id, .Escape) }
-            s.item_prefix = code.to_u8()
-            s.item_count = optional_count(pending)
+            s.keys.begin(code.to_u8(), optional_count(pending))
         }
         return true
     }

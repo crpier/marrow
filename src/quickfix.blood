@@ -1,28 +1,28 @@
 namespace marrow.quickfix
 
-const MAX_ENTRIES: u64 = 4096
-const MAX_LINE_BYTES: u64 = 4096
-const RELOCATION_RADIUS: u64 = 50
-const MAX_HISTORY: u64 = 8
-const MAX_HISTORY_ENTRIES: u64 = 8192
-const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024
+pub const MAX_ENTRIES: u64 = 4096
+pub const MAX_LINE_BYTES: u64 = 4096
+priv const RELOCATION_RADIUS: u64 = 50
+priv const MAX_HISTORY: u64 = 8
+priv const MAX_HISTORY_ENTRIES: u64 = 8192
+priv const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024
 
 /// Coordinates are zero-based UTF-8 byte positions, independent of display.
 /// None means the source intentionally supplied no line evidence (e.g. sf).
-struct Entry {
-    path: str,
-    label: str,
-    line: u64 = 0,
-    column: u64 = 0,
-    captured: Option<str> = .None,
-    excerpt: str = "",
-    review: Option<ReviewPin> = .None,
+pub struct Entry {
+    pub path: str,
+    pub label: str,
+    pub line: u64 = 0,
+    pub column: u64 = 0,
+    pub captured: Option<str> = .None,
+    pub excerpt: str = "",
+    pub review: Option<ReviewPin> = .None,
     // A project bookmark pins its canonical spelling, not a future alias.
-    bookmark: bool = false,
+    pub bookmark: bool = false,
 }
 
 @derive(Copy, Eq)
-enum Landing { Exact(u64), Nearby { row: u64, offset: u64 }, Missing, Ambiguous, Stale }
+pub enum Landing { Exact(u64), Nearby { row: u64, offset: u64 }, Missing, Ambiguous, Stale }
 
 priv fn Entry.matches(e: Entry, text: marrow.text_store.Text, row: u64) -> bool {
     let .Some(line) = text.line(row) else { return false }
@@ -36,7 +36,7 @@ priv fn Entry.offset(e: Entry, text: marrow.text_store.Text, row: u64) -> Option
     .Some(line.start + e.column)
 }
 
-fn Entry.resolve(e: Entry, text: marrow.text_store.Text) -> Landing {
+pub fn Entry.resolve(e: Entry, text: marrow.text_store.Text) -> Landing {
     if e.review.is_some() { return .Stale }
     if e.captured.is_none() || e.matches(text, e.line) {
         return if e.offset(text, e.line) is .Some(at) { .Exact(at) } else { .Stale }
@@ -58,37 +58,37 @@ fn Entry.resolve(e: Entry, text: marrow.text_store.Text) -> Landing {
 }
 
 @derive(Copy)
-enum Current { First, Visited(u64), Gap(u64) }
+priv enum Current { First, Visited(u64), Gap(u64) }
 
 @derive(Copy)
-enum Motion { Next, Previous, First, Last }
+pub enum Motion { Next, Previous, First, Last }
 
-fn motion(prefix: u8, suffix: u32) -> Motion {
+pub fn motion(prefix: u8, suffix: u32) -> Motion {
     if prefix == '[' { if suffix == 'Q' { .First } else { .Previous } }
     else { if suffix == 'Q' { .Last } else { .Next } }
 }
 
 /// A row number is mutable; an entry identity is not reused within its list.
 @derive(Copy, Eq)
-struct Key { tab: marrow.windows.TabId, list: u64, entry: u64 }
+pub struct Key { pub tab: marrow.windows.TabId, pub list: u64, pub entry: u64 }
 
-struct List {
-    entries: Vec<Entry>,
-    identity: u64,
-    ids: Vec<u64>,
-    current: Current = .First,
-    editor: marrow.editing.Editor,
-    viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
-    repeat: marrow.search.RepeatSearch = marrow.search.RepeatSearch.new(),
-    search: marrow.search.SearchView = marrow.search.SearchView.new(),
-    revision: u64 = 0,
-    paint: Vec<marrow.syntax.Span> = [],
-    bytes: u64 = 0,
+pub struct List {
+    priv entries: Vec<Entry>,
+    priv identity: u64,
+    priv ids: Vec<u64>,
+    priv current: Current = .First,
+    pub editor: marrow.editing.Editor,
+    pub viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
+    pub repeat: marrow.search.RepeatSearch = marrow.search.RepeatSearch.new(),
+    pub search: marrow.search.SearchView = marrow.search.SearchView.new(),
+    priv revision: u64 = 0,
+    priv paint: Vec<marrow.syntax.Span> = [],
+    priv bytes: u64 = 0,
     // These chord prefixes are local, never forwarded to the editor behind us.
-    prefix: u8 = 0,
+    pub prefix: u8 = 0,
 }
 
-fn List.new(move entries: Vec<Entry>, identity: u64 = 0) -> List {
+pub fn List.new(move entries: Vec<Entry>, identity: u64 = 0) -> List {
     let (editor, paint) = projection(entries.view_of())
     let bytes = editor.source().len()
     for e in entries { bytes += e.captured_bytes() }
@@ -96,7 +96,7 @@ fn List.new(move entries: Vec<Entry>, identity: u64 = 0) -> List {
     List { entries: move entries, identity, ids: move ids, editor: move editor, paint: move paint, bytes }
 }
 
-fn List.find(l: List, key: Key) -> Option<u64> {
+pub fn List.find(l: List, key: Key) -> Option<u64> {
     if key.list != l.identity { return .None }
     let low = 0u64
     let high = l.ids.len()
@@ -109,15 +109,15 @@ fn List.find(l: List, key: Key) -> Option<u64> {
     .None
 }
 
-fn List.row(l: List) -> u64 { l.editor.source().line_of(l.editor.cursor()) }
+pub fn List.row(l: List) -> u64 { l.editor.source().line_of(l.editor.cursor()) }
 
-fn List.marker(l: List) -> Option<u64> {
+pub fn List.marker(l: List) -> Option<u64> {
     match l.current { .First if !l.entries.is_empty() => .Some(0), .Visited(row) => .Some(row), _ => .None }
 }
 
 /// Counted navigation measures from the last successful visit or the gap it
 /// left, not the inspection caret. Running off either edge is a refusal.
-fn List.step(l: List, by: Motion, count: u64) -> Option<u64> {
+pub fn List.step(l: List, by: Motion, count: u64) -> Option<u64> {
     let n = l.entries.len()
     if count == 0 || count > n { return .None }
     let row = match by {
@@ -133,11 +133,11 @@ fn List.step(l: List, by: Motion, count: u64) -> Option<u64> {
     if row < n { .Some(row) } else { .None }
 }
 
-fn List.caret(mut l: List, row: u64) {
+pub fn List.caret(mut l: List, row: u64) {
     l.editor.jump_to(l.editor.source().line_start(row) ?? 0)
 }
 
-fn List.remove(mut l: List, row: u64) {
+pub fn List.remove(mut l: List, row: u64) {
     if row >= l.entries.len() { return }
     let .Some(entry) = move l.entries.try_remove(row) else { return }
     let _ = l.ids.try_remove(row)
@@ -151,12 +151,12 @@ fn List.remove(mut l: List, row: u64) {
     l.rebuild(std.num.min(row, l.entries.len().saturating_sub(1)))
 }
 
-fn List.visit(mut l: List, row: u64, line: Option<u64>) {
+pub fn List.visit(mut l: List, row: u64, line: Option<u64>) {
     let moves: Vec<(u64, u64)> = if line is .Some(at) { [(row, at)] } else { [] }
     l.visit_batch(row, moves.view_of())
 }
 
-fn List.visit_batch(mut l: List, primary: u64, moves: [(u64, u64)]) {
+pub fn List.visit_batch(mut l: List, primary: u64, moves: [(u64, u64)]) {
     l.current = .Visited(primary)
     for (row, line) in moves { l.entries[row].line = line }
     if !moves.is_empty() { l.rebuild(primary) }
@@ -215,17 +215,17 @@ priv fn projection(entries: [Entry]) -> (marrow.editing.Editor, Vec<marrow.synta
 
 /// Owned by a tab, not a document ID. A hidden reader keeps its independent
 /// list, caret and previous editor; it cannot be selected as a workspace item.
-struct State {
-    list: Option<List> = .None,
-    older: Vec<List> = [],
-    newer: Vec<List> = [],
-    visible: bool = false,
-    focused: bool = false,
-    last_editor: Option<marrow.layout.PaneId> = .None,
-    epoch: u64 = 0,
+pub struct State {
+    pub list: Option<List> = .None,
+    pub older: Vec<List> = [],
+    pub newer: Vec<List> = [],
+    pub visible: bool = false,
+    pub focused: bool = false,
+    pub last_editor: Option<marrow.layout.PaneId> = .None,
+    pub epoch: u64 = 0,
 }
 
-fn State.pin(mut q: State, move entries: Vec<Entry>) {
+pub fn State.pin(mut q: State, move entries: Vec<Entry>) {
     q.newer.clear()
     if move q.list.take() is .Some(old) && !old.entries.is_empty() { q.older.push(move old) }
     q.epoch += 1
@@ -234,9 +234,9 @@ fn State.pin(mut q: State, move entries: Vec<Entry>) {
 }
 
 @derive(Copy)
-enum History { Older, Newer, Swap }
+pub enum History { Older, Newer, Swap }
 
-fn State.history(mut q: State, how: History) -> bool {
+pub fn State.history(mut q: State, how: History) -> bool {
     let next = if how is .Newer { q.newer.try_pop() } else { q.older.try_pop() }
     let .Some(list) = move next else { return false }
     if move q.list.take() is .Some(old) {

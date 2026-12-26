@@ -295,9 +295,10 @@ def shortcut_discovery(binary, root):
 
         marrow.send(b"s")
         marrow.see(search_tip)
-        marrow.send(b"\x1b[O")  # Focus out cannot leave a ready toast over the pane.
-        marrow.wait(lambda: all(search_tip not in row for row in marrow.screen.display), "focus clears prefix help")
-        marrow.send(b"\x1b[I")
+        marrow.send(b"\x1b[O\x1b[Ig")
+        marrow.wait(lambda: marrow.screen.display[-1].endswith(" sg 18:1"), "resume s after switching applications")
+        marrow.see(changed_tip)
+        marrow.send(b"\x03")
         marrow.absent_for(search_tip)
 
         marrow.resize(16, 3)
@@ -366,7 +367,7 @@ def backward_delete_coaching(binary, root):
     (root / "open.txt").write_text(original + "\nsecond\n")
     with Pty(binary, root, "open.txt", columns=100, rows=12) as marrow:
         marrow.status("NORMAL", dirty=False, position="1:1")
-        for keys in (b"$hx", b"$dh", b"$hx"):
+        for keys in (b"$hx", b"$dh", b"$h\x1b[O\x1b[Ix"):
             marrow.send(keys)
             marrow.see(tip)
             assert tip in marrow.screen.display[0]
@@ -382,7 +383,6 @@ def backward_delete_coaching(binary, root):
             (b"0hx", "é界b"),             # h blocked at the beginning of the line
             (b"0dh", original),            # dh cannot delete a character to the left
             (b"$h\x03x", edited),           # an intervening cancel without movement
-            (b"$h\x1b[O\x1b[Ix", edited),   # focus changes also break the observation
             (b"$h\x1b[200~ignored\x1b[201~x", edited),  # ignored paste still intervenes
             (b"$d\x1b[200~ignored\x1b[201~h", edited),
             (b"$\x1b[Dx", edited),          # Left Arrow is not the h being taught

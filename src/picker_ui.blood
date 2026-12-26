@@ -3,15 +3,6 @@
 namespace marrow.picker_ui;
 
 @derive(Copy, Eq)
-pub struct Origin {
-    /// A stable, non-reused pane identity, not a screen coordinate.
-    pub pane: marrow.layout.PaneId,
-    pub item: Option<marrow.buffers.Id> = .None,
-    pub revision: u64 = 0,
-    pub cursor: u64 = 0,
-}
-
-@derive(Copy, Eq)
 pub enum Launch { Files, Buffers, Registers, Recent, Projects, Resume, Quickfix, Diagnostics, Grep(marrow.project.GrepPattern), WordAtCaret }
 
 /// The frontend owns prefix detection: call only for an unmodified suffix
@@ -67,7 +58,7 @@ pub struct Controller {
     priv grep_input: marrow.editing.Editor = query_editor(""),
     priv searches: marrow.prompt.History = marrow.prompt.History.new(),
     priv search_index: Option<u64> = .None,
-    priv origin: Origin = Origin { pane: marrow.layout.PaneId { value: 0 } },
+    priv origin: marrow.windows.DocumentOrigin = marrow.windows.DocumentOrigin { pane: marrow.layout.PaneId { value: 0 } },
     priv total: u64 = 0,
     priv feedback: str = "",
     priv pending: Option<u64> = .None,
@@ -80,7 +71,7 @@ pub struct Controller {
 pub fn Controller.new() -> Controller { Controller {} }
 pub fn Controller.active(c: Controller) -> bool { c.grep.is_some() || c.core.source().is_some() }
 pub fn Controller.picker(c: Controller) -> view marrow.picker.Picker { c.core }
-fn Controller.resuming_buffers(c: Controller) -> bool { c.core.resuming_buffers() }
+pub fn Controller.resuming_buffers(c: Controller) -> bool { c.core.resuming_buffers() }
 
 pub fn Controller.total(c: Controller) -> u64 { c.total }
 @derive(Copy)
@@ -128,9 +119,9 @@ pub fn case_name(casing: marrow.project.GrepCase) -> str {
     match casing { .Sensitive => "Aa", .Insensitive => "aa", .Smart => "Smart" }
 }
 
-fn slot(mode: marrow.search.Mode) -> u64 { match mode { .Fuzzy => 0, .Regex => 1, .Exact => 2 } }
+priv fn slot(mode: marrow.search.Mode) -> u64 { match mode { .Fuzzy => 0, .Regex => 1, .Exact => 2 } }
 
-fn query_editor(text: str) -> marrow.editing.Editor {
+priv fn query_editor(text: str) -> marrow.editing.Editor {
     let editor = marrow.editing.Editor.new(text.clone())
     let _ = editor.handle(.Text("A"))
     move editor
@@ -138,7 +129,7 @@ fn query_editor(text: str) -> marrow.editing.Editor {
 
 /// For `:files`, `s` shortcuts and the initial grep draft. Grep's resolved
 /// scope is frozen here; `sr` does not consult the newly focused project.
-pub fn Controller.launch(mut c: Controller, launch: Launch, facts: marrow.project.Facts, origin: Origin,
+pub fn Controller.launch(mut c: Controller, launch: Launch, facts: marrow.project.Facts, origin: marrow.windows.DocumentOrigin,
     store: marrow.buffers.Store) -> Action needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if c.active() { return .Stay }
     if launch is .Resume { return c.resume(origin) }
@@ -162,13 +153,13 @@ pub fn Controller.launch(mut c: Controller, launch: Launch, facts: marrow.projec
 
 /// Start a source directly, e.g. a submitted project search or an explicit
 /// location list. Always reuse this controller across picker invocations.
-pub fn Controller.begin(mut c: Controller, move source: marrow.picker.Source, origin: Origin) -> Discovery {
+pub fn Controller.begin(mut c: Controller, move source: marrow.picker.Source, origin: marrow.windows.DocumentOrigin) -> Discovery {
     c.reset_input(origin)
     let work = Discovery { ticket: c.core.begin(source.clone()), source: move source }
     move work
 }
 
-fn Controller.resume(mut c: Controller, origin: Origin) -> Action {
+pub fn Controller.resume(mut c: Controller, origin: marrow.windows.DocumentOrigin) -> Action {
     if c.core.resume_heading_owner() is .Some(owner) && (origin.pane != owner.pane || origin.item != .Some(owner.item)) {
         return .Notice("Return to the original Markdown window to resume the outline")
     }
@@ -180,7 +171,7 @@ fn Controller.resume(mut c: Controller, origin: Origin) -> Action {
     .Discover(Discovery { ticket, source: source.to_owned() })
 }
 
-priv fn Controller.reset_input(mut c: Controller, origin: Origin) {
+priv fn Controller.reset_input(mut c: Controller, origin: marrow.windows.DocumentOrigin) {
     c.origin = origin
     c.keymap_example = false
     c.feedback = ""
@@ -203,19 +194,19 @@ pub fn Controller.pi_scope(mut c: Controller, ticket: marrow.picker.Ticket, all:
     c.core.pi_scope(ticket, all)
 }
 
-fn Controller.pi_replies(mut c: Controller, replies: bool, move rows: Vec<marrow.picker.Candidate>) {
+pub fn Controller.pi_replies(mut c: Controller, replies: bool, move rows: Vec<marrow.picker.Candidate>) {
     c.total = rows.len()
     c.core.pi_replies(replies, move rows)
 }
 
-fn Controller.register_choice(c: Controller, rows: u64, origin: Origin) -> Option<u8> {
+pub fn Controller.register_choice(c: Controller, rows: u64, origin: marrow.windows.DocumentOrigin) -> Option<u8> {
     if c.origin != origin || !c.has_visible_selection(rows) || c.blocked || !c.problem().is_empty() {
         return .None
     }
     if c.core.selected() is .Some(row) && row.target is .Register(slot) { .Some(slot) } else { .None }
 }
 
-fn Controller.forget_register(mut c: Controller, slot: u8, rows: u64) {
+pub fn Controller.forget_register(mut c: Controller, slot: u8, rows: u64) {
     if c.core.remove_selected_register(slot) {
         c.total -= 1
         c.fit(rows)
@@ -223,7 +214,7 @@ fn Controller.forget_register(mut c: Controller, slot: u8, rows: u64) {
 }
 
 /// Only a visible row from the original view can be explicitly accepted.
-pub fn Controller.pi_choice(c: Controller, rows: u64, origin: Origin) -> Option<str> {
+pub fn Controller.pi_choice(c: Controller, rows: u64, origin: marrow.windows.DocumentOrigin) -> Option<str> {
     if c.origin != origin || !c.has_visible_selection(rows) || c.blocked { return .None }
     if c.core.selected() is .Some(row) && row.target is .PiChoice { key, .. } { return .Some(key.clone()) }
     .None
@@ -270,7 +261,7 @@ pub fn Controller.preview(c: Controller, list_rows: u64, preview_rows: u64, stor
     } catch { marrow.picker.Error { .. } => .None }
 }
 
-fn Controller.has_visible_selection(c: Controller, rows: u64) -> bool {
+pub fn Controller.has_visible_selection(c: Controller, rows: u64) -> bool {
     if rows == 0 || c.grep.is_some() || c.core.pending() { return false }
     if c.core.selection() is .Some(index) { index >= c.core.first() && index - c.core.first() < rows } else { false }
 }
@@ -279,7 +270,7 @@ namespace marrow.picker
 
 priv fn word_char(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
 
-fn word_under(text: marrow.text_store.Text, cursor: u64) -> Option<str> {
+pub fn word_under(text: marrow.text_store.Text, cursor: u64) -> Option<str> {
     if cursor >= text.len() || !text.is_boundary(cursor) || !word_char(text.decode(cursor).c) { return .None }
     let start = cursor
     while start > 0 {

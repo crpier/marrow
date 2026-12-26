@@ -1,16 +1,16 @@
 namespace marrow.frontend
 
-struct RenameMember {
-    source: LspRevision,
-    path: str,
-    before: u64,
-    head: u64,
-    prior_dirty: bool,
+priv struct RenameMember {
+    priv source: LspRevision,
+    priv path: str,
+    priv before: u64,
+    priv head: u64,
+    priv prior_dirty: bool,
 }
 
 /// The stored editor caret follows surviving text. Other panes replay the
 /// same real splices against their own cursor, viewport and alternate visits.
-fn refactor_caret(editor: marrow.editing.Editor, ranges: [marrow.editing.RangeEdit]) -> u64 {
+priv fn refactor_caret(editor: marrow.editing.Editor, ranges: [marrow.editing.RangeEdit]) -> u64 {
     let at = editor.cursor()
     let old_end = 0u64
     let new_end = 0u64
@@ -25,7 +25,7 @@ fn refactor_caret(editor: marrow.editing.Editor, ranges: [marrow.editing.RangeEd
     new_end + (at - old_end)
 }
 
-fn Session.checked_caret(s: Session, edit: CheckedEdit) -> Option<u64>
+priv fn Session.checked_caret(s: Session, edit: CheckedEdit) -> Option<u64>
     needs { std.sys.Fs } {
     if !refactor_entry_current(edit.path, edit.observed) { return .None }
     match edit.target {
@@ -38,16 +38,16 @@ fn Session.checked_caret(s: Session, edit: CheckedEdit) -> Option<u64>
     }
 }
 
-fn refactor_entry_current(path: str, observed: std.sys.Stat) -> bool needs { std.sys.Fs } {
+priv fn refactor_entry_current(path: str, observed: std.sys.Stat) -> bool needs { std.sys.Fs } {
     regular_entry(path) == .Some(observed) && (resolve_lsp_path(path) is .Some(resolved) && resolved == path)
 }
 
-fn checked_edit_caret(editor: marrow.editing.Editor, edits: [marrow.editing.RangeEdit]) -> Option<u64> {
+priv fn checked_edit_caret(editor: marrow.editing.Editor, edits: [marrow.editing.RangeEdit]) -> Option<u64> {
     let caret = refactor_caret(editor, edits)
     if editor.can_replace_ranges(editor.text_revision(), edits, caret) { .Some(caret) } else { .None }
 }
 
-fn Session.apply_checked_edits(mut s: Session, rename: bool, move changes: Vec<CheckedEdit>, now: u64) needs { std.sys.Fs } {
+pub fn Session.apply_checked_edits(mut s: Session, rename: bool, move changes: Vec<CheckedEdit>, now: u64) needs { std.sys.Fs } {
     if changes.is_empty() { s.recall_notice("No refactor edits to apply", now); return }
     let carets: Vec<u64> = []
     // Last event-loop check. No edit, history change, ID allocation, focus
@@ -87,28 +87,26 @@ fn Session.apply_checked_edits(mut s: Session, rename: bool, move changes: Vec<C
     s.finish_refactor_edit(now)
     if rename && count > 1 {
         s.refactor.group = move group
-        s.refactor.root = if s.lsp.workspace is .Some(space) { space.root.clone() } else { "" }
+        s.refactor.root = if s.lsp.runtime.workspace is .Some(space) { space.root.clone() } else { "" }
         s.show_rename_review(now)
         s.recall_notice("Renamed in $count buffers; disk unchanged", now)
     } else { s.recall_notice(if rename { "Renamed in buffer; disk unchanged" } else { "Applied code action; disk unchanged" }, now) }
 }
 
-fn Session.finish_refactor_edit(mut s: Session, now: u64) {
-    s.park_document()
-    s.search.view_state.forget_landing()
-    s.queue_search_refresh(now)
+priv fn Session.finish_refactor_edit(mut s: Session, now: u64) {
+    s.finish_document_change(now)
     // Some edits may have touched only a parked companion, not the source.
-    s.lsp.sync_at = now
+    s.lsp.runtime.resync(now)
 }
 
-fn Session.show_rename_review(mut s: Session, now: u64) {
+pub fn Session.show_rename_review(mut s: Session, now: u64) {
     if s.refactor.group.is_empty() { s.recall_notice("No multi-file rename to review", now); return }
     s.lsp.inspection = .None
     s.refactor.phase = .Some(.Group(ReviewCursor {}))
     s.refactor.draining = true
 }
 
-fn Session.rename_status(s: Session, member: RenameMember) -> Result<bool, str> {
+priv fn Session.rename_status(s: Session, member: RenameMember) -> Result<bool, str> {
     let .Some(buffer) = s.buffers.get(member.source.id) else { return .Err("Closed or reopened") }
     if buffer.path() != member.path || buffer.revision() != member.source.revision ||
         buffer.editor().current_revision() != member.head || buffer.editor().history().parent() != .Some(member.before) {
@@ -118,7 +116,7 @@ fn Session.rename_status(s: Session, member: RenameMember) -> Result<bool, str> 
     .Ok(buffer.dirty())
 }
 
-fn Session.rename_member_label(s: Session, i: u64) -> str {
+pub fn Session.rename_member_label(s: Session, i: u64) -> str {
     let member = s.refactor.group[i]
     let path = refactor_display(edit_path_label(member.path, s.refactor.root), 512)
     let state = match s.rename_status(member) {
@@ -129,7 +127,7 @@ fn Session.rename_member_label(s: Session, i: u64) -> str {
     "$state · $path"
 }
 
-fn Session.rename_group_input(mut s: Session, move cursor: ReviewCursor, event: terminal.Event, now: u64) needs { std.sys.Fs } {
+pub fn Session.rename_group_input(mut s: Session, move cursor: ReviewCursor, event: terminal.Event, now: u64) needs { std.sys.Fs } {
     if event is .Key { code, mods, kind, .. } && no_modifier(mods) && !s.refactor.group.is_empty() {
         if cursor.shown && kind == terminal.KEY_PRESS {
             if code == terminal.KEY_ENTER {
@@ -153,7 +151,7 @@ fn Session.rename_group_input(mut s: Session, move cursor: ReviewCursor, event: 
     s.refactor.phase = .Some(.Group(cursor))
 }
 
-fn Session.act_on_rename_group(mut s: Session, save: bool, cursor: ReviewCursor, now: u64) needs { std.sys.Fs } {
+priv fn Session.act_on_rename_group(mut s: Session, save: bool, cursor: ReviewCursor, now: u64) needs { std.sys.Fs } {
     let dirty: Vec<marrow.buffers.Id> = []
     for i in 0..s.refactor.group.len() {
         let member = s.refactor.group[i]
@@ -225,7 +223,7 @@ fn Session.act_on_rename_group(mut s: Session, save: bool, cursor: ReviewCursor,
         else { "Saved rename ($written written) · $warning" }, now)
 }
 
-fn Session.group_refused(mut s: Session, move cursor: ReviewCursor, row: u64, move problem: str, now: u64) {
+priv fn Session.group_refused(mut s: Session, move cursor: ReviewCursor, row: u64, move problem: str, now: u64) {
     cursor.selected = row
     s.refactor.phase = .Some(.Group(cursor))
     s.notify(move problem, now)

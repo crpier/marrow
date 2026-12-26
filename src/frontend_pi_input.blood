@@ -1,6 +1,6 @@
 namespace marrow.frontend
 
-fn pi_destination(stops: [PiStop], line: u64, kind: u8, backward: bool, count: u64) -> Option<u64> {
+priv fn pi_destination(stops: [PiStop], line: u64, kind: u8, backward: bool, count: u64) -> Option<u64> {
     let remaining = count
     for i in 0..stops.len {
         let stop = stops[if backward { stops.len - 1 - i } else { i }]
@@ -11,7 +11,7 @@ fn pi_destination(stops: [PiStop], line: u64, kind: u8, backward: bool, count: u
     .None
 }
 
-fn Session.pi_jump(mut s: Session, prefix: u8, key: u8, count: u64, now: u64) {
+pub fn Session.pi_jump(mut s: Session, prefix: u8, key: u8, count: u64, now: u64) {
     if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now); return }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let text = buffer.editor().source()
@@ -29,14 +29,14 @@ fn Session.pi_jump(mut s: Session, prefix: u8, key: u8, count: u64, now: u64) {
     }
 }
 
-fn Session.pi_tool_key(mut s: Session, code: u32, kind: u8, now: u64) -> bool {
+priv fn Session.pi_tool_key(mut s: Session, code: u32, kind: u8, now: u64) -> bool {
     let at = s.document_cursor()
     for entry in s.pi.entries {
         if entry.kind != 't' || at < entry.offset || at >= entry.end { continue }
         if kind != terminal.KEY_PRESS { return true }
         if code == 'K' {
             let output = if entry.output.is_empty() { "No text output" } else { entry.output.clone() }
-            s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Tool(move output) })
+            s.lsp.inspection = .Some(Inspection { origin: s.document_origin(), content: .Tool(move output) })
             s.hit(.Pi, marrow.usage.chord("K"), 'n')
             return true
         }
@@ -56,7 +56,7 @@ fn Session.pi_tool_key(mut s: Session, code: u32, kind: u8, now: u64) -> bool {
     false
 }
 
-fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8,
+pub fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8,
     mode: marrow.editing.Mode, pending: str, now: u64) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
@@ -97,7 +97,7 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
             else if no_modifier(mods) && code == 'r' { s.start_review_pin(t, mut roam, false, now) }
             else if no_modifier(mods) && code == 'u' { s.pi_queue_toggle(mut t, roam, now) }
             else if no_modifier(mods) && code == 'z' {
-                if s.pi.stash_from == .Some(s.picker_origin()) { s.pi_stash(t, roam, now) }
+                if s.pi.stash_from == .Some(s.document_origin()) { s.pi_stash(t, roam, now) }
                 else { s.notify("Pi draft destination changed; draft kept", now) }
             }
         }
@@ -107,7 +107,7 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
         if kind != terminal.KEY_PRESS { return true }
         if pending == " " {
             s.buffers.cancel_pending(s.active.id)
-            s.pi.stash_from = .Some(s.picker_origin())
+            s.pi.stash_from = .Some(s.document_origin())
             s.pi.chord = if mode is .Normal { .Normal } else { .Visual }
             return true
         }
@@ -124,9 +124,9 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
     let queue = s.pi_queue_focused()
     if composing && mode == .Insert && no_modifier(mods) && s.completion_owner(false) {
         if code == '/' && kind == terminal.KEY_PRESS && s.document_cursor() == 0 && !s.pi.discovered &&
-            s.pi.epoch is .Some(epoch) && (try roam.discover(epoch)) is .Ok(_) {
+            s.pi.connection.epoch is .Some(epoch) && (try roam.discover(epoch)) is .Ok(_) {
             s.pi.discovered = true
-            s.pi.poll_at = now
+            s.pi.connection.wake(now)
         }
         if code == terminal.KEY_TAB && s.completion.menu is .Some(menu) && menu.slash.is_some() && menu.drawn {
             if kind == terminal.KEY_PRESS { s.pi_accept_command(mut t, mut roam, now) }
@@ -174,7 +174,7 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
     false
 }
 
-fn Session.pi_ex(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, name: str, arg: str, now: u64,
+pub fn Session.pi_ex(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, name: str, arg: str, now: u64,
     source: ExSource)
     needs { std.sys.Fs, std.sys.Process }
 {

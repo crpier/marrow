@@ -1,0 +1,49 @@
+namespace marrow.interaction
+
+// Before results arrive, remember the requested destination. Once a row
+// is chosen, only its checked handoff may survive the rest of the read.
+pub struct PickerInput {
+    priv waiting: Option<marrow.picker.OpenMode> = .None,
+    priv handoff: Option<marrow.picker_ui.Handoff> = .None,
+    priv draining: bool = false,
+}
+
+pub fn PickerInput.new() -> PickerInput { PickerInput {} }
+
+pub fn PickerInput.defer_open(mut p: PickerInput, input: marrow.picker_ui.Input, enter_only: bool, mode: marrow.editing.Mode) -> bool {
+    let .Some(dest) = input.open_mode(mode == .Insert) else { return false }
+    if enter_only && dest != .Current { return false }
+    if p.waiting.is_none() && p.handoff.is_none() { p.waiting = .Some(dest) }
+    true
+}
+
+pub fn PickerInput.retry(mut p: PickerInput) -> Option<marrow.picker_ui.Input> {
+    let dest = p.waiting.take()?
+    match dest { .Current => .Some(.Edit(.Enter)), .Below => .Some(.Control('s')),
+        .Right => .Some(.Control('v')), .Existing => .None }
+}
+
+pub fn PickerInput.cancel_wait(mut p: PickerInput) { p.waiting = .None }
+
+pub fn PickerInput.choose(mut p: PickerInput, move handoff: marrow.picker_ui.Handoff) {
+    p.waiting = .None
+    p.handoff = .Some(move handoff)
+}
+
+pub fn PickerInput.take_choice(mut p: PickerInput) -> Option<marrow.picker_ui.Handoff> { move p.handoff.take() }
+
+pub fn PickerInput.refuse(mut p: PickerInput, mut control: marrow.picker_ui.Controller, move reason: str) {
+    let .Some(handoff) = move p.take_choice() else { return }
+    let _ = control.finish(handoff, .Some(move reason))
+    p.drain()
+}
+
+pub fn PickerInput.close(mut p: PickerInput) {
+    p.waiting = .None
+    p.handoff = .None
+    p.drain()
+}
+
+pub fn PickerInput.needs_idle(p: PickerInput) -> bool { p.draining || p.handoff.is_some() }
+pub fn PickerInput.drain(mut p: PickerInput) { p.draining = true }
+pub fn PickerInput.idle(mut p: PickerInput) { p.draining = false }

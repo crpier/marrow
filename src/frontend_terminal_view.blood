@@ -1,13 +1,13 @@
 namespace marrow.frontend
 
-const TOP_PANE: marrow.layout.PaneId = marrow.layout.PaneId { value: 0 }
-const BOTTOM_PANE: marrow.layout.PaneId = marrow.layout.PaneId { value: 1 }
+priv const TOP_PANE: marrow.layout.PaneId = marrow.layout.PaneId { value: 0 }
+priv const BOTTOM_PANE: marrow.layout.PaneId = marrow.layout.PaneId { value: 1 }
 
-fn frame_area(screen: terminal.Screen) -> marrow.layout.Area {
+priv fn frame_area(screen: terminal.Screen) -> marrow.layout.Area {
     marrow.layout.Area { width: screen.grid.cols, height: screen.grid.rows }
 }
 
-fn terminal_geometry(frame: marrow.layout.Area, bottom: bool, focused: marrow.layout.PaneId) -> marrow.layout.Geometry {
+priv fn terminal_geometry(frame: marrow.layout.Area, bottom: bool, focused: marrow.layout.PaneId) -> marrow.layout.Geometry {
     let body = marrow.view.body_area(frame)
     let layout = marrow.layout.Layout.new(TOP_PANE)
     if bottom && layout.append_bottom(BOTTOM_PANE, body, vt.MAX_ROWS) is .Err(_) &&
@@ -19,19 +19,19 @@ fn terminal_geometry(frame: marrow.layout.Area, bottom: bool, focused: marrow.la
     layout.geometry(body, focused)
 }
 
-fn pane_area(geometry: marrow.layout.Geometry, id: marrow.layout.PaneId) -> Option<marrow.layout.Area> {
+priv fn pane_area(geometry: marrow.layout.Geometry, id: marrow.layout.PaneId) -> Option<marrow.layout.Area> {
     for pane in geometry.panes {
         if pane.id == id { return .Some(pane.area) }
     }
     .None
 }
 
-fn grid_size(area: marrow.layout.Area) -> vt.GridSize {
+priv fn grid_size(area: marrow.layout.Area) -> vt.GridSize {
     vt.GridSize.new(std.num.clamp(area.height, vt.MIN_DIM, vt.MAX_ROWS),
         std.num.clamp(area.width, vt.MIN_DIM, vt.MAX_COLS))
 }
 
-fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, now: u64) -> terminal.CursorShape
+pub fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, now: u64) -> terminal.CursorShape
     needs { pty.PtySys, std.sys.Fs }
 {
     s.substitute.cell = .None
@@ -120,9 +120,9 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
             s.picker.registers = .Some(displayed)
         }
         s.refresh_picker_preview(layout)
-        let drawing = if s.lsp.preview is .Some(preview) {
+        let drawing = if s.picker.preview.ready is .Some(preview) {
             marrow.picker_view.draw(mut screen.grid, layout, s.picker.control, .Some(preview), s.theme)
-        } else if s.picker.preview_reply is .Some(reply) {
+        } else if s.picker.preview.reply is .Some(reply) {
             marrow.picker_view.draw(mut screen.grid, layout, s.picker.control, .Some(reply.preview), s.theme)
         } else { marrow.picker_view.draw(mut screen.grid, layout, s.picker.control, .None, s.theme) }
         caret = drawing.caret
@@ -197,10 +197,10 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
     let feedback = if s.pi.annotation is .Some(choice) {
         if choice.shown { "Nothing will be sent" } else { "Resize to see Pi quote choices; Esc cancels" }
     } else if s.explorer.applying() { "Applying Explorer plan…" }
-    else if s.git.switching { "Switching Git branch…" }
-    else if s.git.writing { "Staging saved Git hunks…" }
-    else if s.diff.pending { "Loading Git diff… · Esc cancel" }
-    else if s.quickfix.visit.is_some() { "Opening Quickfix entry… · Esc / Ctrl-c cancel" }
+    else if s.git.writes.switching() { "Switching Git branch…" }
+    else if s.git.writes.active() { "Staging saved Git hunks…" }
+    else if s.diff.load.pending() { "Loading Git diff… · Esc cancel" }
+    else if s.quickfix.opening.visit.is_some() { "Opening Quickfix entry… · Esc / Ctrl-c cancel" }
     else if t.projects.pending is .Some(wanted) { terminal_opening(wanted.kind) }
     else if s.bookmarks.open.is_some() { "Opening bookmark… · Esc cancels" }
     else if s.picker.launch is .Some(launch) && launch.action is .Bookmark(_) { "Loading bookmarks… · Esc cancels" }
@@ -218,11 +218,12 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         "Send multiline paste ($bytes B)? y / Esc"
     } else if s.picker.active() {
         if !s.picker.feedback.is_empty() { s.picker.feedback.clone() }
+        else if s.picker.input.waiting.is_some() { "Opening when ready · Esc cancels" }
         else if !s.picker.control.active() { "Resolving project…" }
-        else if s.picker.handoff is .Some(action) && action.intent is .InsertPath(_) { "Inserting path · Esc cancels" }
+        else if s.picker.input.handoff is .Some(action) && action.intent is .InsertPath(_) { "Inserting path · Esc cancels" }
         else if !s.picker.control.problem().is_empty() { s.picker.control.problem().to_owned() }
         else if s.picker.live is .Some(live) && !live.draft.problem().is_empty() { live.draft.problem().to_owned() }
-        else { s.notice.clone() }
+        else { s.feedback.notice.clone() }
     } else if !t.jobs.feedback().is_empty() { t.jobs.feedback() }
     else { s.feedback() }
     if t.search is .Some(terminal_search) {
@@ -282,7 +283,7 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         let area = pane_area(geometry, TOP_PANE) ?? body
         if s.lsp.inspection.is_some() {
             if s.paint_inspection(mut screen.grid, area, at) is .Some(focused) { caret = .Some(focused) }
-        } else if s.git.preview.is_some() {
+        } else if s.git_preview.is_some() {
             if s.paint_git_preview(mut screen.grid, area, at) is .Some(focused) { caret = .Some(focused) }
         }
     }
@@ -316,7 +317,7 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         marrow.view.paint_coaching(mut screen.grid, s.workspace.pane_body(document_body(t)), caret,
             feedback, shortcut.label(), s.theme, shortcut == .Save)
     } else { false }
-    let alongside = if !coached && !s.lsp.tasks.is_empty() && s.lsp.workspace is .Some(space) &&
+    let alongside = if !coached && !s.lsp.tasks.is_empty() && s.lsp.runtime.workspace is .Some(space) &&
         s.discovery_owner(t) && s.completion.menu.is_none() && s.completion.signature.is_empty() && s.prefix_help.is_none() {
         marrow.view.paint_progress(mut screen.grid, s.workspace.pane_body(document_body(t)), caret,
             space.language.program_name(), s.lsp.tasks.view_of(), feedback, s.theme)
@@ -366,7 +367,7 @@ priv fn terminal_failure(exit: pty.ExitStatus) -> str {
     }
 }
 
-fn Session.paint_terminal(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, id: marrow.terminals.TerminalId,
+priv fn Session.paint_terminal(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, id: marrow.terminals.TerminalId,
     area: marrow.layout.Area, now: u64, resize: bool = true) -> Option<marrow.terminal_view.ScreenCaret> needs { pty.PtySys }
 {
     if resize {
@@ -378,17 +379,17 @@ fn Session.paint_terminal(mut s: Session, mut t: TerminalUi, mut screen: termina
     t.jobs.paint(id, mut screen, rect, marrow.terminal_view.Colors {}, s.theme)
 }
 
-struct SyntaxEntry {
-    id: marrow.buffers.Id,
-    path: str = "",
-    revision: Option<u64> = .None,
-    language: marrow.syntax.Language = .Plain,
-    cache: marrow.syntax.StorageSyntax = marrow.syntax.StorageSyntax {},
-    base: u64 = 0,
-    guide_unit: Option<marrow.view.GuideUnit> = .None,
+priv struct SyntaxEntry {
+    priv id: marrow.buffers.Id,
+    priv path: str = "",
+    priv revision: Option<u64> = .None,
+    priv language: marrow.syntax.Language = .Plain,
+    priv cache: marrow.syntax.StorageSyntax = marrow.syntax.StorageSyntax {},
+    priv base: u64 = 0,
+    priv guide_unit: Option<marrow.view.GuideUnit> = .None,
 }
 
-fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer, first_rows: Option<u64> = .None) {
+priv fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer, first_rows: Option<u64> = .None) {
     let revision = buffer.revision()
     let path = buffer.syntax_path()
     let changed_path = entry.path != path
@@ -416,7 +417,7 @@ fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer, fi
     entry.base = base
 }
 
-fn Session.syntax_index(mut s: Session, id: marrow.buffers.Id, first_rows: Option<u64> = .None) -> Option<u64> {
+pub fn Session.syntax_index(mut s: Session, id: marrow.buffers.Id, first_rows: Option<u64> = .None) -> Option<u64> {
     let buffer = s.buffers.get(id)?
     for i in 0..s.syntax.len() {
         if s.syntax[i].id != id { continue }
@@ -432,7 +433,7 @@ fn Session.syntax_index(mut s: Session, id: marrow.buffers.Id, first_rows: Optio
 
 // A buffer can be hidden indefinitely. Keep derived snapshots for the
 // document panes actually displayed instead of pinning one per open buffer.
-fn Session.prune_syntax(mut s: Session, geometry: marrow.layout.Geometry) {
+priv fn Session.prune_syntax(mut s: Session, geometry: marrow.layout.Geometry) {
     let i = s.syntax.len()
     while i > 0 {
         i -= 1
@@ -575,7 +576,7 @@ priv fn Session.paint_workspace(mut s: Session, t: TerminalUi, mut grid: termina
         let markdown: Option<[marrow.markdown.StyleSpan]> = if reader is .Some(i) {
             .Some(s.markdown.readers[i].metadata.spans.view_of())
         } else if buffer.pi_transcript() { .Some(s.pi.marks.view_of()) } else { .None }
-        let highlight_focus = active && focused && !reader_focused && !list_focused && s.completion.focused &&
+        let highlight_focus = active && focused && !reader_focused && !list_focused &&
             s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() && !s.picker.active() &&
             s.navigation.list.is_none() && s.refactor.phase.is_none() &&
             !(s.lsp.inspection is .Some(inspection) && inspection.focused) &&
@@ -621,7 +622,8 @@ priv fn Session.paint_workspace(mut s: Session, t: TerminalUi, mut grid: termina
             let saved = window.current.position
             let _ = marrow.view.draw_storage_with_syntax(mut grid, area, mut viewport,
                 buffer.editor().source(), saved.cursor, s.theme, source)
-            if focused { let _ = s.workspace.set_position(pane.id, marrow.windows.Position { viewport, ..saved }) }
+            if focused { let _ = s.workspace.save_visit(pane.id, marrow.windows.Visit { item: window.current.item,
+                position: marrow.windows.Position { viewport, ..saved } }) }
         }
         if reader is .Some(i) {
             s.markdown.readers[i].paint_pictures(mut grid, marrow.layout.Area { x: area.x + area.width,

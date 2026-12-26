@@ -3,12 +3,12 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyte==0.8.2", "wcwidth==0.9.5"]
 # ///
-"""Opt-in Linux smoke with the installed Blood 0.0.22 server and a built Marrow:
+"""Opt-in Linux smoke with the installed Blood 0.0.23 server and a built Marrow:
 
     python3 -B scripts/blood-lsp-pty.py .blood/marrow-release
 
 Requires the Python PTY dependencies already available, /usr/bin/bwrap with
-namespaces, and Blood with its packaged std-store ($BLOOD or ~/.blood/bin/blood). No builds,
+namespaces, and Blood with its packaged std-store (override with BLOOD). No builds,
 installs, Git, or network. The sandbox only sees the binaries, their runtime,
 fresh package and workspace fixtures, and private HOME/XDG directories under ~/.cache.
 """
@@ -178,7 +178,8 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
     if sys.platform != "linux":
         raise SystemExit("This smoke test requires Linux and bubblewrap namespaces.")
-    compiler = Path(os.environ.get("BLOOD") or Path.home() / ".blood/bin/blood").resolve(strict=True)
+    pinned = Path.home() / ".blood/toolchains/v0.0.23/blood"
+    compiler = Path(os.environ.get("BLOOD") or (pinned if pinned.is_file() else Path.home() / ".blood/bin/blood")).resolve(strict=True)
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("marrow_pty", Path(__file__).with_name("interactive-pty.py"))
     harness = importlib.util.module_from_spec(spec)
@@ -194,8 +195,8 @@ def main():
         args = sandbox(root, binary, compiler)
         version = subprocess.run([BWRAP, *args, COMPILER, "--version"], cwd=root, env=HOST_ENV,
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=True)
-        if version.stdout.split()[:2] != ["blood", "0.0.22"]:
-            raise SystemExit(f"Expected Blood 0.0.22, found {version.stdout.strip()!r}")
+        if version.stdout.split()[:2] != ["blood", "0.0.23"]:
+            raise SystemExit(f"Expected Blood 0.0.23, found {version.stdout.strip()!r}")
         print(version.stdout.strip(), flush=True)
         smoke(harness.Pty, root, args)
         workspace(harness.Pty, root, args)

@@ -1,50 +1,50 @@
 namespace marrow.frontend
 
 @derive(Copy)
-struct CompareOrigin { pane: marrow.layout.PaneId, ticket: u64, stamp: marrow.buffers.CompareStamp }
+priv struct CompareOrigin { priv pane: marrow.layout.PaneId, priv ticket: u64, priv stamp: marrow.buffers.CompareStamp }
 
 @derive(Copy, Eq)
-enum CompareGate { Unpainted, Painted, Ready, TooSmall }
+priv enum CompareGate { Unpainted, Painted, Ready, TooSmall }
 
-struct CompareView {
-    review: marrow.buffers.DiskReview,
-    selected: u64 = 0,
-    row: u64 = 0,
-    column: u64 = 0,
-    page: u64 = 1,
-    step: u64 = 1,
-    gate: CompareGate = .Unpainted,
+priv struct CompareView {
+    priv review: marrow.buffers.DiskReview,
+    priv selected: u64 = 0,
+    priv row: u64 = 0,
+    priv column: u64 = 0,
+    priv page: u64 = 1,
+    priv step: u64 = 1,
+    priv gate: CompareGate = .Unpainted,
 }
 
-enum ComparePhase { Reading, Reviewing(CompareView), Checking }
-enum CompareWork { Read(marrow.buffers.CompareRequest), Check(marrow.buffers.DiskReview),
+priv enum ComparePhase { Reading, Reviewing(CompareView), Checking }
+priv enum CompareWork { Read(marrow.buffers.CompareRequest), Check(marrow.buffers.DiskReview),
     Observe(marrow.files.DiskTarget, Option<std.sys.Stat>, u64, bool) }
-enum CompareResult { Review(marrow.buffers.DiskReview), Apply(marrow.buffers.DiskResolution), Observed(Option<marrow.buffers.Refresh>) }
-struct CompareJob { ticket: u64, work: CompareWork }
-struct CompareReply { ticket: u64, result: Result<CompareResult, marrow.buffers.Error> }
+priv enum CompareResult { Review(marrow.buffers.DiskReview), Apply(marrow.buffers.DiskResolution), Observed(Option<marrow.buffers.Refresh>) }
+priv struct CompareJob { priv ticket: u64, priv work: CompareWork }
+priv struct CompareReply { priv ticket: u64, priv result: Result<CompareResult, marrow.buffers.Error> }
 
-struct CompareUi {
-    observation: Option<CompareOrigin> = .None,
-    checked: Vec<(marrow.buffers.CompareStamp, std.sys.Stat)> = [],
-    next_pane: u64 = 0,
-    next_check: u64 = 0,
-    origin: Option<CompareOrigin> = .None,
-    phase: ComparePhase = .Reading,
-    queued: Option<CompareJob> = .None,
-    busy: bool = false,
-    draining: bool = false,
-    held: u32 = 0,
-    ticket: u64 = 0,
+pub struct CompareUi {
+    priv observation: Option<CompareOrigin> = .None,
+    priv checked: Vec<(marrow.buffers.CompareStamp, std.sys.Stat)> = [],
+    priv next_pane: u64 = 0,
+    priv next_check: u64 = 0,
+    priv origin: Option<CompareOrigin> = .None,
+    priv phase: ComparePhase = .Reading,
+    priv queued: Option<CompareJob> = .None,
+    priv busy: bool = false,
+    priv draining: bool = false,
+    priv held: u32 = 0,
+    priv ticket: u64 = 0,
 }
 
-fn CompareUi.active(c: CompareUi) -> bool { c.origin.is_some() }
-fn CompareUi.drain_due(c: CompareUi) -> bool {
+pub fn CompareUi.active(c: CompareUi) -> bool { c.origin.is_some() }
+pub fn CompareUi.drain_due(c: CompareUi) -> bool {
     c.draining || (c.phase is .Reviewing(v) && v.gate == .Painted) || (c.queued.is_some() && !c.busy)
 }
 
-fn CompareUi.deadline(c: CompareUi, now: u64) -> u64 { if c.busy { now + 8_000_000 } else { 0 } }
+pub fn CompareUi.deadline(c: CompareUi, now: u64) -> u64 { if c.busy { now + 8_000_000 } else { 0 } }
 
-fn CompareUi.guard_repeat(mut c: CompareUi, event: terminal.Event) -> bool {
+pub fn CompareUi.guard_repeat(mut c: CompareUi, event: terminal.Event) -> bool {
     if c.held == 0 && !c.active() && !c.draining { return false }
     let .Key { code, mods, kind, .. } = event else { return false }
     if !no_modifier(mods) { return false }
@@ -59,7 +59,7 @@ fn CompareUi.guard_repeat(mut c: CompareUi, event: terminal.Event) -> bool {
     kind == terminal.KEY_REPEAT && (c.held & bit) != 0
 }
 
-fn compare_worker(requests: std.sync.Channel<CompareJob>, replies: std.sync.Channel<CompareReply>) needs { std.sys.Fs } {
+priv fn compare_worker(requests: std.sync.Channel<CompareJob>, replies: std.sync.Channel<CompareReply>) needs { std.sys.Fs } {
     loop {
         let job = try { requests.recv()? } catch { std.sync.ChannelClosed {} => return }
         if requests.is_closed() { return }
@@ -84,8 +84,8 @@ priv fn run_compare(move work: CompareWork) -> CompareResult needs { std.sys.Fs 
 
 // Share the disk reader with :compare without taking over input or showing a
 // review. Explicit requests supersede a passive observation, even mid-read.
-fn Session.observe_disk(mut s: Session, t: TerminalUi, now: u64) {
-    if s.git.writing || now < s.compare.next_check { return }
+pub fn Session.observe_disk(mut s: Session, t: TerminalUi, now: u64) {
+    if s.git.writes.active() || now < s.compare.next_check { return }
     s.compare.next_check = now + 1_000_000_000
     if s.compare.busy || s.compare.queued.is_some() || !s.idle_document(t) { return }
     let geometry = s.workspace.geometry(document_body(t))
@@ -143,11 +143,7 @@ priv fn Session.finish_observation(mut s: Session, t: TerminalUi, origin: Compar
     true
 }
 
-fn Session.backed_document(s: Session) -> bool {
-    s.ordinary_document() && (s.buffers.get(s.active.id) is .Some(b) && !b.path().is_empty())
-}
-
-fn Session.start_compare(mut s: Session, now: u64) {
+pub fn Session.start_compare(mut s: Session, now: u64) {
     s.compare.observation = .None
     let request = try { s.buffers.compare_request(s.active.id)? } catch {
         e => { s.report_notice("Cannot compare: ${e.message()}", "Cannot compare with disk", now); return },
@@ -158,12 +154,12 @@ fn Session.start_compare(mut s: Session, now: u64) {
     s.compare.queued = .Some(CompareJob { ticket, work: .Read(move request) })
     s.compare.phase = .Reading
     s.compare.draining = false
-    s.navigation.fence = true
+    s.keys.discard_tail()
     s.prefix_help = .None
     s.yank = .None
 }
 
-fn Session.recreate_file(mut s: Session, now: u64) needs { std.sys.Fs, std.os.Libc } {
+pub fn Session.recreate_file(mut s: Session, now: u64) needs { std.sys.Fs, std.os.Libc } {
     let id = s.active.id
     let path = try { s.buffers.recreate(id)? } catch {
         e => { s.report_notice("Recreate failed: ${e.message()}", "Recreate failed", now); return },
@@ -184,13 +180,13 @@ priv fn Session.end_compare(mut s: Session) {
     s.compare.draining = true
 }
 
-fn Session.cancel_compare(mut s: Session, now: u64) {
+priv fn Session.cancel_compare(mut s: Session, now: u64) {
     if !s.compare.active() { return }
     s.end_compare()
     s.recall_notice("Comparison canceled", now)
 }
 
-fn Session.resize_compare(mut s: Session, now: u64) {
+pub fn Session.resize_compare(mut s: Session, now: u64) {
     if s.compare.phase is .Checking { s.cancel_compare(now); return }
     if s.compare.phase is .Reviewing(_) { s.invalidate_compare_gate() }
 }
@@ -202,14 +198,14 @@ priv fn Session.invalidate_compare_gate(mut s: Session) {
     s.compare.phase = .Reviewing(move v)
 }
 
-fn Session.compare_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) {
+pub fn Session.compare_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) {
     if s.compare.draining { return }
     let .Some(origin) = s.compare.origin else { return }
     let .Key { code, mods, kind, .. } = event else { return }
     if kind == terminal.KEY_RELEASE { return }
     if kind == terminal.KEY_PRESS && (cancel_key(code, mods) || (no_modifier(mods) && code == 'q')) {
         s.cancel_compare(now)
-        s.consumed_suffix = .Some(code)
+        s.keys.consume(code)
         return
     }
     if !s.compare_current(t, origin) {
@@ -232,8 +228,8 @@ fn Session.compare_input(mut s: Session, t: TerminalUi, event: terminal.Event, n
         } else {
             s.compare.queued = .Some(CompareJob { ticket: origin.ticket, work: .Check(move v.review) })
             s.compare.phase = .Checking
-            s.consumed_suffix = .Some(code)
-            s.navigation.fence = true
+            s.keys.consume(code)
+            s.keys.discard_tail()
             return
         }
     } else if count != 0 {
@@ -263,7 +259,7 @@ priv fn CompareView.select(mut v: CompareView, index: u64) {
 }
 
 // Only switch from a pending owner on a completely drained decoder turn.
-fn Session.compare_idle(mut s: Session, t: TerminalUi, now: u64, requests: std.sync.Channel<CompareJob>,
+pub fn Session.compare_idle(mut s: Session, t: TerminalUi, now: u64, requests: std.sync.Channel<CompareJob>,
     replies: std.sync.Channel<CompareReply>) -> bool needs { std.sys.Fs }
 {
     s.compare.draining = false
@@ -315,7 +311,6 @@ priv fn Session.apply_compare(mut s: Session, move result: marrow.buffers.DiskRe
     try {
         let clean = s.buffers.apply_disk_review(move result)?
         s.finish_external_edit(generation, now)
-        s.park_document()
         if clean { s.navigation_written(id) }
         s.recall_notice(if clean { "Matches disk" } else { "Reconciled in memory · :w to save" }, now)
     } catch { e => s.report_notice("Comparison not applied: ${e.message()}", "Comparison not applied", now) }

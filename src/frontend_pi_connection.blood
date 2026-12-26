@@ -1,0 +1,50 @@
+namespace marrow.frontend.pi
+
+pub struct Connection {
+    priv phase: marrow.roam.Phase = .Detached,
+    priv pending: bool = false,
+    priv poll_at: u64 = 0,
+    priv epoch: Option<u64> = .None,
+    priv open_from: Option<marrow.windows.DocumentOrigin> = .None,
+}
+
+pub fn Connection.new() -> Connection { Connection {} }
+
+pub fn Connection.start(mut c: Connection, phase: marrow.roam.Phase, origin: Option<marrow.windows.DocumentOrigin>, now: u64) {
+    c.phase = phase
+    c.open_from = origin
+    c.poll_at = now
+}
+
+pub fn Connection.attached(mut c: Connection, epoch: u64, current: marrow.windows.DocumentOrigin) -> bool {
+    c.epoch = .Some(epoch)
+    c.open_from.take() == .Some(current)
+}
+
+pub fn Connection.refused(mut c: Connection, phase: marrow.roam.Phase) {
+    c.phase = phase
+    c.open_from = .None
+}
+
+pub fn Connection.disconnected(mut c: Connection) {
+    c.epoch = .None
+    c.open_from = .None
+    c.pending = false
+    c.phase = .Detached
+    c.poll_at = 0
+}
+
+pub fn Connection.wake(mut c: Connection, now: u64) { c.poll_at = now }
+
+pub fn Connection.await_receipt(mut c: Connection, now: u64) {
+    c.pending = true
+    c.poll_at = now
+}
+
+pub fn Connection.polled(mut c: Connection, roam: marrow.roam.Client, now: u64) -> bool {
+    let old = c.phase
+    c.phase = roam.phase()
+    c.pending = roam.delivery_pending() || roam.stop_pending() || roam.review_pending() || roam.control_pending()
+    c.poll_at = if c.phase == .Detached { 0 } else { now + marrow.frontend.PI_POLL_NS }
+    old != c.phase
+}

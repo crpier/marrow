@@ -1,32 +1,32 @@
 namespace marrow.frontend
 
 @derive(Copy)
-struct AnnotationTarget {
-    epoch: u64,
-    source: marrow.buffers.Id,
-    pane: marrow.layout.PaneId,
-    source_revision: u64,
-    draft: marrow.buffers.Id,
-    draft_revision: u64,
+priv struct AnnotationTarget {
+    priv epoch: u64,
+    priv source: marrow.buffers.Id,
+    priv pane: marrow.layout.PaneId,
+    priv source_revision: u64,
+    priv draft: marrow.buffers.Id,
+    priv draft_revision: u64,
 }
 
 @derive(Copy)
-enum AnnotationAction { Excerpt, Reference }
+priv enum AnnotationAction { Excerpt, Reference }
 
-struct AnnotationChoice {
-    target: AnnotationTarget,
-    excerpt: Option<marrow.annotation.Content>,
-    reference: Option<marrow.annotation.Content>,
-    unsaved: bool,
-    shown: bool = false,
-    approved: Option<AnnotationAction> = .None,
+priv struct AnnotationChoice {
+    priv target: AnnotationTarget,
+    priv excerpt: Option<marrow.annotation.Content>,
+    priv reference: Option<marrow.annotation.Content>,
+    priv unsaved: bool,
+    priv shown: bool = false,
+    priv approved: Option<AnnotationAction> = .None,
 }
 
-fn Session.pi_annotate(mut s: Session, roam: marrow.roam.Client, now: u64) {
+pub fn Session.pi_annotate(mut s: Session, roam: marrow.roam.Client, now: u64) {
     s.pi_fence()
     let .Some(tab) = s.pi.tab else { s.notify("Open Pi before quoting a selection", now); return }
     let .Some(owner) = roam.attachment() else { s.notify("Wait for a verified Pi recipient before quoting", now); return }
-    if !(roam.phase() is .Idle | .Running) || s.pi.epoch != .Some(owner.epoch) {
+    if !(roam.phase() is .Idle | .Running) || s.pi.connection.epoch != .Some(owner.epoch) {
         s.notify("Pi recipient not ready; selection kept", now)
         return
     }
@@ -80,15 +80,15 @@ fn Session.pi_annotate(mut s: Session, roam: marrow.roam.Client, now: u64) {
     s.pi.annotation = .Some(AnnotationChoice { target, excerpt: move excerpt, reference: move reference, unsaved })
 }
 
-fn reference_path_safe(path: str) -> bool {
+priv fn reference_path_safe(path: str) -> bool {
     for code in path.chars() {
         if terminal.is_term_hazard(code) { return false }
     }
     true
 }
 
-fn Session.append_annotation(mut s: Session, roam: marrow.roam.Client, target: AnnotationTarget, content: marrow.annotation.Content, now: u64) {
-    if !(roam.phase() is .Idle | .Running) || s.pi.epoch != .Some(target.epoch) ||
+priv fn Session.append_annotation(mut s: Session, roam: marrow.roam.Client, target: AnnotationTarget, content: marrow.annotation.Content, now: u64) {
+    if !(roam.phase() is .Idle | .Running) || s.pi.connection.epoch != .Some(target.epoch) ||
         !(roam.attachment() is .Some(owner) && owner.epoch == target.epoch) ||
         s.active.id != target.source || s.active.pane != target.pane ||
         !(s.buffers.get(target.source) is .Some(source) && source.revision() == target.source_revision) ||
@@ -113,7 +113,7 @@ fn Session.append_annotation(mut s: Session, roam: marrow.roam.Client, target: A
     } else { s.notify("Could not append quote; draft kept", now) }
 }
 
-fn Session.annotation_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u64) {
+pub fn Session.annotation_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u64) {
     // Cancel also owns the tail of a pending approval read. It never needs a
     // visible dialog and cannot fall through as a source-buffer key.
     if kind == terminal.KEY_RELEASE { return }
@@ -140,9 +140,9 @@ fn Session.annotation_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
     }
 }
 
-fn annotation_key_bit(code: u32) -> u8 { if code == 'e' { 1 } else if code == 'r' { 2 } else { 0 } }
+priv fn annotation_key_bit(code: u32) -> u8 { if code == 'e' { 1 } else if code == 'r' { 2 } else { 0 } }
 
-fn Session.finish_annotation(mut s: Session, roam: marrow.roam.Client, now: u64) -> bool {
+pub fn Session.finish_annotation(mut s: Session, roam: marrow.roam.Client, now: u64) -> bool {
     if !(s.pi.annotation is .Some(choice) && choice.approved.is_some() && choice.shown) { return false }
     let .Some(choice) = s.pi.annotation.take() else { return false }
     let AnnotationChoice { target, excerpt, reference, approved, .. } = move choice
@@ -152,7 +152,7 @@ fn Session.finish_annotation(mut s: Session, roam: marrow.roam.Client, now: u64)
     true
 }
 
-fn Session.invalidate_annotation_view(mut s: Session) {
+pub fn Session.invalidate_annotation_view(mut s: Session) {
     if move s.pi.annotation.take() is .Some(choice) {
         choice.shown = false
         choice.approved = .None
@@ -161,7 +161,7 @@ fn Session.invalidate_annotation_view(mut s: Session) {
     }
 }
 
-fn Session.paint_annotation(mut s: Session, mut grid: terminal.Grid, area: marrow.layout.Area) {
+pub fn Session.paint_annotation(mut s: Session, mut grid: terminal.Grid, area: marrow.layout.Area) {
     let .Some(choice) = s.pi.annotation.take() else { return }
     let rows: Vec<str> = ["Quote won't fit Roam's 8 KiB limit"]
     if choice.excerpt.is_some() { rows.push("e  Add excerpt from start") }

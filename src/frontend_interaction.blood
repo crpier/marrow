@@ -1,0 +1,76 @@
+namespace marrow.frontend
+
+// The restored caret signals that the next command is safe to type.
+// Retain the prior frame until the departing owner has drained its input.
+pub fn Session.can_present_frame(s: Session) -> bool {
+    !s.picker.input.draining && !s.refactor.draining && !s.pi.draining && !s.close_ui.draining
+}
+
+pub fn Session.ordinary_document(s: Session) -> bool {
+    if s.pi_tab() || s.workspace.quickfix().focused || s.active_diff().is_some() { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    !buffer.pi_private() && !buffer.read_only()
+}
+
+pub fn Session.backed_document(s: Session) -> bool {
+    s.ordinary_document() && (s.buffers.get(s.active.id) is .Some(b) && !b.path().is_empty())
+}
+
+priv fn Session.document_keys(s: Session, shell: bool) -> bool {
+    !shell && s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() &&
+        !s.picker.active() && !s.picker.input.draining && s.navigation.list.is_none()
+}
+
+pub fn Session.inspection_owner(s: Session, shell: bool) -> bool {
+    s.document_keys(shell) && s.history.is_none() && !s.compare.active() && s.reports.open.is_none() &&
+        !s.workspace.quickfix().focused && s.quickfix.opening.visit.is_none() && !s.quickfix.draining &&
+        s.document_mode() == .Normal
+}
+
+pub fn Session.discovery_owner(s: Session, t: TerminalUi, allow_comparison: bool = false) -> bool {
+    s.document_keys(t.jobs.focused().is_some()) && t.confirm.is_none() && !s.pi_tab() &&
+        s.reports.open.is_none() && s.picker.help.is_none() && s.picker.input.handoff.is_none() &&
+        !s.workspace.quickfix().focused && s.quickfix.search.is_none() && s.quickfix.opening.visit.is_none() &&
+        (allow_comparison || s.active_diff().is_none()) && s.refactor.phase.is_none() &&
+        s.explorer.review.is_none() && !s.explorer.applying() && s.inbox.report.is_none() &&
+        s.pi.annotation.is_none() && s.pi.quote.is_none() && s.git_preview.is_none() && s.lsp.inspection.is_none() &&
+        s.web.intent.is_none() && s.follow.pending.is_none() && s.markdown.pending.is_none() &&
+        s.bookmarks.open.is_none() && t.projects.pending.is_none() && !s.git.writes.active() && !s.diff.load.pending()
+}
+
+// Discovery can describe a pending chord. Commands which edit the
+// document also need the prompt, review and input handoffs to be over.
+pub fn Session.document_input_available(s: Session, t: TerminalUi, working: bool = false) -> bool {
+    s.discovery_owner(t, working) && s.history.is_none() && s.close_ui.review.is_none() && !s.compare.active()
+}
+
+priv fn Session.document_settled(s: Session, t: TerminalUi, working: bool = false) -> bool {
+    s.document_input_available(t, working) && !s.compare.draining && s.search.direct.is_none() &&
+        s.spell.menu.is_none() && !s.quickfix.draining && !s.follow.draining && !s.web.draining &&
+        !s.pi.draining && !s.refactor.draining && s.pi.chord == .Idle && !s.window_keys.pending() &&
+        s.picker.prefix == 0 && s.keys.prefix == 0 && !s.lsp.prefix
+}
+
+pub fn Session.format_owner(s: Session, t: TerminalUi) -> bool {
+    s.document_settled(t) && !(s.explorer.requests.pending is .Some(pending) && !pending.passive()) &&
+        s.quickfix.opening.ready.is_none() && !s.lsp.runtime.applying
+}
+
+pub fn Session.idle_backed_document(s: Session, t: TerminalUi) -> bool {
+    s.backed_document() && s.idle_document(t)
+}
+
+pub fn Session.idle_document(s: Session, t: TerminalUi) -> bool {
+    let working = s.active_diff() is .Some(i) && s.diff.views[i].staged_rows.is_none() && !s.diff_list_focused()
+    s.document_settled(t, working) && (working || s.ordinary_document()) && s.spell.pending.is_none() &&
+        !s.diff.draining && t.search.is_none() && t.projects.prefix == 0 &&
+        s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().mode() == .Normal &&
+        !buffer.editor().discarding_insert_body() && !buffer.editor().discarding_clipboard_change() &&
+        buffer.editor().recording_macro().is_none()
+}
+
+pub fn Session.completion_owner(s: Session, shell: bool) -> bool {
+    s.document_keys(shell) && s.lsp.inspection.is_none() &&
+        s.refactor.phase.is_none() && !s.pi.draining && s.pi.quote.is_none() && s.pi.annotation.is_none() &&
+        s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && buffer.editor().completion_eligible()
+}

@@ -1,22 +1,22 @@
 namespace marrow.frontend
 
-const PI_RENDER_BYTES: u64 = 512 * 1024
-const PI_RENDER_SPANS: u64 = 32768
+priv const PI_RENDER_BYTES: u64 = 512 * 1024
+priv const PI_RENDER_SPANS: u64 = 32768
 
-struct PiStop { offset: u64, kind: u8 }
-struct PiEntry { offset: u64, end: u64, kind: u8, text: str, tool: str = "", output: str = "" }
+priv struct PiStop { priv offset: u64, priv kind: u8 }
+priv struct PiEntry { priv offset: u64, priv end: u64, priv kind: u8, priv text: str, priv tool: str = "", priv output: str = "" }
 
-struct PiProjection {
-    entries: Vec<PiEntry> = [],
-    thinking: bool = false,
-    stops: Vec<PiStop> = [],
-    out: std.bytes.Bytes = std.bytes.Bytes.new(),
-    marks: Vec<marrow.markdown.StyleSpan> = [],
-    literal: Vec<marrow.markdown.Range> = [],
-    syntax: Vec<marrow.syntax.Span> = [],
+priv struct PiProjection {
+    priv entries: Vec<PiEntry> = [],
+    priv thinking: bool = false,
+    priv stops: Vec<PiStop> = [],
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv marks: Vec<marrow.markdown.StyleSpan> = [],
+    priv literal: Vec<marrow.markdown.Range> = [],
+    priv syntax: Vec<marrow.syntax.Span> = [],
 }
 
-fn pi_message_text(message: std.json.DocNode, role: str, thinking: bool) -> str {
+priv fn pi_message_text(message: std.json.DocNode, role: str, thinking: bool) -> str {
     if role == "compactionSummary" { return pi_json_text(message, "summary") }
     let out = std.bytes.Bytes.new()
     if message.get("content") is .Some(content) {
@@ -44,22 +44,22 @@ fn pi_message_text(message: std.json.DocNode, role: str, thinking: bool) -> str 
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-fn pi_safe_projection(text: str) -> bool {
+priv fn pi_safe_projection(text: str) -> bool {
     for c in text.chars() {
         if c != 10 && c != 9 && terminal.is_term_hazard(c) { return false }
     }
     true
 }
 
-fn pi_json_text(node: std.json.DocNode, key: str) -> str {
+priv fn pi_json_text(node: std.json.DocNode, key: str) -> str {
     if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
 }
 
-fn pi_offset(range: marrow.markdown.Range, by: u64) -> marrow.markdown.Range {
+priv fn pi_offset(range: marrow.markdown.Range, by: u64) -> marrow.markdown.Range {
     marrow.markdown.Range { start: range.start + by, end: range.end + by }
 }
 
-fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expanded: Vec<str>, ordinal: u64) -> bool {
+priv fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expanded: Vec<str>, ordinal: u64) -> bool {
     let role = pi_json_text(node, "role")
     let speaker = match role {
         "user" => "You", "assistant" => "Pi", "toolResult" => "Tool output", "compactionSummary" => "Summary",
@@ -154,7 +154,7 @@ fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expanded: V
     true
 }
 
-fn project_pi(raw: str, thinking: bool = false, expanded: Vec<str> = []) -> PiProjection {
+priv fn project_pi(raw: str, thinking: bool = false, expanded: Vec<str> = []) -> PiProjection {
     let p = PiProjection { thinking }
     let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return move p }
     let root = doc.root()
@@ -167,7 +167,7 @@ fn project_pi(raw: str, thinking: bool = false, expanded: Vec<str> = []) -> PiPr
     move p
 }
 
-fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
+pub fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
     let .Some(pi) = s.pi.tab else { return }
     let PiProjection { out, marks, literal, syntax, stops, entries, .. } = move view
     s.pi.entries = move entries
@@ -183,32 +183,32 @@ fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
     }
     if reset || s.pi.follow_tail {
         let cursor = if reset { 0 } else { editor.source().len() }
-        let _ = s.workspace.set_position(pi.reader_pane, marrow.windows.Position { cursor })
+        let _ = s.workspace.save_visit(pi.reader_pane, marrow.windows.Visit { item: pi.reader, position: marrow.windows.Position { cursor } })
     }
     s.buffers.replace_pi_reader(pi.reader, move editor, reset)
     s.pi.marks = move marks
     s.pi.syntax = move syntax
-    if s.active.id == pi.reader && s.workspace.window(pi.reader_pane) is .Some(w) {
-        let _ = s.buffers.jump_to(pi.reader, w.current.position.cursor)
-        s.active.viewport = w.current.position.viewport
+    if s.active.id == pi.reader && s.active.pane == pi.reader_pane &&
+        s.workspace.window(pi.reader_pane) is .Some(w) && w.current.item == pi.reader {
+        s.active = w.resume(mut s.buffers)
         s.reset_search_view()
     }
 }
 
-fn Session.pi_project(mut s: Session, t: TerminalUi, roam: marrow.roam.Client) -> bool {
+priv fn Session.pi_project(mut s: Session, t: TerminalUi, roam: marrow.roam.Client) -> bool {
     if !s.pi.refresh || !s.pi_tab() || t.jobs.focused().is_some() { return false }
     let .Some(tab) = s.pi.tab else { return false }
     if s.active.id == tab.reader {
         // Never replace a live selection, a pending motion, or the document
         // underneath an Ex/search prompt. Only the newest view waits here.
-        if s.command.is_some() || s.search.prompt.is_some() || s.window_keys.pending() || s.item_prefix != 0 || s.pi.chord != .Idle ||
+        if s.command.is_some() || s.search.prompt.is_some() || s.window_keys.pending() || s.keys.prefix != 0 || s.pi.chord != .Idle ||
             (s.buffers.get(tab.reader) is .Some(b) && (b.editor().mode() != .Normal || !b.editor().pending().is_empty())) {
             return false
         }
     }
     s.pi.refresh = false
     let .Some(snapshot) = roam.snapshot() else { return false }
-    if s.pi.epoch != .Some(snapshot.epoch) || (s.pi.painted is .Some(last) && last == snapshot.messages_json) { return false }
+    if s.pi.connection.epoch != .Some(snapshot.epoch) || (s.pi.painted is .Some(last) && last == snapshot.messages_json) { return false }
     if !(s.pi.painted is .Some(last) && last == snapshot.messages_json) {
         s.pi.expanded.retain(|key| key.starts_with("id:"))
     }
@@ -218,47 +218,44 @@ fn Session.pi_project(mut s: Session, t: TerminalUi, roam: marrow.roam.Client) -
     true
 }
 
-fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) -> bool needs { std.sys.Clock, std.sys.Process, std.os.Libc } {
+pub fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) -> bool needs { std.sys.Clock, std.sys.Process, std.os.Libc } {
     if s.pi.draining { return false }
     let redraw = false
-    if s.pi.poll_at != 0 && now >= s.pi.poll_at {
+    if s.pi.connection.poll_at != 0 && now >= s.pi.connection.poll_at {
         // Keep per-loop work bounded and let the normal terminal wait sleep
         // between polls, including while a child is idle or slow to attach.
         let editing_quote = s.pi.quote is .Some(quote) && quote.editing && quote.editor.text_revision() != 0
         // The overlay is still private. Lend the current complete wire draft
         // rather than the uncommitted body, but protect it from a late clear.
         let event = if s.pi.tab is .Some(pi) && s.buffers.get(pi.prompt) is .Some(b) &&
-            (b.revision() != s.pi.synced || editing_quote) {
+            (b.revision() != s.pi.drafts.synced || editing_quote) {
             roam.poll(0, .Some(b.editor().draft_view()))
         } else { roam.poll(0) }
-        let previous = s.pi.phase
-        s.pi.phase = roam.phase()
-        s.pi.pending = roam.delivery_pending() || roam.stop_pending() || roam.review_pending() || roam.control_pending()
-        s.pi_draft_status(roam)
-        s.pi.poll_at = if s.pi.phase == .Detached { 0 } else { now + PI_POLL_NS }
-        redraw = s.pi_tab() && (previous != s.pi.phase || event is .Attached { .. } | .Delivered { .. } |
+        let phase_changed = s.pi.connection.polled(roam, now)
+        if s.pi.drafts.observe(roam) { s.pi.queue.dirty = true }
+        redraw = s.pi_tab() && (phase_changed || event is .Attached { .. } | .Delivered { .. } |
             .StopReceipt { .. } | .Disconnected { .. } | .SwitchRefused { .. } | .Agents { .. })
         if s.pi.quote is .Some(quote) && !s.quote_live(roam, quote.origin) {
             s.pi.quote = .None
-            s.pi.quote_fresh = .None
+            s.pi.quote_keys.forget()
             s.pi.draining = true
             s.notify("Pi draft or recipient changed; quote closed", now)
             redraw = true
         }
         match move event {
             .Templates { epoch, id, rows, problem } => {
-                if s.pi.epoch != .Some(epoch) { return redraw }
+                if s.pi.connection.epoch != .Some(epoch) { return redraw }
                 let choices = pi_command_rows(rows.view_of())
                 s.pi.templates.clear()
                 s.pi.discovered = problem.is_empty()
                 for row in choices { if row.status == "Template" { s.pi.templates.push(row.label.clone()) } }
-                if s.pi.epoch == .Some(epoch) && s.pi.commands is .Some(ticket) &&
+                if s.pi.connection.epoch == .Some(epoch) && s.pi.commands is .Some(ticket) &&
                     s.picker.control.picker().source() is .Some(.PiCommands(e, request)) && e == epoch && request == id {
                     redraw = s.picker.control.install(ticket, move choices)
                     s.picker.feedback = safe_inspection_text(problem, false)
                 } else if s.completion_owner(false) && s.pi.tab is .Some(tab) && s.active.id == tab.prompt &&
                     !(s.completion.menu is .Some(menu) && (menu.navigated || menu.dismissed)) {
-                    s.open_completion(.Invoked, false, now, t.launch_dir)
+                    s.open_completion(.Invoked, .Automatic, now, t.launch_dir)
                     redraw = true
                 }
             },
@@ -271,8 +268,8 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                 s.pi.discovered = false
                 s.retire_review(!roam.review_watching())
                 if roam.attachment() is .Some(a) {
-                    let changed = s.pi.identity.is_none() ||
-                        (s.pi.identity is .Some(prior) && prior != a.identity)
+                    let changed = s.pi.drafts.identity.is_none() ||
+                        (s.pi.drafts.identity is .Some(prior) && prior != a.identity)
                     let agent = pi_label(a.agent_name ?? "main", 22)
                     s.pi.recipient = "@$agent"
                     // A subagent's name can be shared by multiple recipients.
@@ -281,10 +278,8 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                     s.pi.delivery = if roam.draft().attempt is .Some(attempt) { "${pi_attempt(attempt)}; check Roam" } else { "" }
                     s.pi.steering = 0
                     s.pi.follow_up = 0
-                    let focus = s.pi.open_from == .Some(s.picker_origin()) && t.jobs.focused().is_none()
+                    let focus = s.pi.connection.attached(epoch, s.document_origin()) && t.jobs.focused().is_none()
                     s.pi_queue_clear("Pi queue · waiting for the selected conversation")
-                    s.pi.open_from = .None
-                    s.pi.epoch = .Some(epoch)
                     if changed {
                         // Retire any unread suffix around the owner change;
                         // the normal input loop drains it before enabling sends.
@@ -303,17 +298,16 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                         s.pi_transcript(PiProjection {}, true)
                     }
                     if changed { s.pi_handoff_draft(roam, a.identity) }
-                    else { s.pi_load_draft(roam.draft(), true) }
+                    else { s.pi_load_draft(roam.draft()) }
                     if focus {
                         s.pi_focus(mut t, true, now)
-                        s.navigation.fence = false // This transition was already applied outside dispatch.
                         s.pi.draining = true
                         redraw = true
                     }
                     s.pi_roster_status(roam)
                 }
             },
-            .Snapshot { epoch } => if s.pi.epoch == .Some(epoch) && roam.snapshot() is .Some(snapshot) {
+            .Snapshot { epoch } => if s.pi.connection.epoch == .Some(epoch) && roam.snapshot() is .Some(snapshot) {
                 redraw = redraw || (s.pi_tab() &&
                     (s.pi.steering != snapshot.steering.len() || s.pi.follow_up != snapshot.follow_up.len()))
                 s.pi.steering = snapshot.steering.len()
@@ -324,10 +318,10 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                 if receipt.cleared {
                     if s.pi.quote.is_some() {
                         s.pi.quote = .None
-                        s.pi.quote_fresh = .None
+                        s.pi.quote_keys.forget()
                         s.pi.draining = true
                     }
-                    s.pi_load_draft(roam.draft(), true)
+                    s.pi_load_draft(roam.draft())
                 }
                 s.pi.delivery = match receipt.outcome {
                     .Accepted => if receipt.cleared { "Accepted by Roam" } else { "Accepted; newer draft kept" },
@@ -341,7 +335,7 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                     else { "Stop accepted by Roam" }
                 if s.pi_tab() { s.notify(s.pi.delivery.clone(), now) }
             },
-            .Agents { epoch } => if s.pi.epoch == .Some(epoch) {
+            .Agents { epoch } => if s.pi.connection.epoch == .Some(epoch) {
                 s.pi_roster_status(roam)
                 if !roam.review_participant() && s.inbox.live.is_some() {
                     s.retire_review(false)
@@ -350,7 +344,7 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                 redraw = s.pi_install_agents(roam) || redraw
             },
             .SwitchRefused { reason } => {
-                s.pi.open_from = .None
+                s.pi.connection.refused(roam.phase())
                 s.pi.draining = true
                 s.notify("Pi switch refused; draft kept: ${pi_label(reason, 120)}", now)
                 redraw = true
@@ -375,13 +369,7 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                     s.pi.choices = .None
                     s.pi.commands = .None
                 }
-                s.retire_review(true)
-                s.pi.open_from = .None
-                s.pi.epoch = .None
-                s.pi.steering = 0
-                s.pi.follow_up = 0
-                s.pi.refresh = false
-                s.pi_queue_clear("Pi queue · detached; reattach to review drafts and pending work")
+                s.pi_detached()
                 s.pi.delivery = if loss.uncertain_send.is_some() { "Send uncertain; check Roam before resending" }
                     else if loss.uncertain_stop { "Stop uncertain; check Roam" }
                     else if loss.uncertain_review { "Review action uncertain; check Roam before retrying" } else { "Disconnected; draft kept" }
@@ -393,24 +381,27 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
     }
     // Once a failed attempt would be displaced, preserve its original text.
     // Ordinary edits and idle polls don't flatten the prompt.
-    if s.pi.retained_attempt {
-        let count = s.pi.recovery
-        let _ = try s.pi_sync(mut roam)
-        redraw = redraw || (s.pi_tab() && count != s.pi.recovery)
+    if s.pi.drafts.retained_attempt {
+        let count = s.pi.drafts.recovery
+        // A rejected edit leaves both the live prompt and its last sync
+        // revision intact. Retry on the next pump; a send checks again.
+        if (try s.pi_sync(mut roam)).is_ok() && s.pi_tab() && count != s.pi.drafts.recovery {
+            redraw = true
+        }
     }
     let queue = s.pi_queue_project(roam)
     let layout = s.pi_queue_layout(t)
     s.pi_project(t, roam) || queue || layout || redraw
 }
 
-fn pi_label(text: str, limit: u64) -> str {
+priv fn pi_label(text: str, limit: u64) -> str {
     let safe = safe_inspection_text(text, false)
     let end = safe.floor_char_boundary(std.num.min(limit, safe.len()))
     if end == safe.len() { move safe } else { "${safe[0..end]}…" }
 }
 
-fn Session.pi_status(s: Session, name: str, width: u64) -> str {
-    let phase = match s.pi.phase {
+pub fn Session.pi_status(s: Session, name: str, width: u64) -> str {
+    let phase = match s.pi.connection.phase {
         .Detached => "detached", .Connecting | .Switching => "connecting", .AwaitingSnapshot => "attaching",
         .Idle => "idle", .Running => "running",
     }
@@ -422,7 +413,7 @@ fn Session.pi_status(s: Session, name: str, width: u64) -> str {
     let size = s.pi_bytes()
     let remaining = marrow.roam.MAX_SEND_BYTES.saturating_sub(size)
     if width < 65 {
-        let compact = if s.pi.pending { " · pending" }
+        let compact = if s.pi.connection.pending { " · pending" }
             else if size > marrow.roam.MAX_SEND_BYTES { " · >8 KiB" }
             else if size > 0 { " · $size B" } else { "" }
         let recipient = if s.pi.recipient.is_empty() { "" } else { " ${s.pi.recipient}" }
@@ -432,10 +423,10 @@ fn Session.pi_status(s: Session, name: str, width: u64) -> str {
     let draft = if size > marrow.roam.MAX_SEND_BYTES { "$size B / 65536 B draft (>8192 B send limit)" }
         else if remaining <= 1024 { "$remaining B to send limit" }
         else if size > 0 { "$size B draft" }
-        else if s.pi.phase is .Idle | .Running { "Ctrl-y sends" } else { "" }
+        else if s.pi.connection.phase is .Idle | .Running { "Ctrl-y sends" } else { "" }
     let queue = if s.pi.steering + s.pi.follow_up > 0 { " · ${s.pi.steering} steer / ${s.pi.follow_up} follow-up" } else { "" }
-    let retained = if s.pi.inactive + s.pi.recovery > 0 {
-        " · ${s.pi.inactive} other / ${s.pi.recovery} uncertain draft(s)"
+    let retained = if s.pi.drafts.inactive + s.pi.drafts.recovery > 0 {
+        " · ${s.pi.drafts.inactive} other / ${s.pi.drafts.recovery} uncertain draft(s)"
     } else { "" }
     let delivery = if s.pi.delivery.is_empty() { "" } else { " · ${s.pi.delivery}" }
     let limits = if draft.is_empty() { "" } else { " · $draft" }
@@ -445,7 +436,7 @@ fn Session.pi_status(s: Session, name: str, width: u64) -> str {
     "$name · $phase$recipient$reviews$limits$retained$delivery$queue"
 }
 
-fn PiUi.agent_activity(pi: PiUi) -> str {
+pub fn PiUi.agent_activity(pi: PiUi) -> str {
     if pi.subagents == 0 { return "" }
     if pi.agents_working == 0 { "${pi.subagents} subagent(s)" }
     else { "${pi.subagents} subagent(s), ${pi.agents_working} working elsewhere" }

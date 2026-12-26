@@ -1,16 +1,16 @@
 namespace marrow.frontend
 
-struct StagedProjection { editor: marrow.editing.Editor, rows: StagedRows }
-struct StagedRows { kinds: Vec<u8>, hunks: Vec<u64>, replacement: bool, inspection: Option<marrow.git.Inspection> = .None }
+priv struct StagedProjection { pub editor: marrow.editing.Editor, priv rows: StagedRows }
+priv struct StagedRows { priv kinds: Vec<u8>, priv hunks: Vec<u64>, priv replacement: bool, priv inspection: Option<marrow.git.Inspection> = .None }
 
-fn staged_projection(move patch: marrow.git.StagedPatch) -> StagedProjection {
+priv fn staged_projection(move patch: marrow.git.StagedPatch) -> StagedProjection {
     let marrow.git.StagedPatch { text, kinds, hunks, replacement } = move patch
     StagedProjection { editor: marrow.editing.Editor.snapshot(move text), rows: StagedRows { kinds, hunks, replacement } }
 }
 
-struct StagedScan { stamp: marrow.git.StagedStamp, paths: Vec<marrow.git.ReviewPath>, patch: Option<StagedProjection> }
+priv struct StagedScan { priv stamp: marrow.git.StagedStamp, priv paths: Vec<marrow.git.ReviewPath>, priv patch: Option<StagedProjection> }
 
-fn scan_staged(start: str, root: str, current: str, revision: str) -> StagedScan
+priv fn scan_staged(start: str, root: str, current: str, revision: str) -> StagedScan
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.git.Error }
 {
     let marrow.git.StagedPaths { stamp, paths, patch } = marrow.git.staged_paths(start, root, current, revision)?
@@ -18,12 +18,11 @@ fn scan_staged(start: str, root: str, current: str, revision: str) -> StagedScan
         patch: if move patch is .Some(p) { .Some(staged_projection(move p)) } else { .None } }
 }
 
-fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Result<StagedScan, marrow.git.Error>, now: u64)
+pub fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Result<StagedScan, marrow.git.Error>, now: u64)
     needs { std.sys.Fs }
 {
-    if !s.diff.pending || request.epoch != s.diff.epoch { return }
-    s.diff.pending = false
-    if request.origin != s.picker_origin() { return }
+    if s.diff.load.finish().is_none() { return }
+    if !request.origin.same_caret(s.document_origin()) { return }
     let scan = match move result {
         .Ok(scan) => move scan,
         .Err(err) => { s.staged_error(err, now); return },
@@ -73,27 +72,24 @@ fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Re
 }
 
 @derive(Copy)
-struct StagedRequest { origin: marrow.picker_ui.Origin, epoch: u64, options: DiffOptions, switching: bool }
+priv struct StagedRequest { priv origin: marrow.windows.DocumentOrigin, priv options: DiffOptions, priv switching: bool }
 
-fn Session.queue_staged_open(mut s: Session, move path: str, options: DiffOptions, move stamp: marrow.git.StagedStamp,
+pub fn Session.queue_staged_open(mut s: Session, move path: str, options: DiffOptions, move stamp: marrow.git.StagedStamp,
     move initial: Option<DiffList>, switching: bool, now: u64)
 {
-    s.begin_diff_load()
-    let request = StagedRequest { origin: s.picker_origin(), epoch: s.diff.epoch, options, switching }
+    let request = StagedRequest { origin: s.document_origin(), options, switching }
     let historical = stamp.historical.is_some()
-    s.diff.queued = .Some(.OpenStaged { request, path, stamp })
     // Switching keeps the currently shown list intact until validation.
-    s.diff.initial = move initial
+    s.begin_diff_load(.OpenStaged { request, path, stamp }, move initial)
     s.notify(if historical { "Opening commit diff…" } else { "Opening staged Git diff…" }, now)
 }
 
-fn Session.finish_staged_open(mut s: Session, request: StagedRequest, move path: str, stamp: marrow.git.StagedStamp,
+pub fn Session.finish_staged_open(mut s: Session, request: StagedRequest, move path: str, stamp: marrow.git.StagedStamp,
     move result: Result<StagedProjection, marrow.git.Error>, now: u64) needs { std.sys.Fs }
 {
-    if !s.diff.pending || request.epoch != s.diff.epoch { return }
-    s.diff.pending = false
-    let initial = s.diff.initial.take()
-    if request.origin != s.picker_origin() { return }
+    let .Some(loaded) = move s.diff.load.finish() else { return }
+    let initial = move loaded.initial
+    if !request.origin.same_caret(s.document_origin()) { return }
     let patch = match move result {
         .Ok(p) => move p,
         .Err(err) => { s.staged_error(err, now); return },
@@ -106,7 +102,7 @@ fn Session.finish_staged_open(mut s: Session, request: StagedRequest, move path:
     s.publish_staged(move path, request.options, move rows, move patch, request.switching, false, now)
 }
 
-fn Session.publish_staged(mut s: Session, move path: str, options: DiffOptions, move list: DiffList,
+priv fn Session.publish_staged(mut s: Session, move path: str, options: DiffOptions, move list: DiffList,
     move patch: StagedProjection, switching: bool, retain_position: bool, now: u64) needs { std.sys.Fs }
 {
     let .Some(stamp) = list.staged else { return }
@@ -114,7 +110,7 @@ fn Session.publish_staged(mut s: Session, move path: str, options: DiffOptions, 
     s.publish_snapshot(move root, move path, options, .Some(move list), move patch, switching, retain_position, now)
 }
 
-fn Session.publish_snapshot(mut s: Session, move root: str, move path: str, options: DiffOptions, move list: Option<DiffList>,
+pub fn Session.publish_snapshot(mut s: Session, move root: str, move path: str, options: DiffOptions, move list: Option<DiffList>,
     move patch: StagedProjection, switching: bool, retain_position: bool, now: u64) needs { std.sys.Fs }
 {
     let current = s.active_diff()
@@ -176,15 +172,15 @@ fn Session.publish_snapshot(mut s: Session, move root: str, move path: str, opti
     if options.explore { s.scan_review_visits(.None, now) }
 }
 
-fn Session.staged_error(mut s: Session, error: marrow.git.Error, now: u64) {
+priv fn Session.staged_error(mut s: Session, error: marrow.git.Error, now: u64) {
     s.report_notice("Git review: ${safe_inspection_text(error.message, false)}", "Git review failed · :health git", now)
 }
 
-fn Session.staged_active(s: Session) -> bool {
+pub fn Session.staged_active(s: Session) -> bool {
     s.buffers.get(s.active.id) is .Some(b) && b.staged_comparison()
 }
 
-fn Session.staged_working_file(mut s: Session, now: u64) {
+pub fn Session.staged_working_file(mut s: Session, now: u64) {
     let .Some(i) = s.active_diff() else { return }
     let v = s.diff.views[i]
     if v.path.is_empty() { s.recall_notice("No working file for this comparison", now); return }
@@ -194,18 +190,17 @@ fn Session.staged_working_file(mut s: Session, now: u64) {
     let path = v.path.clone()
     let root = v.root.clone()
     let existing = s.buffers.by_path(path)
-    s.begin_diff_load()
-    s.diff.queued = .Some(.StagedWorking(WorkingTarget { origin: s.picker_origin(), epoch: s.diff.epoch,
+    s.begin_diff_load(.StagedWorking(WorkingTarget { origin: s.document_origin(),
         root: move root, path: move path, marker, existing }))
     s.notify("Opening working file…", now)
 }
 
-struct WorkingTarget {
-    origin: marrow.picker_ui.Origin, epoch: u64, root: str, path: str, marker: std.sys.Stat, existing: Option<marrow.buffers.Id>,
+pub struct WorkingTarget {
+    priv origin: marrow.windows.DocumentOrigin, priv root: str, priv path: str, priv marker: std.sys.Stat, priv existing: Option<marrow.buffers.Id>,
 }
-struct WorkingRead { observed: std.sys.Stat, prepared: Option<marrow.buffers.ReviewRead> }
+priv struct WorkingRead { priv observed: std.sys.Stat, priv prepared: Option<marrow.buffers.ReviewRead> }
 
-fn WorkingTarget.read(target: WorkingTarget) -> WorkingRead needs { std.sys.Fs } fails { marrow.git.Error } {
+pub fn WorkingTarget.read(target: WorkingTarget) -> WorkingRead needs { std.sys.Fs } fails { marrow.git.Error } {
     let observed = marrow.git.staged_working_stamp(target.root, target.path, target.marker)?
     let prepared: Option<marrow.buffers.ReviewRead> = if target.existing.is_some() { .None } else {
         try {
@@ -215,12 +210,11 @@ fn WorkingTarget.read(target: WorkingTarget) -> WorkingRead needs { std.sys.Fs }
     WorkingRead { observed, prepared }
 }
 
-fn Session.finish_staged_working(mut s: Session, target: WorkingTarget, move result: Result<WorkingRead, marrow.git.Error>, now: u64)
+pub fn Session.finish_staged_working(mut s: Session, target: WorkingTarget, move result: Result<WorkingRead, marrow.git.Error>, now: u64)
     needs { std.sys.Fs }
 {
-    if !s.diff.pending || target.epoch != s.diff.epoch { return }
-    s.diff.pending = false
-    if target.origin != s.picker_origin() { return }
+    if s.diff.load.finish().is_none() { return }
+    if !target.origin.same_caret(s.document_origin()) { return }
     let read = match move result {
         .Ok(read) => move read,
         .Err(_) => { s.recall_notice("No safe existing working file", now); return },
@@ -252,7 +246,7 @@ fn Session.finish_staged_working(mut s: Session, target: WorkingTarget, move res
     s.notify("", now)
 }
 
-fn Session.jump_staged_hunk(mut s: Session, back: bool, count: u64, now: u64) -> bool {
+pub fn Session.jump_staged_hunk(mut s: Session, back: bool, count: u64, now: u64) -> bool {
     let .Some(i) = s.active_diff() else { return false }
     let .Some(rows) = s.diff.views[i].staged_rows else { return false }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return true }
@@ -269,13 +263,13 @@ fn Session.jump_staged_hunk(mut s: Session, back: bool, count: u64, now: u64) ->
     let at = if back { lo.saturating_sub(count) } else { std.num.min(lo.saturating_add(count.saturating_sub(1)), rows.hunks.len() - 1) }
     if source.line(rows.hunks[at]) is .Some(line) {
         let _ = s.buffers.jump_to(s.active.id, line.start)
-        s.search.view_state.forget_landing()
+        s.search.document.forget_landing()
         s.park_document()
     }
     true
 }
 
-fn paint_staged_header(mut grid: terminal.Grid, area: marrow.layout.Area, split: bool, outdated: bool, theme: marrow.theme.Theme,
+priv fn paint_staged_header(mut grid: terminal.Grid, area: marrow.layout.Area, split: bool, outdated: bool, theme: marrow.theme.Theme,
     list: Option<DiffList>, inspection: Option<marrow.git.Inspection>) {
     if area.height == 0 || area.width == 0 { return }
     let ink = marrow.view.style(theme.status_foreground, theme.status_background)

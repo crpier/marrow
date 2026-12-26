@@ -1,10 +1,10 @@
 namespace marrow.project;
 
-const COMMAND_NS: u64 = 5 * 1000 * 1000 * 1000;
-const MAX_COMMAND_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_PROJECT_ROWS: u64 = 250000;
+priv const COMMAND_NS: u64 = 5 * 1000 * 1000 * 1000;
+priv const MAX_COMMAND_BYTES: u64 = 32 * 1024 * 1024;
+priv const MAX_PROJECT_ROWS: u64 = 250000;
 
-fn command(program: str, dir: str, move args: Vec<str>) -> std.sys.Command from {} {
+priv fn command(program: str, dir: str, move args: Vec<str>) -> std.sys.Command from {} {
     let cmd = std.sys.command(program)
     cmd.cwd = dir.clone()
     cmd.args = move args
@@ -12,7 +12,7 @@ fn command(program: str, dir: str, move args: Vec<str>) -> std.sys.Command from 
     move cmd
 }
 
-fn git_command(dir: str, tail: [str]) -> std.sys.Command from {} needs { std.sys.Env } {
+pub fn git_command(dir: str, tail: [str]) -> std.sys.Command from {} needs { std.sys.Env } {
     // Do not let an inherited GIT_DIR, pathspec mode, index or config injection
     // replace the captured scope. Normal home/system configuration still applies.
     let env: Vec<str> = ["LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"]
@@ -27,7 +27,7 @@ fn git_command(dir: str, tail: [str]) -> std.sys.Command from {} needs { std.sys
     move cmd
 }
 
-fn capture(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
+pub fn capture(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
     let result = try { std.sys.run_bytes(cmd, limit)? } catch {
         std.sys.IoError { kind, .. } => fail Error { message: "${cmd.program}: ${kind.message()}" },
     }
@@ -36,11 +36,11 @@ fn capture(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput needs { std.
     move result
 }
 
-fn exit_code(out: std.sys.BytesOutput, want: u8) -> bool {
+pub fn exit_code(out: std.sys.BytesOutput, want: u8) -> bool {
     out.status is .Code { code } && code == want
 }
 
-fn command_error(label: str, out: std.sys.BytesOutput) -> Error {
+pub fn command_error(label: str, out: std.sys.BytesOutput) -> Error {
     let detail = std.text.from_utf8_lossy(out.stderr).trim()
     if detail.is_empty() { return Error { message: "$label failed" } }
     let short = detail[0..detail.floor_char_boundary(std.num.min(240u64, detail.len()))]
@@ -55,7 +55,7 @@ pub struct Entry {
     pub status: str = "",
 }
 
-fn require_checkout(scope: Scope) -> view std.path.OsPath fails { Error } {
+priv fn require_checkout(scope: Scope) -> view std.path.OsPath fails { Error } {
     let .Some(root) = scope.checkout() else { fail Error { message: "No Git worktree for this scope" } }
     root
 }
@@ -64,25 +64,25 @@ fn require_checkout(scope: Scope) -> view std.path.OsPath fails { Error } {
 pub fn files(scope: Scope) -> Vec<Entry> needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Error } {
     let _ = require_checkout(scope)?
     scope.check_visit()?
-    let cmd = git_command(scope.directory.clone(), ["ls-files", "-z", "--cached", "--others",
+    let cmd = git_command(scope.directory, ["ls-files", "-z", "--cached", "--others",
         "--exclude-standard", "--deduplicate", "--", "."])
     let result = try capture(cmd, MAX_COMMAND_BYTES)
     scope.check_visit()?
     let result = result?
     if !exit_code(result, 0) { fail command_error("Git file listing", result) }
-    parse_paths(std.path.OsPath.from_str(scope.directory.clone()), result.stdout)?
+    parse_paths(std.path.OsPath.from_str(scope.directory), result.stdout)?
 }
 
 /// Explicit fallback, never an automatic broader scan after a failed Git query.
 pub fn filesystem(scope: Scope) -> Vec<Entry> needs { std.sys.Process } fails { Error } {
-    let cmd = command("rg", scope.directory.clone(), ["--files", "--null", "--hidden", "--no-require-git",
+    let cmd = command("rg", scope.directory, ["--files", "--null", "--hidden", "--no-require-git",
         "--no-config", "--sort=path", "--glob=!.git", "--", "."])
     let result = capture(cmd, MAX_COMMAND_BYTES)?
     if !exit_code(result, 0) && !exit_code(result, 1) { fail command_error("Filesystem listing", result) }
-    parse_paths(std.path.OsPath.from_str(scope.directory.clone()), result.stdout)?
+    parse_paths(std.path.OsPath.from_str(scope.directory), result.stdout)?
 }
 
-fn parse_paths(dir: std.path.OsPath, bytes: [u8]) -> Vec<Entry> fails { Error } {
+priv fn parse_paths(dir: std.path.OsPath, bytes: [u8]) -> Vec<Entry> fails { Error } {
     let rows: Vec<Entry> = []
     let seen = Set.new<std.path.OsPath>()
     let at = 0u64
@@ -104,14 +104,14 @@ fn parse_paths(dir: std.path.OsPath, bytes: [u8]) -> Vec<Entry> fails { Error } 
 /// and status; opening does not imply recreating them.
 pub fn changed(scope: Scope) -> Vec<Entry> needs { std.sys.Env, std.sys.Process } fails { Error } {
     let root = require_checkout(scope)?
-    let cmd = git_command(scope.directory.clone(), ["status", "--porcelain=v1", "-z", "--untracked-files=all",
+    let cmd = git_command(scope.directory, ["status", "--porcelain=v1", "-z", "--untracked-files=all",
         "--ignore-submodules=dirty", "--find-renames", "--", "."])
     let result = capture(cmd, MAX_COMMAND_BYTES)?
     if !exit_code(result, 0) { fail command_error("Git status", result) }
-    parse_status(root, std.path.OsPath.from_str(scope.directory.clone()), result.stdout)?
+    parse_status(root, std.path.OsPath.from_str(scope.directory), result.stdout)?
 }
 
-fn parse_status(root: std.path.OsPath, dir: std.path.OsPath, bytes: [u8]) -> Vec<Entry> fails { Error } {
+priv fn parse_status(root: std.path.OsPath, dir: std.path.OsPath, bytes: [u8]) -> Vec<Entry> fails { Error } {
     let rows: Vec<Entry> = []
     let at = 0u64
     while at < bytes.len {
@@ -138,10 +138,10 @@ fn parse_status(root: std.path.OsPath, dir: std.path.OsPath, bytes: [u8]) -> Vec
     move rows
 }
 
-fn valid_status(byte: u8) -> bool {
+priv fn valid_status(byte: u8) -> bool {
     byte == 32 || byte == 63 || byte == 33 || (byte >= 65 && byte <= 90)
 }
 
-fn check_row_count(count: u64) fails { Error } {
+priv fn check_row_count(count: u64) fails { Error } {
     if count >= MAX_PROJECT_ROWS { fail Error { message: "Project results exceed 250,000 rows" } }
 }

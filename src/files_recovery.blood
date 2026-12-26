@@ -1,24 +1,24 @@
 namespace marrow.files
 
-const REVIEW_BYTES: u64 = 4 * 1024 * 1024
-const REFRESH_GROWTH: u64 = 64 * 1024 * 1024
-const REVIEW_LINES: u64 = 100_000
+pub const REVIEW_BYTES: u64 = 4 * 1024 * 1024
+priv const REFRESH_GROWTH: u64 = 64 * 1024 * 1024
+pub const REVIEW_LINES: u64 = 100_000
 
-struct DiskTarget { path: str, parent: Option<std.sys.FileId> }
+pub struct DiskTarget { pub path: str, pub parent: Option<std.sys.FileId> }
 
 /// The exact bytes and entry observed by Compare. Read and verify on its worker;
 /// the main loop still checks metadata immediately before installing the result.
-struct DiskSnapshot {
+pub struct DiskSnapshot {
     priv target: DiskTarget,
     priv meta: std.sys.Stat,
-    text: str,
+    priv text: str,
 }
 
-fn File.disk_target(f: File) -> DiskTarget { DiskTarget { path: f.location.clone(), parent: f.parent } }
-fn DiskSnapshot.path(d: DiskSnapshot) -> view str { d.target.path }
-fn DiskSnapshot.observed(d: DiskSnapshot) -> std.sys.Stat { d.meta }
+pub fn File.disk_target(f: File) -> DiskTarget { DiskTarget { path: f.location.clone(), parent: f.parent } }
+pub fn DiskSnapshot.path(d: DiskSnapshot) -> view str { d.target.path }
+pub fn DiskSnapshot.observed(d: DiskSnapshot) -> std.sys.Stat { d.meta }
 
-fn DiskTarget.changed(move target: DiskTarget, previous: Option<std.sys.Stat>, baseline_bytes: u64 = 0) -> Option<DiskSnapshot>
+pub fn DiskTarget.changed(move target: DiskTarget, previous: Option<std.sys.Stat>, baseline_bytes: u64 = 0) -> Option<DiskSnapshot>
     needs { std.sys.Fs } fails { Error }
 {
     if previous is .Some(meta) {
@@ -30,7 +30,7 @@ fn DiskTarget.changed(move target: DiskTarget, previous: Option<std.sys.Stat>, b
     .Some(DiskTarget.read(move target, baseline_bytes + REFRESH_GROWTH)?)
 }
 
-fn DiskTarget.read(move target: DiskTarget, limit: u64 = REVIEW_BYTES) -> DiskSnapshot needs { std.sys.Fs } fails { Error } {
+pub fn DiskTarget.read(move target: DiskTarget, limit: u64 = REVIEW_BYTES) -> DiskSnapshot needs { std.sys.Fs } fails { Error } {
     let path = target.path
     require_directory(path, target.parent)?
     let (meta, text) = try {
@@ -55,14 +55,14 @@ fn DiskTarget.read(move target: DiskTarget, limit: u64 = REVIEW_BYTES) -> DiskSn
     DiskSnapshot { target: move target, meta, text: move text }
 }
 
-fn DiskSnapshot.check_current(d: DiskSnapshot) needs { std.sys.Fs } fails { Error } {
+pub fn DiskSnapshot.check_current(d: DiskSnapshot) needs { std.sys.Fs } fails { Error } {
     let path = d.target.path
     require_directory(path, d.target.parent)?
     try { verify_disk(path, d.meta)? }
     catch { std.sys.IoError { kind, .. } => fail io_problem(path, kind), _ => ? }
 }
 
-fn DiskSnapshot.check_bytes(d: DiskSnapshot) needs { std.sys.Fs } fails { Error } {
+pub fn DiskSnapshot.check_bytes(d: DiskSnapshot) needs { std.sys.Fs } fails { Error } {
     let path = d.target.path
     let chunk = std.bytes.Bytes.new()
     if check_baseline(path, d.text, mut chunk)? != d.meta { fail problem(path, "File changed during comparison") }
@@ -70,7 +70,7 @@ fn DiskSnapshot.check_bytes(d: DiskSnapshot) needs { std.sys.Fs } fails { Error 
 }
 
 /// Returns whether the previous saved undo node still denotes these bytes.
-fn File.accept_disk(mut f: File, move disk: DiskSnapshot) -> bool {
+pub fn File.accept_disk(mut f: File, move disk: DiskSnapshot) -> bool {
     assert f.location == disk.target.path && f.parent == disk.target.parent
     let unchanged = f.existed && f.saved_text == disk.text
     f.saved_text = move disk.text
@@ -85,7 +85,7 @@ priv fn remove_relative_stage(dir: std.os.DirFd, name: str) needs { std.os.Libc 
     let _ = try { dir.unlink_at(name, 0)?; true } catch { std.os.Errno { .. } => false }
 }
 
-fn stage_in(dir: std.os.DirFd, leaf: str, path: str) -> (str, std.os.Fd)
+pub fn stage_in(dir: std.os.DirFd, leaf: str, path: str) -> (str, std.os.Fd)
     needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, Error }
 {
     let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
@@ -102,7 +102,7 @@ fn stage_in(dir: std.os.DirFd, leaf: str, path: str) -> (str, std.os.Fd)
 
 /// Recreate is not an alternate overwrite. Stage and publish relative to the
 /// original directory handle so a replaced ancestor cannot redirect the link.
-fn File.recreate(mut f: File, text: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn File.recreate(mut f: File, text: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let path = f.location
     if !f.existed { fail problem(path, ":recreate needs a previously existing backing file") }
     if f.parent.is_none() { fail problem(path, "Cannot identify the backing directory") }

@@ -1,0 +1,37 @@
+namespace marrow.frontend.input
+
+// Exactly one request may occupy the shared worker. Only search, images
+// and usage need to distinguish their own work from another busy owner.
+priv enum Occupancy { Idle, Search, Image, Usage, Other }
+
+pub struct Worker {
+    priv running: Occupancy = .Idle,
+    priv due: u64 = 0,
+}
+
+pub fn Worker.new() -> Worker { Worker {} }
+pub fn Worker.idle(w: Worker) -> bool { w.running is .Idle }
+
+pub fn Worker.submit(mut w: Worker, requests: std.sync.Channel<marrow.frontend.InputWork>, move job: marrow.frontend.InputWork) {
+    assert w.idle()
+    let owner: Occupancy = match job {
+        .Search(_) => .Search, .Image(_) => .Image, .Usage(_, _) => .Usage, _ => .Other,
+    }
+    assert requests.try_send(move job).is_ok()
+    w.running = owner
+}
+
+pub fn Worker.receive(mut w: Worker, replies: std.sync.Channel<marrow.frontend.InputReply>) -> Option<marrow.frontend.InputReply> {
+    if w.idle() { return .None }
+    let .Ok(reply) = move replies.try_recv() else { return .None }
+    w.running = .Idle
+    .Some(move reply)
+}
+
+pub fn Worker.schedule(mut w: Worker, now: u64, next: u64) {
+    w.due = if w.idle() { next } else { now + marrow.frontend.INPUT_WORK_POLL_NS }
+}
+
+pub fn Worker.wake(mut w: Worker, now: u64) {
+    if w.idle() { w.due = now }
+}

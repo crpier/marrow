@@ -1,19 +1,19 @@
 namespace marrow.frontend
 
-fn fixture(path: str) -> Session needs { std.sys.Fs } fails { marrow.buffers.Error } {
+priv fn fixture(path: str) -> Session needs { std.sys.Fs } fails { marrow.buffers.Error } {
     let buffers = marrow.buffers.Store.new()
     let id = buffers.open(path)?
     Session.new(move buffers, id)
 }
 
-fn text_at(s: Session, id: marrow.buffers.Id) -> str {
+priv fn text_at(s: Session, id: marrow.buffers.Id) -> str {
     match s.buffers.get(id) { .Some(buffer) => buffer.editor().text(), .None => "" }
 }
 
 // Create a batch in source coordinates the same way a normal :%s submission does.
-fn plan(s: Session, origin: SearchOrigin) -> marrow.search.SubstituteBatch fails { marrow.search.SearchError } {
+priv fn plan(s: Session, origin: SearchOrigin) -> marrow.search.SubstituteBatch fails { marrow.search.SearchError } {
     let draft = marrow.search.scan_substitute(text_at(s, origin.id), origin.revision,
-        "%s/foo/bar/g", origin.cursor, .None, s.search.repeat_state, { => false })?
+        "%s/foo/bar/g", origin.cursor, .None, s.search.document.repeat, { => false })?
     let submitted = marrow.search.SubstitutePlan.accept(move draft, origin.revision)?
     if move submitted is .Apply(batch) { return move batch }
     fail marrow.search.SearchError { message: "expected a direct batch" }
@@ -35,7 +35,7 @@ test "frontend substitutes refuse the same revision in another open buffer or a 
         let .Some(current) = s.search_origin() else { assert false; return }
         assert current.revision == origin.revision
         s.apply_substitute(origin, batch, 1)
-        assert s.notice == "Substitute canceled: document changed"
+        assert s.feedback.notice == "Substitute canceled: document changed"
         assert text_at(s, second) == "foo foo"
         assert text_at(s, origin.id) == "foo foo"
         assert s.buffers.close(origin.id, false) == .Closed
@@ -43,7 +43,7 @@ test "frontend substitutes refuse the same revision in another open buffer or a 
         assert reopened != origin.id
         s.select(reopened)
         s.apply_substitute(origin, batch, 2)
-        assert s.notice == "Substitute canceled: document changed"
+        assert s.feedback.notice == "Substitute canceled: document changed"
         assert text_at(s, reopened) == "foo foo"
         assert !s.buffers.jump_to(origin.id, 4)
     }
@@ -64,13 +64,13 @@ test "frontend substitute origin cannot jump or edit in a different pane of the 
         s.restore_origin(origin)
         assert s.document_cursor() == 0
         s.apply_substitute(origin, batch, 5)
-        assert s.notice == "Substitute canceled: document changed"
+        assert s.feedback.notice == "Substitute canceled: document changed"
         assert text_at(s, origin.id) == "foo foo"
     }
 }
 
 // Drive the same request/reply seam used by the terminal worker, deterministically.
-fn submit_test_substitute(mut s: Session, t: TerminalUi, draft: str, now: u64) -> bool {
+priv fn submit_test_substitute(mut s: Session, t: TerminalUi, draft: str, now: u64) -> bool {
     s.request_substitute(draft, now)
     if s.validate_substitute_input(t) { return false }
     let .Some(work) = move s.take_substitute_work() else { return false }
@@ -103,13 +103,13 @@ test "frontend review refuses after reload or edit plus undo at the same path" {
         s.review_key('a', 0, 3)
         assert s.review.is_none()
         assert s.commands.last() is .Some(last) && last == "noh"
-        assert s.notice == "Substitute canceled: document changed"
+        assert s.feedback.notice == "Substitute canceled: document changed"
         assert text_at(s, origin.id) == "foo foo"
         assert !s.buffers.replace_range(origin.id, origin.revision, 0, 3, "bar", 0)
 
         let .Some(next) = s.search_origin() else { assert false; return }
         s.apply_substitute(origin, batch, 4)
-        assert s.notice == "Substitute canceled: document changed"
+        assert s.feedback.notice == "Substitute canceled: document changed"
         assert s.buffers.handle(origin.id, .Text("x"))
         assert s.buffers.handle(origin.id, .Text("u"))
         assert !s.buffers.replace_range(origin.id, next.revision, 0, 3, "bar", 0)
@@ -149,19 +149,25 @@ test "pending modal search can cancel without publishing a stale scan" {
         s.begin_search(.Forward, 1)
         s.search_paste(std.bytes.of_str("cat"), 1)
         let .Some(work) = move s.take_search_work(2) else { assert false; return }
-        s.search.busy = true
+        let requests = std.sync.Channel.new<InputWork>(1)
+        let replies = std.sync.Channel.new<InputReply>(1)
+        defer requests.release()
+        defer replies.release()
+        s.worker.submit(requests, .Search(move work))
+        let .Ok(.Search(job)) = move requests.try_recv() else { assert false; return }
         s.submit_search(3)
         assert s.search.prompt is .Some(p) && p.submitting
         s.search_key('x', 0, NAV_TEST_BODY, 4)
         assert s.search.prompt is .Some(p) && p.draft.input.text() == "cat"
         s.search_key(terminal.KEY_ESCAPE, 0, NAV_TEST_BODY, 5)
-        assert s.search.prompt.is_none() && s.navigation.fence
+        assert s.search.prompt.is_none() && s.keys.discarded
         s.begin_search(.Forward, 1)
-        s.search.busy = false
-        s.install_search(SearchWork.run(move work), 7)
+        assert replies.try_send(.Search(SearchWork.run(move job))).is_ok()
+        let .Some(.Search(result)) = move s.worker.receive(replies) else { assert false; return }
+        s.install_search(move result, 7)
         assert s.search_highlights().is_empty()
         assert s.search.prompt is .Some(p) && p.draft.input.text().is_empty()
-        assert s.search.repeat_state.query().is_none()
+        assert s.search.document.repeat.query().is_none()
         s.search_paste(std.bytes.of_str("first"), 8)
         s.preview_search(8)
         assert s.search_highlights().len() == 1 && s.search_highlights()[0].start == 0
@@ -171,11 +177,11 @@ test "pending modal search can cancel without publishing a stale scan" {
         assert s.buffers.replace_range(id, buffer.revision(), 0, 1, "F", 0)
         s.install_search(SearchWork.run(move obsolete), 11)
         assert s.search.prompt.is_none() && s.search_highlights().is_empty()
-        assert s.notice == "Search canceled: document changed"
+        assert s.feedback.notice == "Search canceled: document changed"
     }
 }
 
-fn search_test_keys(mut s: Session, keys: str) {
+priv fn search_test_keys(mut s: Session, keys: str) {
     for c in keys.chars() { s.document_input(.Text(std.text.from_scalar(c)), 1) }
 }
 
@@ -194,7 +200,7 @@ test "Visual search keeps literal adjacent matches and searches from the ordered
         s.install_search(SearchWork.run(move work), 3)
         assert s.document_cursor() == 5 && s.keep_search_top()
         assert s.search_highlights().len() == 3
-        assert s.search.repeat_state.query() is .Some(query) && query == marrow.search.Query.literal("\\Ca.b")
+        assert s.search.document.repeat.query() is .Some(query) && query == marrow.search.Query.literal("\\Ca.b")
         assert s.buffers.registers().stamp == stamp && text_at(s, id) == text
         s.normal_search_key('N', 1, 4)
         assert s.document_cursor() == 0
@@ -213,14 +219,14 @@ test "Visual search keeps CRLF from a line selection and searches a single-row b
         let .Some(line) = move s.take_selection_search_work() else { assert false; return }
         s.install_search(SearchWork.run(move line), 3)
         assert s.document_cursor() == 7
-        assert s.search.repeat_state.query() is .Some(query) && query.text() == "X.\r\n"
+        assert s.search.document.repeat.query() is .Some(query) && query.text() == "X.\r\n"
         s.document_input(.BlockVisual, 4)
         search_test_keys(mut s, "l")
         s.search_selection(5)
         let .Some(block) = move s.take_selection_search_work() else { assert false; return }
         s.install_search(SearchWork.run(move block), 6)
         assert s.document_cursor() == 0
-        assert s.search.repeat_state.query() is .Some(query) && query.text() == "X."
+        assert s.search.document.repeat.query() is .Some(query) && query.text() == "X."
     }
 }
 
@@ -236,14 +242,14 @@ test "Visual search refuses oversized or noncontiguous selections without replac
         s.document_input(.BlockVisual, 3)
         search_test_keys(mut s, "j")
         s.search_selection(4)
-        assert s.notice == "Search needs a contiguous selection"
+        assert s.feedback.notice == "Search needs a contiguous selection"
         assert s.document_mode() == .Visual(.Blockwise) && s.search.direct.is_none()
         s.document_input(.Escape, 5)
         search_test_keys(mut s, "GV")
         s.search_selection(6)
-        assert s.notice == "Search limited to 4 KiB patterns"
+        assert s.feedback.notice == "Search limited to 4 KiB patterns"
         assert s.document_mode() == .Visual(.Linewise) && s.search.direct.is_none()
-        assert s.search.repeat_state.query() is .Some(query) && query.text() == "first"
+        assert s.search.document.repeat.query() is .Some(query) && query.text() == "first"
     }
 }
 
@@ -263,7 +269,7 @@ test "Visual search cancels a late result and shields a stale selection until ac
         assert s.selection_search_input(.Key { code: 'x', key: 'x', mods: 0, kind: terminal.KEY_PRESS })
         assert s.search.direct.is_some()
         assert s.selection_search_input(.Key { code: 'c', key: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
-        assert s.search.direct.is_none() && s.navigation.fence
+        assert s.search.direct.is_none() && s.keys.discarded
         search_test_keys(mut s, "viw")
         s.search_selection(4)
         let .Some(current) = move s.take_selection_search_work() else { assert false; return }
@@ -275,7 +281,7 @@ test "Visual search cancels a late result and shields a stale selection until ac
         s.install_search(SearchWork.run(move current), 6)
         assert s.search.direct.is_some() && s.document_cursor() == 0
         assert s.search_highlights().is_empty()
-        assert s.search.repeat_state.query() is .Some(query) && query.text() == "two"
+        assert s.search.document.repeat.query() is .Some(query) && query.text() == "two"
         assert s.selection_search_input(.Key { code: terminal.KEY_ESCAPE, key: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS })
         assert s.search.direct.is_none()
         assert text_at(s, id) == "new and one\ntwo and two"
@@ -412,9 +418,9 @@ test "frontend search decorations hide stale ranges and cancel restores prior ac
         assert s.search_position() is .Some(pos) && pos.current == .Some(2u64)
         s.document_input(.Text("x"), 4)
         assert s.search_highlights().is_empty()
-        s.refresh_search(4 + SEARCH_REFRESH_NS)
+        s.refresh_search(4 + marrow.interaction.SEARCH_REFRESH_NS)
         assert s.search_highlights().len() == 1
-        s.search.view_state.hide()
+        s.search.document.hide()
         assert s.search_highlights().is_empty()
     }
 }

@@ -1,24 +1,24 @@
 namespace marrow.frontend
 
-struct PiSessions {
-    ticket: marrow.picker.Ticket,
-    directory: str,
-    epoch: Option<u64>,
-    all: bool = false,
-    rows: Vec<marrow.roam.SessionRow> = [],
-    check: Option<marrow.roam.SessionRow> = .None,
-    due: u64,
-    started: bool = false,
-    loaded: bool = false,
+priv struct PiSessions {
+    priv ticket: marrow.picker.Ticket,
+    priv directory: str,
+    priv epoch: Option<u64>,
+    priv all: bool = false,
+    priv rows: Vec<marrow.roam.SessionRow> = [],
+    priv check: Option<marrow.roam.SessionRow> = .None,
+    priv due: u64,
+    priv started: bool = false,
+    priv loaded: bool = false,
 }
 
-struct PiAgents {
-    ticket: marrow.picker.Ticket,
-    epoch: u64,
-    rows: Vec<marrow.roam.Agent> = [],
+priv struct PiAgents {
+    priv ticket: marrow.picker.Ticket,
+    priv epoch: u64,
+    priv rows: Vec<marrow.roam.Agent> = [],
 }
 
-fn Session.pi_sessions(mut s: Session, t: TerminalUi, now: u64) needs { std.sys.Env, std.sys.Fs } {
+pub fn Session.pi_sessions(mut s: Session, t: TerminalUi, now: u64) needs { std.sys.Env, std.sys.Fs } {
     if s.pi_tab() && !s.pi.directory.is_empty() {
         let directory = s.pi.directory.clone()
         s.begin_picker_input(now)
@@ -34,21 +34,21 @@ fn Session.pi_sessions(mut s: Session, t: TerminalUi, now: u64) needs { std.sys.
 
 // Live transcript refreshes can move its revision and tail without
 // moving input ownership. Only the original pane and item own this choice.
-fn Session.pi_picker_origin(s: Session) -> marrow.picker_ui.Origin {
-    marrow.picker_ui.Origin { pane: s.active.pane, item: .Some(s.active.id) }
+pub fn Session.pi_document_origin(s: Session) -> marrow.windows.DocumentOrigin {
+    marrow.windows.DocumentOrigin { pane: s.active.pane, item: .Some(s.active.id) }
 }
 
-fn Session.pi_begin_sessions(mut s: Session, directory: str, now: u64) {
-    let pick = s.picker.control.begin(.PiSessions(false), s.pi_picker_origin())
+pub fn Session.pi_begin_sessions(mut s: Session, directory: str, now: u64) {
+    let pick = s.picker.control.begin(.PiSessions(false), s.pi_document_origin())
     s.pi.agent_picker = .None
-    s.pi.sessions = .Some(PiSessions { ticket: pick.ticket, directory: directory.clone(), epoch: s.pi.epoch, due: now })
+    s.pi.sessions = .Some(PiSessions { ticket: pick.ticket, directory: directory.clone(), epoch: s.pi.connection.epoch, due: now })
 }
 
-fn Session.pi_list_deadline(s: Session) -> u64 {
+pub fn Session.pi_list_deadline(s: Session) -> u64 {
     if s.pi.sessions is .Some(list) { list.due } else { 0 }
 }
 
-fn Session.pi_toggle_scope(mut s: Session, height: u64) {
+pub fn Session.pi_toggle_scope(mut s: Session, height: u64) {
     let .Some(list) = move s.pi.sessions.take() else { return }
     if list.check.is_none() {
         list.all = !list.all
@@ -59,7 +59,7 @@ fn Session.pi_toggle_scope(mut s: Session, height: u64) {
     s.pi.sessions = .Some(move list)
 }
 
-fn Session.pi_session_rows(mut s: Session, list: PiSessions) {
+priv fn Session.pi_session_rows(mut s: Session, list: PiSessions) {
     let rows: Vec<marrow.picker.Candidate> = []
     for row in list.rows {
         if !list.all && row.directory != list.directory { continue }
@@ -77,7 +77,7 @@ fn Session.pi_session_rows(mut s: Session, list: PiSessions) {
     }
 }
 
-fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) -> bool
+pub fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
 {
     let .Some(list) = move s.pi.sessions.take() else { return false }
@@ -108,15 +108,14 @@ fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: marrow.
                 } else { false }
                 let height = picker_rows(document_body(t), s.picker.control)
                 s.picker.control.fit(height)
-                let picked = s.picker.control.pi_choice(height, s.pi_picker_origin())
-                if !found || !(picked is .Some(key) && key == target.id) || list.epoch != s.pi.epoch || s.pi.attaching() {
+                let picked = s.picker.control.pi_choice(height, s.pi_document_origin())
+                if !found || !(picked is .Some(key) && key == target.id) || list.epoch != s.pi.connection.epoch || s.pi.attaching() {
                     s.picker.feedback = "Session or attachment changed; reopen :pisessions"
                     list.check = .None
                 } else {
                     s.picker.control.close()
                     s.picker_action(.Closed, now)
                     s.pi_open_at(mut t, mut roam, target.directory, .Some(target.id.clone()), .Some(target.directory.clone()), now)
-                    s.navigation.fence = false // Dispatched only after the input queue was idle.
                     return true
                 }
             } else {
@@ -145,7 +144,7 @@ fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: marrow.
     redraw
 }
 
-fn Session.pi_thinking(mut s: Session, now: u64) {
+pub fn Session.pi_thinking(mut s: Session, now: u64) {
     if s.pi.tab.is_none() { s.notify("Open Pi first", now); return }
     s.pi.thinking = !s.pi.thinking
     s.pi.painted = .None
@@ -153,7 +152,7 @@ fn Session.pi_thinking(mut s: Session, now: u64) {
     s.notify(if s.pi.thinking { "Pi thinking visible" } else { "Pi thinking hidden" }, now)
 }
 
-fn pi_exchange(entries: [PiEntry], key: str, rows: u64) -> Vec<str> {
+priv fn pi_exchange(entries: [PiEntry], key: str, rows: u64) -> Vec<str> {
     let index = for i in 0..entries.len { if "${entries[i].offset}" == key { break i } } else { return [] }
     if entries[index].kind == 't' {
         let lines: Vec<str> = []
@@ -178,7 +177,7 @@ fn pi_exchange(entries: [PiEntry], key: str, rows: u64) -> Vec<str> {
     move lines
 }
 
-fn Session.pi_find_rows(s: Session, tools: bool, replies: bool) -> Vec<marrow.picker.Candidate> {
+pub fn Session.pi_find_rows(s: Session, tools: bool, replies: bool) -> Vec<marrow.picker.Candidate> {
     let rows: Vec<marrow.picker.Candidate> = []
     for entry in s.pi.entries {
         if tools && entry.kind != 't' || !tools && !(entry.kind == 'p' || replies && entry.kind == 'a') { continue }
@@ -189,23 +188,23 @@ fn Session.pi_find_rows(s: Session, tools: bool, replies: bool) -> Vec<marrow.pi
     move rows
 }
 
-fn Session.pi_find(mut s: Session, tools: bool, now: u64) {
+pub fn Session.pi_find(mut s: Session, tools: bool, now: u64) {
     if s.pi.tab.is_none() { s.notify("Open Pi first", now); return }
     s.begin_picker_input(now)
     let rows = s.pi_find_rows(tools, false)
-    let pick = s.picker.control.begin(.PiFind { projection: s.pi.projection, tools, replies: false }, s.pi_picker_origin())
+    let pick = s.picker.control.begin(.PiFind { projection: s.pi.projection, tools, replies: false }, s.pi_document_origin())
     let _ = s.picker.control.install(pick.ticket, move rows)
 }
 
-fn Session.pi_agents(mut s: Session, roam: marrow.roam.Client, now: u64) {
-    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
+pub fn Session.pi_agents(mut s: Session, roam: marrow.roam.Client, now: u64) {
+    let .Some(epoch) = s.pi.connection.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
     s.begin_picker_input(now)
-    let pick = s.picker.control.begin(.PiAgents, s.pi_picker_origin())
+    let pick = s.picker.control.begin(.PiAgents, s.pi_document_origin())
     s.pi.agent_picker = .Some(PiAgents { ticket: pick.ticket, epoch })
     let _ = s.pi_install_agents(roam)
 }
 
-fn Session.pi_install_agents(mut s: Session, roam: marrow.roam.Client) -> bool {
+pub fn Session.pi_install_agents(mut s: Session, roam: marrow.roam.Client) -> bool {
     if !(s.picker.control.picker().source() is .Some(.PiAgents)) || !s.picker.control.picker().pending() { return false }
     let .Some(pick) = move s.pi.agent_picker.take() else { return false }
     let roster = roam.agents()
@@ -233,7 +232,7 @@ fn Session.pi_install_agents(mut s: Session, roam: marrow.roam.Client) -> bool {
     changed
 }
 
-fn Session.pi_roster_status(mut s: Session, roam: marrow.roam.Client) {
+pub fn Session.pi_roster_status(mut s: Session, roam: marrow.roam.Client) {
     s.pi.subagents = 0
     s.pi.agents_working = 0
     for agent in roam.agents() {
@@ -246,7 +245,7 @@ fn Session.pi_roster_status(mut s: Session, roam: marrow.roam.Client) {
     }
 }
 
-fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, event: terminal.Event, now: u64) -> bool
+pub fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, event: terminal.Event, now: u64) -> bool
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
 {
     let .Some(source) = s.picker.control.picker().source() else { return false }
@@ -261,16 +260,16 @@ fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.r
     if kind != terminal.KEY_PRESS { return true }
     let height = picker_rows(document_body(t), s.picker.control)
     s.picker.control.fit(height)
-    let .Some(key) = move s.picker.control.pi_choice(height, s.pi_picker_origin()) else { return true }
+    let .Some(key) = move s.picker.control.pi_choice(height, s.pi_document_origin()) else { return true }
     s.pi_fence()
     if commands is .Some(epoch) {
-        if s.pi.epoch != .Some(epoch) || s.pi.attaching() { s.picker.feedback = "Attachment changed; reopen the picker"; return true }
+        if s.pi.connection.epoch != .Some(epoch) || s.pi.attaching() { s.picker.feedback = "Attachment changed; reopen the picker"; return true }
         s.picker.control.close()
         s.picker_action(.Closed, now)
         s.pi_choose_command(mut t, mut roam, key, now)
     } else if options {
         let .Some(list) = s.pi.choices else { return true }
-        if s.pi.epoch != .Some(list.epoch) { s.picker.feedback = "Attachment changed; reopen the picker"; return true }
+        if s.pi.connection.epoch != .Some(list.epoch) { s.picker.feedback = "Attachment changed; reopen the picker"; return true }
         let selected: Option<marrow.roam.Choice> = for i in 0..list.rows.len() {
             if "$i" == key { break .Some(list.rows[i].clone()) }
         } else { .None }
@@ -295,9 +294,9 @@ fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.r
     } else if sessions {
         let .Some(list) = move s.pi.sessions.take() else { return true }
         if list.check.is_none() {
-            if list.epoch != s.pi.epoch || s.pi.attaching() {
+            if list.epoch != s.pi.connection.epoch || s.pi.attaching() {
                 s.picker.feedback = "Attachment changed; reopen :pisessions"
-            } else if s.pi.pending {
+            } else if s.pi.connection.pending {
                 s.picker.feedback = "Wait for the pending Roam request before switching"
             } else {
                 list.check = for row in list.rows {
@@ -317,7 +316,7 @@ fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.r
             s.picker.feedback = "Remote agents are unsupported in Marrow; open this agent in Pi Roam"
             return true
         }
-        if !(roam.attachment() is .Some(a) && a.epoch == epoch && s.pi.epoch == .Some(epoch)) ||
+        if !(roam.attachment() is .Some(a) && a.epoch == epoch && s.pi.connection.epoch == .Some(epoch)) ||
             !(for row in roam.agents() { if row.key == key && row.local && expected is .Some(old) && row.main == old.main { break true } } else { false }) {
             s.picker.feedback = "Conversation changed; reopen :piagents"
             return true
@@ -334,17 +333,15 @@ fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.r
     true
 }
 
-fn Session.pi_control_started(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) {
-    s.pi.phase = roam.phase()
-    s.pi.poll_at = now
-    if s.pi.attaching() {
-        s.pi.open_from = if s.pi_tab() { .None } else { .Some(s.picker_origin()) }
-    } else if !s.pi_tab() { s.pi_focus(mut t, true, now) }
+pub fn Session.pi_control_started(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64, returning: bool = false) {
+    let origin: Option<marrow.windows.DocumentOrigin> = if returning || !s.pi_tab() { .Some(s.document_origin()) } else { .None }
+    s.pi.connection.start(roam.phase(), origin, now)
+    if !s.pi.attaching() && !s.pi_tab() { s.pi_focus(mut t, true, now) }
     s.pi_fence()
 }
 
-fn Session.pi_main(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
-    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
+pub fn Session.pi_main(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
+    let .Some(epoch) = s.pi.connection.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
     try {
         s.pi_sync(mut roam)?
         roam.select_main(epoch)?
@@ -352,8 +349,8 @@ fn Session.pi_main(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
     s.pi_control_started(mut t, roam, now)
 }
 
-fn Session.pi_new(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
-    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
+pub fn Session.pi_new(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
+    let .Some(epoch) = s.pi.connection.epoch else { s.notify("Attach to a Pi Roam session first", now); return }
     try {
         s.pi_sync(mut roam)?
         roam.new_session(epoch)?

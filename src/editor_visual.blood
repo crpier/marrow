@@ -19,23 +19,23 @@ pub struct BlockSelection {
 }
 
 @derive(Copy, Eq)
-struct Selection {
-    kind: SelectionKind,
-    anchor: u64,
-    head: u64,
-    anchor_column: Option<u64> = .None,
-    head_column: Option<u64> = .None,
-    to_eol: bool = false,
+pub struct Selection {
+    priv kind: SelectionKind,
+    pub anchor: u64,
+    priv head: u64,
+    priv anchor_column: Option<u64> = .None,
+    priv head_column: Option<u64> = .None,
+    priv to_eol: bool = false,
 }
 
 @derive(Copy)
-struct SelectionShape { kind: SelectionKind, lines: u64, width: u64, to_eol: bool }
+priv struct SelectionShape { priv kind: SelectionKind, priv lines: u64, priv width: u64, priv to_eol: bool }
 
 @derive(Copy)
-enum VisualAction { Operate(Operator), Put(bool), BlockInsert(bool), Surround(Delimiter), Number(NumberChange) }
+priv enum VisualAction { Operate(Operator), Put(bool), BlockInsert(bool), Surround(Delimiter), Number(NumberChange) }
 
 @derive(Copy)
-struct ChangedVisual { kind: SelectionKind, span: SelectedSpan }
+priv struct ChangedVisual { priv kind: SelectionKind, priv span: SelectedSpan }
 
 /// A contiguous span for character/line selections, or one span per logical
 /// row for a block (including empty spans on short rows). Empty in other modes.
@@ -56,7 +56,7 @@ pub fn Editor.selected_spans(e: Editor) -> Vec<SelectedSpan> {
 
 /// Ordered, inclusive carets of a linear Visual selection, without walking
 /// the last grapheme. Bounded captures can determine that boundary themselves.
-fn Editor.visual_carets(e: Editor) -> Option<SelectedSpan> {
+pub fn Editor.visual_carets(e: Editor) -> Option<SelectedSpan> {
     let .Some(s) = e.selection() else { return .None }
     if s.kind is .Blockwise { return .None }
     .Some(SelectedSpan { start: std.num.min(s.anchor, s.head), end: std.num.max(s.anchor, s.head) })
@@ -68,14 +68,14 @@ pub fn Editor.block_selection(e: Editor) -> Option<BlockSelection> {
     if s.kind is .Blockwise { .Some(s.block(e.storage)) } else { .None }
 }
 
-fn Editor.selection(e: Editor) -> Option<Selection> {
+pub fn Editor.selection(e: Editor) -> Option<Selection> {
     let .Some(s) = e.visual else { return .None }
     s.head = e.cursor()
     s.head_column = e.desired_column
     .Some(s)
 }
 
-fn Editor.activate_visual(mut e: Editor, s: Selection) {
+pub fn Editor.activate_visual(mut e: Editor, s: Selection) {
     let next = Selection { anchor: e.quote_caret(s.anchor), head: e.quote_caret(s.head), ..s }
     if e.quote_slot(next.head).is_some() { next.head_column = .None; next.to_eol = false }
     if e.quote_slot(next.anchor).is_some() { next.anchor_column = .None }
@@ -85,7 +85,7 @@ fn Editor.activate_visual(mut e: Editor, s: Selection) {
     e.mode = .Visual(next.kind)
 }
 
-fn Editor.end_visual(mut e: Editor) {
+pub fn Editor.end_visual(mut e: Editor) {
     if e.visual.is_some() {
         e.previous_visual = e.selection()
         e.visual = .None
@@ -95,14 +95,14 @@ fn Editor.end_visual(mut e: Editor) {
     }
 }
 
-fn Editor.reselect(mut e: Editor) {
+pub fn Editor.reselect(mut e: Editor) {
     if e.previous_visual is .Some(saved) {
         e.previous_visual = e.selection()
         e.activate_visual(saved)
     }
 }
 
-fn Editor.toggle_visual(mut e: Editor, kind: SelectionKind, count: u64) {
+pub fn Editor.toggle_visual(mut e: Editor, kind: SelectionKind, count: u64) {
     if count > MAX_COUNT { e.fail_macro(.Limit); return }
     let at = e.cursor()
     if count > 0 {
@@ -121,7 +121,7 @@ fn Editor.toggle_visual(mut e: Editor, kind: SelectionKind, count: u64) {
     } else { e.activate_visual(Selection { kind, anchor: at, head: at }) }
 }
 
-fn Editor.swap_visual(mut e: Editor) {
+priv fn Editor.swap_visual(mut e: Editor) {
     let .Some(s) = e.selection() else { return }
     let old_anchor = s.anchor
     s.anchor = s.head
@@ -139,11 +139,11 @@ fn Editor.swap_visual(mut e: Editor) {
     e.activate_visual(s)
 }
 
-fn content_caret(text: marrow.text_store.Text, at: u64) -> u64 {
+priv fn content_caret(text: marrow.text_store.Text, at: u64) -> u64 {
     if text.at_line_end(at) && !text.at_line_start(at) { text.prev(at) } else { at }
 }
 
-fn Editor.visual_motion(mut e: Editor, motion: Motion, count: u64) {
+pub fn Editor.visual_motion(mut e: Editor, motion: Motion, count: u64) {
     let .Some(s) = e.selection() else { return }
     if motion is .Object(object) {
         let text = e.storage
@@ -177,7 +177,7 @@ fn Editor.visual_motion(mut e: Editor, motion: Motion, count: u64) {
     e.visual = .Some(s)
 }
 
-fn Editor.block_horizontal(mut e: Editor, right: bool, steps: u64) {
+priv fn Editor.block_horizontal(mut e: Editor, right: bool, steps: u64) {
     if e.quote_slot(e.cursor()).is_some() { return }
     let text = e.storage
     let start = text.row_start(e.cursor())
@@ -224,14 +224,14 @@ fn Editor.block_horizontal(mut e: Editor, right: bool, steps: u64) {
     e.visual = .Some(s)
 }
 
-fn Selection.range(s: Selection, text: marrow.text_store.Text) -> SelectedSpan {
+pub fn Selection.range(s: Selection, text: marrow.text_store.Text) -> SelectedSpan {
     let low = std.num.min(s.anchor, s.head)
     let high = std.num.max(s.anchor, s.head)
     if s.kind is .Linewise { SelectedSpan { start: text.row_start(low), end: text.row_after(high) } }
     else { SelectedSpan { start: low, end: if high == text.len() { high } else { text.next(high) } } }
 }
 
-fn Selection.block(s: Selection, text: marrow.text_store.Text) -> BlockSelection {
+pub fn Selection.block(s: Selection, text: marrow.text_store.Text) -> BlockSelection {
     let a = text.row_start(s.anchor)
     let b = text.row_start(s.head)
     let a_actual = text.column_at(a, s.anchor)
@@ -248,15 +248,15 @@ fn Selection.block(s: Selection, text: marrow.text_store.Text) -> BlockSelection
     }
 }
 
-fn glyph_width_at(text: marrow.text_store.Text, at: u64, actual: u64, wanted: u64) -> u64 {
+priv fn glyph_width_at(text: marrow.text_store.Text, at: u64, actual: u64, wanted: u64) -> u64 {
     if wanted != actual || text.at_line_end(at) { 1 }
     else { text.cell_width(at, text.next(at), actual) }
 }
 
 @derive(Copy)
-struct BlockRow { span: SelectedSpan, column: u64 }
+priv struct BlockRow { priv span: SelectedSpan, priv column: u64 }
 
-fn BlockSelection.row(block: BlockSelection, text: marrow.text_store.Text, row: u64) -> BlockRow {
+pub fn BlockSelection.row(block: BlockSelection, text: marrow.text_store.Text, row: u64) -> BlockRow {
     let end = text.row_end(row)
     let at = row
     let col: u64 = 0
@@ -277,7 +277,7 @@ fn BlockSelection.row(block: BlockSelection, text: marrow.text_store.Text, row: 
     BlockRow { span: SelectedSpan { start, end: at }, column }
 }
 
-fn Selection.shape(s: Selection, text: marrow.text_store.Text) -> SelectionShape {
+pub fn Selection.shape(s: Selection, text: marrow.text_store.Text) -> SelectionShape {
     let low = std.num.min(s.anchor, s.head)
     let high = std.num.max(s.anchor, s.head)
     let first = text.row_start(low)
@@ -296,7 +296,7 @@ fn Selection.shape(s: Selection, text: marrow.text_store.Text) -> SelectionShape
     SelectionShape { kind: s.kind, lines, width, to_eol: text.at_line_end(high) }
 }
 
-fn SelectionShape.selection(shape: SelectionShape, text: marrow.text_store.Text, at: u64, scale: u64) -> Selection {
+priv fn SelectionShape.selection(shape: SelectionShape, text: marrow.text_store.Text, at: u64, scale: u64) -> Selection {
     let first = text.row_start(at)
     let steps = if shape.kind is .Characterwise && shape.lines == 1 { 0 } else { shape.lines * scale - 1 }
     let last = text.step_lines(first, true, steps)
@@ -316,7 +316,7 @@ fn SelectionShape.selection(shape: SelectionShape, text: marrow.text_store.Text,
     Selection { kind: shape.kind, anchor: at, head, head_column, to_eol: shape.to_eol }
 }
 
-fn Editor.remap_visual(mut e: Editor, start: u64, end: u64, inserted: u64) {
+pub fn Editor.remap_visual(mut e: Editor, start: u64, end: u64, inserted: u64) {
     if e.changed_visual is .Some(changed) {
         let change = changed
         change.span.start = remap_offset(change.span.start, start, end, inserted, false)
@@ -329,20 +329,20 @@ fn Editor.remap_visual(mut e: Editor, start: u64, end: u64, inserted: u64) {
     e.previous_visual = .Some(s)
 }
 
-fn remap_offset(at: u64, start: u64, end: u64, inserted: u64, right: bool) -> u64 {
+priv fn remap_offset(at: u64, start: u64, end: u64, inserted: u64, right: bool) -> u64 {
     if at < start || (at == start && !right) { at }
     else if at >= end { at - end + start + inserted }
     else { start }
 }
 
-fn Editor.repair_previous_visual(mut e: Editor) {
+pub fn Editor.repair_previous_visual(mut e: Editor) {
     let .Some(s) = e.previous_visual else { return }
     s.anchor = e.storage.caret(s.anchor, false)
     s.head = e.storage.caret(s.head, false)
     e.previous_visual = .Some(s)
 }
 
-fn Editor.remember_replacement(mut e: Editor, span: SelectedSpan, kind: SelectionKind) {
+priv fn Editor.remember_replacement(mut e: Editor, span: SelectedSpan, kind: SelectionKind) {
     e.previous_visual = .None
     let text = e.storage
     if span.start >= span.end || !text.grapheme_boundary(span.start) || !text.grapheme_boundary(span.end) { return }
@@ -352,7 +352,7 @@ fn Editor.remember_replacement(mut e: Editor, span: SelectedSpan, kind: Selectio
     e.previous_visual = .Some(s)
 }
 
-fn Editor.run_visual(mut e: Editor, action: VisualAction, shape: SelectionShape, register: u8, count: u64) -> bool {
+pub fn Editor.run_visual(mut e: Editor, action: VisualAction, shape: SelectionShape, register: u8, count: u64) -> bool {
     let selected = e.selection()
     let scale = if selected.is_none() && !(action is .Put(_) | .Number(_)) { count } else { 1 }
     let s = selected ?? shape.selection(e.storage, e.cursor(), scale)
@@ -375,7 +375,7 @@ fn Editor.run_visual(mut e: Editor, action: VisualAction, shape: SelectionShape,
     }
 }
 
-fn Editor.operate_selection(mut e: Editor, kind: SelectionKind, span: SelectedSpan, op: Operator, slot: u8) -> bool {
+priv fn Editor.operate_selection(mut e: Editor, kind: SelectionKind, span: SelectedSpan, op: Operator, slot: u8) -> bool {
     // Keep the last selected line's separator for a linewise Change.
     let text = e.storage
     let end = if op is .Change && kind is .Linewise && span.start < span.end && text.at_line_start(span.end) {
@@ -411,7 +411,7 @@ fn Editor.operate_selection(mut e: Editor, kind: SelectionKind, span: SelectedSp
     changed
 }
 
-fn Editor.replace_selection(mut e: Editor, kind: SelectionKind, span: SelectedSpan, preserve: bool, slot: u8, count: u64) -> bool {
+priv fn Editor.replace_selection(mut e: Editor, kind: SelectionKind, span: SelectedSpan, preserve: bool, slot: u8, count: u64) -> bool {
     let .Some(value) = e.registers.lookup(lower_slot(slot)) else { e.fail_macro(.Empty); return false }
     if !value.notes.is_empty() {
         if !e.quote_capable { e.clipboard.notice = .Some("This buffer cannot hold source annotations"); return false }
@@ -450,11 +450,11 @@ fn Editor.replace_selection(mut e: Editor, kind: SelectionKind, span: SelectedSp
     changed
 }
 
-fn visual_kind(symbol: str) -> Option<SelectionKind> {
+priv fn visual_kind(symbol: str) -> Option<SelectionKind> {
     match symbol { "v" => .Some(.Characterwise), "V" => .Some(.Linewise), "<C-v>" => .Some(.Blockwise), _ => .None }
 }
 
-fn Editor.finish_visual(mut e: Editor, symbol: str, move pending: Pending) -> bool {
+pub fn Editor.finish_visual(mut e: Editor, symbol: str, move pending: Pending) -> bool {
     let count = pending.count()
     let register = pending.register
     if register == CLIPBOARD && (symbol == "p" || symbol == "P") { return e.unavailable_clipboard_read() }
@@ -482,7 +482,7 @@ fn Editor.finish_visual(mut e: Editor, symbol: str, move pending: Pending) -> bo
     e.visual_edit(action, count, register)
 }
 
-fn Editor.visual_edit(mut e: Editor, action: VisualAction, count: u64, register: u8) -> bool {
+pub fn Editor.visual_edit(mut e: Editor, action: VisualAction, count: u64, register: u8) -> bool {
     let .Some(s) = e.selection() else { return false }
     if count > MAX_COUNT {
         e.fail_macro(.Limit)
@@ -495,7 +495,7 @@ fn Editor.visual_edit(mut e: Editor, action: VisualAction, count: u64, register:
     e.run_edit(.Visual { action, shape, register }, recipe_count)
 }
 
-fn Editor.finish_visual_insert(mut e: Editor) {
+pub fn Editor.finish_visual_insert(mut e: Editor) {
     e.finish_mirror()
     if e.changed_visual is .Some(change) {
         e.changed_visual = .None

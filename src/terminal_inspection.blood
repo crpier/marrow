@@ -19,9 +19,9 @@ priv struct Epoch {
 }
 
 @derive(Copy)
-struct Visual {
-    anchor: Pin,
-    kind: vt.SelectionKind,
+priv struct Visual {
+    pub anchor: Pin,
+    priv kind: vt.SelectionKind,
 }
 
 /// Immutable scrollback needs only the endpoint pins. On the mutable
@@ -35,9 +35,9 @@ priv struct GuardedRow {
 }
 
 @derive(Copy, Eq, Show)
-enum Issue { ReadOnly, Lost, Empty, TooLarge, Clipboard, Concealed, NoMatch, NoQuery }
+pub enum Issue { ReadOnly, Lost, Empty, TooLarge, Clipboard, Concealed, NoMatch, NoQuery }
 
-fn Issue.message(issue: Issue) -> str {
+pub fn Issue.message(issue: Issue) -> str {
     match issue {
         .ReadOnly => "Terminal output is read-only",
         .Lost => "Terminal selection is no longer retained",
@@ -50,25 +50,25 @@ fn Issue.message(issue: Issue) -> str {
     }
 }
 
-struct Inspection {
+pub struct Inspection {
     priv epoch: Option<Epoch> = .None,
     priv caret: Option<Pin> = .None,
     priv top: Option<Pin> = .None,
     priv follow: bool = false,
     priv lost: bool = false,
-    visual: Option<Visual> = .None,
+    priv visual: Option<Visual> = .None,
     priv guards: Vec<GuardedRow> = [],
     priv row_span: u64 = 0,
-    command: Command = Command {},
-    last_find: Option<Find> = .None,
-    refused: bool = false,
-    capture: Option<Capture> = .None,
-    search: Search = Search {},
+    priv command: Command = Command {},
+    priv last_find: Option<Find> = .None,
+    priv refused: bool = false,
+    pub capture: Option<Capture> = .None,
+    pub search: Search = Search {},
 }
 
-fn Inspection.new() -> Inspection { Inspection {} }
+pub fn Inspection.new() -> Inspection { Inspection {} }
 
-fn active(t: vt.Terminal) -> view vt.Screen from { t } {
+pub fn active(t: vt.Terminal) -> view vt.Screen from { t } {
     if t.modes.screen is .Alternate { t.alt } else { t.primary }
 }
 
@@ -100,7 +100,7 @@ priv fn program_point(t: vt.Terminal) -> vt.AbsPoint {
     vt.AbsPoint.new(s.live_abs_row(c.row), c.col)
 }
 
-fn Inspection.begin(mut i: Inspection, t: vt.Terminal) {
+pub fn Inspection.begin(mut i: Inspection, t: vt.Terminal) {
     let s = active(t)
     let p = program_point(t)
     i.epoch = .Some(epoch(t))
@@ -111,7 +111,7 @@ fn Inspection.begin(mut i: Inspection, t: vt.Terminal) {
     i.cancel()
 }
 
-fn Inspection.cancel(mut i: Inspection) {
+pub fn Inspection.cancel(mut i: Inspection) {
     i.clear_visual()
     i.command = Command {}
     i.refused = false
@@ -122,7 +122,7 @@ fn Inspection.cancel(mut i: Inspection) {
 
 /// Reconcile after one PTY turn or resize; the caller applies the returned
 /// viewport delta separately, so this code never needs a mutable emulator.
-fn Inspection.refresh(mut i: Inspection, t: vt.Terminal) -> i64 {
+pub fn Inspection.refresh(mut i: Inspection, t: vt.Terminal) -> i64 {
     let s = active(t)
     let now = epoch(t)
     let old = i.epoch
@@ -168,11 +168,11 @@ priv fn Inspection.top_point(i: Inspection, s: vt.Screen) -> u64 {
     if i.top is .Some(top) && top.point(s) is .Some(p) { p.abs_row } else { 0 }
 }
 
-fn Inspection.point(i: Inspection, t: vt.Terminal) -> vt.AbsPoint {
+pub fn Inspection.point(i: Inspection, t: vt.Terminal) -> vt.AbsPoint {
     i.caret_point(active(t)) ?? program_point(t)
 }
 
-fn Inspection.viewport_caret(i: Inspection, t: vt.Terminal) -> vt.AbsPoint {
+pub fn Inspection.viewport_caret(i: Inspection, t: vt.Terminal) -> vt.AbsPoint {
     let s = active(t)
     let p = i.point(t)
     let row = p.abs_row - std.num.min(p.abs_row, s.viewport_abs_row(0))
@@ -180,7 +180,7 @@ fn Inspection.viewport_caret(i: Inspection, t: vt.Terminal) -> vt.AbsPoint {
     vt.AbsPoint.new(row, if col > 0 && t.cell(row, col).width() is .WideTail { col - 1 } else { col })
 }
 
-fn Inspection.go(mut i: Inspection, t: vt.Terminal, p: vt.AbsPoint, page_delta: i64 = 0) -> i64 {
+pub fn Inspection.go(mut i: Inspection, t: vt.Terminal, p: vt.AbsPoint, page_delta: i64 = 0) -> i64 {
     let s = active(t)
     i.caret = .Some(pin(s, p))
     i.follow = i.visual.is_none() && p.abs_row + 1 == t.total_rows()
@@ -198,16 +198,16 @@ priv fn Inspection.reveal(mut i: Inspection, t: vt.Terminal, p: vt.AbsPoint, top
     s.viewport_abs_row(0).to_i64() - wanted.to_i64()
 }
 
-fn shifted(at: u64, change: i64, last: u64) -> u64 {
+priv fn shifted(at: u64, change: i64, last: u64) -> u64 {
     if change < 0 { at - std.num.min(at, (-change).to_u64()) }
     else { std.num.min(at + change.to_u64(), last) }
 }
 
-fn row_width(s: vt.Screen, row: u64) -> u64 {
+priv fn row_width(s: vt.Screen, row: u64) -> u64 {
     std.num.max(1, vt.line_size_effective_cols(s.cols, s.row_meta(row).line_size()))
 }
 
-fn Inspection.select(mut i: Inspection, t: vt.Terminal, kind: vt.SelectionKind, p: vt.AbsPoint) {
+pub fn Inspection.select(mut i: Inspection, t: vt.Terminal, kind: vt.SelectionKind, p: vt.AbsPoint) {
     i.follow = false
     i.lost = false
     if i.visual is .Some(v) {
@@ -217,7 +217,7 @@ fn Inspection.select(mut i: Inspection, t: vt.Terminal, kind: vt.SelectionKind, 
     i.guard_selection(t)
 }
 
-fn Inspection.clear_visual(mut i: Inspection) {
+pub fn Inspection.clear_visual(mut i: Inspection) {
     i.visual = .None
     i.guards.clear()
 }
@@ -262,25 +262,25 @@ priv fn extract_edge(s: vt.Screen, row: u64, start: u64, end: u64) -> str {
         focus: vt.AbsPoint.new(row, end - 1), kind: .Char })
 }
 
-fn Inspection.range(i: Inspection, t: vt.Terminal) -> Option<vt.Selection> {
+pub fn Inspection.range(i: Inspection, t: vt.Terminal) -> Option<vt.Selection> {
     let s = active(t)
     let v = i.visual?
     .Some(vt.Selection { anchor: i.visual_point(s)?, focus: i.caret_point(s)?, kind: v.kind })
 }
 
-fn Inspection.swap(mut i: Inspection, t: vt.Terminal) -> i64 {
+pub fn Inspection.swap(mut i: Inspection, t: vt.Terminal) -> i64 {
     let .Some(v) = i.visual else { return 0 }
     let .Some(p) = i.visual_point(active(t)) else { return 0 }
     i.visual = .Some(Visual { anchor: pin(active(t), i.point(t)), kind: v.kind })
     i.go(t, p)
 }
 
-fn Inspection.object(mut i: Inspection, t: vt.Terminal, sel: vt.Selection) -> i64 {
+pub fn Inspection.object(mut i: Inspection, t: vt.Terminal, sel: vt.Selection) -> i64 {
     i.visual = .Some(Visual { anchor: pin(active(t), sel.anchor), kind: sel.kind })
     i.go(t, sel.focus)
 }
 
-fn Inspection.yank_visual(mut i: Inspection, t: vt.Terminal, slot: u8) -> Option<Issue> {
+pub fn Inspection.yank_visual(mut i: Inspection, t: vt.Terminal, slot: u8) -> Option<Issue> {
     let .Some(sel) = i.range(t) else { return .Some(.Lost) }
     i.clear_visual()
     let delta = i.go(t, sel.ordered().0)
@@ -289,16 +289,16 @@ fn Inspection.yank_visual(mut i: Inspection, t: vt.Terminal, slot: u8) -> Option
 }
 
 @derive(Copy)
-struct Capture { selection: vt.Selection, slot: u8, scroll: i64 }
+pub struct Capture { priv selection: vt.Selection, priv slot: u8, priv scroll: i64 }
 
-fn Inspection.queue_yank(mut i: Inspection, selection: vt.Selection, slot: u8, scroll: i64 = 0) {
+pub fn Inspection.queue_yank(mut i: Inspection, selection: vt.Selection, slot: u8, scroll: i64 = 0) {
     i.capture = .Some(Capture { selection, slot, scroll })
 }
 
-fn Capture.scroll(c: Capture) -> i64 { c.scroll }
-fn Capture.slot(c: Capture) -> u8 { c.slot }
+pub fn Capture.scroll(c: Capture) -> i64 { c.scroll }
+pub fn Capture.slot(c: Capture) -> u8 { c.slot }
 
-fn Capture.read(c: Capture, t: vt.Terminal) -> Result<marrow.editing.Register, Issue> {
+pub fn Capture.read(c: Capture, t: vt.Terminal) -> Result<marrow.editing.Register, Issue> {
     let s = active(t)
     let sel = c.selection
     let (a, b) = sel.ordered()
@@ -335,7 +335,7 @@ fn Capture.read(c: Capture, t: vt.Terminal) -> Result<marrow.editing.Register, I
     .Ok(marrow.editing.capture_register(move text, kind))
 }
 
-fn Inspection.highlights(i: Inspection, t: vt.Terminal, selection: terminal.Color,
+pub fn Inspection.highlights(i: Inspection, t: vt.Terminal, selection: terminal.Color,
     search: terminal.Color) -> Vec<marrow.terminal_view.Highlight> {
     let s = active(t)
     let highlights: Vec<marrow.terminal_view.Highlight> = []

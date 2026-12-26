@@ -527,12 +527,17 @@ def late_substitute_preview(binary, root):
         marrow.status("NORMAL", dirty=False, position="1:1")
         marrow.send(b":%s/needle/late/g\r")
         marrow.see("Checking substitute")
-        marrow.send(b"\x1b[O")  # Focus out revokes the outstanding Enter, even with no key.
-        marrow.see("needle stays")
-        marrow.absent_for("late stays", "Replaced 1")
-        marrow.send(b"\x1b[I" + CTRL_C)
+        marrow.send(b"\x1b[O")
+        marrow.see("Replaced 1")
+        marrow.see("late stays")
+        marrow.send(b"\x1b[Iu")
         marrow.status("NORMAL", dirty=False, position="1:1")
+        marrow.see("needle stays")
         assert path.read_bytes() == original
+        marrow.send(b":%s/needle/late/g\r")
+        marrow.see("Checking substitute")
+        marrow.send(CTRL_C)
+        marrow.status("NORMAL", dirty=False, position="1:1")
         # Reopen the front of the same path with a different generation and
         # start a new draft. Late replies cannot attach to these new bytes.
         path.write_bytes(b"needle reloaded\n")

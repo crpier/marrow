@@ -1,97 +1,6 @@
 namespace marrow.frontend
 
-@derive(Copy, Eq)
-enum Shortcut {
-    DeleteLeft, Save, ClearSearch, SplitBelow, SplitRight, Close, Quit, Only, NextBuffer, PreviousBuffer,
-    Files, Buffers, Registers, Render, ExploreHere, ExploreLeft, Changes,
-    PiOpen, PiPrompt, PiQueue, PiReturn, PiStash, PiStop, PiClose, PiSessions, PiAgents, PiMain, PiNew, PiReview,
-}
-
-fn Shortcut.label(tip: Shortcut) -> str {
-    match tip {
-        .DeleteLeft => "Tip: X deletes the character to your left",
-        .Save => "Tip: Ctrl-s saves the file",
-        .ClearSearch => "Tip: Esc clears search highlights",
-        .SplitBelow => "Tip: Ctrl-w s splits below",
-        .SplitRight => "Tip: Ctrl-w v splits right",
-        .Close => "Tip: Ctrl-w c closes the window",
-        .Quit => "Tip: Ctrl-w q closes the window or quits",
-        .Only => "Tip: Ctrl-w o closes the other windows",
-        .NextBuffer => "Tip: ]b switches to the next buffer",
-        .PreviousBuffer => "Tip: [b switches to the previous buffer",
-        .Files => "Tip: sf finds Git files",
-        .Buffers => "Tip: s then Space finds open buffers",
-        .Registers => "Tip: s then \" finds local registers",
-        .Render => "Tip: gm toggles rendered Markdown",
-        .ExploreHere => "Tip: Space E opens Explorer here",
-        .ExploreLeft => "Tip: Space e opens Explorer on the left",
-        .Changes => "Tip: gD opens repository changes",
-        .PiOpen => "Tip: Space Space p opens Pi or focuses its draft",
-        .PiPrompt => "Tip: Space Space i focuses the Pi draft",
-        .PiQueue => "Tip: Space Space u focuses the Pi queue",
-        .PiReturn => "Tip: Space Space u returns from the Pi queue",
-        .PiStash => "Tip: Space Space z stashes the Pi draft",
-        .PiStop => "Tip: Space Space a requests Pi Stop in Normal mode",
-        .PiClose => "Tip: Space Space c detaches Pi without stopping it",
-        .PiSessions => "Tip: Space Space s finds saved Pi sessions",
-        .PiAgents => "Tip: Space Space g lists the session's agents",
-        .PiMain => "Tip: Space Space b returns to the main agent",
-        .PiNew => "Tip: Space Space n starts a fresh Pi session",
-        .PiReview => "Tip: Space Space r opens Pi review threads",
-    }
-}
-
-@derive(Copy, Eq)
-struct EditPosition { pane: marrow.layout.PaneId, item: marrow.buffers.Id, revision: u64, cursor: u64 }
-
-@derive(Copy)
-enum BackwardWatch { DeletePrefix(EditPosition), MovedLeft(EditPosition) }
-
-@derive(Copy)
-struct CoachingInput { previous: Option<BackwardWatch> }
-
-@derive(Copy)
-struct ShortcutToast { shortcut: Shortcut, due: u64, with_feedback: bool }
-
-struct Coaching {
-    backward: Option<BackwardWatch> = .None,
-    // Only the existing guarded success publication may promote a deferred tip.
-    deferred: Option<Shortcut> = .None,
-    toast: Option<ShortcutToast> = .None,
-}
-
-fn Coaching.observe(mut c: Coaching, input: CoachingInput, key: marrow.editing.Key, pending: str,
-    before: EditPosition, cursor: u64, edited: bool, now: u64)
-{
-    if key is .Text("d") && pending.is_empty() && !edited && before.cursor == cursor {
-        c.backward = .Some(.DeletePrefix(before))
-    } else if key is .Text("h") && pending.is_empty() && !edited && cursor < before.cursor {
-        c.backward = .Some(.MovedLeft(EditPosition { cursor, ..before }))
-    } else if edited && ((key is .Text("h") && pending == "d" &&
-            input.previous is .Some(.DeletePrefix(at)) && at == before) ||
-            (key is .Text("x") && pending.is_empty() && input.previous is .Some(.MovedLeft(at)) && at == before)) {
-        c.show(.DeleteLeft, now)
-    }
-}
-
-fn Coaching.show(mut c: Coaching, shortcut: Shortcut, now: u64, with_feedback: bool = false) {
-    c.toast = .Some(ShortcutToast { shortcut, due: now.saturating_add(NOTICE_NS), with_feedback })
-}
-
-fn Coaching.finish(mut c: Coaching, shortcut: Shortcut, now: u64, with_feedback: bool = false) {
-    if c.deferred != .Some(shortcut) { return }
-    c.deferred = .None
-    c.show(shortcut, now, with_feedback)
-}
-
-fn Coaching.deadline(c: Coaching) -> u64 { if c.toast is .Some(tip) { tip.due } else { 0 } }
-
-fn Coaching.expire(mut c: Coaching, now: u64) -> bool {
-    if c.toast is .Some(tip) && now >= tip.due { c.toast = .None; return true }
-    false
-}
-
-fn window_shortcut(command: marrow.windows.Command) -> Option<Shortcut> {
+priv fn window_shortcut(command: marrow.windows.Command) -> Option<marrow.interaction.Shortcut> {
     match command {
         .Split(.Rows) => .Some(.SplitBelow),
         .Split(.Columns) => .Some(.SplitRight),
@@ -104,58 +13,58 @@ fn window_shortcut(command: marrow.windows.Command) -> Option<Shortcut> {
     }
 }
 
-fn Session.ex_window(mut s: Session, command: marrow.windows.Command, body: marrow.layout.Area, now: u64,
+pub fn Session.ex_window(mut s: Session, command: marrow.windows.Command, body: marrow.layout.Area, now: u64,
     coach: bool) needs { std.sys.Fs } {
-    let tip: Option<Shortcut> = if coach { window_shortcut(command) } else { .None }
+    let tip: Option<marrow.interaction.Shortcut> = if coach { window_shortcut(command) } else { .None }
     s.window_command(command, body, now)
     s.coach_quiet(tip, now)
 }
 
-fn Session.ex_render(mut s: Session, now: u64, coach: bool) needs { std.sys.Fs } {
+pub fn Session.ex_render(mut s: Session, now: u64, coach: bool) needs { std.sys.Fs } {
     let id = s.active.id
     s.toggle_markdown(now)
-    if !coach || !s.notice.is_empty() { return }
-    if id != s.active.id { s.coaching.show(.Render, now) }
-    else if s.markdown.pending.is_some() { s.coaching.deferred = .Some(.Render) }
+    if !coach || !s.feedback.notice.is_empty() { return }
+    if id != s.active.id { s.feedback.show(.Render, now) }
+    else if s.markdown.pending.is_some() { s.feedback.await_success(.Render) }
 }
 
-fn Session.ex_clear_search(mut s: Session, now: u64, coach: bool) {
-    s.search.view_state.hide()
-    if coach { s.coaching.show(.ClearSearch, now) }
+pub fn Session.ex_clear_search(mut s: Session, now: u64, coach: bool) {
+    s.search.document.hide()
+    if coach { s.feedback.show(.ClearSearch, now) }
 }
 
-fn Session.ex_picker(mut s: Session, launch: marrow.picker_ui.Launch, t: TerminalUi, now: u64, coach: bool)
+pub fn Session.ex_picker(mut s: Session, launch: marrow.picker_ui.Launch, t: TerminalUi, now: u64, coach: bool)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 {
     s.launch_picker(launch, t, now)
     if coach && s.picker.active() {
-        let tip: Option<Shortcut> = match launch {
+        let tip: Option<marrow.interaction.Shortcut> = match launch {
             .Files => .Some(.Files), .Buffers => .Some(.Buffers), .Registers => .Some(.Registers), _ => .None,
         }
         s.coach_quiet(tip, now)
     }
 }
 
-fn Session.coach_quiet(mut s: Session, tip: Option<Shortcut>, now: u64) {
+pub fn Session.coach_quiet(mut s: Session, tip: Option<marrow.interaction.Shortcut>, now: u64) {
     if tip is .Some(shortcut) {
-        if !s.quit && s.close_ui.review.is_none() && s.notice.is_empty() { s.coaching.show(shortcut, now) }
+        if !s.quit && s.close_ui.review.is_none() && s.feedback.notice.is_empty() { s.feedback.show(shortcut, now) }
     }
 }
 
-fn Session.coaching_allowed(s: Session, t: TerminalUi) -> bool {
-    s.completion.focused && t.jobs.focused().is_none() && !s.workspace.quickfix().focused && !s.diff_list_focused() &&
+pub fn Session.coaching_allowed(s: Session, t: TerminalUi) -> bool {
+    t.jobs.focused().is_none() && !s.workspace.quickfix().focused && !s.diff_list_focused() &&
         s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().mode() == .Normal &&
         buffer.editor().pending().is_empty() && buffer.editor().recording_macro().is_none()
 }
 
 // Called after higher-priority prompt/report drawing has chosen its own frame.
 // A tip never overlaps an input owner or falls back to the status row.
-fn Session.coaching_shortcut(s: Session, t: TerminalUi, feedback: str) -> Option<Shortcut> {
-    let .Some(tip) = s.coaching.toast else { return .None }
-    if !s.completion.focused || t.jobs.focused().is_some() || t.confirm.is_some() ||
+pub fn Session.coaching_shortcut(s: Session, t: TerminalUi, feedback: str) -> Option<marrow.interaction.Shortcut> {
+    let .Some(tip) = s.feedback.toast else { return .None }
+    if t.jobs.focused().is_some() || t.confirm.is_some() ||
         s.picker.active() || s.picker.help.is_some() || s.command.is_some() || s.search.prompt.is_some() ||
         s.review.is_some() || s.navigation.list.is_some() || s.pi.annotation.is_some() || s.pi.quote.is_some() ||
-        s.inbox.report.is_some() || s.lsp.inspection.is_some() || s.git.preview.is_some() ||
+        s.inbox.report.is_some() || s.lsp.inspection.is_some() || s.git_preview.is_some() ||
         s.completion.menu.is_some() || !s.completion.signature.is_empty() { return .None }
-    if feedback.is_empty() || (tip.with_feedback && feedback == s.notice) { .Some(tip.shortcut) } else { .None }
+    if feedback.is_empty() || (tip.with_feedback && feedback == s.feedback.notice) { .Some(tip.shortcut) } else { .None }
 }

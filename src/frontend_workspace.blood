@@ -2,7 +2,7 @@ namespace marrow.frontend
 
 // Startup and orderly exit only. The session remains the sole owner of the
 // active editor, Store, and window positions; nothing runs on the input path.
-fn Session.restore_layout(mut s: Session, state: str, launch: str, mut warning: str) -> Option<marrow.workspace.Store>
+pub fn Session.restore_layout(mut s: Session, state: str, launch: str, mut warning: str) -> Option<marrow.workspace.Store>
     needs { std.sys.Fs, std.os.Libc } {
     try {
         let (store, snapshot) = marrow.workspace.Store.open(state, launch)?
@@ -11,9 +11,7 @@ fn Session.restore_layout(mut s: Session, state: str, launch: str, mut warning: 
             let closed = s.buffers.close(s.active.id, false)
             assert closed == .Closed
             s.workspace = move workspace
-            let window = s.workspace.active()
-            s.active = active_document(window)
-            let _ = s.buffers.jump_to(s.active.id, window.current.position.cursor)
+            s.active = s.workspace.active().resume(mut s.buffers)
         }
         if !restored.skipped.is_empty() { warning = skipped_layout_notice(restored.skipped.view_of()) }
         else if !restored.warning.is_empty() {
@@ -39,7 +37,7 @@ priv fn skipped_layout_notice(skipped: [marrow.workspace.Skipped]) -> str {
     move notice
 }
 
-fn Session.persist_layout(mut s: Session, store: marrow.workspace.Store) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+pub fn Session.persist_layout(mut s: Session, store: marrow.workspace.Store) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     s.park_document()
     try {
         let snapshot = marrow.workspace.Snapshot.capture(s.workspace, s.buffers, store.root)?

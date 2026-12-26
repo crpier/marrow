@@ -2,7 +2,7 @@ namespace marrow.project
 
 priv const DISCOVERY_NS: u64 = 500_000_000
 priv const MAX_ENTRIES: u64 = 4096
-const PROJECT_VISITS: u64 = 256
+pub const PROJECT_VISITS: u64 = 256
 priv const MAX_BASES: u64 = 32
 priv const MAX_DIRECTORY_BYTES: u64 = 4096
 
@@ -10,7 +10,7 @@ priv const MAX_DIRECTORY_BYTES: u64 = 4096
 /// worktree pointer file; Git validates it only if the user visits it.
 @derive(Eq)
 pub struct Checkout {
-    path: str,
+    priv path: str,
     priv directory_id: std.sys.FileId,
     priv marker_id: std.sys.FileId,
 }
@@ -21,7 +21,7 @@ priv fn absolute_directory(path: str) -> bool {
     raw.is_absolute() && !raw.has_nul()
 }
 
-fn project_bases(home: str, override: Option<str>) -> Vec<str> {
+pub fn project_bases(home: str, override: Option<str>) -> Vec<str> {
     if override is .Some(value) {
         let bases: Vec<str> = []
         for path in value.split(":") {
@@ -48,21 +48,21 @@ priv fn checkout_at(path: str) -> Option<Checkout> needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => .None }
 }
 
-fn Checkout.current(root: Checkout) -> bool needs { std.sys.Fs } {
+pub fn Checkout.current(root: Checkout) -> bool needs { std.sys.Fs } {
     let resolved = (try std.sys.Fs.resolve(root.path)).ok()
     resolved == .Some(root.path.clone()) && checkout_at(root.path) is .Some(now) && now == root
 }
 
 /// The selected checkout, not a discovery starting point. Never fall back to
 /// an enclosing worktree or a plain filesystem listing if this target changed.
-fn Checkout.visit_scope(root: Checkout) -> Scope needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+pub fn Checkout.visit_scope(root: Checkout) -> Scope needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
     if !root.current() { fail vanished_project() }
     let checkout = discover_checkout(root.path)?
     if !(checkout is .Some(path) && path.eq_bytes(root.path)) || !root.current() { fail vanished_project() }
     Scope { directory: root.path.clone(), checkout: move checkout, explicit: true, visit: .Some(root.clone()) }
 }
 
-fn Scope.check_visit(scope: Scope) needs { std.sys.Fs } fails { Error } {
+pub fn Scope.check_visit(scope: Scope) needs { std.sys.Fs } fails { Error } {
     if scope.visit is .Some(root) && !root.current() { fail vanished_project() }
 }
 
@@ -124,7 +124,7 @@ priv fn ProjectScan.collect(mut scan: ProjectScan, path: str, depth: u64)
 
 /// Launch checkout first, then recent visits, then sorted results from a
 /// bounded two-level scan of the bases. No processes, network, or Git config.
-fn find_projects(launch: str, recent: [str], bases: [str]) -> Vec<Checkout>
+pub fn find_projects(launch: str, recent: [str], bases: [str]) -> Vec<Checkout>
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let scan = ProjectScan { started: std.sys.Clock.now() }
     scan.ancestors(launch)
@@ -148,7 +148,7 @@ fn find_projects(launch: str, recent: [str], bases: [str]) -> Vec<Checkout>
 
 /// Directory names only (including dotfiles other than .git), read on the
 /// worker. Never open entries, follow children, or read repository config.
-fn Checkout.preview_entries(root: Checkout, rows: u64) -> Vec<str>
+pub fn Checkout.preview_entries(root: Checkout, rows: u64) -> Vec<str>
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let names: Vec<str> = []
     if !root.current() { return move names }

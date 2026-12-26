@@ -1,19 +1,19 @@
 namespace marrow.frontend
 
-const INPUT_WORK_POLL_NS: u64 = 8_000_000
+pub const INPUT_WORK_POLL_NS: u64 = 8_000_000
 
-struct PickerResolve {
-    serial: u64,
-    facts: marrow.project.Facts,
+priv struct PickerResolve {
+    priv serial: u64,
+    priv facts: marrow.project.Facts,
 }
 
-struct PickerDiscovery {
-    ticket: marrow.picker.Ticket,
-    source: marrow.picker.Source,
-    overlays: Vec<marrow.project.Overlay> = [],
+priv struct PickerDiscovery {
+    priv ticket: marrow.picker.Ticket,
+    priv source: marrow.picker.Source,
+    priv overlays: Vec<marrow.project.Overlay> = [],
 }
 
-enum PickerWork {
+priv enum PickerWork {
     Resolve(PickerResolve), Discover(PickerDiscovery), BookmarkScope(BookmarkResolve), BookmarkOpen(BookmarkWork),
     BookmarkRows(marrow.picker.Ticket, Vec<marrow.picker.Candidate>),
     ProjectRows(ProjectDiscovery), VisitProject(ProjectVisitWork),
@@ -21,12 +21,12 @@ enum PickerWork {
 
 // Picker discovery and local search cannot both own the input. Reuse the
 // bounded mailbox, but keep their separate notions of a current request.
-enum InputWork { Picker(PickerWork), Search(SearchWork), Substitute(SubstituteWork), CommandHistory(str),
+pub enum InputWork { Picker(PickerWork), Search(SearchWork), Substitute(SubstituteWork), CommandHistory(str),
     Image(str),
     Explore(ExploreScan),
     InsertPath(InsertPathWork), CommandPath(marrow.prompt.PathRequest), Quickfix(QuickfixWork),
     DiskPickerPreview(DiskPickerPreviewWork), Health(HealthJob), Usage(str, u32), ProjectShell(ProjectShellResolve) }
-enum InputReply {
+pub enum InputReply {
     Image(Result<DraftImage, ImageError>),
     Explore(Result<marrow.navigation.Exploration, marrow.project.Error>),
     Scope(u64, Result<marrow.project.Scope, marrow.project.Error>),
@@ -46,7 +46,7 @@ enum InputReply {
     ProjectShell(ProjectShellResolved),
 }
 
-fn input_worker(requests: std.sync.Channel<InputWork>, replies: std.sync.Channel<InputReply>,
+priv fn input_worker(requests: std.sync.Channel<InputWork>, replies: std.sync.Channel<InputReply>,
     substitutes: std.sync.Atomic<u64>, health_generation: std.sync.Atomic<u64>)
     needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 {
@@ -81,7 +81,7 @@ fn input_worker(requests: std.sync.Channel<InputWork>, replies: std.sync.Channel
     }
 }
 
-fn drive_with_input_worker(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, wall: u64) -> bool
+priv fn drive_with_input_worker(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, wall: u64) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks,
         terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, marrow.explorer.RenameSys }
 {
@@ -111,7 +111,7 @@ fn drive_with_input_worker(mut host: terminal.Host, mut s: Session, mut t: Termi
     }
 }
 
-fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>,
+pub fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>,
     replies: std.sync.Channel<InputReply>, substitutes: std.sync.Atomic<u64>, health_generation: std.sync.Atomic<u64>,
     mut t: TerminalUi, roam: marrow.roam.Client, now: u64) -> bool
 {
@@ -119,25 +119,21 @@ fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>
     substitutes.store(s.substitute.serial, .Release)
     health_generation.store(s.reports.serial, .Release)
     let changed = false
-    if move replies.try_recv() is .Ok(reply) {
+    if move s.worker.receive(replies) is .Some(reply) {
         match move reply {
             .Explore(result) => {
-                s.explore.busy = false
                 s.finish_exploration(move result, now)
                 changed = true
             },
             .Image(result) => {
-                s.images.busy = false
                 s.finish_image(roam, move result, now)
                 changed = true
             },
             .ProjectShell(result) => {
-                s.picker.busy = false
                 if t.projects.pending is .Some(wanted) && wanted.serial == result.serial { t.projects.ready = .Some(move result) }
             },
             .Health(result) => changed = s.reports.finish_health(move result),
             .Usage(result) => {
-                s.usage.busy = false
                 s.usage.baseline = .Some(move result)
                 if s.reports.open is .Some(report) && report.kind is .Usage(_) {
                     s.display_usage()
@@ -145,13 +141,11 @@ fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>
                 }
             },
             .InsertPath(ticket, rows) => {
-                s.paths.busy = false
                 changed = s.install_insert_paths(ticket, move rows, t, roam)
             },
             .CommandPath(result) => {
-                s.paths.busy = false
                 if move s.command.take() is .Some(prompt) {
-                    changed = s.completion.focused && prompt.install_paths(move result)
+                    changed = prompt.install_paths(move result)
                     s.command = .Some(move prompt)
                 }
             },
@@ -159,48 +153,35 @@ fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>
                 s.install_commands(move result, t.jobs.focused().is_some(), now)
                 changed = true
             },
-            .Quickfix(result) => {
-                s.quickfix.busy = false
-                if s.quickfix.visit.is_some() && result.serial == s.quickfix.serial {
-                    s.quickfix.ready = .Some(move result)
-                }
-            },
+            .Quickfix(result) => s.quickfix.opening.receive(move result),
             .DiskPickerPreview(result) => {
-                s.picker.busy = false
                 changed = s.install_disk_picker_preview(move result)
             },
             .Search(result) => {
-                s.search.busy = false
                 s.install_search(move result, now)
                 changed = true
             },
             .Substitute(result) => {
-                s.substitute.busy = false
                 changed = s.install_substitute(move result)
             },
             .BookmarkScope(serial, result) => {
-                s.picker.busy = false
                 changed = s.install_bookmark_scope(serial, move result, document_body(t), now)
             },
             .BookmarkOpen(result) => {
-                s.picker.busy = false
                 if s.bookmarks.open is .Some(open) && open.serial == result.serial {
                     s.bookmarks.ready = .Some(move result)
                 }
             },
             .VisitProject(result) => {
-                s.picker.busy = false
                 if move s.picker.project_visit.take() is .Some(visit) {
                     if visit.serial == result.serial { visit.ready = .Some(move result) }
                     s.picker.project_visit = .Some(move visit)
                 }
             },
             .Scope(serial, result) => {
-                s.picker.busy = false
                 changed = s.picker_scope(serial, move result, document_body(t), now)
             },
             .Rows(ticket, .Ok(rows)) => {
-                s.picker.busy = false
                 let oversized = rows.len() > marrow.picker.MAX_ROWS
                 changed = s.picker.control.install(ticket, move rows)
                 if changed {
@@ -209,7 +190,6 @@ fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>
                 }
             },
             .Rows(ticket, .Err(error)) => {
-                s.picker.busy = false
                 changed = s.picker.control.reject(ticket, error.message)
                 if changed {
                     if s.picker.live.is_none() {
@@ -217,102 +197,72 @@ fn Session.pump_input_work(mut s: Session, requests: std.sync.Channel<InputWork>
                     }
                     // A failed request cannot fulfill its deferred open. A
                     // stale failure must not discard a newer request's intent.
-                    s.picker.accept = .None
+                    s.picker.input.cancel_wait()
                     s.picker.feedback = ""
                 }
             },
         }
     }
-    if s.input_worker_idle() && move s.explore.queued.take() is .Some(scan) {
-        assert requests.try_send(.Explore(move scan)).is_ok()
-        s.explore.busy = true
-    }
-    if s.input_worker_idle() && move s.images.queued.take() is .Some(path) {
-        assert requests.try_send(.Image(move path)).is_ok()
-        s.images.busy = true
-    }
-    if s.input_worker_idle() && move t.projects.resolve.take() is .Some(job) {
-        assert requests.try_send(.ProjectShell(move job)).is_ok()
-        s.picker.busy = true
-    }
-    if s.input_worker_idle() && move s.reports.queued.take() is .Some(job) {
-        assert requests.try_send(.Health(job)).is_ok()
-        s.reports.busy = true
-    }
-    if s.input_worker_idle() && s.usage_load_pending() && s.usage.uid is .Some(uid) && s.navigation.root is .Some(root) {
-        assert requests.try_send(.Usage(root.clone(), uid)).is_ok()
-        s.usage.busy = true
-    }
-    if s.input_worker_idle() && move s.take_selection_search_work() is .Some(job) {
-        assert requests.try_send(.Search(move job)).is_ok()
-        s.search.busy = true
-        changed = true
-    }
-    if s.search.prompt is .Some(p) && p.due != 0 && now >= p.due && s.input_worker_idle() {
-        if s.inline_search() { s.preview_search(now) }
-        else if move s.take_search_work(now) is .Some(job) {
-            assert requests.try_send(.Search(move job)).is_ok()
-            s.search.busy = true
-        }
-        changed = true
-    }
-    if s.substitute.draft is .Some(draft) && draft.due != 0 && now >= draft.due && s.input_worker_idle() {
-        if move s.take_substitute_work() is .Some(job) {
-            assert requests.try_send(.Substitute(move job)).is_ok()
-            s.substitute.busy = true
-        }
-        changed = true
-    }
-    if s.input_worker_idle() && move s.quickfix.queued.take() is .Some(job) {
-        assert requests.try_send(.Quickfix(move job)).is_ok()
-        s.quickfix.busy = true
-    }
-    if s.input_worker_idle() && now >= s.picker.not_before {
-        let work = s.picker.work.take()
-        if move work is .Some(job) {
-            let ready = match move job {
-                .Discover(discover) => {
-                    if discover.source is .Grep(req) && !req.disk_only {
-                        discover.overlays = marrow.picker.dirty_overlays(s.buffers, s.picker.ids.view_of())
-                    }
-                    PickerWork.Discover(move discover)
-                },
-                .Resolve(resolve) => PickerWork.Resolve(move resolve),
-                .BookmarkScope(scope) => PickerWork.BookmarkScope(move scope),
-                .BookmarkOpen(open) => PickerWork.BookmarkOpen(move open),
-                .BookmarkRows(ticket, rows) => PickerWork.BookmarkRows(ticket, move rows),
-                .ProjectRows(job) => PickerWork.ProjectRows(move job),
-                .VisitProject(job) => PickerWork.VisitProject(move job),
-            }
-            // Exactly one request can be outstanding, with one newer request
-            // retained in the frontend. A full/closed mailbox is an invariant violation.
-            assert requests.try_send(.Picker(move ready)).is_ok()
-            s.picker.busy = true
-        }
-    }
-    if s.input_worker_idle() && s.command.is_some() && s.command_recall == .Unrequested {
-        if s.navigation.root is .Some(root) {
-            assert requests.try_send(.CommandHistory(root.clone())).is_ok()
-            s.command_recall = .Loading
-        } else { s.command_recall = .Ready }
-    }
-    if s.input_worker_idle() { s.dispatch_path_work(requests, t, roam, now) }
-    if s.input_worker_idle() && move s.picker.disk_preview.take() is .Some(job) {
-        assert requests.try_send(.DiskPickerPreview(move job)).is_ok()
-        s.picker.busy = true
+    if s.worker.idle() && move s.next_input_work(mut t, roam, now, mut changed) is .Some(job) {
+        s.worker.submit(requests, move job)
     }
     let search_due = next_deadline(if s.search.prompt is .Some(prompt) { prompt.due } else { 0 },
         if s.substitute.draft is .Some(draft) { draft.due } else { 0 })
     let drain_due = if s.substitute_ready() { std.num.max(1, now) } else { 0u64 }
-    s.work_at = if !s.input_worker_idle() { now + INPUT_WORK_POLL_NS }
-        else { next_deadline(drain_due, next_deadline(s.paths.due,
-            if s.picker.work.is_some() { next_deadline(s.picker.not_before, search_due) } else { search_due })) }
+    let next = if s.picker.work.is_some() { next_deadline(s.picker.not_before, search_due) } else { search_due }
+    s.worker.schedule(now, next_deadline(drain_due, next_deadline(s.paths.due, next)))
     changed || invalidated
+}
+
+// Priority is explicit. Leave every lower-priority request in its owner
+// until the worker is free, so it can still be replaced or canceled.
+priv fn Session.next_input_work(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client,
+    now: u64, mut changed: bool) -> Option<InputWork> {
+    if move s.explore.queued.take() is .Some(scan) { return .Some(.Explore(move scan)) }
+    if move s.images.queued.take() is .Some(path) { return .Some(.Image(move path)) }
+    if move t.projects.resolve.take() is .Some(job) { return .Some(.ProjectShell(move job)) }
+    if move s.reports.queued.take() is .Some(job) { return .Some(.Health(job)) }
+    if s.usage_load_pending() && s.usage.uid is .Some(uid) && s.navigation.root is .Some(root) {
+        return .Some(.Usage(root.clone(), uid))
+    }
+    if move s.take_selection_search_work() is .Some(job) {
+        changed = true
+        return .Some(.Search(move job))
+    }
+    if s.search.prompt is .Some(p) && p.due != 0 && now >= p.due {
+        changed = true
+        if s.inline_search() { s.preview_search(now) }
+        else if move s.take_search_work(now) is .Some(job) { return .Some(.Search(move job)) }
+    }
+    if s.substitute.draft is .Some(draft) && draft.due != 0 && now >= draft.due {
+        changed = true
+        if move s.take_substitute_work() is .Some(job) { return .Some(.Substitute(move job)) }
+    }
+    if move s.quickfix.opening.take_work() is .Some(job) { return .Some(.Quickfix(move job)) }
+    if now >= s.picker.not_before && move s.picker.work.take() is .Some(job) {
+        let ready = match move job {
+            .Discover(discover) => {
+                if discover.source is .Grep(req) && !req.disk_only {
+                    discover.overlays = marrow.picker.dirty_overlays(s.buffers, s.picker.ids.view_of())
+                }
+                PickerWork.Discover(move discover)
+            },
+            other => move other,
+        }
+        return .Some(.Picker(move ready))
+    }
+    if s.command.is_some() && s.command_recall == .Unrequested {
+        if s.navigation.root is .Some(root) { return .Some(.CommandHistory(root.clone())) }
+        s.command_recall = .Ready
+    }
+    if move s.take_path_work(t, roam, now) is .Some(job) { return .Some(move job) }
+    if move s.picker.preview.take_work() is .Some(job) { return .Some(.DiskPickerPreview(move job)) }
+    .None
 }
 
 // Source failures are different from draft diagnostics or an empty list.
 // stderr may echo the query, file contents or names; keep only the operation.
-fn picker_failure(source: Option<view marrow.picker.Source>, detail: str) -> str {
+priv fn picker_failure(source: Option<view marrow.picker.Source>, detail: str) -> str {
     if detail is "No Git worktree for this scope" | "No Git worktree for project grep" |
         "Project results exceed 250,000 rows" | "Project grep timed out" |
         "Over 64 modified files or 32 MiB; use disk-only grep" {
@@ -325,8 +275,4 @@ fn picker_failure(source: Option<view marrow.picker.Source>, detail: str) -> str
         .Some(.Bookmarks(_)) => "Bookmark list failed",
         _ => "Picker could not load results",
     }
-}
-
-fn Session.input_worker_idle(s: Session) -> bool {
-    !s.explore.busy && !s.images.busy && !s.reports.busy && !s.usage.busy && !s.picker.busy && !s.search.busy && !s.substitute.busy && !s.paths.busy && !s.quickfix.busy && s.command_recall != .Loading
 }

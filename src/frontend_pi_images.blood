@@ -2,51 +2,50 @@ namespace marrow.frontend
 
 // Stable session-local indices survive undo, rich registers and recipient
 // switches. Do not recycle an index while any of those could still refer to it.
-struct DraftImages {
-    items: Vec<DraftImage> = [],
-    bytes: u64 = 0,
-    origin: Option<QuoteOrigin> = .None,
-    queued: Option<str> = .None,
-    busy: bool = false,
+priv struct DraftImages {
+    priv items: Vec<DraftImage> = [],
+    priv bytes: u64 = 0,
+    priv origin: Option<QuoteOrigin> = .None,
+    priv queued: Option<str> = .None,
 }
 
-struct DraftImage { name: str, original: Vec<u8>, rgb: Vec<u8> }
-struct ImageError { message: str }
-fn Session.image_strip(s: Session, id: marrow.buffers.Id, area: marrow.layout.Area) -> bool {
+pub struct DraftImage { priv name: str, priv original: Vec<u8>, priv rgb: Vec<u8> }
+priv struct ImageError { priv message: str }
+pub fn Session.image_strip(s: Session, id: marrow.buffers.Id, area: marrow.layout.Area) -> bool {
     s.pi.tab is .Some(pi) && pi.prompt == id && area.height >= 5 && area.width >= 12 &&
         s.buffers.get(id) is .Some(b) && b.editor().draft_view().notes is .Some(notes) &&
         (for n in notes { if n.image.is_some() { break true } } else { false })
 }
 priv const IMAGE_LIMIT: u64 = 8 * 1024 * 1024
 
-fn Session.request_image(mut s: Session, launch: str, path: str, now: u64) {
+pub fn Session.request_image(mut s: Session, launch: str, path: str, now: u64) {
     if !(s.pi.tab is .Some(tab) && tab.prompt == s.active.id && s.pi_tab()) {
         s.notify("Focus the Pi draft first", now)
         return
     }
     let .Some(b) = s.buffers.get(s.active.id) else { return }
-    if s.images.busy || s.images.origin.is_some() || b.editor().mode() != .Normal ||
-        !(s.pi.phase is .Idle | .Running) || s.pi.epoch.is_none() {
+    if s.worker.running is .Image || s.images.origin.is_some() || b.editor().mode() != .Normal ||
+        !(s.pi.connection.phase is .Idle | .Running) || s.pi.connection.epoch.is_none() {
         s.notify("Wait for the Pi draft before attaching an image", now)
         return
     }
     if path.contains("://") || path.contains("\0") { s.notify("Use a local PNG or JPEG path", now); return }
     let file = if path.is_empty() || path.starts_with("/") { path.clone() } else { std.path.join(launch, path) }
-    s.images.origin = .Some(QuoteOrigin { draft: s.active.id, pane: s.active.pane, epoch: s.pi.epoch ?? 0,
+    s.images.origin = .Some(QuoteOrigin { draft: s.active.id, pane: s.active.pane, epoch: s.pi.connection.epoch ?? 0,
         revision: b.revision(), caret: b.editor().cursor() })
     s.images.queued = .Some(move file)
     s.notify("Reading image · Esc cancels", now)
 }
 
-fn Session.finish_image(mut s: Session, roam: marrow.roam.Client, move result: Result<DraftImage, ImageError>, now: u64) {
+pub fn Session.finish_image(mut s: Session, roam: marrow.roam.Client, move result: Result<DraftImage, ImageError>, now: u64) {
     let .Some(origin) = s.images.origin.take() else { return }
     // Worker completion runs outside the event loop's current input burst.
     // Drain queued keys without fencing the next fresh chord.
     s.pi.draining = true
     if !(s.pi.tab is .Some(tab) && tab.prompt == origin.draft && s.active.id == origin.draft &&
-        s.active.pane == origin.pane && s.pi_tab() && s.pi.epoch == .Some(origin.epoch) &&
+        s.active.pane == origin.pane && s.pi_tab() && s.pi.connection.epoch == .Some(origin.epoch) &&
         roam.phase() is .Idle | .Running && roam.attachment() is .Some(owner) && owner.epoch == origin.epoch &&
-        s.pi.identity is .Some(home) && owner.identity == home) {
+        s.pi.drafts.identity is .Some(home) && owner.identity == home) {
         s.notify("Pi recipient changed; attachment canceled", now)
         return
     }
@@ -80,7 +79,7 @@ fn Session.finish_image(mut s: Session, roam: marrow.roam.Client, move result: R
     s.notify("Image attached locally · K previews · Roam cannot send images", now)
 }
 
-fn read_draft_image(path: str) -> DraftImage needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock }
+priv fn read_draft_image(path: str) -> DraftImage needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock }
     fails { ImageError }
 {
     let name = if path.is_empty() { "clipboard.png" } else {
@@ -107,7 +106,7 @@ fn read_draft_image(path: str) -> DraftImage needs { std.sys.Fs, std.sys.Env, st
     DraftImage { name, original: move original, rgb: move rgb }
 }
 
-fn media_bytes(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { ImageError, std.sys.IoError } {
+priv fn media_bytes(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { ImageError, std.sys.IoError } {
     let stat = std.sys.Fs.stat(path)?
     if stat.kind != .File || stat.len > limit { fail ImageError { message: "Choose a regular image file up to 8 MiB" } }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
@@ -119,17 +118,17 @@ fn media_bytes(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Im
     std.bytes.Bytes.into_vec(move bytes)
 }
 
-fn still_codec(bytes: [u8]) -> str fails { ImageError } {
+priv fn still_codec(bytes: [u8]) -> str fails { ImageError } {
     if bytes.len >= 8 && std.bytes.eq(bytes[0..8], [137u8, 80, 78, 71, 13, 10, 26, 10]) { return "png" }
     if bytes.len >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 { return "mjpeg" }
     fail ImageError { message: "Expected a PNG or JPEG image" }
 }
 
-const RGB_FRAME: u64 = 128 * 64 * 3
+priv const RGB_FRAME: u64 = 128 * 64 * 3
 
 // Supply captured bytes over a pipe, with fixed format and decoder. Never
 // expose the user's path as a protocol, option or filename to FFmpeg.
-fn decode_image(tool: str, codec: str, input: [u8], frames: u64, png: bool) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { ImageError } {
+priv fn decode_image(tool: str, codec: str, input: [u8], frames: u64, png: bool) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { ImageError } {
     let cmd = std.sys.command(tool)
     let format = if codec is "mov" | "gif" { codec.clone() } else { "image2pipe" }
     // The MOV demuxer may need to seek back from a trailing sample index.
@@ -184,11 +183,11 @@ fn decode_image(tool: str, codec: str, input: [u8], frames: u64, png: bool) -> V
     } catch { std.sys.IoError { .. } => fail ImageError { message: "Image decoding failed" }, _ => ? }
 }
 
-fn DraftImage.paint(image: DraftImage, mut grid: terminal.Grid, area: marrow.layout.Area) {
+pub fn DraftImage.paint(image: DraftImage, mut grid: terminal.Grid, area: marrow.layout.Area) {
     paint_rgb(image.rgb.view_of(), mut grid, area)
 }
 
-fn paint_rgb(p: [u8], mut grid: terminal.Grid, area: marrow.layout.Area) {
+priv fn paint_rgb(p: [u8], mut grid: terminal.Grid, area: marrow.layout.Area) {
     let width = std.num.min(128, std.num.min(area.width, area.height * 4))
     let height = width / 4
     if height == 0 { return }

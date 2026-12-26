@@ -1,37 +1,36 @@
 namespace marrow.frontend
 
-struct ExploreScan {
-    comparison: Option<ReviewScan> = .None,
-    staged_root: str = "",
-    paths: Vec<str> = [],
-    project_refresh: bool = false,
-    excluded: Vec<str> = [],
-    project: Option<marrow.project.Facts> = .None,
-    pinned: bool = false,
+pub struct ExploreScan {
+    priv comparison: Option<ReviewScan> = .None,
+    priv staged_root: str = "",
+    priv paths: Vec<str> = [],
+    priv project_refresh: bool = false,
+    priv excluded: Vec<str> = [],
+    priv project: Option<marrow.project.Facts> = .None,
+    priv pinned: bool = false,
 }
 
-struct ExploreUi {
-    book: marrow.navigation.Explorations = marrow.navigation.Explorations.new(),
-    loaded: bool = false,
-    current: Option<u64> = .None,
-    previous: Option<u64> = .None,
-    paused: bool = true,
-    show: bool = false,
-    watch: Option<marrow.picker_ui.Origin> = .None,
-    due: u64 = 0,
-    queued: Option<ExploreScan> = .None,
-    busy: bool = false,
-    pending: bool = false,
-    refreshing: Option<u64> = .None,
-    rescan: u64 = 0,
-    automatic: bool = false,
-    directories: Vec<str> = [],
-    landing: Option<(u64, u64, bool)> = .None,
-    hunk_cursor: Option<u64> = .None,
-    transfer: Option<marrow.navigation.Exploration> = .None,
-    staging: Option<marrow.navigation.Exploration> = .None,
-    action: Option<(u8, u64)> = .None,
-    confirm: Option<(u8, u64)> = .None,
+priv struct ExploreUi {
+    priv book: marrow.navigation.Explorations = marrow.navigation.Explorations.new(),
+    priv loaded: bool = false,
+    priv current: Option<u64> = .None,
+    priv previous: Option<u64> = .None,
+    priv paused: bool = true,
+    priv show: bool = false,
+    priv watch: Option<marrow.windows.DocumentOrigin> = .None,
+    priv due: u64 = 0,
+    priv queued: Option<ExploreScan> = .None,
+    priv pending: bool = false,
+    priv refreshing: Option<u64> = .None,
+    priv rescan: u64 = 0,
+    priv automatic: bool = false,
+    priv directories: Vec<str> = [],
+    priv landing: Option<(u64, u64, bool)> = .None,
+    priv hunk_cursor: Option<u64> = .None,
+    priv transfer: Option<marrow.navigation.Exploration> = .None,
+    priv staging: Option<marrow.navigation.Exploration> = .None,
+    priv action: Option<(u8, u64)> = .None,
+    priv confirm: Option<(u8, u64)> = .None,
 }
 
 priv fn explored_lines(text: str) -> u64 {
@@ -44,7 +43,7 @@ priv fn source_file(path: str, text: str) -> Option<marrow.navigation.ExploredFi
     .Some(marrow.navigation.ExploredFile { path: path.clone(), digest: std.crypto.sha256(text), lines: [0u8 for _ in 0..total] })
 }
 
-fn ExploreScan.run(move scan: ExploreScan) -> marrow.navigation.Exploration
+pub fn ExploreScan.run(move scan: ExploreScan) -> marrow.navigation.Exploration
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Clock } fails { marrow.project.Error }
 {
     if move scan.comparison.take() is .Some(review) { return ReviewScan.run(move review)? }
@@ -92,7 +91,7 @@ fn ExploreScan.run(move scan: ExploreScan) -> marrow.navigation.Exploration
     move set
 }
 
-fn Session.load_explorations(mut s: Session, now: u64) -> bool needs { std.sys.Fs } {
+priv fn Session.load_explorations(mut s: Session, now: u64) -> bool needs { std.sys.Fs } {
     if s.explore.loaded { return true }
     if s.navigation.root is .Some(root) {
         let result: Option<marrow.navigation.Explorations> = try marrow.navigation.Explorations.load(root)
@@ -103,7 +102,7 @@ fn Session.load_explorations(mut s: Session, now: u64) -> bool needs { std.sys.F
     true
 }
 
-fn Session.persist_explorations(mut s: Session) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn Session.persist_explorations(mut s: Session) needs { std.sys.Fs, std.sys.Stdio } {
     if !s.explore.book.dirty { return }
     for id in s.buffers.open_ids() { s.seal_visits(id) }
     if s.navigation.root is .Some(root) {
@@ -113,14 +112,14 @@ fn Session.persist_explorations(mut s: Session) needs { std.sys.Fs, std.sys.Stdi
     std.sys.Stdio.eprintln("marrow: exploration state changed or unavailable; progress not saved")
 }
 
-fn Session.activate_exploration(mut s: Session, index: u64, now: u64, fresh: bool = false) {
+priv fn Session.activate_exploration(mut s: Session, index: u64, now: u64, fresh: bool = false) {
     if index >= s.explore.book.sets.len() { return }
     if index != s.explore.current.unwrap_or(u64.MAX) { s.explore.previous = s.explore.current }
     s.explore.current = .Some(index)
     let active = s.explore.book.sets[index]
     s.explore.rescan = if active.root.is_empty() || active.review.starts_with("Commit ") { 0u64 } else { now + 3_000_000_000 }
     s.explore.paused = false
-    s.explore.watch = .Some(s.picker_origin())
+    s.explore.watch = .Some(s.document_origin())
     s.explore.due = 0
     let _ = s.explored_file(index)
     let set = s.explore.book.sets[index]
@@ -128,7 +127,7 @@ fn Session.activate_exploration(mut s: Session, index: u64, now: u64, fresh: boo
     s.notify("$title · ${set.status()}", now)
 }
 
-fn Session.finish_exploration(mut s: Session, move result: Result<marrow.navigation.Exploration, marrow.project.Error>, now: u64) {
+pub fn Session.finish_exploration(mut s: Session, move result: Result<marrow.navigation.Exploration, marrow.project.Error>, now: u64) {
     if !std.mem.replace(mut s.explore.pending, false) { return }
     let refresh = s.explore.refreshing.take()
     let automatic = std.mem.replace(mut s.explore.automatic, false)
@@ -195,7 +194,7 @@ fn Session.finish_exploration(mut s: Session, move result: Result<marrow.navigat
     s.activate_exploration(index, now, true)
 }
 
-fn Session.coverage(mut s: Session, arg: str, launch: str, now: u64) needs { std.sys.Fs } {
+pub fn Session.coverage(mut s: Session, arg: str, launch: str, now: u64) needs { std.sys.Fs } {
     if !s.load_explorations(now) { return }
     if s.explore.pending { s.notify("Exploration scan pending", now); return }
     if arg is "menu" | "files" | "exclude" {
@@ -273,7 +272,7 @@ fn Session.coverage(mut s: Session, arg: str, launch: str, now: u64) needs { std
     else { s.notify("Use :coverage [project|quickfix|status|show|refresh|pause|resume|previous|stop]", now) }
 }
 
-fn Session.refresh_exploration(mut s: Session, i: u64, automatic: bool, now: u64) {
+priv fn Session.refresh_exploration(mut s: Session, i: u64, automatic: bool, now: u64) {
     let set = s.explore.book.sets[i]
     let scan = ExploreScan { pinned: set.pinned, project_refresh: set.project }
     if !set.review.is_empty() {
@@ -296,7 +295,7 @@ fn Session.refresh_exploration(mut s: Session, i: u64, automatic: bool, now: u64
     s.explore.refreshing = .Some(i)
 }
 
-fn Session.seal_visits(mut s: Session, id: marrow.buffers.Id) {
+pub fn Session.seal_visits(mut s: Session, id: marrow.buffers.Id) {
     if !s.explore.loaded { return }
     let .Some(b) = s.buffers.get(id) else { return }
     for i in 0..s.explore.book.sets.len() {
@@ -313,7 +312,7 @@ fn Session.seal_visits(mut s: Session, id: marrow.buffers.Id) {
     }
 }
 
-fn Session.exploration_splice(mut s: Session, id: marrow.buffers.Id, generation: u64, patch: NavigationSplice) {
+pub fn Session.exploration_splice(mut s: Session, id: marrow.buffers.Id, generation: u64, patch: NavigationSplice) {
     let .Some(b) = s.buffers.get(id) else { return }
     let text = b.editor().source()
     if text.len() > 4 * 1024 * 1024 || text.line_count() > 262144 { return }
@@ -330,7 +329,7 @@ fn Session.exploration_splice(mut s: Session, id: marrow.buffers.Id, generation:
     }
 }
 
-fn Session.delete_exploration(mut s: Session, index: u64, now: u64) {
+priv fn Session.delete_exploration(mut s: Session, index: u64, now: u64) {
     if index >= s.explore.book.sets.len() { return }
     let _ = s.explore.book.sets.try_remove(index)
     if s.explore.current is .Some(i) {
@@ -345,7 +344,7 @@ fn Session.delete_exploration(mut s: Session, index: u64, now: u64) {
     s.notify("Exploration deleted", now)
 }
 
-fn Session.explored_file(mut s: Session, index: u64) -> Option<u64> {
+priv fn Session.explored_file(mut s: Session, index: u64) -> Option<u64> {
     if !s.explore.book.sets[index].review.is_empty() { return s.review_file_index(index) }
     if s.active_diff().is_some() { return .None }
     let b = s.buffers.get(s.active.id)?
@@ -364,29 +363,29 @@ fn Session.explored_file(mut s: Session, index: u64) -> Option<u64> {
     .Some(j)
 }
 
-fn Session.observe_exploration(mut s: Session, t: TerminalUi, now: u64) -> bool {
+pub fn Session.observe_exploration(mut s: Session, t: TerminalUi, now: u64) -> bool {
     if s.explore.paused { return false }
     let .Some(i) = s.explore.current else { return false }
     if s.explore.rescan != 0 && now >= s.explore.rescan {
         s.explore.rescan = now + 2_000_000_000
-        if !s.explore.pending && !s.picker.active() && !s.picker.draining && s.input_worker_idle() && s.completion.focused {
+        if !s.explore.pending && !s.picker.active() && !s.picker.input.draining && s.worker.idle() {
             s.refresh_exploration(i, true, now)
         }
     }
     if s.diff.hunk is .Some(reader) {
-        if reader.focused && !reader.stale && !s.explore.book.sets[i].review.is_empty() && s.completion.focused {
+        if reader.focused && !reader.stale && !s.explore.book.sets[i].review.is_empty() {
             return s.observe_review_reader(i, now)
         }
     }
     s.explore.hunk_cursor = .None
     if s.search.prompt.is_some() || s.command.is_some() || s.picker.active() || s.workspace.quickfix().focused ||
-        s.diff_list_focused() || s.diff.pending || s.diff.hunk.is_some() ||
+        s.diff_list_focused() || s.diff.load.pending() || s.diff.hunk.is_some() ||
         s.active_diff().is_some() == s.explore.book.sets[i].review.is_empty() ||
-        !s.completion.focused || t.jobs.focused().is_some() || s.close_ui.review.is_some() {
+        t.jobs.focused().is_some() || s.close_ui.review.is_some() {
         s.explore.due = 0
         return false
     }
-    let here = s.picker_origin()
+    let here = s.document_origin()
     let old = s.explore.watch
     if old != .Some(here) {
         s.explore.watch = .Some(here)
@@ -413,7 +412,7 @@ fn Session.observe_exploration(mut s: Session, t: TerminalUi, now: u64) -> bool 
     changed
 }
 
-fn Session.exploration_picker(mut s: Session, page: u8, now: u64) needs { std.sys.Fs } {
+pub fn Session.exploration_picker(mut s: Session, page: u8, now: u64) needs { std.sys.Fs } {
     if !s.load_explorations(now) { return }
     if s.explore.pending { s.notify("Wait for the exploration scan", now); return }
     let rows: Vec<marrow.picker.Candidate> = []
@@ -459,11 +458,11 @@ fn Session.exploration_picker(mut s: Session, page: u8, now: u64) needs { std.sy
     }
     s.begin_picker_input(now)
     s.explore.confirm = .None
-    let work = s.picker.control.begin(.Explorations(page), s.picker_origin())
+    let work = s.picker.control.begin(.Explorations(page), s.document_origin())
     let _ = s.picker.control.install(work.ticket, move rows)
 }
 
-fn Session.exploration_input(mut s: Session, input: marrow.picker_ui.Input, rows: u64, now: u64) -> bool {
+pub fn Session.exploration_input(mut s: Session, input: marrow.picker_ui.Input, rows: u64, now: u64) -> bool {
     let .Some(.Explorations(page)) = s.picker.control.picker().source() else { return false }
     if s.explore.confirm.is_some() && !(input is .Edit(.Enter)) {
         s.explore.confirm = .None
@@ -479,7 +478,7 @@ fn Session.exploration_input(mut s: Session, input: marrow.picker_ui.Input, rows
         if key < 8 { s.picker.feedback = "Select a saved exploration"; return true }
         if code != 'p' {
             s.explore.confirm = .Some((code.to_u8(), key))
-            s.picker.draining = true
+            s.picker.input.drain()
             s.picker.feedback = if code == 'd' { "Enter deletes this exploration · Esc cancels" } else { "Enter resets visits · Esc cancels" }
             return true
         }
@@ -494,7 +493,7 @@ fn Session.exploration_input(mut s: Session, input: marrow.picker_ui.Input, rows
     true
 }
 
-fn Session.commit_exploration(mut s: Session, launch: str, now: u64) needs { std.sys.Fs } {
+pub fn Session.commit_exploration(mut s: Session, launch: str, now: u64) needs { std.sys.Fs } {
     let .Some((action, key)) = s.explore.action.take() else { return }
     if action is 1 | 2 {
         let .Some(i) = s.explore.current else { return }
@@ -541,7 +540,7 @@ fn Session.commit_exploration(mut s: Session, launch: str, now: u64) needs { std
     else { s.activate_exploration(i, now) }
 }
 
-fn Session.visit_explored(mut s: Session, index: u64, j: u64, line: Option<u64>, now: u64) needs { std.sys.Fs } {
+priv fn Session.visit_explored(mut s: Session, index: u64, j: u64, line: Option<u64>, now: u64) needs { std.sys.Fs } {
     if !s.explore.book.sets[index].review.is_empty() { s.visit_review_row(index, j, line, now); return }
     let path = s.explore.book.sets[index].files[j].path.clone()
     if s.buffers.by_path(path).is_none() && !(try marrow.files.bookmark_target(path)).is_ok() {
@@ -561,7 +560,7 @@ fn Session.visit_explored(mut s: Session, index: u64, j: u64, line: Option<u64>,
     let _ = s.explored_file(index)
 }
 
-fn Session.unseen(mut s: Session, backward: bool, now: u64) needs { std.sys.Fs } {
+pub fn Session.unseen(mut s: Session, backward: bool, now: u64) needs { std.sys.Fs } {
     let .Some(i) = s.explore.current else { s.notify("No exploration in progress", now); return }
     let here = s.explored_file(i)
     let set = s.explore.book.sets[i]
@@ -590,7 +589,7 @@ fn Session.unseen(mut s: Session, backward: bool, now: u64) needs { std.sys.Fs }
     s.notify("No unexplored regions", now)
 }
 
-fn Session.exploration_key(mut s: Session, key: u32, launch: str, now: u64) needs { std.sys.Fs } {
+pub fn Session.exploration_key(mut s: Session, key: u32, launch: str, now: u64) needs { std.sys.Fs } {
     let visual = s.document_mode() is .Visual(_)
     if !(key is 'v' | 'u' || !visual && key is 's' | 'p' | 'e' | 'r') { return }
     s.hit(.Document, marrow.usage.append(marrow.usage.chord(" x"), key.to_u8()), if visual { 'v' } else { 'n' })
@@ -617,12 +616,12 @@ fn Session.exploration_key(mut s: Session, key: u32, launch: str, now: u64) need
     }
     if s.explore.book.sets[i].files[j].mark(first, end, key == 'v') { s.explore.book.dirty = true }
     let _ = s.buffers.handle(s.active.id, .Escape)
-    s.explore.watch = .Some(s.picker_origin())
+    s.explore.watch = .Some(s.document_origin())
     s.explore.due = 0
     s.notify(s.explore.book.sets[i].status(), now)
 }
 
-fn Session.exploration_colors(s: Session, id: marrow.buffers.Id, revision: u64) -> Option<[u8]> from s {
+pub fn Session.exploration_colors(s: Session, id: marrow.buffers.Id, revision: u64) -> Option<[u8]> from s {
     if !s.explore.show || s.explore.paused { return .None }
     let index = s.explore.current?
     let set = s.explore.book.sets[index]

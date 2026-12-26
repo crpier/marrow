@@ -1,13 +1,13 @@
 namespace marrow.frontend
 
-const NAV_TEST_BODY: marrow.layout.Area = marrow.layout.Area { width: 80, height: 24 }
+priv const NAV_TEST_BODY: marrow.layout.Area = marrow.layout.Area { width: 80, height: 24 }
 
-fn assert_parked(s: Session, pane: marrow.layout.PaneId, offset: u64, top: u64) {
+priv fn assert_parked(s: Session, pane: marrow.layout.PaneId, offset: u64, top: u64) {
     assert s.workspace.window(pane) is .Some(w) && w.current.position.cursor == offset
         && w.current.position.viewport.top_line() == top
 }
 
-fn navigation_edit_fixture(path: str, text: str) -> Session needs { std.sys.Fs }
+priv fn navigation_edit_fixture(path: str, text: str) -> Session needs { std.sys.Fs }
     fails { marrow.buffers.Error, std.sys.IoError }
 {
     std.sys.Fs.write(path, std.bytes.of_str(text))?
@@ -86,7 +86,7 @@ test "navigation recorded CRLF put shifts the parked viewport and invalidates ma
         s.window_command(.Split(.Columns), NAV_TEST_BODY, 1)
         let viewport = marrow.view.Viewport.new()
         viewport.set_top_line(1)
-        assert s.workspace.set_position(parked, marrow.windows.Position { cursor: 5, viewport })
+        assert s.workspace.save_visit(parked, marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor: 5, viewport } })
         s.navigation.marks.set(id, project, 't', path, text, 5, 2)?
         let .Some(i) = s.navigation.index(id) else { assert false; return }
         let .Some(buffer) = s.buffers.get(id) else { assert false; return }
@@ -274,17 +274,25 @@ test "Git hunk yanks mark the revision-matched line object only" {
         let s = navigation_edit_fixture(path, "top\r\nfirst\r\n👩‍💻\r\nend")?
         let id = s.active.id
         let .Some(before) = s.buffers.get(id) else { assert false; return }
-        s.git.id = .Some(id)
-        s.git.map = .Some(GitMap { revision: before.revision(), version: 1, stops: [1],
-            hunks: [marrow.git.Hunk { old_rows: marrow.git.Span { start: 1, end: 1 },
-                new_rows: marrow.git.Span { start: 1, end: 3 }, landing: 1 }] })
+        let work = std.sync.Channel.new<GitJob>(1)
+        defer work.release()
+        assert s.git.focus(before, work, 1) is .Waiting
+        let now = 1 + marrow.frontend.git.IDLE_NS
+        assert s.git.focus(before, work, now) is .Changed
+        assert work.try_recv() is .Ok(.Discover(_))
+        s.git.receive(.Discovered(true))
+        assert s.git.focus(before, work, now) is .Current
+        s.git.compare(before, "", false, work, now)
+        let .Ok(.Compare { version, .. }) = move work.try_recv() else { assert false; return }
+        assert s.git.compared(version, before.revision(), true, [marrow.git.Hunk { old_rows: marrow.git.Span { start: 1, end: 1 },
+            new_rows: marrow.git.Span { start: 1, end: 3 }, landing: 1 }])
         yank_keys(mut s, "jyi")
         assert s.git_object_key('h', 0, terminal.KEY_PRESS, 11)
         assert_operation_marks(s, 5, 12)
         yank_keys(mut s, "Grxgg0yljyi")
         assert s.git_object_key('h', 0, terminal.KEY_PRESS, 12)
         assert_operation_marks(s, 0, 0)
-        assert s.notice == "No added or modified Git hunk lines here"
+        assert s.feedback.notice == "No added or modified Git hunk lines here"
     }
 }
 
@@ -297,7 +305,7 @@ test "navigation keeps parked carets in the surviving text of a recorded surroun
         let id = s.active.id
         let parked = s.active.pane
         s.window_command(.Split(.Columns), NAV_TEST_BODY, 1)
-        assert s.workspace.set_position(parked, marrow.windows.Position { cursor: 2 })
+        assert s.workspace.save_visit(parked, marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor: 2 } })
         for key in ["y", "s", "i", "w", "]"] { s.document_input(.Text(key.clone()), 2) }
         assert text_at(s, id) == "[words] beside words"
         assert_parked(s, parked, 3, 0)

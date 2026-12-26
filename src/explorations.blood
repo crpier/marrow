@@ -2,24 +2,24 @@ namespace marrow.navigation
 
 // Per-line flags never contain document bytes. The digest identifies the
 // exact snapshot that earned them; an unloaded file must match on return.
-struct ExploredFile {
-    path: str,
-    digest: [u8; 32],
-    lines: Vec<u8>,
-    seen: u64 = 0,
-    live: Option<(marrow.buffers.Id, u64)> = .None,
-    changed: bool = false,
-    rows: Vec<ReviewVisit> = [],
+pub struct ExploredFile {
+    pub path: str,
+    pub digest: [u8; 32],
+    pub lines: Vec<u8>,
+    pub seen: u64 = 0,
+    pub live: Option<(marrow.buffers.Id, u64)> = .None,
+    pub changed: bool = false,
+    pub rows: Vec<ReviewVisit> = [],
 }
 
 @derive(Copy, Eq)
-struct ReviewVisit {
-    display: u64,
-    removed: bool,
-    digest: [u8; 32],
+pub struct ReviewVisit {
+    pub display: u64,
+    pub removed: bool,
+    pub digest: [u8; 32],
 }
 
-fn ExploredFile.review_index(f: ExploredFile, display: u64) -> Option<u64> {
+pub fn ExploredFile.review_index(f: ExploredFile, display: u64) -> Option<u64> {
     let lo = 0u64
     let hi = f.rows.len()
     while lo < hi {
@@ -29,7 +29,7 @@ fn ExploredFile.review_index(f: ExploredFile, display: u64) -> Option<u64> {
     if lo < f.rows.len() && f.rows[lo].display == display { .Some(lo) } else { .None }
 }
 
-fn review_key(row: ReviewVisit) -> u64 {
+pub fn review_key(row: ReviewVisit) -> u64 {
     let key = if row.removed { 1u64 } else { 0u64 }
     for i in 0..7 { key = (key << 8) | row.digest[i].to_u64() }
     key
@@ -45,7 +45,7 @@ priv fn unique_rows(file: ExploredFile) -> Map<u64, u64> {
     move keys
 }
 
-fn ExploredFile.inherit(mut file: ExploredFile, old: ExploredFile, transfer: bool = false) {
+pub fn ExploredFile.inherit(mut file: ExploredFile, old: ExploredFile, transfer: bool = false) {
     if old.seen == 0 { return }
     if !transfer && file.rows == old.rows {
         file.lines = old.lines.clone()
@@ -66,7 +66,7 @@ fn ExploredFile.inherit(mut file: ExploredFile, old: ExploredFile, transfer: boo
 // An edit intersects at least one row. Preserve only rows wholly outside
 // that splice. Multiple splices without intermediate coordinates are handled
 // by the normal snapshot check instead.
-fn ExploredFile.splice(mut f: ExploredFile, first: u64, removed: u64, inserted: u64, total: u64) {
+pub fn ExploredFile.splice(mut f: ExploredFile, first: u64, removed: u64, inserted: u64, total: u64) {
     let old = f.lines.len()
     if removed == 0 && inserted == 0 && total == old {
         let _ = f.mark(first, first + 1, false)
@@ -83,7 +83,7 @@ fn ExploredFile.splice(mut f: ExploredFile, first: u64, removed: u64, inserted: 
     f.changed = true
 }
 
-fn ExploredFile.mark(mut file: ExploredFile, first: u64, end: u64, visit: bool) -> bool {
+pub fn ExploredFile.mark(mut file: ExploredFile, first: u64, end: u64, visit: bool) -> bool {
     let before = file.seen
     for i in first..std.num.min(end, file.lines.len()) {
         if visit && file.lines[i] == 0 { file.lines[i] = 1; file.seen += 1 }
@@ -92,7 +92,7 @@ fn ExploredFile.mark(mut file: ExploredFile, first: u64, end: u64, visit: bool) 
     file.seen != before
 }
 
-fn ExploredFile.next(file: ExploredFile, from: u64, backward: bool) -> Option<u64> {
+pub fn ExploredFile.next(file: ExploredFile, from: u64, backward: bool) -> Option<u64> {
     for i in 0..file.lines.len() {
         let line = if backward { file.lines.len() - 1 - i } else { i }
         if file.lines[line] == 0 && (line == 0 || file.lines[line - 1] != 0 ||
@@ -103,29 +103,29 @@ fn ExploredFile.next(file: ExploredFile, from: u64, backward: bool) -> Option<u6
     .None
 }
 
-struct Exploration {
-    files: Vec<ExploredFile> = [],
-    pinned: bool = false,
-    project: bool = false,
-    root: str = "",
-    excluded: Vec<str> = [],
-    review: str = "",
-    index_stamp: Option<std.sys.Stat> = .None,
+pub struct Exploration {
+    pub files: Vec<ExploredFile> = [],
+    pub pinned: bool = false,
+    pub project: bool = false,
+    pub root: str = "",
+    pub excluded: Vec<str> = [],
+    pub review: str = "",
+    pub index_stamp: Option<std.sys.Stat> = .None,
 }
 
-fn Exploration.excludes(set: Exploration, path: str) -> bool {
+pub fn Exploration.excludes(set: Exploration, path: str) -> bool {
     for rule in set.excluded {
         if path == rule || rule.ends_with("/") && path.starts_with(rule) { return true }
     }
     false
 }
 
-fn Exploration.index(set: Exploration, path: str) -> Option<u64> {
+pub fn Exploration.index(set: Exploration, path: str) -> Option<u64> {
     for i in 0..set.files.len() { if set.files[i].path == path { return .Some(i) } }
     .None
 }
 
-fn Exploration.status(set: Exploration) -> str {
+pub fn Exploration.status(set: Exploration) -> str {
     let touched = 0u64
     let seen = 0u64
     let total = 0u64
@@ -138,14 +138,14 @@ fn Exploration.status(set: Exploration) -> str {
     "$touched/${set.files.len()} files · $seen/$total $unit"
 }
 
-struct Explorations {
-    sets: Vec<Exploration> = [],
-    dirty: bool = false,
+pub struct Explorations {
+    pub sets: Vec<Exploration> = [],
+    pub dirty: bool = false,
     priv baseline: Option<[u8; 32]> = .None,
 }
 
 priv const EXPLORE_LIMIT: u64 = 64 * 1024 * 1024
-fn Explorations.new() -> Explorations { Explorations {} }
+pub fn Explorations.new() -> Explorations { Explorations {} }
 priv const EXPLORE_MAGIC: str = "MRWEXP01"
 
 priv fn exploration_dirs(root: str) -> (str, str) fails { StoreError } {
@@ -155,7 +155,7 @@ priv fn exploration_dirs(root: str) -> (str, str) fails { StoreError } {
     (move parent, move dir)
 }
 
-fn Explorations.load(root: str) -> Explorations needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+pub fn Explorations.load(root: str) -> Explorations needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
     let (parent, dir) = exploration_dirs(root)?
     if !require_dir(parent, false)? || !require_dir(dir, true)? { return Explorations {} }
     let .Some(bytes) = move read_private_snapshot(std.path.join(dir, "state.bin"), EXPLORE_LIMIT)? else { return Explorations {} }
@@ -216,7 +216,7 @@ fn Explorations.load(root: str) -> Explorations needs { std.sys.Fs } fails { Sto
     move result
 }
 
-fn Explorations.save(book: Explorations, root: str) -> bool needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+pub fn Explorations.save(book: Explorations, root: str) -> bool needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
     if !book.dirty { return true }
     let (parent, dir) = exploration_dirs(root)?
     let lock = lock_private_snapshot(root, parent, dir)?

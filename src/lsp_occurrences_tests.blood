@@ -185,40 +185,42 @@ test "occurrence publication needs the current input generation, workspace epoch
         let s = fixture(path)?
         let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: temp.path().clone() }
         defer marrow.terminals.Terminals.shutdown(move t.jobs)
-        s.lsp.epoch = 7
-        s.lsp.path = path.clone()
-        s.lsp.workspace = .Some(LspWorkspace { epoch: 7, root: temp.path().clone(), language: .JsTs,
-            sent: [], completion: false, triggers: [], references: true })
+        let work = std.sync.Channel.new<LspWork>(1)
+        defer work.release()
+        assert s.lsp.runtime.focus(path, work)
+        let epoch = s.lsp.runtime.epoch
+        assert s.lsp.runtime.opened(LspWorkspace { epoch, root: temp.path().clone(), language: .JsTs,
+            sent: [], completion: false, triggers: [], references: true }, 1)
         let spans = [marrow.lsp.ByteSpan { start: 0, end: 5 }, marrow.lsp.ByteSpan { start: 8, end: 13 },
             marrow.lsp.ByteSpan { start: 16, end: 21 }]
         let motion = OccurrenceMotion { count: 1, backward: false }
         s.start_occurrence(.Some(motion), 1)
-        let .Some(old) = s.lsp.query else { assert false; return }
+        let .Some(old) = s.lsp.runtime.current() else { assert false; return }
         s.start_occurrence(.Some(motion), 2)
-        let .Some(current) = s.lsp.query else { assert false; return }
-        assert !s.finish_occurrences(t, old, 7, spans[..])
-        assert s.lsp.query is .Some(q) && q.generation == current.generation
-        assert !s.finish_occurrences(t, current, 6, spans[..])
+        let .Some(current) = s.lsp.runtime.current() else { assert false; return }
+        assert !s.finish_occurrences(t, old, epoch, spans[..])
+        assert s.lsp.runtime.current() is .Some(q) && q.generation == current.generation
+        assert !s.finish_occurrences(t, current, epoch - 1, spans[..])
         s.start_occurrence(.Some(motion), 3)
-        let .Some(current) = s.lsp.query else { assert false; return }
+        let .Some(current) = s.lsp.runtime.current() else { assert false; return }
         s.begin_command("")
-        assert !s.finish_occurrences(t, current, 7, spans[..])
+        assert !s.finish_occurrences(t, current, epoch, spans[..])
         s.close_command()
         s.start_occurrence(.Some(motion), 4)
-        let .Some(current) = s.lsp.query else { assert false; return }
+        let .Some(current) = s.lsp.runtime.current() else { assert false; return }
         search_test_keys(mut s, "rVugg")  // same caret and bytes, different revision
-        assert s.document_cursor() == 0 && current.origin.revision != s.picker_origin().revision
-        assert !s.finish_occurrences(t, current, 7, spans[..])
+        assert s.document_cursor() == 0 && current.origin.revision != s.document_origin().revision
+        assert !s.finish_occurrences(t, current, epoch, spans[..])
         assert s.document_cursor() == 0 && s.occurrence_paint(t).is_none()
         s.start_occurrence(.None, 5)
-        let .Some(current) = s.lsp.query else { assert false; return }
-        assert s.finish_occurrences(t, current, 7, spans[..]) && s.document_cursor() == 0
+        let .Some(current) = s.lsp.runtime.current() else { assert false; return }
+        assert s.finish_occurrences(t, current, epoch, spans[..]) && s.document_cursor() == 0
         let next = marrow.usage.Binding { context: .Document, mode: 'n', keys: marrow.usage.ctrl('n').to_u64() }
         let prev = marrow.usage.Binding { context: .Document, mode: 'n', keys: marrow.usage.ctrl('p').to_u64() }
         assert s.usage.delta.get(next) == 0 && s.usage.delta.get(prev) == 0
         search_test_keys(mut s, "2")
         assert s.occurrence_key(t, 'n', terminal.MOD_CTRL, terminal.KEY_PRESS, "2", 6)
-        assert s.document_cursor() == 16 && s.lsp.query.is_none() && s.occurrence_paint(t).is_some()
+        assert s.document_cursor() == 16 && s.lsp.runtime.current().is_none() && s.occurrence_paint(t).is_some()
         assert s.usage.delta.get(next) == 1 && s.usage.delta.get(prev) == 0
         let inventory = marrow.usage.inventory()
         assert inventory.by_label.lookup(next.label()) == .Some(next) && inventory.by_label.lookup(prev.label()) == .Some(prev)

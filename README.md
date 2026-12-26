@@ -48,7 +48,7 @@ The [migration checklist](docs/migration.md) compares bindings with the archived
 
 ## Run
 
-Install Git, Clang 16 or newer, and [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), as pinned in the [workspace](workspace.blood). Run these commands from the repository root. `pkg fetch` downloads the first-party packages pinned in [package.lock](package.lock) and records their provenance without changing the lockfile. The [Tree-sitter runtime](pkg/tree_sitter/README.md) is included locally for parser deadlines. With a complete package cache, the commands work offline.
+Install Git, Clang 16 or newer, and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), as pinned in the [workspace](workspace.blood). Run these commands from the repository root. `pkg fetch` downloads the first-party packages pinned in [package.lock](package.lock) and records their provenance without changing the lockfile. The [Tree-sitter runtime](pkg/tree_sitter/README.md) is included locally for parser deadlines. Blood 0.0.23 keeps its workspace store and package cache in the user cache directory. Run `pkg fetch` once after upgrading. With a complete package cache, the commands work offline.
 
 **Use trusted workspaces or set `MARROW_LSP=off` before launch.** After the first draw, focusing a supported file can start an installed language server or Ruff lint check. Rust tooling can run workspace build scripts. Marrow does not install servers.
 
@@ -79,6 +79,8 @@ Before verifying, fetch the locked Blood packages as above. Run `./scripts/verif
 The default suite needs no Rust binary, installed language servers or Roam credentials. The [testing guide](docs/testing.md) covers optional real-server checks and comparison against the archived editor.
 
 ## Using Marrow
+
+Switching applications leaves shortcuts, prompts and reviews in progress. Pending work continues, and an Enter already sent can still approve a visible action. To dismiss a review, press Esc before switching away. When the terminal reports that focus has returned, Marrow rechecks files and the Git index.
 
 After a successful `dh` or `hx`, a brief tip suggests `X` for deleting to the left. Some commands also show an equivalent shortcut: for example, `:write` suggests Ctrl-S after saving. Warnings and errors take priority.
 
@@ -247,9 +249,9 @@ Normal exit saves paths, comparison names, digests and visit flags in private st
 
 ## Language tooling
 
-For `.blood` files, Marrow starts `blood lsp` at the nearest enclosing `workspace.blood` so `gd` can cross member packages. Without a workspace it uses the nearest `package.blood`. It checks an explicit absolute `BLOOD`, then `~/.blood/bin/blood`, then absolute PATH entries. Use `K`, `gd` and `grs` for hover, definition and document symbols. Unsaved package edits and versioned diagnostics are supported. A Git checkout alone doesn’t enable Blood language tooling. Blood 0.0.22 does not advertise server completion, rename, code actions, references or implementations.
+For `.blood` files, Marrow starts `blood lsp` at the nearest enclosing `workspace.blood` so `gd` can cross member packages. Without a workspace it uses the nearest `package.blood`. It checks an explicit absolute `BLOOD`, then `~/.blood/bin/blood`, then absolute PATH entries. Use `K`, `gd` and `grs` for hover, definition and document symbols. Unsaved package edits and versioned diagnostics are supported. A Git checkout alone doesn’t enable Blood language tooling. Blood 0.0.23 does not advertise server completion, rename, code actions, references or implementations.
 
-If the server supports workspace symbols, press `grS` (uppercase S), type a name and press Enter. Filter the results in **Workspace Symbols**, press Enter to visit one, then Ctrl-O to return. An empty query browses a limited list. Narrow the initial query for large projects: Blood 0.0.22 returns at most 200 symbols.
+If the server supports workspace symbols, press `grS` (uppercase S), type a name and press Enter. Filter the results in **Workspace Symbols**, press Enter to visit one, then Ctrl-O to return. An empty query browses a limited list. Narrow the initial query for large projects: Blood 0.0.23 returns at most 200 symbols.
 
 Use `gd` to jump to one distinct definition or choose from several in a picker. `grr`, `gri` and `grs` open references, implementations and document symbols. New input cancels a pending lookup. Ctrl-O follows ordinary jump history. In Normal mode, Ctrl-T returns to the last definition origin in this pane; inside a picker, it still cycles filter modes.
 
@@ -267,7 +269,7 @@ Use `:health rustfmt`, `:health cargo`, `:health ruff` or `:health prettier` to 
 
 **Jump within a symbol.** In a `.rs`, `.py`, `.pyi`, `.js`, `.jsx`, `.ts` or `.tsx` file that passes the structural checks above, pause on an identifier in Normal mode. Ctrl-N and Ctrl-P cycle forward and backward through the highlighted occurrences in this file, including the declaration. They wrap and accept counts. Ctrl-O returns after a jump. New input cancels a pending jump. In Insert, the same keys still select completions.
 
-Marrow asks the language server for references and checks the exact identifier ranges against the [bundled grammars](src/grammars/README.md). It skips ambiguous roles such as shorthand fields, Rust macro arguments and unaliased JavaScript import specifiers. Python string contents, including interpolation, are excluded. If rust-analyzer starts reindexing, old highlights clear and jumps wait for fresh results. New input still cancels the jump. Marrow won’t guess from spelling if references are unavailable, the parse needs recovery or fewer than two verified stops remain. Blood 0.0.22 lacks server references.
+Marrow asks the language server for references and checks the exact identifier ranges against the [bundled grammars](src/grammars/README.md). It skips ambiguous roles such as shorthand fields, Rust macro arguments and unaliased JavaScript import specifiers. Python string contents, including interpolation, are excluded. If rust-analyzer starts reindexing, old highlights clear and jumps wait for fresh results. New input still cancels the jump. Marrow won’t guess from spelling if references are unavailable, the parse needs recovery or fewer than two verified stops remain. Blood 0.0.23 lacks server references.
 
 In Insert, type at the end of a word or press Ctrl-Space. Up/Down or Ctrl-N/P selects without editing. Tab accepts a visible suggestion; Ctrl-E dismisses it for this word. Ctrl-Space with the menu open toggles supplied documentation. For simple calls, type over an argument placeholder and press Tab to advance. A same-file import and the completed name undo together. Nothing saves automatically.
 
@@ -299,7 +301,7 @@ Marrow looks on `PATH` for `cargo` and `rust-analyzer` for Cargo projects, `ty` 
 
 **Share a GitHub link.** In a local file, run `:copylink` to copy a whole-file URL without a line anchor. For a line or range, select text in Visual mode, press `:`, leave the prefilled `'<,'>` in place and type `copylink`. Even a rectangular selection links **whole lines**. The live lines must match the upstream file at the same line numbers, ignoring LF versus CRLF and a final newline (1 MiB per side). Unrelated edits are fine. The selection, registers and file stay unchanged.
 
-Marrow checks the current branch’s configured `github.com` upstream using local Git data only. It never guesses a remote, fetches or opens a browser. The URL follows the upstream **branch**, not a commit: the local ref may already be stale and later edits can shift the lines. A new key, paste or focus loss while checking cancels the copy. Success silently sends OSC 5522; the terminal decides whether to accept it.
+Marrow checks the current branch’s configured `github.com` upstream using local Git data only. It never guesses a remote, fetches or opens a browser. The URL follows the upstream **branch**, not a commit: the local ref may already be stale and later edits can shift the lines. A new key or paste while checking cancels the copy. Success silently sends OSC 5522; the terminal decides whether to accept it.
 
 For a focused tracked UTF-8 file up to 1 MiB, Git signs compare unsaved text against the index. Use `]c` / `[c` to jump between hunks with counts and wrapping. Press `g/` to preview a hunk or `gl` for line blame; repeat to focus. The `ih` text object selects added or modified lines: try `vih`, `yih`, `dih` or `cih`. A deletion-only sign has no lines to select.
 

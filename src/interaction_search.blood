@@ -1,0 +1,87 @@
+namespace marrow.interaction
+
+// The repeat query follows the user between buffers. Match offsets belong
+// to one buffer revision and never survive a change of document.
+pub struct DocumentSearch {
+    priv matches: marrow.search.SearchView = marrow.search.SearchView.new(),
+    priv repeat: marrow.search.RepeatSearch = marrow.search.RepeatSearch.new(),
+    priv last: Option<marrow.buffers.Id> = .None,
+    priv refresh_at: u64 = 0,
+}
+
+pub const SEARCH_REFRESH_NS: u64 = 120_000_000
+
+pub fn DocumentSearch.new() -> DocumentSearch { DocumentSearch {} }
+
+pub fn DocumentSearch.leave(mut d: DocumentSearch) {
+    d.matches = marrow.search.SearchView.new()
+    d.refresh_at = 0
+}
+
+pub fn DocumentSearch.release(mut d: DocumentSearch, id: marrow.buffers.Id) {
+    if d.last == .Some(id) { d.last = .None }
+}
+
+pub fn DocumentSearch.begin(mut d: DocumentSearch, cursor: u64, direction: marrow.search.Direction, count: u64) {
+    d.matches.begin(cursor, direction, count)
+}
+
+pub fn DocumentSearch.cancel(mut d: DocumentSearch) { let _ = d.matches.cancel() }
+pub fn DocumentSearch.hide(mut d: DocumentSearch) { d.matches.hide() }
+pub fn DocumentSearch.forget_landing(mut d: DocumentSearch) { d.matches.forget_landing() }
+
+pub fn DocumentSearch.preview(mut d: DocumentSearch, move preview: marrow.search.SearchView) {
+    d.matches.install_preview(move preview)
+}
+
+pub fn DocumentSearch.accept_selection(mut d: DocumentSearch, id: marrow.buffers.Id, move preview: marrow.search.SearchView) {
+    d.matches.accept_selection(move preview, mut d.repeat)
+    d.last = .Some(id)
+}
+
+pub fn DocumentSearch.accept(mut d: DocumentSearch, buffer: marrow.buffers.Buffer,
+    snapshot: Option<str>) -> Option<marrow.search.Target> fails { marrow.search.SearchError } {
+    let target = if snapshot is .Some(text) {
+        d.matches.accept(text, buffer.revision(), mut d.repeat)?
+    } else {
+        d.matches.accept_repeated(buffer.editor().source(), buffer.revision(), mut d.repeat)?
+    }
+    d.last = .Some(buffer.id)
+    target
+}
+
+pub fn DocumentSearch.navigate(mut d: DocumentSearch, buffer: marrow.buffers.Buffer,
+    code: u32, count: u64) -> (Option<marrow.search.Target>, bool) fails { marrow.search.SearchError } {
+    let editor = buffer.editor()
+    let elsewhere = (code == 'n' || code == 'N') && d.last.is_some() && d.last != .Some(buffer.id)
+    let target = if code == '*' || code == '#' {
+        marrow.search.enforce_limits(editor.source().len(), "")?
+        d.matches.word(editor.text(), buffer.revision(), editor.cursor(),
+            if code == '*' { .Forward } else { .Backward }, count, mut d.repeat)?
+    } else {
+        d.matches.repeat_in(editor.source(), buffer.revision(), editor.cursor(), count, code == 'N', d.repeat)?
+    }
+    d.last = .Some(buffer.id)
+    (target, elsewhere)
+}
+
+pub fn DocumentSearch.played(mut d: DocumentSearch, id: marrow.buffers.Id, move result: marrow.search.PlaybackSearch) {
+    let marrow.search.PlaybackSearch { state, repeat } = move result
+    d.matches = move state
+    d.repeat = move repeat
+    d.last = .Some(id)
+}
+
+pub fn DocumentSearch.queue_refresh(mut d: DocumentSearch, id: marrow.buffers.Id, now: u64) {
+    if d.last == .Some(id) { d.refresh_at = now.saturating_add(SEARCH_REFRESH_NS) }
+}
+
+pub fn DocumentSearch.refresh(mut d: DocumentSearch, id: marrow.buffers.Id, buffers: marrow.buffers.Store)
+    fails { marrow.search.SearchError } {
+    d.refresh_at = 0
+    let .Some(buffer) = buffers.get(id) else { return }
+    if d.last != .Some(id) || !d.matches.needs_refresh(buffer.revision()) { return }
+    let editor = buffer.editor()
+    marrow.search.enforce_limits(editor.source().len(), "")?
+    d.matches.refresh(editor.text(), buffer.revision())?
+}

@@ -1,12 +1,12 @@
 namespace marrow.editing
 
 @derive(Copy)
-enum Placement { Here, After, End, FirstNonblank, Below, Above }
+priv enum Placement { Here, After, End, FirstNonblank, Below, Above }
 
 @derive(Copy)
-struct PutPlacement { before: bool, leave_after: bool = false }
+priv struct PutPlacement { priv before: bool, priv leave_after: bool = false }
 
-enum Edit {
+priv enum Edit {
     Operate { operator: Operator, motion: Motion, register: u8 = UNNAMED },
     Insert(Placement), OpenComment(bool), Put { placement: PutPlacement, register: u8 }, Replace(str), Join(bool),
     Number(NumberChange), Rows(RowChange), BlankLine(bool), ShiftLast(bool),
@@ -14,27 +14,27 @@ enum Edit {
     Surround(SurroundEdit), Swap(StructuralSwap),
 }
 
-enum InsertAction {
+priv enum InsertAction {
     Text(str), Paste(str), Newline, Backspace, DeleteWord, DeleteToStart, Delete,
     Complete { left: u64, right: u64, text: str, back: u64 = 0 },
     MoveArgument { count: u64, forward: bool },
 }
 
-struct Recipe {
-    edit: Edit,
-    count: u64 = 0,
-    body: Vec<InsertAction> = [],
+priv struct Recipe {
+    priv edit: Edit,
+    priv count: u64 = 0,
+    priv body: Vec<InsertAction> = [],
 }
 
-struct InsertGroup {
-    before: u64,
-    recipe: Recipe,
+priv struct InsertGroup {
+    priv before: u64,
+    priv recipe: Recipe,
 }
 
-const MAX_EXPANSION_BYTES: u64 = 1024 * 1024
-const MAX_PUT_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_EXPANSION_BYTES: u64 = 1024 * 1024
+priv const MAX_PUT_BYTES: u64 = 64 * 1024 * 1024
 
-fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
+pub fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
     if !e.explorer_rows.is_empty() && (edit is .OpenComment(_) | .Insert(.Above | .Below) | .BlankLine(_) | .ShiftLast(_)) {
         return true
     }
@@ -108,14 +108,14 @@ fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
     true
 }
 
-fn Editor.refuse_snapshot_insert(mut e: Editor) {
+pub fn Editor.refuse_snapshot_insert(mut e: Editor) {
     // Groupless Insert is the existing cancellation fence. No text, paste,
     // workspace chord or command can consume the attempted body.
     e.end_visual()
     e.mode = .Insert
 }
 
-fn Editor.repeat_edit(mut e: Editor, count: u64) -> bool {
+pub fn Editor.repeat_edit(mut e: Editor, count: u64) -> bool {
     let .Some(last) = e.last_edit else { return true }
     if count != 0 && last.edit is .Swap(_) { e.refuse_swap(.Count); return true }
     if count > MAX_COUNT { return true }
@@ -133,7 +133,7 @@ fn Editor.repeat_edit(mut e: Editor, count: u64) -> bool {
     true
 }
 
-fn Editor.operate(mut e: Editor, operator: Operator, motion: Motion, count: u64, register: u8) -> bool {
+priv fn Editor.operate(mut e: Editor, operator: Operator, motion: Motion, count: u64, register: u8) -> bool {
     let .Some(span) = e.operator_target(operator, motion, count) else {
         if operator is .Change && motion is .FunctionBoundary { .. } | .Object(TextObject { kind: .Structural(_), .. }) {
             // Consume an attempted Insert body without moving, editing, or
@@ -148,7 +148,7 @@ fn Editor.operate(mut e: Editor, operator: Operator, motion: Motion, count: u64,
     e.operate_span(operator, span, register)
 }
 
-fn Editor.operate_span(mut e: Editor, operator: Operator, span: Span, register: u8) -> bool {
+pub fn Editor.operate_span(mut e: Editor, operator: Operator, span: Span, register: u8) -> bool {
     let text = e.storage
     let start = span.start
     let end = span.end
@@ -186,7 +186,7 @@ fn Editor.operate_span(mut e: Editor, operator: Operator, span: Span, register: 
 // Linewise register text includes a real or synthesized terminator. The
 // operation mark belongs to the last grapheme on the last copied row, or to
 // the row start if it's empty. A half-open range never includes the next row.
-fn yank_endpoints(text: marrow.text_store.Text, start: u64, end: u64, linewise: bool = false) -> YankEndpoints {
+priv fn yank_endpoints(text: marrow.text_store.Text, start: u64, end: u64, linewise: bool = false) -> YankEndpoints {
     if start == end { return YankEndpoints { first: start, last: start } }
     if !linewise { return YankEndpoints { first: start, last: text.prev(end) } }
     let row = text.row_start(end - 1)
@@ -199,7 +199,7 @@ priv fn Editor.put(mut e: Editor, placement: PutPlacement, count: u64, slot: u8)
     e.put_value(placement, count, register)
 }
 
-fn Editor.put_value(mut e: Editor, placement: PutPlacement, count: u64, register: Register,
+pub fn Editor.put_value(mut e: Editor, placement: PutPlacement, count: u64, register: Register,
     budget: u64 = MAX_PUT_BYTES) -> bool {
     if register.kind is .Blockwise {
         if !register.notes.is_empty() { e.clipboard.notice = .Some("Source annotations cannot be put into a rectangle"); return false }
@@ -241,7 +241,7 @@ fn Editor.put_value(mut e: Editor, placement: PutPlacement, count: u64, register
     e.splice(at, at, inserted, at + caret)
 }
 
-fn Editor.replace_graphemes(mut e: Editor, replacement: str, count: u64) -> bool {
+priv fn Editor.replace_graphemes(mut e: Editor, replacement: str, count: u64) -> bool {
     let start = e.cursor()
     let end = start
     for _ in 0..count {
@@ -258,7 +258,7 @@ fn Editor.replace_graphemes(mut e: Editor, replacement: str, count: u64) -> bool
 
 // On success, record the selected row count rather than the selection shape.
 // This lets dot replace the count just as it does for a Normal join.
-fn Editor.join_lines(mut e: Editor, count: u64, literal: bool) -> Option<u64> {
+priv fn Editor.join_lines(mut e: Editor, count: u64, literal: bool) -> Option<u64> {
     let at = e.cursor()
     let rows = count
     if e.selection() is .Some(s) {
@@ -290,7 +290,7 @@ fn Editor.join_lines(mut e: Editor, count: u64, literal: bool) -> Option<u64> {
     if e.splice(start, end, joined, start) { .Some(rows) } else { .None }
 }
 
-fn last_is_space(text: marrow.text_store.Text, end: u64) -> bool {
+priv fn last_is_space(text: marrow.text_store.Text, end: u64) -> bool {
     std.text.is_whitespace(text.decode(text.scalar_before(end)).c)
 }
 
@@ -299,7 +299,7 @@ pub fn Editor.discarding_insert_body(e: Editor) -> bool {
     e.rejected_clipboard_change || (e.mode is .Insert && e.insert.is_none())
 }
 
-fn Editor.insert_key(mut e: Editor, key: Key) -> bool {
+pub fn Editor.insert_key(mut e: Editor, key: Key) -> bool {
     if e.insert.is_none() {
         // An opening edit was refused. Do not interpret its intended body as Normal keys.
         if key is .Escape | .Cancel { e.mode = .Normal }
@@ -327,13 +327,13 @@ fn Editor.insert_key(mut e: Editor, key: Key) -> bool {
     true
 }
 
-fn Editor.begin_insert(mut e: Editor) {
+pub fn Editor.begin_insert(mut e: Editor) {
     e.insert = .Some(InsertGroup { before: e.cursor(), recipe: Recipe { edit: .Insert(.Here) } })
     e.mode = .Insert
     e.desired_column = .None
 }
 
-fn Editor.set_insert_origin(mut e: Editor, caret: u64) {
+pub fn Editor.set_insert_origin(mut e: Editor, caret: u64) {
     let group = std.mem.replace(mut e.insert, .None)
     if move group is .Some(value) {
         value.before = caret
@@ -341,7 +341,7 @@ fn Editor.set_insert_origin(mut e: Editor, caret: u64) {
     }
 }
 
-fn Editor.set_insert_recipe(mut e: Editor, move recipe: Recipe) {
+pub fn Editor.set_insert_recipe(mut e: Editor, move recipe: Recipe) {
     let group = std.mem.replace(mut e.insert, .None)
     if move group is .Some(value) {
         value.recipe = move recipe
@@ -349,7 +349,7 @@ fn Editor.set_insert_recipe(mut e: Editor, move recipe: Recipe) {
     }
 }
 
-fn Editor.place_insert(mut e: Editor, placement: Placement, leader: str) {
+priv fn Editor.place_insert(mut e: Editor, placement: Placement, leader: str) {
     let text = e.storage
     let at = e.cursor()
     if e.quote_slot(at).is_some() {
@@ -376,7 +376,7 @@ fn Editor.place_insert(mut e: Editor, placement: Placement, leader: str) {
     }
 }
 
-fn Editor.insert_newline(mut e: Editor, at: u64, leader: str) -> bool {
+priv fn Editor.insert_newline(mut e: Editor, at: u64, leader: str) -> bool {
     let text = e.storage
     let row = text.row_start(at)
     let indent = storage_indent(text, row, at)
@@ -401,7 +401,7 @@ fn Editor.insert_newline(mut e: Editor, at: u64, leader: str) -> bool {
 
 // Like a small-word backward motion, bounded by the current Insert row (or
 // the start of each mirrored block payload). The caller handles line joining.
-fn insert_word_start(text: marrow.text_store.Text, at: u64, floor: u64) -> u64 {
+priv fn insert_word_start(text: marrow.text_store.Text, at: u64, floor: u64) -> u64 {
     let start = at
     let kind: u8 = 0
     while start > floor {
@@ -415,14 +415,14 @@ fn insert_word_start(text: marrow.text_store.Text, at: u64, floor: u64) -> u64 {
     start
 }
 
-fn Editor.record_insert_action(mut e: Editor, move action: InsertAction) {
+pub fn Editor.record_insert_action(mut e: Editor, move action: InsertAction) {
     if e.mirror.is_some() {
         if !e.mirror_action(action) { e.fail_macro(.Refused); return }
     } else { let _ = e.apply_insert_action(action) }
     e.remember_insert_action(move action)
 }
 
-fn Editor.remember_insert_action(mut e: Editor, move action: InsertAction) {
+pub fn Editor.remember_insert_action(mut e: Editor, move action: InsertAction) {
     let group = std.mem.replace(mut e.insert, .None)
     if move group is .Some(value) {
         // Preserve the accepted keystrokes, even when blocked at this caret.
@@ -432,7 +432,7 @@ fn Editor.remember_insert_action(mut e: Editor, move action: InsertAction) {
     }
 }
 
-fn Editor.apply_insert_action(mut e: Editor, action: InsertAction) -> bool {
+pub fn Editor.apply_insert_action(mut e: Editor, action: InsertAction) -> bool {
     let at = e.cursor()
     match action {
         .Complete { left, right, text, back } => {
@@ -474,7 +474,7 @@ fn Editor.apply_insert_action(mut e: Editor, action: InsertAction) -> bool {
     }
 }
 
-fn Editor.split_insert(mut e: Editor, at: u64) {
+pub fn Editor.split_insert(mut e: Editor, at: u64) {
     e.call = .None
     e.finish_visual_insert()
     let group = std.mem.replace(mut e.insert, .None)
@@ -486,9 +486,9 @@ fn Editor.split_insert(mut e: Editor, at: u64) {
     e.begin_insert()
 }
 
-fn Editor.leave_insert(mut e: Editor) { e.finish_insert(true) }
+priv fn Editor.leave_insert(mut e: Editor) { e.finish_insert(true) }
 
-fn Editor.finish_insert(mut e: Editor, expand: bool) {
+pub fn Editor.finish_insert(mut e: Editor, expand: bool) {
     e.call = .None
     let group = std.mem.replace(mut e.insert, .None)
     if move group is .Some(value) {
@@ -502,7 +502,7 @@ fn Editor.finish_insert(mut e: Editor, expand: bool) {
     e.desired_column = .None
 }
 
-fn Editor.commit_insert(mut e: Editor, move group: InsertGroup) {
+priv fn Editor.commit_insert(mut e: Editor, move group: InsertGroup) {
     let InsertGroup { before, recipe } = move group
     let changed = e.record_insert_spans(before)
     if changed || e.import_group { e.last_edit = .Some(move recipe) }
@@ -512,7 +512,7 @@ fn Editor.commit_insert(mut e: Editor, move group: InsertGroup) {
     }
 }
 
-fn Editor.expand_insert(mut e: Editor, recipe: Recipe) {
+priv fn Editor.expand_insert(mut e: Editor, recipe: Recipe) {
     if recipe.count < 2 { return }
     let open = match recipe.edit {
         .Insert(placement) => placement is .Below | .Above,

@@ -1,9 +1,9 @@
 namespace marrow.git
 
-struct ReviewPath {
-    path: str, label: str, untracked: bool = false, counts: Option<ReviewCounts> = .None,
-    deleted: bool = false, conflict: bool = false, renamed_from: str = "",
-    depth: u64 = 0, directory: bool = false,
+pub struct ReviewPath {
+    pub path: str, pub label: str, pub untracked: bool = false, pub counts: Option<ReviewCounts> = .None,
+    pub deleted: bool = false, pub conflict: bool = false, pub renamed_from: str = "",
+    pub depth: u64 = 0, pub directory: bool = false,
 }
 
 priv struct CandidateText { row: u64, source: str }
@@ -54,14 +54,14 @@ priv fn RenameScan.pair(scan: RenameScan, mut paths: Vec<ReviewPath>) needs { st
 }
 
 @derive(Copy)
-struct ReviewCounts { added: u64 = 0, removed: u64 = 0 }
+priv struct ReviewCounts { priv added: u64 = 0, priv removed: u64 = 0 }
 
-fn ReviewCounts.include(mut counts: ReviewCounts, h: Hunk) {
+priv fn ReviewCounts.include(mut counts: ReviewCounts, h: Hunk) {
     counts.added += span_len(h.new_rows)
     counts.removed += span_len(h.old_rows)
 }
 
-fn ReviewPatch.counts(p: ReviewPatch) -> ReviewCounts {
+pub fn ReviewPatch.counts(p: ReviewPatch) -> ReviewCounts {
     let counts = ReviewCounts {}
     for block in p.blocks { counts.include(block.hunk) }
     counts
@@ -82,27 +82,27 @@ priv fn scan_counts(old: str, new: str, ordinal: u64, now: u64) -> Option<Review
         .Some(counts)
     } catch { Error { .. } => .None }
 }
-struct ReviewPaths {
-    root: str,
-    paths: Vec<ReviewPath>,
-    index: std.path.OsPath,
-    before: std.sys.Stat,
-    marker: std.sys.Stat,
+pub struct ReviewPaths {
+    priv root: str,
+    priv paths: Vec<ReviewPath>,
+    priv index: std.path.OsPath,
+    priv before: std.sys.Stat,
+    priv marker: std.sys.Stat,
 }
 
-fn ReviewPaths.validate(list: ReviewPaths) needs { std.sys.Fs } fails { Error } {
+pub fn ReviewPaths.validate(list: ReviewPaths) needs { std.sys.Fs } fails { Error } {
     if stat_optional(list.index)? != .Some(list.before) || checkout_marker(list.root)? != list.marker {
         fail Error { message: "Git worktree or index changed during Changes scan" }
     }
 }
 
-const REVIEW_PATH_LIMIT: u64 = 8192
-const REVIEW_SCAN_BYTES: u64 = 32 * 1024 * 1024
+pub const REVIEW_PATH_LIMIT: u64 = 8192
+priv const REVIEW_SCAN_BYTES: u64 = 32 * 1024 * 1024
 
 // Do not use status/diff-files here: a racy or changed entry can run a
 // repository's clean filter. ls-files lists stage records without inspecting
 // working bytes. For uncertain stat-cache entries, compare raw text ourselves.
-fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
+pub fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let now = std.sys.Clock.now()
@@ -239,7 +239,7 @@ fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
     move review
 }
 
-fn stat_cache_matches(raw: [u8], start: u64, flags: u64, disk: std.sys.Stat, index: std.sys.Stat) -> bool {
+priv fn stat_cache_matches(raw: [u8], start: u64, flags: u64, disk: std.sys.Stat, index: std.sys.Stat) -> bool {
     // Reject empty/smudged/racy cache records. Full metadata equality is an
     // optimization only; a nonmatch means reading the file, never listing it blindly.
     if disk.changed.ns <= 0 || disk.modified.ns <= 0 || disk.modified.ns >= index.modified.ns || disk.len == 0 { return false }
@@ -258,14 +258,14 @@ fn stat_cache_matches(raw: [u8], start: u64, flags: u64, disk: std.sys.Stat, ind
     } catch { Error { .. } => false }
 }
 
-fn cached_time(raw: [u8], mut at: u64, label: str) -> u64 fails { Error } {
+priv fn cached_time(raw: [u8], mut at: u64, label: str) -> u64 fails { Error } {
     let seconds = cached_field(raw, mut at, label, 58)?
     let nanos = cached_field(raw, mut at, "", 10)?
     if nanos >= 1_000_000_000 || seconds > 9_223_372_035 { fail malformed("Git index timestamp") }
     seconds * 1_000_000_000 + nanos
 }
 
-fn cached_field(raw: [u8], mut at: u64, label: str, end: u8) -> u64 fails { Error } {
+priv fn cached_field(raw: [u8], mut at: u64, label: str, end: u8) -> u64 fails { Error } {
     if label.len() > raw.len - at || !std.bytes.eq(raw[at..at + label.len()], label) { fail malformed("Git index stat") }
     at += label.len()
     let value = try { std.bytes.parse_u64(raw, 10, mut at)? } catch { _ => fail malformed("Git index stat") }

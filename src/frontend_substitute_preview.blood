@@ -1,67 +1,66 @@
 namespace marrow.frontend
 
 @derive(Copy, Eq)
-struct DocumentCommandTarget {
-    tab: marrow.windows.TabId,
-    pane: marrow.layout.PaneId,
-    id: marrow.buffers.Id,
-    revision: u64,
-    cursor: u64,
-    visual: Option<marrow.editing.Selection> = .None,
+pub struct DocumentCommandTarget {
+    priv tab: marrow.windows.TabId,
+    priv pane: marrow.layout.PaneId,
+    priv id: marrow.buffers.Id,
+    priv revision: u64,
+    priv cursor: u64,
+    priv visual: Option<marrow.editing.Selection> = .None,
 }
 
-struct SubstituteInput {
-    target: Option<DocumentCommandTarget> = .None,
-    viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
-    serial: u64 = 0,
-    busy: bool = false,
-    snapshot: Option<str> = .None,
-    draft: Option<SubstituteDraft> = .None,
-    cell: Option<marrow.view.ScreenCaret> = .None,
+pub struct SubstituteInput {
+    priv target: Option<DocumentCommandTarget> = .None,
+    priv viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
+    priv serial: u64 = 0,
+    priv snapshot: Option<str> = .None,
+    priv draft: Option<SubstituteDraft> = .None,
+    priv cell: Option<marrow.view.ScreenCaret> = .None,
 }
 
-struct SubstituteDraft {
-    text: str,
-    due: u64,
-    submitting: bool = false,
-    feedback: str = "",
-    ready: Option<CheckedSubstitute> = .None,
+priv struct SubstituteDraft {
+    priv text: str,
+    priv due: u64,
+    priv submitting: bool = false,
+    priv feedback: str = "",
+    priv ready: Option<CheckedSubstitute> = .None,
 }
 
-struct CheckedSubstitute {
-    plan: marrow.search.SubstitutePlan,
-    projection: Option<InlineSubstitute>,
+priv struct CheckedSubstitute {
+    priv plan: marrow.search.SubstitutePlan,
+    priv projection: Option<InlineSubstitute>,
 }
 
-struct InlineSubstitute {
-    text: marrow.text_store.Text,
-    highlights: Vec<marrow.search.Span>,
+priv struct InlineSubstitute {
+    priv text: marrow.text_store.Text,
+    priv highlights: Vec<marrow.search.Span>,
 }
 
-struct SubstituteWork {
-    serial: u64,
-    target: DocumentCommandTarget,
-    draft: str,
-    preview: bool,
-    snapshot: str,
-    repeat: marrow.search.RepeatSearch,
+pub struct SubstituteWork {
+    priv serial: u64,
+    priv target: DocumentCommandTarget,
+    priv draft: str,
+    priv preview: bool,
+    priv snapshot: str,
+    priv repeat: marrow.search.RepeatSearch,
 }
 
-struct SubstituteReply {
-    serial: u64,
-    target: DocumentCommandTarget,
-    snapshot: str,
-    checked: Result<CheckedSubstitute, marrow.search.SearchError>,
+priv struct SubstituteReply {
+    priv serial: u64,
+    priv target: DocumentCommandTarget,
+    priv snapshot: str,
+    priv checked: Result<CheckedSubstitute, marrow.search.SearchError>,
 }
 
-fn SubstituteWork.run(move job: SubstituteWork, generation: std.sync.Atomic<u64>) -> SubstituteReply {
+pub fn SubstituteWork.run(move job: SubstituteWork, generation: std.sync.Atomic<u64>) -> SubstituteReply {
     let ticket = job.serial
     let checked = try job.check({ => generation.load(.Acquire) != ticket })
     let SubstituteWork { serial, target, snapshot, .. } = move job
     SubstituteReply { serial, target, snapshot: move snapshot, checked: move checked }
 }
 
-fn SubstituteWork.check(job: SubstituteWork, canceled: () -> bool) -> CheckedSubstitute fails { marrow.search.SearchError } {
+pub fn SubstituteWork.check(job: SubstituteWork, canceled: () -> bool) -> CheckedSubstitute fails { marrow.search.SearchError } {
     let target = job.target
     let plan = marrow.search.scan_substitute(job.snapshot, target.revision, job.draft, target.cursor,
         target.visual.map({ move selection => selection.anchor }), job.repeat, canceled)?
@@ -75,20 +74,20 @@ fn SubstituteWork.check(job: SubstituteWork, canceled: () -> bool) -> CheckedSub
     CheckedSubstitute { plan: move plan, projection: move projection }
 }
 
-fn Session.substitute_document(s: Session) -> bool {
+priv fn Session.substitute_document(s: Session) -> bool {
     !s.pi_tab() && !s.workspace.quickfix().focused && !s.diff_list_focused() &&
         s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && document_has_viewport(buffer)
 }
 
-fn Session.substitute_owner(s: Session, t: TerminalUi) -> bool {
-    s.command.is_some() && s.completion.focused && t.jobs.focused().is_none() && t.confirm.is_none() &&
+pub fn Session.substitute_owner(s: Session, t: TerminalUi) -> bool {
+    s.command.is_some() && t.jobs.focused().is_none() && t.confirm.is_none() &&
         !s.picker.active() && !s.picker.keymaps_active() && s.picker.help_prefix.is_none() &&
-        !s.git.writing && !s.diff.pending && s.refactor.phase.is_none() && s.navigation.list.is_none() &&
-        s.lsp.inspection.is_none() && s.git.preview.is_none() && s.review.is_none() && s.search.prompt.is_none() &&
+        !s.git.writes.active() && !s.diff.load.pending() && s.refactor.phase.is_none() && s.navigation.list.is_none() &&
+        s.lsp.inspection.is_none() && s.git_preview.is_none() && s.review.is_none() && s.search.prompt.is_none() &&
         s.substitute_document()
 }
 
-fn Session.document_command_target(s: Session) -> Option<DocumentCommandTarget> {
+pub fn Session.document_command_target(s: Session) -> Option<DocumentCommandTarget> {
     if !s.substitute_document() { return .None }
     let buffer = s.buffers.get(s.active.id)?
     let editor = buffer.editor()
@@ -96,12 +95,12 @@ fn Session.document_command_target(s: Session) -> Option<DocumentCommandTarget> 
         revision: buffer.revision(), cursor: editor.cursor(), visual: editor.selection() })
 }
 
-fn Session.set_substitute_target(mut s: Session) {
+pub fn Session.set_substitute_target(mut s: Session) {
     s.substitute.target = s.document_command_target()
     s.substitute.viewport = s.active.viewport
 }
 
-fn Session.valid_document_command_target(s: Session, target: DocumentCommandTarget) -> bool {
+pub fn Session.valid_document_command_target(s: Session, target: DocumentCommandTarget) -> bool {
     if s.workspace.active_tab() != target.tab || s.active.pane != target.pane || s.active.id != target.id ||
         !s.substitute_document() { return false }
     let .Some(buffer) = s.buffers.get(target.id) else { return false }
@@ -113,19 +112,19 @@ fn Session.valid_document_command_target(s: Session, target: DocumentCommandTarg
     editor.mode() is .Normal
 }
 
-fn SubstituteInput.clear_draft(mut sub: SubstituteInput) {
+pub fn SubstituteInput.clear_draft(mut sub: SubstituteInput) {
     sub.serial += 1
     sub.draft = .None
     sub.cell = .None
 }
 
-fn SubstituteInput.close(mut sub: SubstituteInput) {
+pub fn SubstituteInput.close(mut sub: SubstituteInput) {
     sub.clear_draft()
     sub.snapshot = .None
     sub.target = .None
 }
 
-fn Session.queue_substitute(mut s: Session, p: marrow.prompt.Prompt, now: u64) {
+pub fn Session.queue_substitute(mut s: Session, p: marrow.prompt.Prompt, now: u64) {
     if s.substitute.target.is_none() { return }
     let draft = p.text()
     s.substitute.clear_draft()
@@ -134,7 +133,7 @@ fn Session.queue_substitute(mut s: Session, p: marrow.prompt.Prompt, now: u64) {
     }
 }
 
-fn Session.validate_substitute_input(mut s: Session, t: TerminalUi) -> bool {
+pub fn Session.validate_substitute_input(mut s: Session, t: TerminalUi) -> bool {
     let .Some(target) = s.substitute.target else { return false }
     if s.substitute.draft.is_none() { return false }
     if !s.substitute_owner(t) {
@@ -153,7 +152,7 @@ fn Session.validate_substitute_input(mut s: Session, t: TerminalUi) -> bool {
     true
 }
 
-fn Session.take_substitute_work(mut s: Session) -> Option<SubstituteWork> {
+pub fn Session.take_substitute_work(mut s: Session) -> Option<SubstituteWork> {
     let target = s.substitute.target?
     let .Some(draft) = move s.substitute.draft.take() else { return .None }
     draft.due = 0
@@ -168,12 +167,12 @@ fn Session.take_substitute_work(mut s: Session) -> Option<SubstituteWork> {
     // returns even when superseded. No scan or export per typed key.
     let snapshot = if move s.substitute.snapshot.take() is .Some(saved) { move saved } else { buffer.editor().text() }
     let job = SubstituteWork { serial: s.substitute.serial, target, draft: draft.text.clone(),
-        preview: !draft.submitting, snapshot: move snapshot, repeat: s.search.repeat_state.clone() }
+        preview: !draft.submitting, snapshot: move snapshot, repeat: s.search.document.repeat.clone() }
     s.substitute.draft = .Some(move draft)
     .Some(move job)
 }
 
-fn Session.install_substitute(mut s: Session, move reply: SubstituteReply) -> bool {
+pub fn Session.install_substitute(mut s: Session, move reply: SubstituteReply) -> bool {
     let SubstituteReply { serial, target, snapshot, checked } = move reply
     if s.substitute.target != .Some(target) || !s.valid_document_command_target(target) { return false }
     s.substitute.snapshot = .Some(move snapshot)
@@ -187,15 +186,15 @@ fn Session.install_substitute(mut s: Session, move reply: SubstituteReply) -> bo
     true
 }
 
-fn Session.substitute_pending(s: Session) -> bool {
+pub fn Session.substitute_pending(s: Session) -> bool {
     s.substitute.draft is .Some(draft) && draft.submitting
 }
 
-fn Session.substitute_ready(s: Session) -> bool {
+pub fn Session.substitute_ready(s: Session) -> bool {
     s.substitute.draft is .Some(draft) && draft.submitting && draft.ready.is_some()
 }
 
-fn Session.request_substitute(mut s: Session, draft: str, now: u64) {
+pub fn Session.request_substitute(mut s: Session, draft: str, now: u64) {
     if !(s.substitute.draft is .Some(pending) && pending.text == draft) {
         s.substitute.clear_draft()
         s.substitute.draft = .Some(SubstituteDraft { text: draft.clone(), due: std.num.max(1, now) })
@@ -210,7 +209,7 @@ fn Session.request_substitute(mut s: Session, draft: str, now: u64) {
 
 // A checked result is not approval. Only the live prompt's matching Enter is
 // carried across the worker boundary, and only after the terminal input drains.
-fn Session.finish_substitute(mut s: Session, t: TerminalUi, now: u64) -> bool {
+pub fn Session.finish_substitute(mut s: Session, t: TerminalUi, now: u64) -> bool {
     if !s.substitute_ready() { return false }
     let .Some(target) = s.substitute.target else { return false }
     if !s.substitute_owner(t) || !s.valid_document_command_target(target) { return false }
@@ -225,11 +224,11 @@ fn Session.finish_substitute(mut s: Session, t: TerminalUi, now: u64) -> bool {
         s.hit_ex("#substitute", true)
         if target.visual.is_none() && s.review.is_none() { remember_command(mut s.commands, draft.text) }
     }
-    s.consumed_suffix = .Some(terminal.KEY_ENTER)
+    s.keys.consume(terminal.KEY_ENTER)
     true
 }
 
-fn Session.substitute_feedback(s: Session) -> str {
+pub fn Session.substitute_feedback(s: Session) -> str {
     if s.command.is_none() { return "" }
     if s.substitute.draft is .Some(draft) {
         if draft.submitting { return "Checking substitute… Esc cancels" }

@@ -1,23 +1,23 @@
 namespace marrow.frontend
 
-const MESSAGE_LIMIT: u64 = 64
-const MESSAGE_BYTES: u64 = 1024
+priv const MESSAGE_LIMIT: u64 = 64
+priv const MESSAGE_BYTES: u64 = 1024
 
-struct Messages { entries: Vec<str> = [] }
+pub struct Messages { priv entries: Vec<str> = [] }
 
 // Only the caller knows whether feedback contains operands, external output or
 // draft content. A live toast is not permission to retain its text.
-fn Session.recall_notice(mut s: Session, move message: str, now: u64) {
+pub fn Session.recall_notice(mut s: Session, move message: str, now: u64) {
     s.reports.messages.remember(message)
     s.notify(move message, now)
 }
 
-fn Session.report_notice(mut s: Session, move message: str, summary: str, now: u64) {
+pub fn Session.report_notice(mut s: Session, move message: str, summary: str, now: u64) {
     s.reports.messages.remember(summary)
     s.notify(move message, now)
 }
 
-fn Messages.remember(mut log: Messages, message: str) {
+pub fn Messages.remember(mut log: Messages, message: str) {
     if message.is_empty() { return }
     let entry = report_text(message, MESSAGE_BYTES)
     let len = log.entries.len()
@@ -28,7 +28,7 @@ fn Messages.remember(mut log: Messages, message: str) {
 
 // Cap bytes, including the ellipsis. Never retain partial UTF-8 or terminal
 // controls (including bidi controls). Do not use this as a privacy filter.
-fn report_text(text: str, limit: u64) -> str {
+priv fn report_text(text: str, limit: u64) -> str {
     let out = std.bytes.Bytes.new()
     let cutoff = if text.len() > limit { limit.saturating_sub(3) } else { limit }
     for c in text.chars() {
@@ -41,32 +41,31 @@ fn report_text(text: str, limit: u64) -> str {
 }
 
 @derive(Copy)
-enum ReportKind { Messages, Health(u64), Usage(u64) }
+priv enum ReportKind { Messages, Health(u64), Usage(u64) }
 
 @derive(Copy)
-struct ReportRow { entry: u64, start: u64, end: u64 }
+priv struct ReportRow { priv entry: u64, priv start: u64, priv end: u64 }
 
-struct Report {
-    kind: ReportKind,
-    source: Vec<str>,
-    rows: Vec<ReportRow> = [],
-    top: u64 = 0,
-    width: u64 = 0,
-    method: ui.tokens.WidthMethod = .Unicode,
+pub struct Report {
+    priv kind: ReportKind,
+    priv source: Vec<str>,
+    priv rows: Vec<ReportRow> = [],
+    priv top: u64 = 0,
+    priv width: u64 = 0,
+    priv method: ui.tokens.WidthMethod = .Unicode,
 }
 
-struct Reports {
-    messages: Messages = Messages {},
-    open: Option<Report> = .None,
-    serial: u64 = 0,
-    queued: Option<HealthJob> = .None,
-    busy: bool = false,
-    repeat_fence: bool = false,
+pub struct Reports {
+    priv messages: Messages = Messages {},
+    priv open: Option<Report> = .None,
+    priv serial: u64 = 0,
+    priv queued: Option<HealthJob> = .None,
+    priv repeat_fence: bool = false,
 }
 
-fn report_command(name: str) -> bool { name is "messages" | "health" | "usage" }
+priv fn report_command(name: str) -> bool { name is "messages" | "health" | "usage" }
 
-fn Session.open_messages(mut s: Session) {
+pub fn Session.open_messages(mut s: Session) {
     let source: Vec<str> = []
     let entries = s.reports.messages.entries
     for i in 0..entries.len() { source.push(entries[entries.len() - 1 - i].clone()) }
@@ -74,13 +73,13 @@ fn Session.open_messages(mut s: Session) {
     s.reports.open = .Some(Report { kind: .Messages, source: move source })
 }
 
-fn Reports.close(mut r: Reports) {
+pub fn Reports.close(mut r: Reports) {
     r.open = .None
     r.queued = .None
     r.serial += 1
 }
 
-fn Reports.guard_repeat(mut r: Reports, event: terminal.Event) -> bool {
+pub fn Reports.guard_repeat(mut r: Reports, event: terminal.Event) -> bool {
     if !r.repeat_fence { return false }
     if event is .Key { kind, .. } {
         if kind == terminal.KEY_REPEAT { return true }
@@ -89,7 +88,7 @@ fn Reports.guard_repeat(mut r: Reports, event: terminal.Event) -> bool {
     false
 }
 
-fn Session.report_input(mut s: Session, event: terminal.Event, body: marrow.layout.Area) -> bool {
+pub fn Session.report_input(mut s: Session, event: terminal.Event, body: marrow.layout.Area) -> bool {
     if s.reports.open.is_none() { return false }
     if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
         let closing = kind == terminal.KEY_PRESS && (cancel_key(code, mods) || (no_modifier(mods) && code == 'q'))
@@ -102,10 +101,9 @@ fn Session.report_input(mut s: Session, event: terminal.Event, body: marrow.layo
         if closing {
             s.reports.close()
             s.reports.repeat_fence = true
-            s.notice = ""
-            s.notice_until = 0
-            s.consumed_suffix = .Some(code)
-            s.navigation.fence = true
+            s.feedback.clear_notice()
+            s.keys.consume(code)
+            s.keys.discard_tail()
         } else if move s.reports.open.take() is .Some(report) {
             report.layout(body.width, body.height, s.width_method)
             report.scroll(code, mods, body.height)
@@ -115,7 +113,7 @@ fn Session.report_input(mut s: Session, event: terminal.Event, body: marrow.layo
     true
 }
 
-fn Report.scroll(mut r: Report, code: u32, mods: u8, height: u64) {
+pub fn Report.scroll(mut r: Report, code: u32, mods: u8, height: u64) {
     let page = std.num.max(1, height)
     let last = r.last_top(page)
     let half = (page + 1) / 2
@@ -131,12 +129,12 @@ fn Report.scroll(mut r: Report, code: u32, mods: u8, height: u64) {
     }
 }
 
-fn Report.last_top(r: Report, height: u64) -> u64 {
+priv fn Report.last_top(r: Report, height: u64) -> u64 {
     let last = r.rows.len().saturating_sub(std.num.max(1, height))
     if r.kind is .Usage(used) { std.num.max(last, used) } else { last }
 }
 
-fn Report.layout(mut r: Report, width: u64, height: u64, method: ui.tokens.WidthMethod) {
+priv fn Report.layout(mut r: Report, width: u64, height: u64, method: ui.tokens.WidthMethod) {
     if width == 0 { return }
     if width != r.width || method != r.method {
         // Keep the content at the top anchored when a resize reflows it.
@@ -167,7 +165,7 @@ fn Report.layout(mut r: Report, width: u64, height: u64, method: ui.tokens.Width
     r.top = std.num.min(r.top, r.last_top(height))
 }
 
-fn Session.draw_report(mut s: Session, mut grid: terminal.Grid, frame: marrow.layout.Area, body: marrow.layout.Area) -> terminal.CursorShape {
+pub fn Session.draw_report(mut s: Session, mut grid: terminal.Grid, frame: marrow.layout.Area, body: marrow.layout.Area) -> terminal.CursorShape {
     let .Some(report) = move s.reports.open.take() else { return .Default }
     let mode = match report.kind { .Messages => "MESSAGES", .Health(_) => "HEALTH", .Usage(_) => "USAGE" }
     report.layout(body.width, body.height, grid.width_method)

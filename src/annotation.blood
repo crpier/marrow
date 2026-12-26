@@ -1,15 +1,15 @@
 namespace marrow.frontend
 
 // A quote produces exact Markdown and provenance together, never by scanning pasted text.
-const ANNOTATION_HEADER: str = "Annotation from "
+priv const ANNOTATION_HEADER: str = "Annotation from "
 
-struct QuoteCapture {
-    text: str,
+priv struct QuoteCapture {
+    priv text: str,
     // The full selection fit within the bounded read, before adding Markdown.
-    complete: bool,
+    priv complete: bool,
 }
 
-fn capture_quote(source: marrow.text_store.Text, start: u64, head: u64, linewise: bool, room: u64) -> QuoteCapture {
+priv fn capture_quote(source: marrow.text_store.Text, start: u64, head: u64, linewise: bool, room: u64) -> QuoteCapture {
     let end = if linewise { source.row_after(head) } else { source.len() }
     let cap = std.num.min(start + room, end)
     // Read one scalar past the budget to distinguish a complete last grapheme
@@ -35,7 +35,7 @@ fn capture_quote(source: marrow.text_store.Text, start: u64, head: u64, linewise
 
 // Keep LF, CRLF and tabs verbatim. Substitute the same number of bytes for
 // unsafe scalars, so sanitizing does not expand or silently alter the budget.
-fn clean_quote(text: str) -> str {
+priv fn clean_quote(text: str) -> str {
     let out = std.text.with_capacity(text.len())
     let at = 0u64
     let copied = 0u64
@@ -53,7 +53,7 @@ fn clean_quote(text: str) -> str {
     out
 }
 
-fn annotation_label(text: str) -> str {
+priv fn annotation_label(text: str) -> str {
     let out = std.text.with_capacity(text.len())
     for code in text.chars() {
         if terminal.is_term_hazard(code) { out.push(" ") }
@@ -67,20 +67,20 @@ fn annotation_label(text: str) -> str {
     out
 }
 
-fn annotation_room(used: u64) -> u64 {
+priv fn annotation_room(used: u64) -> u64 {
     let limit = std.num.min(marrow.roam.MAX_DRAFT_BYTES, marrow.roam.MAX_SEND_BYTES)
     limit.saturating_sub(used + annotation_separator(used).len())
 }
 
-fn annotation_separator(used: u64) -> view str { if used == 0 { "" } else { "\n\n" } }
+priv fn annotation_separator(used: u64) -> view str { if used == 0 { "" } else { "\n\n" } }
 
 @derive(Copy)
-struct QuoteFence {
-    run: u64 = 0,
-    width: u64 = 3,
+pub struct QuoteFence {
+    priv run: u64 = 0,
+    priv width: u64 = 3,
 }
 
-fn QuoteFence.advance(mut f: QuoteFence, text: str) {
+pub fn QuoteFence.advance(mut f: QuoteFence, text: str) {
     let bytes: [u8] = text
     for byte in bytes {
         if byte == '~' {
@@ -90,20 +90,20 @@ fn QuoteFence.advance(mut f: QuoteFence, text: str) {
     }
 }
 
-fn quote_bytes(label: str, len: u64, newline: bool, fence: u64) -> u64 {
+priv fn quote_bytes(label: str, len: u64, newline: bool, fence: u64) -> u64 {
     // ':' + blank line, newline after opening fence, optional body
     // terminator, newline after closing fence. The separator is reserved above.
     ANNOTATION_HEADER.len() + label.len() + len + fence * 2 + 5 + (if newline { 0u64 } else { 1u64 })
 }
 
-fn fenced_quote(label: str, text: str, fence_width: u64, trailing: bool = true) -> str {
+priv fn fenced_quote(label: str, text: str, fence_width: u64, trailing: bool = true) -> str {
     let fence = "~".repeat(fence_width)
     let newline = if text.ends_with("\n") { "" } else { "\n" }
     let suffix = if trailing { "\n" } else { "" }
     "$ANNOTATION_HEADER$label:\n\n$fence\n$text$newline$fence$suffix"
 }
 
-fn quote_content(label: str, body: str, fence: u64, trailing: bool = true) -> marrow.annotation.Content {
+priv fn quote_content(label: str, body: str, fence: u64, trailing: bool = true) -> marrow.annotation.Content {
     let text = fenced_quote(label, body, fence, trailing)
     let body_start = ANNOTATION_HEADER.len() + label.len() + 4 + fence
     let note = marrow.annotation.Note { start: 0, end: text.len() - (if trailing { 1u64 } else { 0u64 }),
@@ -111,7 +111,7 @@ fn quote_content(label: str, body: str, fence: u64, trailing: bool = true) -> ma
     marrow.annotation.Content { text: move text, notes: [note] }
 }
 
-fn full_quote(label: str, capture: QuoteCapture, room: u64) -> Option<marrow.annotation.Content> {
+priv fn full_quote(label: str, capture: QuoteCapture, room: u64) -> Option<marrow.annotation.Content> {
     if !capture.complete || capture.text.is_empty() { return .None }
     let fence = QuoteFence {}
     fence.advance(capture.text)
@@ -119,7 +119,7 @@ fn full_quote(label: str, capture: QuoteCapture, room: u64) -> Option<marrow.ann
     .Some(quote_content(label, capture.text, fence.width))
 }
 
-fn excerpt_quote(label: str, text: str, room: u64) -> Option<marrow.annotation.Content> {
+priv fn excerpt_quote(label: str, text: str, room: u64) -> Option<marrow.annotation.Content> {
     let excerpt = "$label (excerpt)"
     let fence = QuoteFence {}
     let at = 0u64
@@ -136,6 +136,6 @@ fn excerpt_quote(label: str, text: str, room: u64) -> Option<marrow.annotation.C
     if at == 0 { .None } else { .Some(quote_content(excerpt, text[0..at], width)) }
 }
 
-fn annotation_lines(first: u64, last: u64) -> str {
+priv fn annotation_lines(first: u64, last: u64) -> str {
     if first == last { "$first" } else { "$first-$last" }
 }

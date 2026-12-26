@@ -1,0 +1,56 @@
+namespace marrow.windows
+
+// Identity is copied only from a workspace window. The frontend can scroll
+// the active viewport but cannot retarget one half of the pane/buffer pair.
+pub struct ActiveDocument {
+    priv pane: marrow.layout.PaneId,
+    priv id: marrow.buffers.Id,
+    pub viewport: marrow.view.Viewport,
+}
+
+pub fn Window.active_document(window: Window) -> ActiveDocument {
+    ActiveDocument { pane: window.id, id: window.current.item, viewport: window.current.position.viewport }
+}
+
+// Restore the caret and viewport from the same visit, including when a
+// projection has just been replaced without changing panes.
+pub fn Window.resume(window: Window, mut buffers: marrow.buffers.Store) -> ActiveDocument {
+    let _ = buffers.jump_to(window.current.item, window.current.position.cursor)
+    window.active_document()
+}
+
+pub fn Workspace.park(mut w: Workspace, document: ActiveDocument, buffers: marrow.buffers.Store) -> bool {
+    let .Some(buffer) = buffers.get(document.id) else { return false }
+    w.save_visit(document.pane, Visit { item: document.id,
+        position: Position { cursor: buffer.editor().cursor(), viewport: document.viewport } })
+}
+
+pub fn ActiveDocument.capture(d: ActiveDocument, buffers: marrow.buffers.Store) -> DocumentOrigin {
+    if buffers.get(d.id) is .Some(buffer) {
+        return DocumentOrigin { pane: d.pane, item: .Some(d.id),
+            revision: buffer.revision(), cursor: buffer.editor().cursor() }
+    }
+    DocumentOrigin { pane: d.pane }
+}
+
+@derive(Copy, Eq)
+pub struct DocumentOrigin {
+    /// A stable, non-reused pane identity, not a screen coordinate.
+    pub pane: marrow.layout.PaneId,
+    pub item: Option<marrow.buffers.Id> = .None,
+    pub revision: u64 = 0,
+    pub cursor: u64 = 0,
+}
+
+// An absent document never validates a delayed mutation.
+pub fn DocumentOrigin.same_document(a: DocumentOrigin, b: DocumentOrigin) -> bool {
+    a.item.is_some() && a.pane == b.pane && a.item == b.item
+}
+
+pub fn DocumentOrigin.same_revision(a: DocumentOrigin, b: DocumentOrigin) -> bool {
+    a.same_document(b) && a.revision == b.revision
+}
+
+pub fn DocumentOrigin.same_caret(a: DocumentOrigin, b: DocumentOrigin) -> bool {
+    a.same_revision(b) && a.cursor == b.cursor
+}

@@ -1,57 +1,57 @@
 namespace marrow.frontend
 
 @derive(Copy, Eq)
-enum CloseScope { Buffer(marrow.buffers.Id), Tab, Session }
+priv enum CloseScope { Buffer(marrow.buffers.Id), Tab, Session }
 
-fn CloseScope.command(scope: CloseScope) -> str {
+priv fn CloseScope.command(scope: CloseScope) -> str {
     match scope { .Buffer(_) => ":bd", .Tab => ":tabclose", .Session => ":qa" }
 }
 
 @derive(Copy, Eq)
-enum CloseChoice { Visit, Save, SaveAll, Discard }
+priv enum CloseChoice { Visit, Save, SaveAll, Discard }
 
-enum ClosePhase {
+priv enum ClosePhase {
     Drain, Paint, Shown, Approved(CloseChoice), SaveRemaining, Finish,
     NameDrain, NamePaint, NameShown, Named(str),
 }
 
-struct CloseRow {
-    id: marrow.buffers.Id,
-    revision: u64,
-    title: str,
-    tab: Option<u64>,
-    named: bool,
+priv struct CloseRow {
+    priv id: marrow.buffers.Id,
+    priv revision: u64,
+    priv title: str,
+    priv tab: Option<u64>,
+    priv named: bool,
 }
 
 @derive(Copy)
-struct CloseResolved { id: marrow.buffers.Id, revision: u64, discard: bool }
+priv struct CloseResolved { priv id: marrow.buffers.Id, priv revision: u64, priv discard: bool }
 
-struct CloseReview {
-    scope: CloseScope,
-    origin: marrow.windows.CloseTopology,
-    rows: Vec<CloseRow>,
-    resolved: Vec<CloseResolved> = [],
-    selected: u64 = 0,
-    phase: ClosePhase = .Drain,
-    save_all: bool = false,
+priv struct CloseReview {
+    priv scope: CloseScope,
+    priv origin: marrow.windows.CloseTopology,
+    priv rows: Vec<CloseRow>,
+    priv resolved: Vec<CloseResolved> = [],
+    priv selected: u64 = 0,
+    priv phase: ClosePhase = .Drain,
+    priv save_all: bool = false,
 }
 
-struct CloseUi {
-    review: Option<CloseReview> = .None,
-    draining: bool = false,
-    guard_repeats: bool = false,
-    fresh: Option<(u32, u8)> = .None,
+pub struct CloseUi {
+    priv review: Option<CloseReview> = .None,
+    priv draining: bool = false,
+    priv guard_repeats: bool = false,
+    priv fresh: Option<(u32, u8)> = .None,
 }
 
-fn CloseUi.waits(ui: CloseUi) -> bool {
+pub fn CloseUi.waits(ui: CloseUi) -> bool {
     ui.draining || (ui.review is .Some(r) && r.phase is .Drain | .Approved(_) | .SaveRemaining | .Finish | .NameDrain | .Named(_))
 }
 
-fn CloseUi.naming(ui: CloseUi) -> bool {
+pub fn CloseUi.naming(ui: CloseUi) -> bool {
     ui.review is .Some(r) && r.phase is .NameDrain | .NamePaint | .NameShown | .Named(_)
 }
 
-fn Session.close_candidates(s: Session, scope: CloseScope) -> Vec<marrow.buffers.Id> {
+priv fn Session.close_candidates(s: Session, scope: CloseScope) -> Vec<marrow.buffers.Id> {
     match scope {
         .Buffer(id) => if s.workspace.open_elsewhere(id) { [] } else { [id] },
         .Tab => s.workspace.exclusive_items(),
@@ -59,7 +59,7 @@ fn Session.close_candidates(s: Session, scope: CloseScope) -> Vec<marrow.buffers
     }
 }
 
-fn close_label(b: marrow.buffers.Buffer) -> str {
+priv fn close_label(b: marrow.buffers.Buffer) -> str {
     if b.read_only() || b.raw_name() { return safe_inspection_text(b.snapshot_label(), false) }
     if !b.path().is_empty() { return safe_inspection_text(b.path(), false) }
     let source = b.editor().source()
@@ -72,7 +72,7 @@ fn close_label(b: marrow.buffers.Buffer) -> str {
     "[Scratch]"
 }
 
-fn Session.request_close(mut s: Session, scope: CloseScope, force: bool, now: u64) needs { std.sys.Fs } {
+pub fn Session.request_close(mut s: Session, scope: CloseScope, force: bool, now: u64) needs { std.sys.Fs } {
     if force { s.commit_close(scope, true, [], now); return }
     if scope == .Session && s.pi_quit_guard(now) { return }
     let rows: Vec<CloseRow> = []
@@ -94,7 +94,7 @@ fn Session.request_close(mut s: Session, scope: CloseScope, force: bool, now: u6
         guard_repeats: true }
 }
 
-fn Session.commit_close(mut s: Session, scope: CloseScope, force: bool, approved: Vec<marrow.buffers.Id>, now: u64)
+priv fn Session.commit_close(mut s: Session, scope: CloseScope, force: bool, approved: Vec<marrow.buffers.Id>, now: u64)
     needs { std.sys.Fs }
 {
     match scope {
@@ -104,20 +104,20 @@ fn Session.commit_close(mut s: Session, scope: CloseScope, force: bool, approved
     }
 }
 
-fn Session.stop_close(mut s: Session) {
+priv fn Session.stop_close(mut s: Session) {
     if s.close_ui.naming() { s.close_command() }
     s.close_ui.review = .None
     s.close_ui.draining = true
     s.close_ui.fresh = .None
 }
 
-fn Session.cancel_close(mut s: Session, now: u64) {
+pub fn Session.cancel_close(mut s: Session, now: u64) {
     if s.close_ui.review.is_none() { return }
     s.stop_close()
     s.recall_notice("Close canceled; unsaved changes kept", now)
 }
 
-fn Session.resize_close(mut s: Session, now: u64) {
+pub fn Session.resize_close(mut s: Session, now: u64) {
     if s.close_ui.review is .Some(r) && r.phase is .SaveRemaining | .Finish {
         s.cancel_close(now)
     } else if move s.close_ui.review.take() is .Some(r) {
@@ -126,7 +126,7 @@ fn Session.resize_close(mut s: Session, now: u64) {
     }
 }
 
-fn Session.close_input(mut s: Session, t: TerminalUi, event: terminal.Event, input: [u8], now: u64) -> bool {
+pub fn Session.close_input(mut s: Session, t: TerminalUi, event: terminal.Event, input: [u8], now: u64) -> bool {
     if s.close_ui.draining { return true }
     if s.close_ui.review.is_none() {
         if s.close_ui.guard_repeats && event is .Key { code, mods, kind, .. } {
@@ -168,7 +168,7 @@ fn Session.close_input(mut s: Session, t: TerminalUi, event: terminal.Event, inp
 
 // The destination prompt lends the regular command editor and completion,
 // not Ex dispatch. It can name only the exact scratch selected for saving.
-fn Session.close_name_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, now: u64) {
+priv fn Session.close_name_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, now: u64) {
     let .Some(p) = move s.command.take() else { return }
     let before = p.mode()
     if document_key(code, mods, before) is .Some(key) {
@@ -194,14 +194,14 @@ fn Session.close_name_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, no
     s.command = .Some(move p)
 }
 
-fn CloseReview.resolve(mut r: CloseReview, discard: bool, revision: u64) {
+priv fn CloseReview.resolve(mut r: CloseReview, discard: bool, revision: u64) {
     let .Some(row) = move r.rows.try_remove(r.selected) else { return }
     r.resolved.push(CloseResolved { id: row.id, revision, discard })
     r.selected = std.num.min(r.selected, r.rows.len().saturating_sub(1))
     r.phase = if r.rows.is_empty() { .Finish } else if r.save_all { .SaveRemaining } else { .Paint }
 }
 
-fn Session.visit_close_row(mut s: Session, mut t: TerminalUi, id: marrow.buffers.Id) {
+priv fn Session.visit_close_row(mut s: Session, mut t: TerminalUi, id: marrow.buffers.Id) {
     t.show_document()
     if s.workspace.quickfix().focused { s.leave_quickfix(false) }
     if !s.focus_existing_window(id, t.projects) {
@@ -218,7 +218,7 @@ fn Session.visit_close_row(mut s: Session, mut t: TerminalUi, id: marrow.buffers
     t.sync_project(mut s)
 }
 
-fn Session.close_checked(s: Session, r: CloseReview) -> bool {
+priv fn Session.close_checked(s: Session, r: CloseReview) -> bool {
     for entry in r.resolved {
         if !(s.buffers.get(entry.id) is .Some(b) && b.revision() == entry.revision && b.dirty() == entry.discard) { return false }
     }
@@ -231,7 +231,7 @@ fn Session.close_checked(s: Session, r: CloseReview) -> bool {
 // Run after queued input and worker publications. Validation and the final
 // workspace/Store mutation run in one turn; nothing releases a staged buffer
 // while a later save, a destination prompt, or cancellation is outstanding.
-fn Session.close_idle(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { std.sys.Fs } {
+pub fn Session.close_idle(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { std.sys.Fs } {
     let drained = std.mem.replace(mut s.close_ui.draining, false)
     let .Some(r) = move s.close_ui.review.take() else { return drained }
     match r.phase {
@@ -241,7 +241,7 @@ fn Session.close_idle(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs
             let naming = r.phase is .Named(_)
             if naming { s.close_command() }
             if s.workspace.close_topology() != r.origin || (r.scope == .Session && s.pi_quit_guard(now)) {
-                if s.notice.is_empty() { s.notify("Close target changed; retry ${r.scope.command()}", now) }
+                if s.feedback.notice.is_empty() { s.notify("Close target changed; retry ${r.scope.command()}", now) }
                 return true
             }
             if r.phase is .Finish {

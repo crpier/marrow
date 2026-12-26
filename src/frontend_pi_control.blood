@@ -1,25 +1,24 @@
 namespace marrow.frontend
 
-struct PiOptions { epoch: u64, ticket: marrow.picker.Ticket, rows: Vec<marrow.roam.Choice> = [] }
+priv struct PiOptions { priv epoch: u64, priv ticket: marrow.picker.Ticket, priv rows: Vec<marrow.roam.Choice> = [] }
 
-fn Session.pi_configure(mut s: Session, mut roam: marrow.roam.Client, command: marrow.roam.Control, now: u64)
+pub fn Session.pi_configure(mut s: Session, mut roam: marrow.roam.Client, command: marrow.roam.Control, now: u64)
     needs { std.sys.Clock }
 {
-    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to Pi first", now); return }
+    let .Some(epoch) = s.pi.connection.epoch else { s.notify("Attach to Pi first", now); return }
     try { roam.configure(epoch, command)? } catch { e => { s.notify(safe_inspection_text(e.message, false), now); return } }
-    s.pi.pending = true
-    s.pi.poll_at = now
+    s.pi.connection.await_receipt(now)
     if command is .Models | .Thinking {
         s.begin_picker_input(now)
-        let pick = s.picker.control.begin(.PiOptions(command is .Models), s.pi_picker_origin())
+        let pick = s.picker.control.begin(.PiOptions(command is .Models), s.pi_document_origin())
         s.pi.choices = .Some(PiOptions { epoch, ticket: pick.ticket })
     } else { s.notify(if command is .Compact(_) { "Compacting Pi conversation…" } else { "Updating Pi settings…" }, now) }
 }
 
-fn Session.pi_configured(mut s: Session, roam: marrow.roam.Client, epoch: u64, action: str,
+pub fn Session.pi_configured(mut s: Session, roam: marrow.roam.Client, epoch: u64, action: str,
     move options: Vec<marrow.roam.Choice>, move error: Option<str>, now: u64)
 {
-    if s.pi.epoch != .Some(epoch) { return }
+    if s.pi.connection.epoch != .Some(epoch) { return }
     if action is "models" | "thinking" {
         let .Some(list) = s.pi.choices.take() else { return }
         if list.epoch != epoch || !(s.picker.control.picker().source() is .Some(.PiOptions(_))) { return }

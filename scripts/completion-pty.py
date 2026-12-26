@@ -313,9 +313,12 @@ def language(h, binary, root):
         marrow.status("NORMAL", dirty=False)
         marrow.send(b"2GA.la")
         marrow.wait(lambda: sum(e["suffix"] == ".la" for e in wire.events(root, "completion")) == 2, "second held completion")
-        marrow.send(b"\x1b[O")  # terminal focus lost while completion is pending
+        marrow.send(b"\x1b[O")
+        marrow.read(.1)
+        assert len(wire.events(root, "cancel")) == 3
+        marrow.send(b"\x1b[I" + NORMAL)
         wire.await_event(marrow, root, "cancel", 4)
-        marrow.send(b"\x1b[I" + NORMAL + b"K")
+        marrow.send(b"K")
         marrow.see("Fixture hover help")
         assert not visible(marrow, "lateReplyMustNotShow")
         marrow.send(b"gd")

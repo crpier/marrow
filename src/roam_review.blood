@@ -1,33 +1,33 @@
 namespace marrow.roam
 
-const REVIEW_BYTES: u64 = 4 * 1024 * 1024
+priv const REVIEW_BYTES: u64 = 4 * 1024 * 1024
 
 @derive(Copy, Eq)
-enum ReviewSide { Old, New }
+pub enum ReviewSide { Old, New }
 
 @derive(Eq)
-struct ReviewAnchor {
-    id: str,
-    path: str,
-    side: ReviewSide,
-    first: u64,
-    last: u64,
-    quote: str,
+pub struct ReviewAnchor {
+    pub id: str,
+    pub path: str,
+    pub side: ReviewSide,
+    pub first: u64,
+    pub last: u64,
+    pub quote: str,
 }
 
-struct ReviewThread { anchor: ReviewAnchor, body: str, resolved: bool, draft: bool }
-fn ReviewThread.open(thread: ReviewThread) -> bool { !thread.resolved && !thread.draft }
+pub struct ReviewThread { pub anchor: ReviewAnchor, priv body: str, priv resolved: bool, priv draft: bool }
+pub fn ReviewThread.open(thread: ReviewThread) -> bool { !thread.resolved && !thread.draft }
 
-struct ReviewSnapshot {
-    epoch: u64,
-    root: str,
-    threads: Vec<ReviewThread>,
-    by_id: Map<str, u64>,
-    open_count: u64,
+pub struct ReviewSnapshot {
+    priv epoch: u64,
+    priv root: str,
+    priv threads: Vec<ReviewThread>,
+    priv by_id: Map<str, u64>,
+    priv open_count: u64,
 }
 
 @derive(Copy, Eq)
-enum ReviewAction { Reply, Resolve, Reopen }
+pub enum ReviewAction { Reply, Resolve, Reopen }
 
 priv fn ReviewAction.wire(action: ReviewAction) -> str {
     if action is .Reply { "reviewReply" } else { "reviewResolve" }
@@ -45,29 +45,29 @@ priv struct ReviewWatch {
     action: Option<ReviewRequest> = .None,
 }
 
-fn Client.review_watching(c: Client) -> bool { c.review.started }
-fn Client.review_pending(c: Client) -> bool { c.review.action.is_some() }
-fn Client.review_unavailable(c: Client) -> bool { c.review.unavailable }
+pub fn Client.review_watching(c: Client) -> bool { c.review.started }
+pub fn Client.review_pending(c: Client) -> bool { c.review.action.is_some() }
+pub fn Client.review_unavailable(c: Client) -> bool { c.review.unavailable }
 
-fn Client.review_participant(c: Client) -> bool {
+pub fn Client.review_participant(c: Client) -> bool {
     c.attached is .Some(a) && (c.agents.is_empty() || c.agent_is_local(a.identity.conversation))
 }
 
-fn Client.check_review_recipient(c: Client, epoch: u64) fails { Error } {
+pub fn Client.check_review_recipient(c: Client, epoch: u64) fails { Error } {
     c.check_switch(epoch)?
     if !c.review_participant() { fail Error { message: "Pi review recipient is not available on this device" } }
 }
 
 /// The bridge's watch has no request ID. Start it once per attachment lifetime,
 /// then snapshot the latest matching event locally. Never retry a write.
-fn Client.watch_reviews(mut c: Client, epoch: u64) needs { std.sys.Clock } fails { Error } {
+pub fn Client.watch_reviews(mut c: Client, epoch: u64) needs { std.sys.Clock } fails { Error } {
     c.check_review_recipient(epoch)?
     if c.review.started { fail Error { message: "Review watch unavailable; reattach or wait for an update" } }
     c.enqueue(action_line("review"), std.sys.Clock.now())?
     c.review.started = true
 }
 
-fn Client.review_action(mut c: Client, epoch: u64, action: ReviewAction, comment: str, body: str)
+pub fn Client.review_action(mut c: Client, epoch: u64, action: ReviewAction, comment: str, body: str)
     needs { std.sys.Clock } fails { Error } {
     c.check_review_recipient(epoch)?
     if !c.review.ready || !token_ok(comment) { fail invalid("review selection") }
@@ -88,7 +88,7 @@ fn Client.review_action(mut c: Client, epoch: u64, action: ReviewAction, comment
     c.review.action = .Some(ReviewRequest { id, action, version: c.review.version, deadline: now.saturating_add(RECEIPT_NS) })
 }
 
-fn Client.receive_review_result(mut c: Client, root: std.json.DocNode, action: str) -> Update fails { Error } {
+pub fn Client.receive_review_result(mut c: Client, root: std.json.DocNode, action: str) -> Update fails { Error } {
     if action == "review" {
         if !c.review.started { return .Ignored }
         return c.review_failed()
@@ -108,7 +108,7 @@ priv fn Client.review_failed(mut c: Client) -> Update {
     .ReviewUnavailable
 }
 
-fn Client.receive_reviews(mut c: Client, root: std.json.DocNode) -> Update {
+pub fn Client.receive_reviews(mut c: Client, root: std.json.DocNode) -> Update {
     // During a handoff these are still frames from the old attached watch.
     // Keep it current in case the handoff is refused, but never act while the
     // handoff is pending. An attachment commit invalidates the old projection.
@@ -128,7 +128,7 @@ fn Client.receive_reviews(mut c: Client, root: std.json.DocNode) -> Update {
 }
 
 /// Reject ambiguous spelling on either platform, before any filesystem work.
-fn review_relative(path: str) -> bool {
+pub fn review_relative(path: str) -> bool {
     if path.len() > MAX_PATH || !token_ok(path) || path.contains("\\") || path.contains(":") { return false }
     let count = 0u64
     for part in std.text.split_views(path, "/") {
@@ -138,7 +138,7 @@ fn review_relative(path: str) -> bool {
     count != 0
 }
 
-fn decode_reviews(node: std.json.DocNode, a: Attachment) -> ReviewSnapshot fails { Error } {
+priv fn decode_reviews(node: std.json.DocNode, a: Attachment) -> ReviewSnapshot fails { Error } {
     let rows = array(node, "threads")?
     if rows.len() > MAX_ROWS || rows.raw_bytes().len > REVIEW_BYTES { fail invalid("review size") }
     let root = string(node, "repository", MAX_PATH)?

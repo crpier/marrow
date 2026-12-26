@@ -1,27 +1,27 @@
 namespace marrow.frontend
 
-const SEARCH_DEBOUNCE_NS: u64 = 20_000_000
-const INLINE_EXACT_BYTES: u64 = 64 * 1024
+priv const SEARCH_DEBOUNCE_NS: u64 = 20_000_000
+priv const INLINE_EXACT_BYTES: u64 = 64 * 1024
 
-struct SearchWork {
-    serial: u64,
-    origin: SearchOrigin,
-    start: Option<u64> = .None,
-    direction: marrow.search.Direction,
-    count: u64,
-    snapshot: str,
-    query: marrow.search.Query,
+pub struct SearchWork {
+    priv serial: u64,
+    priv origin: SearchOrigin,
+    priv start: Option<u64> = .None,
+    priv direction: marrow.search.Direction,
+    priv count: u64,
+    priv snapshot: str,
+    priv query: marrow.search.Query,
 }
 
-struct SearchReply {
-    serial: u64,
-    origin: SearchOrigin,
-    snapshot: str,
-    preview: marrow.search.SearchView,
-    result: Result<Option<marrow.search.Target>, marrow.search.SearchError>,
+priv struct SearchReply {
+    priv serial: u64,
+    priv origin: SearchOrigin,
+    priv snapshot: str,
+    priv preview: marrow.search.SearchView,
+    priv result: Result<Option<marrow.search.Target>, marrow.search.SearchError>,
 }
 
-fn SearchWork.run(move job: SearchWork) -> SearchReply {
+pub fn SearchWork.run(move job: SearchWork) -> SearchReply {
     let SearchWork { serial, origin, start, direction, count, snapshot, query } = move job
     let preview = marrow.search.SearchView.new()
     preview.begin(start ?? origin.cursor, direction, count)
@@ -29,16 +29,16 @@ fn SearchWork.run(move job: SearchWork) -> SearchReply {
     SearchReply { serial, origin, snapshot: move snapshot, preview: move preview, result: move result }
 }
 
-fn Session.queue_search_preview(mut s: Session, now: u64) {
+pub fn Session.queue_search_preview(mut s: Session, now: u64) {
     let .Some(prompt) = move s.search.prompt.take() else { return }
     let origin = prompt.origin
     let empty = prompt.query().text().is_empty()
     let delay = if prompt.mode == .Exact && s.buffers.get(origin.id) is .Some(buffer) &&
-        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !s.search.busy { 0u64 } else { SEARCH_DEBOUNCE_NS }
+        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !(s.worker.running is .Search) { 0u64 } else { SEARCH_DEBOUNCE_NS }
     s.refresh_search_history(mut prompt)
     s.search.serial += 1
     s.search.center = false
-    s.search.view_state.begin(origin.cursor, prompt.direction, prompt.count)
+    s.search.document.begin(origin.cursor, prompt.direction, prompt.count)
     prompt.feedback = ""
     prompt.failed = false
     prompt.due = if empty { 0 } else { std.num.max(1, now + delay) }
@@ -48,7 +48,7 @@ fn Session.queue_search_preview(mut s: Session, now: u64) {
     if empty { s.restore_origin(origin) }
 }
 
-fn Session.take_search_work(mut s: Session, now: u64) -> Option<SearchWork> {
+pub fn Session.take_search_work(mut s: Session, now: u64) -> Option<SearchWork> {
     let .Some(prompt) = move s.search.prompt.take() else { return .None }
     let origin = prompt.origin
     if !s.is_current(origin) {
@@ -79,7 +79,7 @@ fn Session.take_search_work(mut s: Session, now: u64) -> Option<SearchWork> {
     .Some(move work)
 }
 
-fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
+pub fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
     if s.search.direct.is_some() { s.install_selection_search(move reply, now); return }
     let .Some(p) = move s.search.prompt.take() else { return }
     let origin = p.origin
@@ -98,7 +98,7 @@ fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
         s.search.prompt = .Some(move p)
         return
     }
-    s.search.view_state.install_preview(move preview)
+    s.search.document.preview(move preview)
     s.restore_origin(origin)
     match move result {
         .Ok(.Some(hit)) => {
@@ -114,15 +114,15 @@ fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
     if submit { s.accept_search(now) }
 }
 
-fn Session.inline_search(s: Session) -> bool {
+pub fn Session.inline_search(s: Session) -> bool {
     s.search.prompt is .Some(p) && p.mode == .Exact && s.buffers.get(p.origin.id) is .Some(buffer) &&
-        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !s.search.busy
+        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !(s.worker.running is .Search)
 }
 
-fn Session.submit_search(mut s: Session, now: u64) {
+pub fn Session.submit_search(mut s: Session, now: u64) {
     let .Some(p) = move s.search.prompt.take() else { return }
     let empty = p.query().text().is_empty()
-    let settled = p.due == 0 && !s.search.busy
+    let settled = p.due == 0 && !(s.worker.running is .Search)
     if p.failed { s.search.prompt = .Some(move p); return }
     if empty || settled {
         s.search.prompt = .Some(move p)

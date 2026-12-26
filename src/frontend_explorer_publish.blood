@@ -1,46 +1,40 @@
 namespace marrow.frontend
 
-fn Session.explorer_context(s: Session, t: TerminalUi, intent: ExplorerIntent) -> bool {
+pub fn Session.explorer_context(s: Session, t: TerminalUi, intent: ExplorerIntent) -> bool {
     if t.jobs.focused().is_some() || s.workspace.quickfix().focused || s.picker.active() || s.command.is_some() ||
         s.search.prompt.is_some() || s.explorer_focus(document_body(t)) != intent.focus { return false }
-    let now = s.picker_origin()
+    let now = s.document_origin()
     if intent.passive() { now.revision == intent.origin.revision && !s.diff_list_focused() }
     else { now == intent.origin && s.document_mode() == .Normal }
 }
 
-fn Session.pump_explorer(mut s: Session, t: TerminalUi, work: std.sync.Channel<ExplorerWork>,
+pub fn Session.pump_explorer(mut s: Session, t: TerminalUi, work: std.sync.Channel<ExplorerWork>,
     replies: std.sync.Channel<ExplorerReply>, now: u64) -> bool needs { std.sys.Fs, std.os.Libc }
 {
     let changed = false
-    if s.explorer.busy && move replies.try_recv() is .Ok(reply) {
-        s.explorer.busy = false
-        if s.explorer.pending is .Some(intent) && intent.serial == reply.serial {
-            s.explorer.pending = .None
+    if s.explorer.requests.submitted.is_some() && move replies.try_recv() is .Ok(reply) {
+        if s.explorer.requests.receive(reply.serial) is .Some(intent) {
             if intent.action is .Apply(_) || s.explorer_context(t, intent) {
                 try {
                     let result = reply.outcome?
                     let again = s.publish_explorer(intent, move result, now)?
-                    if again { s.explorer.pending = .Some(intent) }
-                    else if intent.action is .Show { left } && s.explorer.index(s.active.id).is_some() {
-                        s.coaching.finish(if left { .ExploreLeft } else { .ExploreHere }, now)
+                    if !again && intent.action is .Show { left } && s.explorer.index(s.active.id).is_some() {
+                        s.feedback.finish(if left { .ExploreLeft } else { .ExploreHere }, now)
                     }
                 } catch { e => if !intent.passive() { s.report_notice(e.message, "Explorer operation failed", now) } }
             } else if !intent.passive() { s.recall_notice("Explorer request no longer matches the focused window", now) }
             changed = true
         }
     }
-    if s.explorer.applying() && s.explorer.queued.is_some() && s.explorer.pending is .Some(intent) &&
-        !s.explorer_context(t, intent) {
+    if s.explorer.requests.queued_apply() is .Some(intent) && !s.explorer_context(t, intent) {
         s.cancel_explorer(now)
         changed = true
     }
-    if !s.explorer.busy && move s.explorer.queued.take() is .Some(job) {
-        if work.try_send(move job).is_ok() { s.explorer.busy = true }
-    }
+    s.explorer.requests.submit(work)
     s.explorer_follow_focus(t) || changed
 }
 
-fn Session.publish_explorer(mut s: Session, intent: ExplorerIntent, move result: ExplorerResult, now: u64) -> bool
+priv fn Session.publish_explorer(mut s: Session, intent: ExplorerIntent, move result: ExplorerResult, now: u64) -> bool
     needs { std.sys.Fs, std.os.Libc } fails { marrow.explorer.Error }
 {
     match move result {
@@ -53,25 +47,24 @@ fn Session.publish_explorer(mut s: Session, intent: ExplorerIntent, move result:
             } else { .None }
             if existing is .Some(item) {
                 s.place_explorer(item, intent, now)?
-                s.notice = ""
-                s.notice_until = 0
+                s.feedback.clear_notice()
                 return false
             }
             if intent.action is .Show { left: true } && s.workspace.new_explorer_room(intent.focus.body) is .Err(reason) {
                 let error: marrow.windows.Error = .Layout(reason)
                 fail marrow.explorer.Error { message: "Explorer sidebar: ${error.message()}" }
             }
-            s.explorer.queued = .Some(ExplorerWork { serial: intent.serial,
-                job: .Scan(ExplorerScan { root: move root, expanded: Set.new(), refresh: true }) })
+            s.explorer.requests.queue(.Scan(ExplorerScan { root: move root, expanded: Set.new(), refresh: true }),
+                intent.action, intent.focus, intent.origin)
             true
         },
         .Scanned(result) => { s.install_explorer(intent, move result, now)?; false },
-        .Opened(result) => { s.visit_explorer_file(intent, move result)?; s.notice = ""; s.notice_until = 0; false },
+        .Opened(result) => { s.visit_explorer_file(intent, move result)?; s.feedback.clear_notice(); false },
         .Applied(result) => { s.finish_explorer_apply(intent, move result, now); false },
     }
 }
 
-fn Session.place_explorer(mut s: Session, item: marrow.buffers.Id, intent: ExplorerIntent, now: u64) fails { marrow.explorer.Error } {
+priv fn Session.place_explorer(mut s: Session, item: marrow.buffers.Id, intent: ExplorerIntent, now: u64) fails { marrow.explorer.Error } {
     let visit = marrow.windows.Visit { item }
     if intent.action is .Show { left: true } {
         s.prepare_workspace()
@@ -84,12 +77,10 @@ fn Session.place_explorer(mut s: Session, item: marrow.buffers.Id, intent: Explo
     }
     s.unfocus_explorer_changes(intent.focus)
     s.explorer.last = .None
-    // Asynchronous publication already drained the originating input.
-    s.navigation.fence = false
-    s.notice_until = now
+    s.feedback.dismiss_after_frame(now)
 }
 
-fn Session.unfocus_explorer_changes(mut s: Session, from_focus: ExplorerFocus) {
+priv fn Session.unfocus_explorer_changes(mut s: Session, from_focus: ExplorerFocus) {
     if s.diff_view(from_focus.pane, from_focus.item) is .Some(i) && move s.diff.views[i].list.take() is .Some(list) {
         list.focused = false
         s.diff.views[i].list = .Some(move list)
@@ -97,7 +88,7 @@ fn Session.unfocus_explorer_changes(mut s: Session, from_focus: ExplorerFocus) {
     s.explorer.changes_leader = false
 }
 
-fn explorer_listing(move entries: Vec<marrow.explorer.Entry>, mut expanded: Set<str>, focus: str,
+priv fn explorer_listing(move entries: Vec<marrow.explorer.Entry>, mut expanded: Set<str>, focus: str,
     git: marrow.explorer.GitSnapshot) -> marrow.explorer.Listing
 {
     let list = marrow.explorer.Listing {}
@@ -121,7 +112,7 @@ fn explorer_listing(move entries: Vec<marrow.explorer.Entry>, mut expanded: Set<
     move list
 }
 
-fn remap_explorer_position(pos: marrow.windows.Position, before: marrow.explorer.Listing, after: marrow.explorer.Listing,
+priv fn remap_explorer_position(pos: marrow.windows.Position, before: marrow.explorer.Listing, after: marrow.explorer.Listing,
     old: marrow.text_store.Text, next: marrow.text_store.Text) -> marrow.windows.Position
 {
     let row = old.line_of(pos.cursor)
@@ -149,7 +140,7 @@ fn remap_explorer_position(pos: marrow.windows.Position, before: marrow.explorer
     marrow.windows.Position { cursor, viewport: pos.viewport }
 }
 
-fn splice_explorer_branch(old: marrow.explorer.Listing, folder: marrow.explorer.Entry,
+priv fn splice_explorer_branch(old: marrow.explorer.Listing, folder: marrow.explorer.Entry,
     move children: Vec<marrow.explorer.Entry>) -> Vec<marrow.explorer.Entry> fails { marrow.explorer.Error }
 {
     let .Some(at) = old.row(folder.path) else { fail marrow.explorer.path_error() }
@@ -166,7 +157,7 @@ fn splice_explorer_branch(old: marrow.explorer.Listing, folder: marrow.explorer.
     move entries
 }
 
-fn Session.install_explorer(mut s: Session, intent: ExplorerIntent, move result: ExplorerScanned, now: u64)
+priv fn Session.install_explorer(mut s: Session, intent: ExplorerIntent, move result: ExplorerScanned, now: u64)
     needs { std.os.Libc } fails { marrow.explorer.Error }
 {
     let ExplorerScanned { scan, entries, git } = move result
@@ -207,12 +198,12 @@ fn Session.install_explorer(mut s: Session, intent: ExplorerIntent, move result:
         s.explorer.trees[i].highlighted = move highlighted
         if move snapshot is .Some(data) { s.explorer.trees[i].git = move data }
     }
-    if !intent.passive() { s.notice = ""; s.notice_until = 0 }
+    if !intent.passive() { s.feedback.clear_notice() }
 }
 
-fn stale_explorer_open() -> marrow.explorer.Error { marrow.explorer.Error { message: "Explorer open canceled: destination changed" } }
+priv fn stale_explorer_open() -> marrow.explorer.Error { marrow.explorer.Error { message: "Explorer open canceled: destination changed" } }
 
-fn Session.visit_explorer_file(mut s: Session, intent: ExplorerIntent, move result: ExplorerOpened)
+priv fn Session.visit_explorer_file(mut s: Session, intent: ExplorerIntent, move result: ExplorerOpened)
     needs { std.sys.Fs, std.os.Libc } fails { marrow.explorer.Error }
 {
     let .Open(landing) = intent.action else { return }
@@ -234,18 +225,15 @@ fn Session.visit_explorer_file(mut s: Session, intent: ExplorerIntent, move resu
     s.bind_navigation(item)
     let origin = s.here()
     if landing.pane != s.active.pane {
-        s.prepare_workspace()
-        let _ = s.workspace.focus(landing.pane)
-        s.activate_document()
+        let _ = s.focus_window(landing.pane)
     }
     let visit = s.resumed_visit(item)
     s.select_visit(visit)
     s.record_jump(origin)
-    s.navigation.fence = false
     s.explorer.last = .None
 }
 
-fn Session.finish_explorer_apply(mut s: Session, intent: ExplorerIntent, move result: marrow.explorer.Applied, now: u64) {
+priv fn Session.finish_explorer_apply(mut s: Session, intent: ExplorerIntent, move result: marrow.explorer.Applied, now: u64) {
     let .Apply(id) = intent.action else { return }
     let count = result.done.len()
     if count > 0 && s.explorer.index(id) is .Some(i) && s.buffers.get(id) is .Some(buffer) {

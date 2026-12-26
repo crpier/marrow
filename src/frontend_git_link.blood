@@ -1,27 +1,20 @@
 namespace marrow.frontend
 
-struct GitLinkUi {
-    serial: u64 = 0,
-    active: bool = false,
-    queued: Option<GitLinkRequest> = .None,
-    ready: Option<GitLinkReply> = .None,
+pub struct GitLinkRequest {
+    pub serial: u64,
+    pub target: DocumentCommandTarget,
+    pub path: str,
+    pub lines: Option<marrow.git.LinkLines>,
 }
 
-struct GitLinkRequest {
-    serial: u64,
-    target: DocumentCommandTarget,
-    path: str,
-    lines: Option<marrow.git.LinkLines>,
+pub struct GitLinkReply {
+    priv serial: u64,
+    priv target: DocumentCommandTarget,
+    priv path: str,
+    priv result: Result<str, marrow.git.Error>,
 }
 
-struct GitLinkReply {
-    serial: u64,
-    target: DocumentCommandTarget,
-    path: str,
-    result: Result<str, marrow.git.Error>,
-}
-
-fn GitLinkRequest.run(move req: GitLinkRequest, generation: std.sync.Atomic<u64>) -> GitLinkReply
+pub fn GitLinkRequest.run(move req: GitLinkRequest, generation: std.sync.Atomic<u64>) -> GitLinkReply
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 {
     let GitLinkRequest { serial, target, path, lines } = move req
@@ -29,7 +22,7 @@ fn GitLinkRequest.run(move req: GitLinkRequest, generation: std.sync.Atomic<u64>
     GitLinkReply { serial, target, path: move path, result: move result }
 }
 
-fn link_command_draft(draft: str, visual: bool) -> view str from { draft } {
+priv fn link_command_draft(draft: str, visual: bool) -> view str from { draft } {
     if visual {
         let text = draft.trim_start_view()
         if text.starts_with(VISUAL_COMMAND_RANGE) {
@@ -41,15 +34,15 @@ fn link_command_draft(draft: str, visual: bool) -> view str from { draft } {
     draft
 }
 
-fn Session.link_document(s: Session) -> bool {
+pub fn Session.link_document(s: Session) -> bool {
     s.backed_document() && (s.buffers.get(s.active.id) is .Some(buffer) && document_has_viewport(buffer))
 }
 
 priv fn Session.link_owner(s: Session, t: TerminalUi) -> bool {
-    s.link_document() && s.discovery_owner(t) && s.history.is_none() && !s.compare.active() && s.close_ui.review.is_none()
+    s.link_document() && s.document_input_available(t)
 }
 
-fn Session.start_git_link(mut s: Session, t: TerminalUi, now: u64) {
+pub fn Session.start_git_link(mut s: Session, t: TerminalUi, now: u64) {
     if !s.link_owner(t) {
         s.recall_notice(":copylink needs a focused local file buffer", now)
         return
@@ -77,26 +70,14 @@ fn Session.start_git_link(mut s: Session, t: TerminalUi, now: u64) {
         let span = text.rows(first, last - first + 1)
         .Some(marrow.git.LinkLines { first, last, text: text.slice(span.start, span.end) })
     } else { .None }
-    s.git_link.queued = .Some(GitLinkRequest { serial: s.git_link.serial, target,
-        path: buffer.path().to_owned(), lines: move lines })
-    s.git_link.active = true
-}
-
-fn Session.cancel_git_link(mut s: Session, generation: std.sync.Atomic<u64>) {
-    if !s.git_link.active { return }
-    s.git_link.active = false
-    s.git_link.serial += 1
-    generation.store(s.git_link.serial, .Release)
-    s.git_link.queued = .None
-    s.git_link.ready = .None
+    s.git_link.start(target, buffer.path(), move lines)
 }
 
 // Called after queued input has drained. Revalidate exact tab, pane, buffer,
 // revision, backing path and Visual endpoints before creating an OSC packet.
-fn Session.finish_git_link(mut s: Session, t: TerminalUi, now: u64) -> bool {
-    let .Some(link) = move s.git_link.ready.take() else { return false }
-    s.git_link.active = false
-    if link.serial != s.git_link.serial || !s.link_owner(t) || !s.valid_document_command_target(link.target) ||
+pub fn Session.finish_git_link(mut s: Session, t: TerminalUi, now: u64) -> bool {
+    let .Some(link) = move s.git_link.take_ready() else { return false }
+    if !s.link_owner(t) || !s.valid_document_command_target(link.target) ||
         !(s.buffers.get(link.target.id) is .Some(buffer) && buffer.path() == link.path) { return false }
     match move link.result {
         .Ok(url) => try { s.direct_copy_packet = .Some(marrow.clipboard.osc5522_text(url)?) } catch {

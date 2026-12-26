@@ -5,85 +5,70 @@ pub enum Error { Open(str), Config(str), Terminal(i32) }
 @derive(Copy)
 pub enum Startup { Document, LastFile, Restore, Agent }
 
-const NOTICE_NS: u64 = 4_000_000_000
-
-@derive(Copy)
-struct ActiveDocument {
-    pane: marrow.layout.PaneId,
-    id: marrow.buffers.Id,
-    viewport: marrow.view.Viewport,
-}
-
-struct Session {
-    buffers: marrow.buffers.Store,
-    workspace: marrow.windows.Workspace,
+pub struct Session {
+    priv buffers: marrow.buffers.Store,
+    priv workspace: marrow.windows.Workspace,
     // The Store's editor owns the focused caret. Park it and this viewport in
     // the workspace before changing focus; inactive panes use only their visits.
-    active: ActiveDocument,
-    navigation: Navigation = Navigation.empty(),
-    explore: ExploreUi = ExploreUi {},
-    spell: SpellUi = SpellUi {},
-    format: FormatUi = FormatUi {},
-    ruff: RuffUi = RuffUi {},
-    window_keys: marrow.windows.WindowKeys = marrow.windows.WindowKeys.new(),
-    item_prefix: u8 = 0,
-    item_count: Option<u64> = .None,
-    wrap_prefix: u8 = 0,
-    consumed_suffix: Option<u32> = .None,
-    width_method: ui.tokens.WidthMethod = .Unicode,
-    theme: marrow.theme.Theme = marrow.theme.Theme.macchiato(),
-    syntax: Vec<SyntaxEntry> = [],
-    startup: Option<marrow.buffers.Id> = .None,
-    startup_hint: bool = false,
-    prefix_help: Option<PrefixHelp> = .None,
-    coaching: Coaching = Coaching {},
+    priv active: marrow.windows.ActiveDocument,
+    priv navigation: Navigation = Navigation.empty(),
+    priv explore: ExploreUi = ExploreUi {},
+    priv spell: SpellUi = SpellUi {},
+    priv format: FormatUi = FormatUi {},
+    priv ruff: RuffUi = RuffUi {},
+    priv window_keys: marrow.windows.WindowKeys = marrow.windows.WindowKeys.new(),
+    priv keys: marrow.interaction.Keys = marrow.interaction.Keys.new(),
+    priv width_method: ui.tokens.WidthMethod = .Unicode,
+    priv theme: marrow.theme.Theme = marrow.theme.Theme.macchiato(),
+    priv syntax: Vec<SyntaxEntry> = [],
+    priv startup: Option<marrow.buffers.Id> = .None,
+    priv startup_hint: bool = false,
+    priv prefix_help: Option<PrefixHelp> = .None,
+    priv feedback: marrow.interaction.Feedback = marrow.interaction.Feedback.new(),
     // The command input never owns or changes the document caret.
-    command: Option<marrow.prompt.Prompt> = .None,
-    history: Option<HistoryBrowser> = .None,
-    reports: Reports = Reports {},
-    usage: Usage = Usage {},
-    compare: CompareUi = CompareUi {},
-    substitute: SubstituteInput = SubstituteInput {},
-    commands: marrow.prompt.Commands = marrow.prompt.Commands.new(),
-    command_recall: CommandRecall = .Unrequested,
-    direct_copy_packet: Option<str> = .None,
-    git_link: GitLinkUi = GitLinkUi {},
-    yank: Option<YankPulse> = .None,
-    search: FileSearch = FileSearch {},
-    review: Option<Review> = .None,
-    close_ui: CloseUi = CloseUi {},
-    picker: PickerUi = PickerUi {},
-    bookmarks: BookmarkUi = BookmarkUi {},
-    lsp: LspUi = LspUi {},
-    refactor: RefactorUi = RefactorUi {},
-    completion: CompletionUi = CompletionUi {},
-    paths: PathUi = PathUi {},
-    git: GitUi = GitUi {},
-    status_checkouts: Vec<StatusCheckout> = [],
-    diff: DiffUi = DiffUi {},
-    markdown: MarkdownUi = MarkdownUi {},
-    follow: FollowUi = FollowUi {},
-    explorer: ExplorerUi = ExplorerUi {},
-    quickfix: QuickfixUi = QuickfixUi {},
-    web: WebUi = WebUi {},
-    pi: PiUi = PiUi {},
-    images: DraftImages = DraftImages {},
-    inbox: ReviewInbox = ReviewInbox {},
-    work_at: u64 = 0,
-    notice: str = "",
-    notice_until: u64 = 0,
-    quit: bool = false,
+    priv command: Option<marrow.prompt.Prompt> = .None,
+    priv history: Option<HistoryBrowser> = .None,
+    priv reports: Reports = Reports {},
+    priv usage: Usage = Usage {},
+    priv compare: CompareUi = CompareUi {},
+    priv substitute: SubstituteInput = SubstituteInput {},
+    priv commands: marrow.prompt.Commands = marrow.prompt.Commands.new(),
+    priv command_recall: CommandRecall = .Unrequested,
+    priv direct_copy_packet: Option<str> = .None,
+    priv git_link: marrow.frontend.git.Link = marrow.frontend.git.Link.new(),
+    priv yank: Option<YankPulse> = .None,
+    priv search: FileSearch = FileSearch {},
+    priv review: Option<Review> = .None,
+    priv close_ui: CloseUi = CloseUi {},
+    priv picker: PickerUi = PickerUi {},
+    priv bookmarks: BookmarkUi = BookmarkUi {},
+    priv lsp: LspUi = LspUi {},
+    priv refactor: RefactorUi = RefactorUi {},
+    priv completion: CompletionUi = CompletionUi {},
+    priv paths: PathUi = PathUi {},
+    priv git: marrow.frontend.git.Runtime = marrow.frontend.git.Runtime.new(),
+    priv git_preview: Option<GitPreview> = .None,
+    priv status_checkouts: Vec<StatusCheckout> = [],
+    priv diff: DiffUi = DiffUi {},
+    priv markdown: MarkdownUi = MarkdownUi {},
+    priv follow: FollowUi = FollowUi {},
+    priv explorer: ExplorerUi = ExplorerUi {},
+    priv quickfix: QuickfixUi = QuickfixUi {},
+    priv web: WebUi = WebUi {},
+    priv pi: PiUi = PiUi {},
+    priv images: DraftImages = DraftImages {},
+    priv inbox: ReviewInbox = ReviewInbox {},
+    priv worker: marrow.frontend.input.Worker = marrow.frontend.input.Worker.new(),
+    priv quit: bool = false,
 }
 
 // Transient display only. For recall-safe feedback use recall_notice or provide a
 // separate safe summary with report_notice.
-fn Session.notify(mut s: Session, move message: str, now: u64) {
-    s.coaching.toast = .None
-    s.notice = move message
-    s.notice_until = now + NOTICE_NS
+pub fn Session.notify(mut s: Session, move message: str, now: u64) {
+    s.feedback.notify(move message, now)
 }
 
-fn Session.reload(mut s: Session, discard: bool, now: u64,
+pub fn Session.reload(mut s: Session, discard: bool, now: u64,
     move observed: Option<(marrow.buffers.CompareStamp, marrow.buffers.Refresh)> = .None) needs { std.sys.Fs } {
     let id = if observed is .Some((target, _)) { target.id } else { s.active.id }
     let .Some(buffer) = s.buffers.get(id) else { return }
@@ -125,8 +110,8 @@ fn Session.reload(mut s: Session, discard: bool, now: u64,
     }
 }
 
-fn Session.save(mut s: Session, path: str, quit_after: bool, body: marrow.layout.Area, now: u64,
-    tip: Option<Shortcut> = .None)
+pub fn Session.save(mut s: Session, path: str, quit_after: bool, body: marrow.layout.Area, now: u64,
+    tip: Option<marrow.interaction.Shortcut> = .None)
     needs { std.sys.Fs }
 {
     let result = try { s.buffers.save(s.active.id, path)? } catch {
@@ -142,14 +127,14 @@ fn Session.save(mut s: Session, path: str, quit_after: bool, body: marrow.layout
             if quit_after { s.window_command(.Quit { force: false, all: false }, body, now) }
             else {
                 s.report_notice("Wrote $saved", "Wrote buffer", now)
-                if path.is_empty() && tip is .Some(shortcut) { s.coaching.show(shortcut, now, true) }
+                if path.is_empty() && tip is .Some(shortcut) { s.feedback.show(shortcut, now, true) }
             }
         },
         .Exported(_) => s.recall_notice("Copy written; original buffer unchanged", now),
     }
 }
 
-fn Session.save_all(mut s: Session, now: u64) needs { std.sys.Fs } {
+priv fn Session.save_all(mut s: Session, now: u64) needs { std.sys.Fs } {
     let ids = s.buffers.dirty_ids()
     let written: u64 = 0
     let first_error: str = ""
@@ -167,7 +152,7 @@ fn Session.save_all(mut s: Session, now: u64) needs { std.sys.Fs } {
 }
 
 // False means a parse/validation failure: keep the exact modal draft editable.
-fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, now: u64,
+pub fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, now: u64,
     interactive: bool = false) -> bool
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
@@ -215,7 +200,7 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
             (name != "pireview" && arg.trim_view().is_empty()) { s.hit_ex(typed, interactive) }
         s.review_command(mut t, mut roam, name, arg, now)
         if coach && name == "pireview" && arg.trim_view().is_empty() && s.inbox.pin.is_some() {
-            s.coaching.deferred = .Some(.PiReview)
+            s.feedback.await_success(.PiReview)
         }
         return true
     }
@@ -247,8 +232,8 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
         let left = name == "exploreleft" || s.diff_list_focused()
         let same_binding = coach && s.active_diff().is_none() && !s.staged_active() && s.explorer.index(s.active.id).is_none()
         s.explore(left, t.launch_dir, document_body(t), now)
-        if same_binding && s.explorer.pending.is_some() {
-            s.coaching.deferred = .Some(if left { .ExploreLeft } else { .ExploreHere })
+        if same_binding && s.explorer.requests.pending.is_some() {
+            s.feedback.await_success(if left { .ExploreLeft } else { .ExploreHere })
         }
         return true
     }
@@ -400,13 +385,13 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
     true
 }
 
-fn printable(code: u32) -> bool {
+priv fn printable(code: u32) -> bool {
     // Kitty reserves the first part of the private-use block for functional keys.
     code < 0x110000 && !(code >= 0xd800 && code <= 0xdfff) &&
         !(code >= 57344 && code <= 57454) && !terminal.is_term_hazard(code)
 }
 
-fn document_key(code: u32, mods: u8, mode: marrow.editing.Mode) -> Option<marrow.editing.Key> {
+priv fn document_key(code: u32, mods: u8, mode: marrow.editing.Mode) -> Option<marrow.editing.Key> {
     if mods == terminal.MOD_CTRL {
         return match code {
             'r' => .Some(.Redo), 'v' => .Some(.BlockVisual), 'c' => .Some(.Cancel),
@@ -433,8 +418,8 @@ fn document_key(code: u32, mods: u8, mode: marrow.editing.Mode) -> Option<marrow
     else { .None }
 }
 
-fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, now: u64,
-    previous: Option<BackwardWatch> = .None)
+pub fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, now: u64,
+    previous: Option<marrow.interaction.BackwardWatch> = .None)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     if s.review.is_some() {
@@ -459,33 +444,33 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
         let explorer = buffer.explorer()
         let viewport_keys = document_has_viewport(buffer)
         let visual = mode is .Visual(_) && !buffer.editor().discarding_clipboard_change()
-        if s.item_prefix == 'x' {
+        if s.keys.prefix == 'x' {
             if kind == terminal.KEY_PRESS {
-                s.item_prefix = 0
+                s.keys.cancel()
                 if no_modifier(mods) { s.exploration_key(code, t.launch_dir, now) }
             }
             return
         }
         if (!read_only || staged) && !pi && !explorer && (mode == .Normal || visual) && pending == " " && code == 'x' && no_modifier(mods) {
-            if kind == terminal.KEY_PRESS { s.buffers.cancel_pending(s.active.id); s.item_prefix = 'x' }
+            if kind == terminal.KEY_PRESS { s.buffers.cancel_pending(s.active.id); s.keys.begin('x') }
             return
         }
         if s.viewport_chord(t, code, mods, kind, pending, viewport_keys && mode != .Insert, now) { return }
         let visual_document = visual && viewport_keys &&
             s.active_diff().is_none() &&
-            pending.is_empty() && s.pi.chord == .Idle && !s.window_keys.pending() && (s.item_prefix is 0 | '/') &&
-            s.wrap_prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix
+            pending.is_empty() && s.pi.chord == .Idle && !s.window_keys.pending() && (s.keys.prefix is 0 | '/') &&
+            s.picker.prefix == 0 && !s.lsp.prefix
         if s.selection_search_chord(code, mods, kind, visual_document, now) { return }
         if visual_document && code == 'y' && no_modifier(mods) && s.yank_picture(kind, now) { return }
         if visual_document && !read_only && code == ':' && no_modifier(mods) {
             if kind == terminal.KEY_PRESS { s.hit_document(marrow.usage.chord(":")); s.begin_visual_command() }
             return
         }
-        if !s.window_keys.pending() && s.item_prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix &&
+        if !s.window_keys.pending() && s.keys.prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix &&
             s.pi_key(mut t, mut roam, code, mods, kind, mode, pending, now) { return }
         if !pi && !read_only && s.git_object_key(code, mods, kind, now) { return }
         if mode == .Normal {
-            if !s.window_keys.pending() && s.item_prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix {
+            if !s.window_keys.pending() && s.keys.prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix {
                 if staged && no_modifier(mods) && pending == "g" && code is 'f' | 'F' {
                     if kind == terminal.KEY_PRESS {
                         s.hit_document(marrow.usage.chord(if code == 'f' { "gf" } else { "gF" }))
@@ -538,7 +523,7 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
                     s.begin_document_command("")
                     return
                 }
-                if code == terminal.KEY_ESCAPE { s.hit_document(marrow.usage.ESC.to_u64()); s.search.view_state.hide(); return }
+                if code == terminal.KEY_ESCAPE { s.hit_document(marrow.usage.ESC.to_u64()); s.search.document.hide(); return }
             }
             if code == '/' || code == '?' || code == '*' || code == '#' || code == 'n' || code == 'N' {
                 if search_count(pending) is .Some(count) {
@@ -552,9 +537,9 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
         if document_key(code, mods, mode) is .Some(key) {
             if mode != .Insert {
                 let rows: Option<marrow.editing.DisplayInput> = if !staged && s.display_pane(t) is .Some(pane) { .Some(pane.input) } else { .None }
-                let observe: Option<CoachingInput> = if mode == .Normal && !read_only && !pi && !explorer &&
+                let observe: Option<marrow.interaction.CoachingInput> = if mode == .Normal && !read_only && !pi && !explorer &&
                     code is 'd' | 'h' | 'x' && no_modifier(mods) && kind != terminal.KEY_RELEASE {
-                    .Some(CoachingInput { previous })
+                    .Some(marrow.interaction.CoachingInput { previous })
                 } else { .None }
                 s.document_input(key, now, rows, .None, observe)
                 if viewport_keys && pending.ends_with("@") { s.follow_macro(t, now) }
@@ -567,7 +552,7 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
 
 // Only the pending 'r' command can receive a paste in Normal. The optional
 // register prefix is part of showcmd: a register named r is not the command.
-fn pending_replace(pending: str) -> bool {
+priv fn pending_replace(pending: str) -> bool {
     let at = 0u64
     while at < pending.len() {
         let ch = pending.byte(at)
@@ -578,7 +563,7 @@ fn pending_replace(pending: str) -> bool {
     false
 }
 
-fn valid_replacement(text: str) -> bool {
+priv fn valid_replacement(text: str) -> bool {
     if text == "\t" || text == "\r" || text == "\n" || text == "\r\n" { return true }
     if text.is_empty() || text.len() > 4096 || text.next_grapheme(0) != text.len() { return false }
     for ch in text.chars() {
@@ -587,8 +572,8 @@ fn valid_replacement(text: str) -> bool {
     true
 }
 
-fn Session.paste(mut s: Session, bytes: [u8], now: u64) {
-    if s.review.is_some() || s.window_keys.pending() || s.item_prefix != 0 || s.lsp.prefix { return }
+pub fn Session.paste(mut s: Session, bytes: [u8], now: u64) {
+    if s.review.is_some() || s.window_keys.pending() || s.keys.prefix != 0 || s.lsp.prefix { return }
     if s.command.is_some() || s.search.prompt.is_some() {
         s.prompt_paste(bytes, now)
         return
@@ -620,14 +605,6 @@ fn Session.paste(mut s: Session, bytes: [u8], now: u64) {
         s.recall_notice("Replace needs one complete grapheme", now)
     } else if replacing { s.document_input(.Text(move text), now) }
     else { s.document_input(.Paste(move text), now, .None, .None, .None, false) }
-}
-
-pub fn run(path: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
-        terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Process, std.tasks.Tasks, marrow.explorer.RenameSys }
-    fails { Error }
-{
-    run_startup(path, .None)?
 }
 
 /// Run interactive Marrow with parsed launch options. Resume modes and an
@@ -687,7 +664,6 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
         let size = host.size()
         t.frame = marrow.layout.Area { width: size.ws_col.to_u64(), height: size.ws_row.to_u64() }
         s.pi_open(mut t, mut roam, "", host.now())
-        s.navigation.fence = false
         s.pi.draining = false
     }
     let wall = marrow.navigation.timestamp()
@@ -730,7 +706,7 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
     }
 }
 
-fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, wall: u64,
+priv fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, wall: u64,
     requests: std.sync.Channel<InputWork>, replies: std.sync.Channel<InputReply>, substitutes: std.sync.Atomic<u64>,
     health_generation: std.sync.Atomic<u64>, lsp_work: std.sync.Channel<LspWork>, lsp_replies: std.sync.Channel<LspReply>,
     lsp_generation: std.sync.Atomic<u64>) -> bool
@@ -810,11 +786,8 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
             if s.observe_exploration(t, now) { screen.dirty = true }
             if s.expire_yank(now) { screen.dirty = true }
             if s.tick_prefix(t, now) { screen.dirty = true }
-            if s.coaching.expire(now) { screen.dirty = true }
             if !s.pi.attaching() && s.pump_pi(mut t, mut roam, now) { screen.dirty = true }
-            // A restored document caret signals that fresh keys are accepted.
-            // Keep the review frame until its trailing input has drained.
-            let present = !s.refactor.draining && !s.pi.draining && !s.close_ui.draining
+            let present = s.can_present_frame()
             let redraw = present && screen.stale(0)
             let native = screen.caps.mux is .None && screen.caps.kind is .Ghostty | .Kitty
             if redraw {
@@ -847,12 +820,12 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 if !host.show(mut screen, bytes) { break false }
                 if !graphics.is_empty() && !host.write(graphics) { break false }
             }
-            if s.picker.accept.is_some() && s.picker.control.picker().source() is .Some(.MarkdownHeadings(_)) &&
+            if s.picker.input.waiting.is_some() && s.picker.control.picker().source() is .Some(.MarkdownHeadings(_)) &&
                 !s.picker.control.picker().pending() {
                 // A resumed outline may have lost its selection or marks. Retry
                 // only after drawing the resolved rows and only if they revalidated.
                 if s.picker.control.problem().is_empty() { s.retry_picker_accept(document_body(t), now) }
-                else { s.picker.accept = .None; s.picker.feedback = "" }
+                else { s.picker.input.cancel_wait(); s.picker.feedback = "" }
                 screen.dirty = true
                 continue
             }
@@ -867,7 +840,7 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 language = .Some(move worker)
                 let _ = s.pump_lsp(t, host.now(), false, lsp_work, lsp_replies, lsp_generation)
             }
-            let git_changed = if git.is_some() || s.git.writing || s.git.due != 0 || s.diff.pending || s.git_link.queued.is_some() || s.git_candidate(t) || s.status_probe_needed(t) {
+            let git_changed = if git.is_some() || s.git.writes.active() || s.git.due != 0 || s.diff.load.pending() || s.git_link.queued.is_some() || s.git_candidate(t) || s.status_probe_needed(t) {
                 s.pump_git(mut t, git_work, git_replies, host.now())
             } else { false }
             if git.is_none() && s.git.busy {
@@ -895,21 +868,21 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
             if s.compare.next_check == 0 { s.compare.next_check = now + 1_000_000_000 }
             s.observe_disk(t, now)
             let ui_deadline = next_deadline(next_deadline(next_deadline(t.deadline, t.search_due), next_deadline(clipboard.poll_at, s.compare.next_check)),
-                next_deadline(s.web.deadline(now), next_deadline(s.search.refresh_at,
-                    next_deadline(s.notice_until, next_deadline(s.coaching.deadline(), next_deadline(s.prefix_deadline(), s.yank_deadline()))))))
-            let drain = s.picker.handoff.is_some() || s.picker.draining
+                next_deadline(s.web.deadline(now), next_deadline(s.search.document.refresh_at,
+                    next_deadline(s.feedback.deadline(), next_deadline(s.prefix_deadline(), s.yank_deadline())))))
+            let drain = s.picker.input.needs_idle()
             // Read once more before switching owners, even if the accepting
             // burst spans multiple OS reads. If a sequence straddles the boundary,
             // wait on the decoder's deadline instead of spinning or leaking it.
             let register_wait = s.picker.registers is .Some(regs) && regs.input is .Unpainted | .Painted
-            let due = if drain || register_wait || s.git_link.ready.is_some() || s.compare.drain_due() || s.close_ui.waits() || s.explorer.approval_wait() || s.refactor.draining || s.diff.draining || s.pi.draining || s.quickfix.draining || s.quickfix.ready.is_some() || s.bookmarks.ready.is_some() || t.projects.ready.is_some() || s.project_visit_ready() ||
-                    ((s.picker.disk_preview.is_some() || t.projects.resolve.is_some()) && s.input_worker_idle()) ||
+            let due = if drain || register_wait || s.git_link.ready.is_some() || s.compare.drain_due() || s.close_ui.waits() || s.explorer.approval_wait() || s.refactor.draining || s.diff.draining || s.pi.draining || s.quickfix.draining || s.quickfix.opening.ready.is_some() || s.bookmarks.ready.is_some() || t.projects.ready.is_some() || s.project_visit_ready() ||
+                    ((s.picker.preview.queued.is_some() || t.projects.resolve.is_some()) && s.worker.idle()) ||
                     (shell_task.is_none() && (t.projects.spawn.is_some() || t.jobs.retiring())) {
                     std.num.max(now, screen.wait_deadline(0))
                 }
                 else { next_deadline(next_deadline(s.follow.deadline(now), s.explorer.deadline(now)), next_deadline(
                     if markdown_ready { s.markdown.due } else { 0 }, next_deadline(ui_deadline,
-                    next_deadline(s.git.due, next_deadline(s.work_at, next_deadline(s.lsp.poll_at, next_deadline(s.pi.poll_at, s.pi_list_deadline()))))))) }
+                    next_deadline(s.git.due, next_deadline(s.worker.due, next_deadline(s.lsp.runtime.poll_at, next_deadline(s.pi.connection.poll_at, s.pi_list_deadline()))))))) }
             let spell_due = if s.spell.in_flight.is_some() { s.spell.poll } else { next_deadline(s.spell.due, s.spell.poll) }
             due = next_deadline(due, s.explore.due)
             due = next_deadline(due, s.explore.rescan)
@@ -921,7 +894,7 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 next_deadline(format_due, next_deadline(shell_due, s.compare.deadline(now))))), mut input)
             if count < 0 { break host.status() == 0 }
             screen.keys_from_host(host)
-            let discard_tail = false
+            s.keys.begin_read()
             loop {
                 let now = host.now()
                 let event = screen.read_event_at(input[0..count.to_u64()], now)
@@ -930,105 +903,47 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 t.frame = frame_area(screen)
                 s.width_method = screen.grid.width_method
                 let input_event = event is .Key { kind, .. } && kind != terminal.KEY_RELEASE || event is .Paste { .. }
-                if input_event || event is .Focus { .. } {
-                    if s.occurrence_activity(t, event, now) { screen.dirty = true }
+                // Switching applications leaves the current interaction intact.
+                // On return, recheck external state without consuming input.
+                if event is .Focus { gained } {
+                    if gained {
+                        s.git.check_index()
+                        s.compare.next_check = now
+                        s.compare.next_pane = 0
+                        s.compare.checked.clear()
+                        screen.dirty = true
+                    }
+                    continue
                 }
-                if input_event || event is .Focus { gained: false } {
-                    s.cancel_git_link(link_generation)
+                if input_event {
+                    if s.occurrence_activity(t, event, now) { screen.dirty = true }
+                    s.git_link.cancel(link_generation)
                     if s.format.origin.is_some() { s.format_activity(t, event, format_cancel) }
                 }
                 // Reports own the entire key/paste stream. Scroll and close do
                 // not trigger the document's pre-input hooks or clipboard dispatch.
                 if input_event && s.reports.open.is_some() {
-                    if !discard_tail {
+                    if !s.keys.discarded {
                         let _ = s.report_input(event, marrow.view.body_area(t.frame))
-                        discard_tail = std.mem.replace(mut s.navigation.fence, false)
                         screen.dirty = true
                     }
                     continue
                 }
-                if !discard_tail && s.reports.guard_repeat(event) { continue }
-                if input_event || event is .Resize { .. } | .Focus { .. } { s.spell.activity(now) }
+                if !s.keys.discarded && s.reports.guard_repeat(event) { continue }
+                if input_event || event is .Resize { .. } { s.spell.activity(now) }
                 if input_event && s.startup_hint {
                     s.startup_hint = false
                     screen.dirty = true
                 }
-                if clipboard.poll_at != 0 && (input_event || event is .Focus { gained: false }) {
+                if clipboard.poll_at != 0 && input_event {
                     clipboard.stale = true
                 }
                 // Consume the backward-edit observation even if this input is
                 // going to be swallowed by a different owner or by a drain.
-                let previous: Option<BackwardWatch> = if input_event {
-                    if s.coaching.toast.is_some() { screen.dirty = true }
-                    s.coaching.toast = .None
-                    s.coaching.deferred = .None
-                    s.coaching.backward.take()
+                let previous: Option<marrow.interaction.BackwardWatch> = if input_event {
+                    if s.feedback.toast.is_some() { screen.dirty = true }
+                    s.feedback.next_input()
                 } else { .None }
-                if event is .Focus { gained } {
-                    if !gained { s.prefix_help = .None; s.yank = .None; s.coaching = Coaching {}; screen.dirty = true }
-                    s.completion.focused = gained
-                    s.git.probe = gained
-                    if gained { s.compare.next_check = now; s.compare.next_pane = 0; s.compare.checked.clear() }
-                    else { s.compare.observation = .None }
-                    if !gained {
-                        if s.spell.pending.is_some() { s.notice = ""; s.notice_until = 0 }
-                        s.spell.cancel_suggestions()
-                        s.cancel_close(now)
-                        s.cancel_compare(now)
-                        if s.item_prefix is 'Z' | 'l' { s.item_prefix = 0 }
-                        s.substitute.clear_draft()
-                        s.picker.help_prefix = .None
-                        s.picker.help = .None
-                        s.inbox.pin = .None
-                        s.inbox.report = .None
-                        s.cancel_git_read()
-                        s.cancel_diff()
-                        s.cancel_markdown(now)
-                        s.cancel_follow(now)
-                        s.cancel_explorer(now)
-                        s.invalidate_explorer_review(t, false)
-                        s.explorer.changes_leader = false
-                        if s.quickfix.visit.is_some() { s.cancel_quickfix_visit(now) }
-                        else { s.quickfix.offer = .None }
-                        s.cancel_location_picker_handoff()
-                        s.invalidate_terminal_pick("Picker input owner changed; select again")
-                        s.cancel_project_visit("Picker input owner changed")
-                        s.cancel_bookmark_input(now)
-                        t.projects.prefix = 0
-                        s.cancel_project_shell(mut t, now)
-                        t.cancel_terminal_search()
-                        s.cancel_web(now)
-                        if s.git.preview is .Some(preview) && preview.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
-                        s.git.preview = .None
-                        if s.refactor.phase.is_some() {
-                            s.cancel_refactor()
-                            s.refactor.draining = true
-                        }
-                        s.lsp.prefix = false
-                        s.pi.chord = .Idle
-                        s.images.origin = .None
-                        s.images.queued = .None
-                        if s.item_prefix == 'z' { s.cancel_viewport_chord() }
-                        if s.item_prefix == '/' { s.item_prefix = 0 }
-                        if s.picker.registers.is_some() { s.close_registers(now) }
-                        if s.picker.prefix == 's' || s.picker.prefix is PI_PICKER_PREFIX | PI_CHANGED_PREFIX { s.picker.prefix = 0 }
-                        s.picker.register_fresh = .None
-                        if s.pi.annotation.is_some() || s.pi.quote.is_some() {
-                            s.pi.annotation = .None
-                            s.pi.quote = .None
-                            s.pi.quote_fresh = .None
-                            s.pi.draining = true
-                        }
-                        s.completion.menu = .None
-                        s.cancel_path_queue()
-                        if move s.command.take() is .Some(prompt) {
-                            prompt.invalidate_paths()
-                            s.command = .Some(move prompt)
-                        }
-                        s.buffers.cancel_call(s.active.id)
-                    }
-                    screen.dirty = true
-                }
                 if event is .Resize { .. } {
                     s.invalidate_terminal_pick("Terminal layout changed; select again")
                     if move s.spell.menu.take() is .Some(menu) {
@@ -1040,7 +955,7 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     s.invalidate_history_frame()
                     s.picker.keymaps_drawn = false
                     s.cancel_explorer(now)
-                    s.invalidate_explorer_review(t, true)
+                    s.resize_explorer_review(t)
                     s.explorer.last = .None
                     s.invalidate_refactor_view()
                     s.invalidate_annotation_view()
@@ -1050,7 +965,7 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                         quote.visible = .None
                         quote.commit = false
                         s.pi.quote = .Some(move quote)
-                        s.pi.quote_fresh = .None
+                        s.pi.quote_keys.forget()
                         s.pi.draining = true
                     }
                     if s.pi_queue_layout(t) { screen.dirty = true }
@@ -1060,12 +975,7 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     }
                 }
                 if event is .Paste { .. } { s.completion.menu = .None; s.cancel_path_queue() }
-                if event is .Focus { gained: false } && s.lsp.inspection is .Some(preview) {
-                    if preview.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
-                    s.lsp.inspection = .None
-                    screen.dirty = true
-                }
-                if (input_event || event is .Focus { gained: false }) && s.refactor.phase.is_none() && !s.keep_hover_request(event) &&
+                if input_event && s.refactor.phase.is_none() && !s.keep_hover_request(event) &&
                     !s.keep_completion_request(event) {
                     s.cancel_lsp_lookup(lsp_generation)
                 }
@@ -1078,24 +988,23 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     s.annotation_key(code, mods, kind, now)
                     screen.dirty = true
                 }
-                if !discard_tail && !s.picker.draining && !s.compare.draining && !s.refactor.draining && !s.diff.draining && !s.follow.draining && !s.web.draining && !s.pi.draining && !s.quickfix.draining && input_event {
+                if !s.keys.discarded && !s.picker.input.draining && !s.compare.draining && !s.refactor.draining && !s.diff.draining && !s.follow.draining && !s.web.draining && !s.pi.draining && !s.quickfix.draining && input_event {
                     s.inbox.pin = .None
-                    s.notice = ""
-                    s.notice_until = 0
+                    s.feedback.clear_notice()
                     s.navigation.stamp = wall + (now - started)
                     let before = t.owner()
                     let reviewing = s.review.is_some()
                     let confirming = t.confirm.is_some()
-                    if s.git.intent.is_some() || s.git.reading { s.cancel_git_read() }
+                    s.git.cancel_read()
                     s.input_event(mut t, mut roam, event, screen.rx.view_of(), now, previous)
                     t.sync_project(mut s)
                     s.dispatch_clipboard(mut clipboard, mut host, now)
                     // Do not hand a command/paste tail to a newly entered shell.
                     // Leaving shell input can still be followed by an Ex command.
                     let after = t.owner()
-                    let fence = std.mem.replace(mut s.navigation.fence, false)
-                    discard_tail = fence || reviewing != s.review.is_some() || confirming != t.confirm.is_some()
-                        || (after.input && before != after)
+                    if reviewing != s.review.is_some() || confirming != t.confirm.is_some() || (after.input && before != after) {
+                        s.keys.discard_tail()
+                    }
                     screen.dirty = true
                 }
                 if s.quit { break }
@@ -1104,20 +1013,19 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
             host.sync_input_deadline(screen.wait_deadline(0))
             if count == 0 && drain && screen.wait_deadline(0) == 0 {
                 let at = host.now()
-                if s.picker.handoff.is_some() && s.picker.buffers_view.is_some() && t.deadline != 0 {
+                if s.picker.input.handoff.is_some() && s.picker.buffers_view.is_some() && t.deadline != 0 {
                     // Observe a child exit that arrived during the accepting burst.
                     t.deadline = at
                     let _ = s.tick(mut t, at)
                 }
-                s.picker.draining = false
+                s.picker.input.idle()
                 s.commit_exploration(t.launch_dir, at)
                 s.commit_picker(mut t, roam, at)
-                s.navigation.fence = false // The picker already drained its input read.
                 screen.dirty = true
             }
-            if (s.work_at != 0 || s.explore.queued.is_some() || s.images.queued.is_some() || s.picker.work.is_some() || s.search.prompt.is_some() ||
+            if (s.worker.due != 0 || s.explore.queued.is_some() || s.images.queued.is_some() || s.picker.work.is_some() || s.search.prompt.is_some() ||
                 s.search.direct.is_some() || s.paths.due != 0 || s.command.is_some() ||
-                s.quickfix.queued.is_some() || s.picker.disk_preview.is_some() || s.reports.queued.is_some() || s.usage_load_pending() ||
+                s.quickfix.opening.queued.is_some() || s.picker.preview.queued.is_some() || s.reports.queued.is_some() || s.usage_load_pending() ||
                 t.projects.resolve.is_some()) &&
                 s.pump_input_work(requests, replies, substitutes, health_generation, mut t, roam, host.now()) {
                 screen.dirty = true
@@ -1178,8 +1086,8 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 if s.explorer_review_idle(t, host.now()) { screen.dirty = true }
                 s.quickfix.draining = false
                 s.pi.draining = false
-                if s.quickfix.ready.is_some() && s.inbox.live.is_some() && s.pi.poll_at != 0 {
-                    s.pi.poll_at = host.now()
+                if s.quickfix.opening.ready.is_some() && s.inbox.live.is_some() && s.pi.connection.poll_at != 0 {
+                    s.pi.connection.wake(host.now())
                     if s.pump_pi(mut t, mut roam, host.now()) { screen.dirty = true }
                 }
                 if s.finish_substitute(t, host.now()) { screen.dirty = true }
@@ -1219,13 +1127,13 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 if s.pi.annotation is .Some(choice) && choice.approved.is_some() {
                     // Observe a receipt or recipient change before applying a
                     // drained approval. Neither may retarget captured text.
-                    if s.pi.poll_at != 0 { s.pi.poll_at = host.now() }
+                    if s.pi.connection.poll_at != 0 { s.pi.connection.wake(host.now()) }
                     if s.pump_pi(mut t, mut roam, host.now()) { screen.dirty = true }
                     if s.finish_annotation(roam, host.now()) { screen.dirty = true }
                 }
                 if s.pi.quote is .Some(quote) && quote.commit {
-                    s.pi.quote_fresh = .None
-                    if s.pi.poll_at != 0 { s.pi.poll_at = host.now() }
+                    s.pi.quote_keys.forget()
+                    if s.pi.connection.poll_at != 0 { s.pi.connection.wake(host.now()) }
                     if s.pump_pi(mut t, mut roam, host.now()) { screen.dirty = true }
                     if s.finish_quote(roam, host.now()) { screen.dirty = true }
                 }
@@ -1233,9 +1141,9 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 s.diff.draining = false
                 s.follow.draining = false
                 if s.explorer_follow_focus(t) { screen.dirty = true }
-                if s.explorer.busy || s.explorer.pending.is_some() {
+                if s.explorer.requests.active() {
                     if s.pump_explorer(t, explorer_work, explorer_replies, host.now()) { screen.dirty = true }
-                    if explorer.is_none() && s.explorer.busy {
+                    if explorer.is_none() && s.explorer.requests.submitted.is_some() {
                         let worker = fork {
                             provide { std.sys.Env.Snapshot } { explorer_worker(explorer_work, explorer_replies, lsp_state) }
                         }
@@ -1318,7 +1226,7 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
         if move format_task is .Some(worker) { worker.join_ok() }
         lsp_work.close()
         lsp_replies.close()
-        s.cancel_git_link(link_generation)
+        s.git_link.cancel(link_generation)
         git_work.close()
         spell_cancel.store(true, .Release)
         spell_work.close()

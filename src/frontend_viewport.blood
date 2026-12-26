@@ -1,31 +1,31 @@
 namespace marrow.frontend
 
 // Shells and auxiliary widgets own their own keys and row projections.
-fn document_has_viewport(buffer: marrow.buffers.Buffer) -> bool {
+priv fn document_has_viewport(buffer: marrow.buffers.Buffer) -> bool {
     !buffer.explorer() && !buffer.staged_comparison() && !buffer.pi_private()
 }
 
-fn Session.document_area(s: Session, t: TerminalUi) -> Option<marrow.layout.Area> {
+pub fn Session.document_area(s: Session, t: TerminalUi) -> Option<marrow.layout.Area> {
     let area = pane_area(s.workspace.geometry(document_body(t)), s.active.pane)?
     if s.image_strip(s.active.id, area) { area.y += 3; area.height -= 3 }
     area.width -= s.picture_width(s.active.id, area)
     if area.width > 0 && area.height > 0 { .Some(area) } else { .None }
 }
 
-fn Session.cancel_viewport_chord(mut s: Session) {
-    s.item_prefix = 0
+pub fn Session.cancel_viewport_chord(mut s: Session) {
+    s.keys.cancel()
     s.buffers.cancel_pending(s.active.id)
 }
 
-fn Session.viewport_chord(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: u8, pending: str,
+pub fn Session.viewport_chord(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: u8, pending: str,
     document: bool, now: u64) -> bool
 {
-    if s.item_prefix == 'z' {
+    if s.keys.prefix == 'z' {
         // The chord owns even non-document shortcuts, a paste cannot finish
         // it, and auto-repeat cannot accept it or replay a swallowed suffix.
         if kind != terminal.KEY_PRESS { return true }
-        s.consumed_suffix = .Some(code)
-        s.item_prefix = 0
+        s.keys.consume(code)
+        s.keys.cancel()
         if cancel_key(code, mods) {
             s.buffers.cancel_pending(s.active.id)
             return true
@@ -57,13 +57,13 @@ fn Session.viewport_chord(mut s: Session, t: TerminalUi, code: u32, mods: u8, ki
         return true
     }
     if !document || code != 'z' || !no_modifier(mods) ||
-        s.pi.chord != .Idle || s.window_keys.pending() || s.item_prefix != 0 || s.picker.prefix != 0 || s.lsp.prefix ||
+        s.pi.chord != .Idle || s.window_keys.pending() || s.keys.prefix != 0 || s.picker.prefix != 0 || s.lsp.prefix ||
         modal_count(pending).is_none() { return false }
-    if kind == terminal.KEY_PRESS { s.item_prefix = 'z' }
+    if kind == terminal.KEY_PRESS { s.keys.begin('z') }
     true
 }
 
-fn Session.position_viewport(mut s: Session, t: TerminalUi, place: marrow.view.Placement, count: Option<u64>,
+priv fn Session.position_viewport(mut s: Session, t: TerminalUi, place: marrow.view.Placement, count: Option<u64>,
     first_nonblank: bool, now: u64, replay: Option<u64> = .None)
 {
     if (count ?? 1) > 10_000 {
@@ -98,7 +98,7 @@ fn Session.position_viewport(mut s: Session, t: TerminalUi, place: marrow.view.P
     s.finish_viewport_motion()
 }
 
-fn Session.follow_macro(mut s: Session, t: TerminalUi, now: u64) {
+pub fn Session.follow_macro(mut s: Session, t: TerminalUi, now: u64) {
     if s.active_diff().is_some() { return }
     if s.buffers.get(s.active.id) is .Some(after) && after.editor().macro_placement() is .Some((place, anchor)) {
         s.position_viewport(t, match place { .Top => .Top, .Center => .Center, .Bottom => .Bottom }, .None, false, now, .Some(anchor))
@@ -126,14 +126,14 @@ fn Session.follow_macro(mut s: Session, t: TerminalUi, now: u64) {
     s.park_document()
 }
 
-fn Session.finish_viewport_motion(mut s: Session) {
+pub fn Session.finish_viewport_motion(mut s: Session) {
     s.search.center = false
-    s.search.view_state.forget_landing()
+    s.search.document.forget_landing()
     s.navigation.jumps.end_run(s.active.pane)
     s.park_document()
 }
 
-fn Session.viewport_navigation_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, pending: str,
+pub fn Session.viewport_navigation_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, pending: str,
     document: bool, now: u64) -> bool
 {
     let screen = no_modifier(mods) && (code is 'H' | 'M' | 'L')
