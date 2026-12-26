@@ -208,6 +208,48 @@ def marks_and_tabs(binary, root):
         quit(marrow)
 
 
+def named_commands(binary, root):
+    with Pty(binary, root, "origin.txt", columns=127, rows=32) as marrow:
+        status(marrow, "origin.txt", "1:1")
+        files(marrow, ".txt", "3/4")
+        marrow.send(PIN)
+        reader(marrow, "1:1")
+        marrow.send(b"j:qname Tour A\r")
+        marrow.see("Quickfix named Tour A")
+        marrow.send(b"q")
+        status(marrow, "origin.txt", "1:1")
+        marrow.send(b":tabnew beta.txt\r")
+        status(marrow, "beta.txt", "1:1")
+        marrow.send(b":qopen TOUR a\r")
+        status(marrow, "[Quickfix: Tour A]", "1:1")
+        marrow.send(b"dd")
+        absent(marrow, "alpha.txt|1 col 1|")
+        marrow.send(b":qname Tour B\r")
+        marrow.see("Quickfix named Tour B")
+        marrow.send(b"gt")
+        status(marrow, "origin.txt", "1:1")
+        marrow.send(PIN)
+        status(marrow, "[Quickfix: Tour B]", "1:1")
+        marrow.see("beta.txt|1 col 1|")
+        absent(marrow, "alpha.txt|1 col 1|")
+        marrow.send(b":qnew Empty\r")
+        marrow.see("Quickfix Empty is empty")
+        marrow.send(b":qolder\r")
+        status(marrow, "origin.txt", "1:1")
+        marrow.send(PIN)
+        status(marrow, "[Quickfix: Tour B]", "1:1")
+        marrow.send(b":qdelete Empty\r")
+        marrow.see("Deleted Quickfix list Empty")
+        marrow.send(b":qunname\r")
+        marrow.see("Quickfix name removed")
+        reader(marrow, "1:1")
+        marrow.see("beta.txt|1 col 1|")
+        marrow.send(b"gt")
+        status(marrow, "beta.txt", "1:1")
+        absent(marrow, "beta.txt|1 col 1|")
+        quit(marrow)
+
+
 def loaded_evidence(binary, root):
     with Pty(binary, root, "alpha.txt", columns=127, rows=32) as marrow:
         status(marrow, "alpha.txt", "1:1")
@@ -606,7 +648,7 @@ def main():
     if not git or not rg:
         parser.error("Git and ripgrep are required")
     with tempfile.TemporaryDirectory(prefix="marrow-quickfix-pty-") as temp:
-        for case in (inspect_and_isolate, marks_and_tabs, loaded_evidence, additional_sources,
+        for case in (inspect_and_isolate, marks_and_tabs, named_commands, loaded_evidence, additional_sources,
                      changed_disk_offer, failed_visits, picked_identity, picked_atomic_batch, picked_cramped_split, exploration):
             parent = Path(temp) / case.__name__
             with fixture.case_environment(parent, git, rg):

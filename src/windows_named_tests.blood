@@ -1,0 +1,108 @@
+namespace marrow.windows
+
+priv fn location(line: u64, description: str = "") -> marrow.quickfix.Entry {
+    marrow.quickfix.Entry { path: "/application/Jenkinsfile", label: "Jenkinsfile", line, excerpt: description.clone() }
+}
+
+priv fn select_named(mut w: Workspace, row: u64) {
+    let q = w.take_quickfix()
+    if move q.list.take() is .Some(list) {
+        list.visit(row, .None)
+        q.list = .Some(move list)
+    }
+    w.put_quickfix(move q)
+}
+
+test "named Quickfix keeps selection across tabs, history eviction, removal and append" {
+    provide { std.sys.Host } {
+        let buffers = marrow.buffers.Store.new()
+        let visit = Visit { item: buffers.open("")? }
+        let w = Workspace.new(visit)
+        let a = w.active_tab()
+        let q = w.take_quickfix()
+        q.pin([location(0), location(1), location(2), location(3)])
+        w.put_quickfix(move q)
+        select_named(mut w, 2)
+        let id = w.named_name("Deploy plan")?
+        let .Ok(b) = w.new_tab(visit) else { assert false; return }
+        assert w.named_current().is_none()
+        w.named_activate(id)?
+        select_named(mut w, 1)
+        w.named_remove(1)
+        assert w.quickfix().list is .Some(l) && l.row() == 1 && l.entries[1].line == 2
+        assert w.focus_tab(a)
+        assert w.quickfix().list is .Some(l) && l.row() == 1 && l.marker() == .Some(1)
+        select_named(mut w, 2)
+        for i in 0..10 {
+            let q = w.take_quickfix()
+            q.pin([location(i)])
+            w.put_quickfix(move q)
+        }
+        assert w.focus_tab(b)
+        w.named_remove(0)
+        let (added, skipped) = w.named_append(id, [location(2), location(3, "return here"), location(3, "return here")])?
+        assert added == 1 && skipped == 2
+        assert w.quickfix().list is .Some(l) && l.row() == 0 && l.entries.len() == 3
+        assert w.focus_tab(a)
+        assert w.named_lists()[0].selected == .Some(1)
+        w.named_activate(id)?
+        assert w.quickfix().list is .Some(l) && l.row() == 1 && l.entries[1].line == 3 && l.marker() == .Some(1)
+        w.named_remove(2)
+        w.named_remove(1)
+        assert w.quickfix().list is .Some(l) && l.row() == 0 && l.entries.len() == 1
+        w.named_remove(0)
+        assert w.named_current() == .Some(id) && w.named_lists()[0].selected.is_none()
+        assert w.focus_tab(b) && w.named_current() == .Some(id)
+        let _ = w.named_append(id, [location(99)])?
+        assert w.quickfix().list is .Some(l) && l.entries.len() == 1 && l.entries[0].line == 99
+    }
+}
+
+test "named Quickfix rejects duplicates and stale IDs and removes references before reusing a name" {
+    provide { std.sys.Host } {
+        let buffers = marrow.buffers.Store.new()
+        let w = Workspace.new(Visit { item: buffers.open("")? })
+        assert (try w.named_create("    ")).is_err()
+        assert (try w.named_create("one\ntwo")).is_err()
+        let id = w.named_create("  Feature A  ")?
+        assert w.named_find("feature a") == .Some(id)
+        assert (try w.named_create("FEATURE A")).is_err()
+        w.named_rename(id, "Feature B")?
+        let other = w.named_create("Feature A")?
+        assert (try w.named_rename(other, "feature b")).is_err()
+        assert w.named_find("Feature B") == .Some(id)
+        let _ = w.named_append(id, [location(1)])?
+        w.named_activate(id)?
+        w.named_activate(other)?
+        let _ = w.named_append(id, [location(2)])?
+        let q = w.take_quickfix()
+        assert q.history(.Older, w.named.view_of())
+        assert q.list is .Some(l) && l.entries.len() == 2
+        w.put_quickfix(move q)
+        w.named_delete(other)?
+        assert w.quickfix().newer.is_empty()
+        w.named_unname()?
+        assert w.named_current().is_none() && w.quickfix().list is .Some(l) && l.entries.len() == 2
+        let fresh = w.named_create("Feature B")?
+        assert fresh != id && (try w.named_append(id, [location(4)])).is_err()
+        assert w.named_entries(fresh) is .Some(rows) && rows.is_empty()
+    }
+}
+
+test "named Quickfix checks capacity after deduplication and rolls back failed collection" {
+    provide { std.sys.Host } {
+        let buffers = marrow.buffers.Store.new()
+        let w = Workspace.new(Visit { item: buffers.open("")? })
+        let cap = marrow.quickfix.MAX_ENTRIES
+        assert (try w.named_collect("Review", [location(i) for i in 0..=cap])).is_err()
+        assert w.named_lists().is_empty()
+        let (added, skipped) = w.named_collect("Review", [location(i) for i in 0..cap])?
+        assert added == cap && skipped == 0
+        let .Some(id) = w.named_find("Review") else { assert false; return }
+        let (more, repeats) = w.named_append(id, [location(1)])?
+        assert more == 0 && repeats == 1
+        assert (try w.named_append(id, [location(cap)])).is_err()
+        assert w.named_entries(id) is .Some(rows) && rows.len() == cap
+        assert w.named_current().is_none()
+    }
+}
