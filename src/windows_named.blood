@@ -1,0 +1,161 @@
+namespace marrow.windows
+
+// One canonical collection per instance. History only remembers its ID;
+// each tab materializes a reader for its current list, never a second history.
+priv const MAX_NAMED: u64 = 128
+priv const NAMED_BYTES: u64 = 32 * 1024 * 1024
+
+pub struct NamedInfo { pub id: u64, pub name: str, pub count: u64, pub selected: Option<u64> }
+@derive(Copy)
+pub enum NamedError { Missing, NoList, InvalidName, Duplicate, Limit, Entries, Bytes }
+
+pub fn NamedError.message(e: NamedError) -> str {
+    match e {
+        .Missing => "No such named Quickfix list",
+        .NoList => "No current Quickfix list",
+        .InvalidName => "Use a Quickfix name of 1–256 bytes without control characters",
+        .Duplicate => "Quickfix name already in use",
+        .Limit => "Too many named Quickfix lists (maximum 128)",
+        .Entries => "Quickfix is limited to 4,096 local locations",
+        .Bytes => "Named Quickfix lists are limited to 32 MiB",
+    }
+}
+
+priv fn Workspace.named_index(w: Workspace, id: u64) -> Option<u64> {
+    for i in 0..w.named.len() { if w.named[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Workspace.named_current(w: Workspace) -> Option<u64> { w.quickfix().named_id() }
+
+pub fn Workspace.named_entries(w: Workspace, id: u64) -> Option<view Vec<marrow.quickfix.Entry>> {
+    let index = w.named_index(id)?
+    .Some(w.named[index].entries)
+}
+
+pub fn Workspace.named_lists(w: Workspace) -> Vec<NamedInfo> {
+    let rows: Vec<NamedInfo> = []
+    for item in w.named {
+        let selected: Option<u64> = if item.entries.is_empty() { .None }
+            else { .Some(w.quickfix().named_row(item.id) ?? 0) }
+        rows.push(NamedInfo { id: item.id, name: item.name.clone(), count: item.entries.len(), selected })
+    }
+    move rows
+}
+
+pub fn Workspace.named_find(w: Workspace, name: str) -> Option<u64> {
+    let folded = std.text.lower(name.trim_view())
+    for item in w.named { if std.text.lower(item.name) == folded { return .Some(item.id) } }
+    .None
+}
+
+priv fn valid_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !terminal.has_term_hazard(name) &&
+        !name.contains("\n") && !name.contains("\r") && !name.contains("\t")
+}
+
+priv fn Workspace.validate_name(w: Workspace, name: str, except: Option<u64>) fails { NamedError } {
+    if !valid_name(name) { fail .InvalidName }
+    if w.named_find(name) is .Some(id) && except != .Some(id) { fail .Duplicate }
+}
+
+priv fn total_bytes(entries: [marrow.quickfix.Entry]) -> u64 {
+    let bytes = 0u64
+    for e in entries { bytes += e.captured_bytes() }
+    bytes
+}
+
+priv fn Workspace.check_budget(w: Workspace, entries: [marrow.quickfix.Entry]) fails { NamedError } {
+    let size = total_bytes(entries)
+    for item in w.named { size += total_bytes(item.entries.view_of()) }
+    if size > NAMED_BYTES { fail .Bytes }
+}
+
+pub fn Workspace.named_create(mut w: Workspace, name: str) -> u64 fails { NamedError } {
+    let trimmed = name.trim()
+    w.validate_name(trimmed, .None)?
+    if w.named.len() >= MAX_NAMED || w.next_named == std.u64.MAX { fail .Limit }
+    let id = w.next_named
+    w.next_named += 1
+    w.named.push(SavedList { id, name: move trimmed, entries: [] })
+    id
+}
+
+pub fn Workspace.named_rename(mut w: Workspace, id: u64, name: str) fails { NamedError } {
+    let index = w.named_index(id) ?? fail .Missing
+    let trimmed = name.trim()
+    w.validate_name(trimmed, .Some(id))?
+    w.named[index].name = move trimmed
+}
+
+pub fn Workspace.named_name(mut w: Workspace, name: str) -> u64 fails { NamedError } {
+    if w.named_current() is .Some(id) { w.named_rename(id, name)?; return id }
+    let .Some(list) = w.quickfix().list else { fail .NoList }
+    w.check_budget(list.entries.view_of())?
+    let entries = list.entries.clone()
+    let id = w.named_create(name)?
+    w.named[w.named.len() - 1].entries = move entries
+    w.tabs[w.active_index].quickfix.tag(.Some(id))
+    id
+}
+
+pub fn Workspace.named_activate(mut w: Workspace, id: u64) fails { NamedError } {
+    let index = w.named_index(id) ?? fail .Missing
+    w.tabs[w.active_index].quickfix.activate(w.named[index])
+}
+
+priv fn Workspace.forget_named(mut w: Workspace, id: u64, keep: bool) fails { NamedError } {
+    let index = w.named_index(id) ?? fail .Missing
+    let _ = w.named.try_remove(index)
+    for i in 0..w.tabs.len() { w.tabs[i].quickfix.forget(id, keep && i == w.active_index) }
+}
+
+pub fn Workspace.named_delete(mut w: Workspace, id: u64) fails { NamedError } { w.forget_named(id, false)? }
+pub fn Workspace.named_unname(mut w: Workspace) fails { NamedError } {
+    let id = w.named_current() ?? fail .Missing
+    w.forget_named(id, true)?
+}
+
+@derive(Eq, Hash)
+priv struct EntryKey { priv path: str, priv line: u64, priv column: u64, priv description: str }
+
+priv fn entry_key(e: marrow.quickfix.Entry) -> EntryKey {
+    EntryKey { path: e.path.clone(), line: e.line, column: e.column, description: e.excerpt.clone() }
+}
+
+pub fn Workspace.named_append(mut w: Workspace, id: u64, move entries: Vec<marrow.quickfix.Entry>) -> (u64, u64) fails { NamedError } {
+    let i = w.named_index(id) ?? fail .Missing
+    let seen: Set<EntryKey> = Set.new()
+    for e in w.named[i].entries { let _ = seen.insert(entry_key(e)) }
+    let before = entries.len()
+    let unique: Vec<marrow.quickfix.Entry> = []
+    for e in move entries { if seen.insert(entry_key(e)) { unique.push(move e) } }
+    let added = unique.len()
+    if added == 0 { return (0, before) }
+    if w.named[i].entries.len() + added > marrow.quickfix.MAX_ENTRIES { fail .Entries }
+    w.check_budget(unique.view_of())?
+    for tab in 0..w.tabs.len() { w.tabs[tab].quickfix.named_append(id, unique) }
+    for e in move unique { w.named[i].entries.push(move e) }
+    (added, before - added)
+}
+
+pub fn Workspace.named_collect(mut w: Workspace, name: str, move entries: Vec<marrow.quickfix.Entry>) -> (u64, u64) fails { NamedError } {
+    let id = w.named_create(name)?
+    errdefer { let _ = w.named.try_pop(); w.next_named = id }
+    w.named_append(id, move entries)?
+}
+
+pub fn Workspace.named_remove(mut w: Workspace, row: u64) {
+    let .Some(id) = w.named_current() else { return }
+    let .Some(i) = w.named_index(id) else { return }
+    if w.named[i].entries.try_remove(row).is_none() { return }
+    let remaining = w.named[i].entries.len()
+    for tab in 0..w.tabs.len() { w.tabs[tab].quickfix.named_remove(id, row, remaining) }
+}
+
+// Called after a successful visit, while the originating reader is taken.
+pub fn Workspace.named_relocate(mut w: Workspace, id: u64, moves: [(u64, u64)]) {
+    let .Some(i) = w.named_index(id) else { return }
+    for (row, line) in moves { w.named[i].entries[row].line = line }
+    for tab in 0..w.tabs.len() { w.tabs[tab].quickfix.named_relocate(id, moves) }
+}

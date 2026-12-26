@@ -16,6 +16,7 @@ pub struct Entry {
     pub column: u64 = 0,
     pub captured: Option<str> = .None,
     pub excerpt: str = "",
+    pub transient_excerpt: bool = false,
     pub review: Option<ReviewPin> = .None,
     // A project bookmark pins its canonical spelling, not a future alias.
     pub bookmark: bool = false,
@@ -74,6 +75,7 @@ pub struct Key { pub tab: marrow.windows.TabId, pub list: u64, pub entry: u64 }
 
 pub struct List {
     priv entries: Vec<Entry>,
+    priv named: Option<u64> = .None,
     priv identity: u64,
     priv ids: Vec<u64>,
     priv next_id: u64,
@@ -143,12 +145,7 @@ pub fn List.remove(mut l: List, row: u64) {
     let .Some(entry) = move l.entries.try_remove(row) else { return }
     let _ = l.ids.try_remove(row)
     l.bytes -= entry.captured_bytes()
-    l.current = match l.current {
-        .Visited(at) if at == row => .Gap(row),
-        .Visited(at) if at > row => .Visited(at - 1),
-        .Gap(at) if at > row => .Gap(at - 1),
-        other => other,
-    }
+    l.current = l.current.after_remove(row)
     l.rebuild(std.num.min(row, l.entries.len().saturating_sub(1)))
 }
 
@@ -173,7 +170,7 @@ priv fn List.rebuild(mut l: List, row: u64) {
     l.caret(row)
 }
 
-priv fn Entry.captured_bytes(e: Entry) -> u64 {
+pub fn Entry.captured_bytes(e: Entry) -> u64 {
     e.path.len() + e.label.len() + e.excerpt.len() + (if e.captured is .Some(text) { text.len() } else { 0 }) +
         (if e.review is .Some(pin) { pin.bytes() } else { 0 })
 }
@@ -214,21 +211,36 @@ priv fn projection(entries: [Entry]) -> (marrow.editing.Editor, Vec<marrow.synta
     (marrow.editing.Editor.reader(move text, []), move styles)
 }
 
-/// Owned by a tab, not a document ID. A hidden reader keeps its independent
-/// list, caret and previous editor; it cannot be selected as a workspace item.
+// A history reference never owns a stale copy of a shared list. Only the
+// current reader needs an editor; its position survives history eviction.
+pub enum Archived { Local(List), Named(u64) }
+
+@derive(Copy)
+priv struct Place { priv row: u64 = 0, priv current: Current = .First }
+
 pub struct State {
     pub list: Option<List> = .None,
-    pub older: Vec<List> = [],
-    pub newer: Vec<List> = [],
+    priv older: Vec<Archived> = [],
+    priv newer: Vec<Archived> = [],
+    priv places: Map<u64, Place> = Map.new(),
     pub visible: bool = false,
     pub focused: bool = false,
     pub last_editor: Option<marrow.layout.PaneId> = .None,
     pub epoch: u64 = 0,
 }
 
+priv fn State.archive(mut q: State, forward: bool) {
+    let .Some(old) = move q.list.take() else { return }
+    let saved: Archived = if old.named is .Some(id) {
+        q.places.insert(id, Place { row: old.row(), current: old.current })
+        .Named(id)
+    } else { .Local(move old) }
+    if forward { q.newer.push(move saved) } else { q.older.push(move saved) }
+}
+
 pub fn State.pin(mut q: State, move entries: Vec<Entry>) {
     q.newer.clear()
-    if move q.list.take() is .Some(old) && !old.entries.is_empty() { q.older.push(move old) }
+    q.archive(false)
     q.epoch += 1
     q.list = .Some(List.new(move entries, q.epoch))
     q.trim_history()
@@ -237,14 +249,15 @@ pub fn State.pin(mut q: State, move entries: Vec<Entry>) {
 @derive(Copy)
 pub enum History { Older, Newer, Swap }
 
-pub fn State.history(mut q: State, how: History) -> bool {
+pub fn State.history(mut q: State, how: History, lists: [marrow.windows.SavedList]) -> bool {
     let next = if how is .Newer { q.newer.try_pop() } else { q.older.try_pop() }
-    let .Some(list) = move next else { return false }
-    if move q.list.take() is .Some(old) {
-        if how is .Older { q.newer.push(move old) } else { q.older.push(move old) }
-    }
-    q.list = .Some(move list)
+    let .Some(saved) = move next else { return false }
+    q.archive(how is .Older)
     q.epoch += 1
+    match move saved {
+        .Local(list) => q.list = .Some(move list),
+        .Named(id) => for item in lists { if item.id == id { q.load_named(item); break } },
+    }
     q.trim_history()
     true
 }
@@ -252,13 +265,12 @@ pub fn State.history(mut q: State, how: History) -> bool {
 priv fn State.trim_history(mut q: State) {
     let total = 0u64
     let bytes = 0u64
-    for list in q.older { total += list.entries.len(); bytes += list.bytes }
-    for list in q.newer { total += list.entries.len(); bytes += list.bytes }
+    for saved in q.older { if saved is .Local(list) { total += list.entries.len(); bytes += list.bytes } }
+    for saved in q.newer { if saved is .Local(list) { total += list.entries.len(); bytes += list.bytes } }
     while q.older.len() + q.newer.len() > MAX_HISTORY || total > MAX_HISTORY_ENTRIES || bytes > MAX_HISTORY_BYTES {
         let removed = if q.older.is_empty() { q.newer.try_remove(0) } else { q.older.try_remove(0) }
-        let .Some(list) = move removed else { break }
-        total -= list.entries.len()
-        bytes -= list.bytes
+        let .Some(saved) = move removed else { break }
+        if saved is .Local(list) { total -= list.entries.len(); bytes -= list.bytes }
     }
 }
 
@@ -274,3 +286,102 @@ pub fn List.append(mut l: List, move entries: Vec<Entry>) {
     }
     l.rebuild(row)
 }
+
+pub fn State.named_id(q: State) -> Option<u64> {
+    if q.list is .Some(list) { list.named } else { .None }
+}
+
+pub fn State.named_row(q: State, id: u64) -> Option<u64> {
+    if q.list is .Some(list) && list.named == .Some(id) { return .Some(list.row()) }
+    let place = q.places.get_view(id)?
+    .Some(place.row)
+}
+
+pub fn State.remember(mut q: State, id: u64, row: u64) {
+    q.places.insert(id, Place { row })
+}
+
+pub fn State.tag(mut q: State, id: Option<u64>) {
+    if move q.list.take() is .Some(list) {
+        list.named = id
+        q.list = .Some(move list)
+    }
+}
+
+priv fn State.load_named(mut q: State, item: marrow.windows.SavedList) {
+    let list = List.new(item.entries.clone(), q.epoch)
+    list.named = .Some(item.id)
+    if q.places.remove(item.id) is .Some(place) {
+        list.caret(place.row)
+        list.current = place.current
+    }
+    if item.entries.is_empty() { q.visible = false; q.focused = false }
+    q.list = .Some(move list)
+}
+
+pub fn State.activate(mut q: State, item: marrow.windows.SavedList) {
+    if q.named_id() == .Some(item.id) { return }
+    q.newer.clear()
+    q.archive(false)
+    q.epoch += 1
+    q.load_named(item)
+    q.trim_history()
+}
+
+pub fn State.forget(mut q: State, id: u64, keep: bool) {
+    q.older.retain(|saved| !(saved is .Named(n) && n == id))
+    q.newer.retain(|saved| !(saved is .Named(n) && n == id))
+    let _ = q.places.remove(id)
+    if q.named_id() != .Some(id) { return }
+    q.epoch += 1
+    if keep && q.list is .Some(list) && !list.entries.is_empty() { q.tag(.None) }
+    else { q.list = .None; q.visible = false; q.focused = false }
+}
+
+priv fn Current.after_remove(current: Current, row: u64) -> Current {
+    match current {
+        .Visited(at) if at == row => .Gap(row),
+        .Visited(at) if at > row => .Visited(at - 1),
+        .Gap(at) if at > row => .Gap(at - 1),
+        other => other,
+    }
+}
+
+// Removal changes the row of later entries, not the identity each tab
+// selected. The visit marker (used by ]q) is separate from the reader caret.
+pub fn State.named_remove(mut q: State, id: u64, row: u64, remaining: u64) {
+    if q.named_id() == .Some(id) {
+        if move q.list.take() is .Some(list) {
+            let at = list.row()
+            list.remove(row)
+            if at != row { list.caret(if at > row { at - 1 } else { at }) }
+            q.epoch += 1
+            q.list = .Some(move list)
+            if remaining == 0 { q.visible = false; q.focused = false }
+        }
+    } else if q.places.remove(id) is .Some(place) {
+        let at = if place.row > row { place.row - 1 } else { std.num.min(place.row, remaining.saturating_sub(1)) }
+        q.places.insert(id, Place { row: at, current: place.current.after_remove(row) })
+    }
+}
+
+pub fn State.named_append(mut q: State, id: u64, entries: Vec<Entry>) {
+    if q.named_id() != .Some(id) { return }
+    if move q.list.take() is .Some(list) {
+        list.append(entries.clone())
+        q.epoch += 1
+        q.list = .Some(move list)
+    }
+}
+
+pub fn State.named_relocate(mut q: State, id: u64, moves: [(u64, u64)]) {
+    if q.named_id() != .Some(id) { return }
+    if move q.list.take() is .Some(list) {
+        for (row, line) in moves { list.entries[row].line = line }
+        let row = list.row()
+        list.rebuild(row)
+        q.epoch += 1
+        q.list = .Some(move list)
+    }
+}
+pub fn State.new() -> State { State {} }
