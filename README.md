@@ -347,6 +347,32 @@ Use `:term` or `:terminal` for a **fresh** shell in Marrow’s launch directory,
 
 Ctrl-\ then Ctrl-Q checks for unsaved buffers before quitting. Multiline terminal paste requires separate confirmation. Views of a job share one viewport. The outer terminal uses Blood’s `terminal` package; [embedded terminals](docs/SHELL.md) use `pty` and `vt`.
 
+## Local agent control
+
+For agents, the [Marrow skill](.agents/skills/marrow/SKILL.md) covers choosing the right editor, inspecting live code and leading a repository tour. To use it across projects, copy `.agents/skills/marrow/` into your agent’s skills directory.
+
+Start `marrow --listen FILE` to let other processes running as your OS user inspect unsaved source text and guide navigation. This is **off by default**. Set `listen = true` in `$XDG_CONFIG_HOME/marrow/config.toml` (default `~/.config/marrow/config.toml`) to enable it for ordinary launches. `--no-listen` overrides the setting. No network listener, simulated keystrokes, arbitrary commands or text edits are exposed.
+
+Use `marrow ctl list` to see instance IDs, projects and current files. Other commands prefer `--instance ID`, then `MARROW_SOCKET` (set in embedded shells), then the only live editor. An unavailable explicit target or multiple candidates is an error. Each instance has a private Unix socket under `$XDG_RUNTIME_DIR/marrow/ctl`, falling back to the Marrow state directory when no absolute runtime directory is set. Both peers check the OS user. Don't enable this if other programs running as you shouldn't see unsaved documents.
+
+From another shell, with one listening editor:
+
+```sh
+marrow ctl context
+marrow ctl navigate src/main.blood 3 1
+marrow ctl vsplit src/frontend.blood 1
+marrow ctl layout
+printf '%s\n' '[{"path":"src/main.blood","line":3,"column":1,"description":"Start with the command line"}]' | marrow ctl quickfix set
+marrow ctl quickfix inspect
+```
+
+1. `context [BUFFER]` returns live source text, mode, revision, dirty state, cursor, selection, visible logical lines for the active document and changed blocks relative to the last saved baseline, including removed text. Offsets and half-open spans use UTF-8 bytes. `layout` lists document buffers and window, tab and buffer IDs. Generated buffers and Pi drafts are not source text. Context is limited to 1 MiB per side and 100,000 lines.
+2. `navigate`, `split` (below), `vsplit` (right) and `tab` take `PATH [LINE [COLUMN]]`. Coordinates are one-based lines and UTF-8 byte columns, defaulting to 1:1. Relative paths start at the **editor’s launch directory**. New opens require regular files up to 4 MiB. `focus window ID` and `focus tab ID` use layout IDs. `scroll top|center|bottom [LINE]` positions a line without moving the caret, subject to normal caret visibility and scroll margins.
+3. `quickfix set` and `quickfix append` read an array like the example from stdin. Set preserves the preceding list in the tab’s normal history. Neither takes focus. Use Ctrl-Q to show the list or `]q` to step through it. `quickfix inspect` reports entries and the selected row. Open sources supply line evidence for later visits; unopened sources use coordinates only.
+4. Inspection works during editing. Actions require an idle Normal document; a busy editor rejects the request rather than scheduling a jump. Commands print JSON on success and report errors on stderr. The encoded request limit is 256 KiB and replies are capped at 8 MiB. A timeout does not guarantee the action failed; inspect before retrying.
+
+See the [two-instance PTY test](scripts/control-pty.py). For a file literally named `ctl`, use `marrow -- ctl`.
+
 ## Pi Roam
 
 Pi is optional. Follow the [Roam setup](docs/roam.md) and put Node on PATH. Set `MARROW_ROAM_BRIDGE` to the absolute path of a trusted [bridge script](roam/bridge.mjs). Ordinary startup does not launch it. Use `marrow --agent` or `:pi` (Space Space p) to start or return to Pi. `:pi ID` attaches to a Roam session without sending.

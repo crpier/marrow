@@ -247,6 +247,28 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 ### Pi integration
 
+**Agent-guided repository tours — [initial implementation](../README.md#local-agent-control).** Expose actions an agent can use in a running Marrow session while explaining a repository. The agent can build an ordered Quickfix list for the user to explore at their own pace or move the caret directly to the code under discussion as the explanation unfolds. These are separate actions: a live jump need not create a list. **Agreed target:** Connected agents may move the caret freely as they explain, without a follow mode or per-jump confirmation.
+
+**Agreed target — navigation while editing.** Execute agent navigation immediately when the editor is in Normal mode with no pending operator, picker or prompt. Otherwise reject it with the reason, including in Insert and Visual modes. Never queue a jump: it could redirect typing or interrupt the user later. Read-only inspection remains available in every mode.
+
+**Decision — no buffer editing through agent control.** Agents can guide the user through code, not change buffer text. Do not expose text edits indirectly through simulated input or arbitrary editor commands.
+
+**Agreed target — inspect live buffers.** Report the text the user sees, whether the buffer has unsaved changes and where those changes are. Do not substitute disk text. An agent that wants the saved version can read the file directly.
+
+**Agreed target — windows and tabs.** Agents can list tabs, windows and their buffers, focus a window or tab, open a file in a horizontal or vertical split or a new tab, and scroll or center a location without moving the caret. For example, show a caller and its implementation side by side. Leave closing windows or tabs and rearranging existing layouts out of the initial controls.
+
+**Agreed target — agent Quickfix actions.** Set creates a new list in the tab and retains the previous list in normal Quickfix history. Append adds locations to the current list as the agent discovers them. Inspect returns the current list and selected entry. Each location can carry a custom description explaining why it matters in the walkthrough.
+
+**Deferred proposal — [named Quickfix lists](https://github.com/crpier/marrow/issues/19).** A name could help users return to a repository walkthrough after pinning other results. Whether names label history entries or retain lists independently needs separate design.
+
+**Open proposal — [editor highlights first](https://github.com/crpier/marrow/issues/18).** The preference is to let users temporarily highlight code ranges with optional annotations for their own reading before exposing the same feature to agents guiding a tour. The interaction and lifetime are open.
+
+**Deferred — event subscriptions.** Keep the initial interface request-response only. Agents can inspect current state on demand without the complexity of maintaining a live event stream.
+
+**Agreed target — control socket availability.** Configure the default in user settings and allow a per-launch CLI override in either direction. The user wants control enabled by default on their machine. Use a private Unix socket restricted to the same OS user, with no network listener.
+
+**Agreed target — instance selection.** Give each running Marrow instance a unique ID and its own local Unix socket. `marrow ctl list` shows live IDs, project paths and current files. For actions, prefer an explicit `--instance ID`, then `MARROW_SOCKET` inherited by processes Marrow launches. If the selected target is gone, fail rather than redirect. With neither selector, use the sole live instance or report that none are running; if several are running, list them and require a choice. Never guess from cwd: two editors can share a checkout. A Roam attachment can provide the instance ID directly to the agent.
+
 **Wanted — two-way editor interaction.** The agent should know when Marrow is connected and be able to explain selected code in the editor, for example by placing temporary markers or opening related code in multiple splits. In reverse, one Visual shortcut should add a compact source annotation to the prompt without sending. Visual `Space Space a` already captures unsaved text in Marrow’s local draft, not in Roam’s own composer.
 
 **Requirement — one integrated interface.** Separate application windows side by side are not the desired workflow. Keep both applications independently usable. The user cares about having Marrow’s editing experience for prompts, not which application hosts the prompt. Either direction should allow composing with Marrow.

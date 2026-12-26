@@ -1,0 +1,185 @@
+namespace marrow.frontend
+
+// Keep socket work bounded per frame. Never wait for a client to read or
+// finish a request. Discard partial frames and slow clients on timeout.
+priv linear struct Control {
+    priv listener: Option<std.os.Fd> = .None,
+    priv client: Option<std.os.Fd> = .None,
+    priv deadline: u64 = 0,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv output: str = "",
+    priv sent: u64 = 0,
+}
+
+priv fn Control.disconnect(mut c: Control) needs { std.os.Libc } {
+    if move c.client.take() is .Some(fd) { std.os.close_quiet(move fd) }
+    c.input.clear()
+    c.output = ""
+    c.sent = 0
+}
+
+pub fn Control.close(move c: Control, path: str) needs { std.os.Libc } {
+    let Control { client, listener, .. } = move c
+    if move client is .Some(fd) { std.os.close_quiet(move fd) }
+    if move listener is .Some(fd) {
+        std.os.close_quiet(move fd)
+        std.os.unlink_quiet(path)
+    }
+}
+
+pub fn Control.tick(mut c: Control, mut s: Session, t: TerminalUi, now: u64) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if c.client.is_some() && now >= c.deadline { c.disconnect() }
+    try {
+        if c.client.is_none() {
+            let .Some(listener) = c.listener else { return false }
+            let fd = std.os.unix_accept(listener)?
+            if move std.mem.replace(mut c.client, .Some(move fd)) is .Some(old) { std.os.close_quiet(move old) }
+            c.deadline = now + 2_000_000_000
+            let .Some(peer) = c.client else { return false }
+            std.os.set_nonblocking(peer)?
+            if s.usage.uid != .Some(std.os.unix_peer(peer)?.uid()) { c.disconnect(); return false }
+        }
+        let .Some(fd) = c.client else { return false }
+        if !c.output.is_empty() {
+            let bytes: [u8] = c.output
+            c.sent += std.os.send(fd, bytes[c.sent..c.output.len()])?
+            if c.sent == c.output.len() { c.disconnect() }
+            return false
+        }
+        let chunk: [u8; 16384] = [0; 16384]
+        let n = std.os.recv(fd, mut chunk)?
+        if n == 0 || c.input.len()+n > marrow.control.REQUEST_LIMIT { c.disconnect(); return false }
+        c.input.push_bytes(chunk[0..n])
+        if chunk[n-1] != '\n' { return false }
+        let reply = try {
+            let args = std.json.decode<Vec<str>>(c.input.to_str()?)?
+            s.control(t, args.view_of(), now)?
+        } catch {
+            marrow.control.Problem { message, .. } => marrow.control.failure(message),
+            std.json.Bad { .. } | std.Malformed { .. } => marrow.control.failure("invalid control request"),
+        }
+        if reply.len() >= marrow.control.RESPONSE_LIMIT { reply = marrow.control.failure("response too large") }
+        reply.push("\n")
+        c.output = move reply
+        true
+    } catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => false,
+        std.os.Errno { .. } => { c.disconnect(); false },
+    }
+}
+
+priv fn Session.control(mut s: Session, t: TerminalUi, args: [str], now: u64) -> str needs { std.sys.Fs } fails { marrow.control.Problem } {
+    if args.len == 1 && args[0] == "info" {
+        let path = if s.buffers.get(s.active.id) is .Some(b) { b.path().to_owned() } else { "" }
+        let name = std.path.file_name(t.config.socket) ?? ""
+        let id = name[0..name.len()-5]
+        let project = try { s.project_facts(t.launch_dir).local_directory()? } catch { marrow.project.Error { .. } => t.launch_dir.clone() }
+        return "{\"id\":\"$id\",\"project\":${std.json.encode<str>(project)},\"path\":${std.json.encode<str>(path)}}"
+    }
+    if args.len == 0 { fail marrow.control.problem("missing action") }
+    let action = args[0]
+    if action == "context" && args.len <= 2 {
+        if args.len == 1 { return s.control_context(t, s.active.id)? }
+        let number = control_number(args[1])?
+        for id in s.buffers.open_ids() { if id.number() == number { return s.control_context(t, id)? } }
+        fail marrow.control.problem("unknown buffer")
+    }
+    if action == "layout" && args.len == 1 { return s.control_layout() }
+    if action == "quickfix" && args.len == 2 && args[1] == "inspect" { return s.control_list() }
+    if s.document_mode() != .Normal { fail marrow.control.problem("cannot navigate in ${s.document_mode().name()} mode") }
+    if s.buffers.get(s.active.id) is .Some(b) && !b.editor().pending().is_empty() { fail marrow.control.problem("pending editor command") }
+    if !s.ordinary_document() || !s.idle_document(t) || s.close_ui.draining || s.picker.registers.is_some() {
+        fail marrow.control.problem("editor busy: focus an idle Normal document")
+    }
+    if action == "quickfix" && args.len == 3 && args[1] is "set" | "append" {
+        s.control_pin(t, args[2], args[1] == "append")?
+    } else if action == "focus" && args.len == 3 && args[1] is "tab" | "window" {
+        s.control_focus(args[1], control_number(args[2])?)?
+    } else if action == "scroll" && (args.len == 2 || args.len == 3) {
+        let place: marrow.view.Placement = match args[1] {
+            "top" => .Top, "center" => .Center, "bottom" => .Bottom,
+            _ => fail marrow.control.problem("expected top, center or bottom"),
+        }
+        let row = if args.len == 3 { control_number(args[2])? } else { 0 }
+        let anchor = if args.len == 2 { s.document_cursor() } else { s.control_offset(s.active.id, row, 1)? }
+        s.position_viewport(t, place, .None, false, now, .Some(anchor))
+    } else if action is "navigate" | "split" | "vsplit" | "tab" && args.len >= 2 && args.len <= 4 {
+        let line = if args.len >= 3 { control_number(args[2])? } else { 1u64 }
+        let column = if args.len == 4 { control_number(args[3])? } else { 1u64 }
+        let path = control_path(t, args[1])?
+        s.control_open(t, action, path, line, column, now)?
+    } else { fail marrow.control.problem("unknown action or invalid arguments") }
+    "{\"ok\":true}"
+}
+
+priv fn control_number(word: str) -> u64 fails { marrow.control.Problem } {
+    try { std.num.parse_u64(word)? } catch { _ => fail marrow.control.problem("expected unsigned integer") }
+}
+
+priv fn control_path(t: TerminalUi, path: str) -> str fails { marrow.control.Problem } {
+    if path.is_empty() || terminal.has_term_hazard(path) || marrow.web.looks_like_url(path) || path.contains("\n") {
+        fail marrow.control.problem("expected a local file path")
+    }
+    std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(t.launch_dir, path) })
+}
+
+pub fn Session.control_offset(s: Session, id: marrow.buffers.Id, line: u64, column: u64) -> u64 fails { marrow.control.Problem } {
+    let .Some(b) = s.buffers.get(id) else { fail marrow.control.problem("missing document") }
+    if b.read_only() || b.pi_private() || line == 0 || column == 0 { fail marrow.control.problem("expected a document and one-based coordinates") }
+    let text = b.editor().source()
+    let .Some(row) = text.line(line-1) else { fail marrow.control.problem("line out of range") }
+    if column-1 > row.end-row.start || (row.end > row.start && column-1 == row.end-row.start) { fail marrow.control.problem("column out of range") }
+    let at = row.start + (column-1)
+    if !text.is_boundary(at) || text.caret(at, false) != at { fail marrow.control.problem("not a grapheme boundary") }
+    at
+}
+
+priv fn Session.control_open(mut s: Session, t: TerminalUi, action: str, path: str, line: u64, column: u64, now: u64)
+    needs { std.sys.Fs } fails { marrow.control.Problem } {
+    let existing = s.buffers.by_path(path)
+    let id = if existing is .Some(open) { open } else {
+        let .Some(st) = regular_entry(path) else { fail marrow.control.problem("file unavailable") }
+        if st.len > 4*1024*1024 { fail marrow.control.problem("expected regular file up to 4 MiB") }
+        open_saved(mut s.buffers, s.navigation, path) ?? fail marrow.control.problem("cannot open file or file changed")
+    }
+
+    let offset = try { s.control_offset(id, line, column)? } catch {
+        e => { if existing.is_none() { let _ = s.buffers.close(id, false) }; fail e },
+    }
+    s.bind_navigation(id)
+    let origin = s.here()
+    let same = id == s.active.id
+    if action == "navigate" { s.select(id) }
+    else {
+        s.prepare_workspace()
+        if action == "tab" {
+            if s.workspace.new_tab(s.resumed_visit(id)) is .Err(reason) {
+                if existing.is_none() { s.release_buffer(id, false) }
+                fail marrow.control.problem(reason.message())
+            }
+            s.activate_document()
+            s.record_jump(origin)
+        } else if !s.split_loaded(id, if action == "split" { .Rows } else { .Columns }, document_body(t), now) {
+            fail marrow.control.problem("cannot split window")
+        }
+    }
+    let _ = s.buffers.jump_to(id, offset)
+    if same { s.record_jump(origin) }
+    s.position_viewport(t, .Center, .None, false, now, .Some(offset))
+}
+
+priv fn Session.control_focus(mut s: Session, kind: str, number: u64) fails { marrow.control.Problem } {
+    for tab in s.workspace.tab_ids() {
+        let .Some(snapshot) = s.workspace.snapshot_tab(tab) else { continue }
+        for (pane, _) in snapshot.windows {
+            if kind == "tab" && (tab.number() != number || snapshot.active != .Some(pane)) { continue }
+            if kind == "window" && pane.value != number { continue }
+            s.prepare_workspace()
+            let _ = s.workspace.focus_tab(tab)
+            let _ = s.workspace.focus(pane)
+            s.activate_document()
+            return
+        }
+    }
+    fail marrow.control.problem("unknown tab or window")
+}

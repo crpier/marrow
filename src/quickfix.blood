@@ -76,6 +76,7 @@ pub struct List {
     priv entries: Vec<Entry>,
     priv identity: u64,
     priv ids: Vec<u64>,
+    priv next_id: u64,
     priv current: Current = .First,
     pub editor: marrow.editing.Editor,
     pub viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
@@ -93,7 +94,7 @@ pub fn List.new(move entries: Vec<Entry>, identity: u64 = 0) -> List {
     let bytes = editor.source().len()
     for e in entries { bytes += e.captured_bytes() }
     let ids = [row for row in 0..entries.len()]
-    List { entries: move entries, identity, ids: move ids, editor: move editor, paint: move paint, bytes }
+    List { next_id: entries.len(), entries: move entries, identity, ids: move ids, editor: move editor, paint: move paint, bytes }
 }
 
 pub fn List.find(l: List, key: Key) -> Option<u64> {
@@ -259,4 +260,17 @@ priv fn State.trim_history(mut q: State) {
         total -= list.entries.len()
         bytes -= list.bytes
     }
+}
+
+// New rows must never reuse the identity of a deleted tail row: a resumed
+// picker may still refer to the former entry.
+pub fn List.append(mut l: List, move entries: Vec<Entry>) {
+    let row = l.row()
+    Vec.drain_with(move entries) { move e =>
+        l.bytes += e.captured_bytes()
+        l.ids.push(l.next_id)
+        l.next_id += 1
+        l.entries.push(move e)
+    }
+    l.rebuild(row)
 }

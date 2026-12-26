@@ -1,12 +1,13 @@
 namespace marrow
 
-priv const USAGE: str = "usage: marrow [--theme PATH] [--] [FILE|URL]\n       marrow [--theme PATH] --last-file\n       marrow [--theme PATH] --restore\n       marrow [--theme PATH] --agent\n       marrow --replay SCRIPT < input.txt"
+priv const USAGE: str = "usage: marrow ctl [--instance ID] ACTION [ARGS...]\n       marrow [--listen|--no-listen] [--theme PATH] [--] [FILE|URL]\n       marrow [--theme PATH] --last-file\n       marrow [--theme PATH] --restore\n       marrow [--theme PATH] --agent\n       marrow --replay SCRIPT < input.txt"
 
 priv struct Launch {
     priv path: str = "",
     priv last_file: bool = false,
     priv restore: bool = false,
     priv agent: bool = false,
+    priv listen: Option<bool> = .None,
     priv help: bool = false,
 }
 
@@ -17,6 +18,7 @@ priv fn launch_options(args: [str]) -> Option<Launch> {
     for arg in args {
         if options && arg == "--" { options = false }
         else if options && (arg == "--help" || arg == "-h") { launch.help = true }
+        else if options && (arg == "--listen" || arg == "--no-listen") && launch.listen.is_none() { launch.listen = .Some(arg == "--listen") }
         else if options && arg == "--agent" && !launch.agent { launch.agent = true }
         else if options && arg == "--last-file" && !launch.last_file { launch.last_file = true }
         else if options && arg == "--restore" && !launch.restore { launch.restore = true }
@@ -40,6 +42,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             std.Malformed { .. } => return error("argument is not UTF-8"),
         }
         args.push(move utf8)
+    }
+    if !args.is_empty() && args[0] == "ctl" {
+        provide { std.os.Libc, marrow.usage.OwnerSys } {
+            return try {
+                let reply = marrow.control.cli(args.view_of()[1..args.len()], marrow.usage.OwnerSys.effective_uid())?
+                std.sys.Stdio.write_out("$reply\n")?
+                0
+            } catch {
+                marrow.control.Problem { message, .. } => error(message),
+                std.sys.IoError { .. } => error("cannot write reply"),
+            }
+        }
     }
     // Parse explicit replay first: its operand is never an option (or a file).
     if args.len() > 0 && args[0] == "--replay" {
@@ -65,7 +79,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         try {
             let startup: marrow.frontend.Startup = if launch.agent { .Agent } else if launch.last_file { .LastFile }
                 else if launch.restore { .Restore } else { .Document }
-            marrow.frontend.run_startup(launch.path, parsed.path, startup, .Some(marrow.usage.OwnerSys.effective_uid()))?
+            marrow.frontend.run_startup(launch.path, parsed.path, startup, .Some(marrow.usage.OwnerSys.effective_uid()), launch.listen)?
             0
         } catch {
             marrow.frontend.Error.Open(message) | marrow.frontend.Error.Config(message) => error(message),

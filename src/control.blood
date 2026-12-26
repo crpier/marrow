@@ -1,0 +1,117 @@
+namespace marrow.control
+
+// One newline-terminated JSON request and reply per connection. The client
+// never retries an action: a lost response doesn't imply it wasn't applied.
+pub const REQUEST_LIMIT: u64 = 256 * 1024
+pub const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024
+pub struct Problem { pub message: str, pub gone: bool = false }
+pub fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+pub fn failure(message: str) -> str { "{\"error\":${std.json.encode<str>(message)}}" }
+
+pub fn directory(uid: u32, create: bool) -> str needs { std.sys.Env, std.os.Libc } fails { Problem } {
+    let root = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !root.starts_with("/") { root = marrow.history.state_root() ?? fail problem("no runtime or state directory") }
+    try {
+        let .Some(dir) = move marrow.workspace.open_state_child(root, "ctl", create)? else { return "" }
+        defer std.os.DirFd.close_quiet(move dir)
+        let st = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        if std.sys.stat_uid(st) != uid || std.sys.stat_meta(st).mode & 0o077u16 != 0 { fail problem("unsafe control directory") }
+        std.path.join(root, "marrow/ctl")
+    } catch { _ => fail problem("cannot access private control directory") }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 40 { return false }
+    for i in 0..id.len() { let c = id.byte(i); if c != '-' && (c < '0' || c > '9') { return false } }
+    true
+}
+
+pub fn listen(path: str) -> std.os.Fd from {} needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_listen_with_mode(path, 8, 0o600)?
+    errdefer std.os.close_quiet(move fd)
+    errdefer std.os.unlink_quiet(path)
+    std.os.set_nonblocking(fd)?
+    move fd
+}
+
+priv fn exchange(path: str, uid: u32, request: str) -> str needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+    if request.len() > REQUEST_LIMIT { fail problem("request too large") }
+    try {
+        let fd = try { std.os.unix_connect_nonblocking(path)? } catch {
+            std.os.Errno { code } if code == std.os.ENOENT || code == std.os.ECONNREFUSED =>
+                fail Problem { message: "cannot communicate with editor: instance gone", gone: true },
+            _ => ?,
+        }
+        defer std.os.close_quiet(move fd)
+        if std.os.unix_peer(fd)?.uid() != uid { fail problem("wrong socket owner") }
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        let sent = 0u64
+        let reply = std.bytes.Bytes.new()
+        let chunk: [u8; 16384] = [0; 16384]
+        while std.sys.Clock.now() < deadline {
+            try {
+                if sent < request.len() {
+                    let bytes: [u8] = request
+                    sent += std.os.send(fd, bytes[sent..request.len()])?
+                } else {
+                    let n = std.os.recv(fd, mut chunk)?
+                    if n == 0 || reply.len() + n > RESPONSE_LIMIT { fail problem("incomplete or oversized reply") }
+                    reply.push_bytes(chunk[0..n])
+                    if chunk[n-1] == '\n' { return reply.to_str()?.trim() }
+                }
+            } catch {
+                std.os.Errno { code } if code == std.os.EAGAIN => std.sys.Clock.sleep(std.time.millis(2)),
+                _ => ?,
+            }
+        }
+        fail problem("editor timed out; action may have been applied")
+    } catch {
+        std.os.Errno { .. } | std.Malformed { .. } => fail problem("cannot communicate with editor"),
+        _ => ?,
+    }
+}
+
+pub fn cli(args: [str], uid: u32) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Problem } {
+    let dir = directory(uid, false)?
+    let listing = args.len == 1 && args[0] == "list"
+    let start = 0u64
+    let path = std.sys.Env.var("MARROW_SOCKET")
+    if args.len > 0 && args[0] == "--instance" {
+        if args.len < 3 || !valid_id(args[1]) { fail problem("expected --instance ID ACTION") }
+        path = .Some("$dir/${args[1]}.sock")
+        start = 2
+    }
+    if start == args.len { fail problem("expected a control action or list") }
+    if listing || path.is_none() {
+        let rows: Vec<str> = []
+        if !dir.is_empty() {
+            let files = try { std.sys.Fs.list(dir)? } catch { _ => fail problem("cannot list instances") }
+            for file in files {
+                if !file.name.ends_with(".sock") || !valid_id(file.name[0..file.name.len()-5]) { continue }
+                let socket = std.path.join(dir, file.name)
+                let row = try { exchange(socket, uid, "[\"info\"]\n")? } catch {
+                    Problem { gone: true, .. } => continue,
+                    // A busy or slow editor must not make another instance
+                    // look like the sole target of an unqualified action.
+                    e => fail problem("cannot identify $socket: ${e.message}; use --instance ID"),
+                }
+                rows.push(move row)
+                path = .Some(move socket)
+            }
+        }
+        let all = "[${std.text.join(rows, ",")}]"
+        if listing { return move all }
+        if rows.len() > 1 { fail problem("multiple editors; use --instance ID: $all") }
+    }
+    let .Some(target) = path else { fail problem("no running editors") }
+    if dir.is_empty() || !target.starts_with("$dir/") || !target.ends_with(".sock") || target.len() <= dir.len()+6 ||
+        !valid_id(target[dir.len()+1..target.len()-5]) { fail problem("invalid editor socket") }
+    let words = [args[i].clone() for i in start..args.len]
+    if words.len() == 2 && words[0] == "quickfix" && words[1] is "set" | "append" {
+        let data = try { std.sys.Stdio.read_all_bytes(REQUEST_LIMIT)?.to_str()? } catch { _ => fail problem("expected bounded UTF-8 JSON on stdin") }
+        words.push(move data)
+    }
+    let reply = exchange(target, uid, "${std.json.encode<Vec<str>>(words)}\n")?
+    if reply.starts_with("{\"error\":") { fail problem(reply) }
+    move reply
+}

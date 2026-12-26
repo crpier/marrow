@@ -1,0 +1,72 @@
+namespace marrow.frontend
+
+@derive(Copy, std.Json)
+priv struct ControlSpan { priv start: u64, priv end: u64 }
+@derive(std.Json)
+priv struct ControlChange { priv live: ControlSpan, priv saved: ControlSpan, priv removed: str }
+@derive(std.Json)
+priv struct ControlContext {
+    priv buffer: u64, priv path: str, priv mode: str, priv revision: u64, priv dirty: bool,
+    priv line: u64, priv column: u64, priv cursor: u64, priv selection: Vec<ControlSpan>,
+    priv visible: Option<ControlSpan>, priv changes: Vec<ControlChange>, priv text: str,
+}
+
+pub fn Session.control_context(s: Session, t: TerminalUi, id: marrow.buffers.Id) -> str fails { marrow.control.Problem } {
+    let .Some(b) = s.buffers.get(id) else { fail marrow.control.problem("unknown buffer") }
+    if b.pi_private() || b.read_only() { fail marrow.control.problem("not a source buffer") }
+    let editor = b.editor()
+    let source = editor.source()
+    let saved: view str = b.saved_baseline() ?? ""
+    if source.len() > 1024*1024 || saved.len() > 1024*1024 || source.line_count() > 100000 {
+        fail marrow.control.problem("context exceeds 1 MiB or 100000 lines")
+    }
+    let text = editor.text()
+    let changes: Vec<ControlChange> = []
+    if b.dirty() {
+        let baseline = saved.to_owned()
+        try {
+            for (live, old) in marrow.buffers.changed_spans(text, baseline)? {
+                changes.push(ControlChange { live: ControlSpan { start: live.start, end: live.end },
+                    saved: ControlSpan { start: old.start, end: old.end }, removed: baseline[old.start..old.end].clone() })
+            }
+        } catch { e => fail marrow.control.problem(e.message()) }
+    }
+    let visible: Option<ControlSpan> = .None
+    if id == s.active.id && s.document_area(t) is .Some(area) {
+        let first = s.active.viewport.first_line()
+        let end = first
+        let wrap = document_wrap(s.workspace.wrap_setting(), b, false)
+        while end < source.line_count() && s.active.viewport.mark_row(source, end, area.height, wrap, .Some(editor.verbatim())).is_some() { end += 1 }
+        visible = .Some(ControlSpan { start: source.line_start(first) ?? 0, end: source.line_start(end) ?? source.len() })
+    }
+    let cursor = editor.cursor()
+    let row = source.line_of(cursor)
+    let selection = [ControlSpan { start: span.start, end: span.end } for span in editor.selected_spans()]
+    std.json.encode<ControlContext>(ControlContext { buffer: id.number(), path: b.path().to_owned(), mode: editor.mode().name(),
+        revision: b.revision(), dirty: b.dirty(), line: row+1, column: cursor+1-(source.line_start(row) ?? 0), cursor,
+        selection: move selection, visible, changes: move changes, text: move text })
+}
+
+@derive(Copy, std.Json)
+priv struct ControlWindow { priv tab: u64, priv window: u64, priv buffer: u64, priv active: bool }
+@derive(std.Json)
+priv struct ControlBuffer { priv buffer: u64, priv path: str, priv dirty: bool }
+@derive(std.Json)
+priv struct ControlLayout { priv windows: Vec<ControlWindow>, priv buffers: Vec<ControlBuffer> }
+
+pub fn Session.control_layout(s: Session) -> str {
+    let layout = ControlLayout { windows: [], buffers: [] }
+    for id in s.buffers.open_ids() {
+        if s.buffers.get(id) is .Some(b) && !b.pi_private() && !b.read_only() {
+            layout.buffers.push(ControlBuffer { buffer: id.number(), path: b.path().to_owned(), dirty: b.dirty() })
+        }
+    }
+    for tab in s.workspace.tab_ids() {
+        if s.workspace.snapshot_tab(tab) is .Some(snapshot) {
+            for (pane, visit) in snapshot.windows {
+                layout.windows.push(ControlWindow { tab: tab.number(), window: pane.value, buffer: visit.item.number(), active: pane == s.active.pane })
+            }
+        }
+    }
+    std.json.encode<ControlLayout>(layout)
+}

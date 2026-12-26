@@ -609,7 +609,7 @@ pub fn Session.paste(mut s: Session, bytes: [u8], now: u64) {
 
 /// Run interactive Marrow with parsed launch options. Resume modes and an
 /// explicit path are mutually exclusive; theme errors precede raw mode.
-pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Document, usage_uid: Option<u32> = .None)
+pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Document, usage_uid: Option<u32> = .None, listen: Option<bool> = .None)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
         terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Process, std.tasks.Tasks, marrow.explorer.RenameSys }
     fails { Error }
@@ -618,6 +618,11 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
     // Validate settings and open the file before acquiring the raw terminal.
     let theme = try { marrow.theme.Theme.load_startup(theme_path)? } catch { e => fail .Config(e.message()) }
     let config = try { marrow.config.Config.load()? } catch { e => fail .Config(e.message()) }
+    if listen ?? config.listen {
+        let uid = usage_uid ?? fail Error.Config("Missing user identity for control socket")
+        let dir = try { marrow.control.directory(uid, true)? } catch { e => fail .Config(e.message) }
+        config.socket = "$dir/${std.os.current_pid()}-${std.sys.Clock.now()}.sock"
+    }
     let launch_dir = try { std.sys.Fs.resolve(".")? } catch {
         e => fail .Open("Cannot resolve Marrow's launch directory: ${e.kind.message()}"),
     }
@@ -780,8 +785,17 @@ priv fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut ro
         let web: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
         let explorer: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
         let language: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
+        let socket = t.config.socket.clone()
+        let listener: Option<std.os.Fd> = if socket.is_empty() { .None } else {
+            try { .Some(marrow.control.listen(socket)?) } catch {
+                e => { t.config.socket = ""; s.notify("Control socket unavailable: ${e.message()}", host.now()); .None },
+            }
+        }
+        let control = Control { listener: move listener }
+        defer Control.close(move control, socket)
         let result = loop {
             let now = host.now()
+            if control.listener.is_some() && Control.tick(mut control, mut s, t, now) { screen.dirty = true }
             if s.tick(mut t, now) { screen.dirty = true }
             if s.observe_exploration(t, now) { screen.dirty = true }
             if s.expire_yank(now) { screen.dirty = true }
@@ -884,6 +898,9 @@ priv fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut ro
                     if markdown_ready { s.markdown.due } else { 0 }, next_deadline(ui_deadline,
                     next_deadline(s.git.due, next_deadline(s.worker.due, next_deadline(s.lsp.runtime.poll_at, next_deadline(s.pi.connection.poll_at, s.pi_list_deadline()))))))) }
             let spell_due = if s.spell.in_flight.is_some() { s.spell.poll } else { next_deadline(s.spell.due, s.spell.poll) }
+            if control.listener.is_some() {
+                due = next_deadline(due, now + (if control.client.is_some() { 1_000_000 } else { 30_000_000 }))
+            }
             due = next_deadline(due, s.explore.due)
             due = next_deadline(due, s.explore.rescan)
             let shell_due = if shell_task.is_some() { now + INPUT_WORK_POLL_NS } else { 0u64 }

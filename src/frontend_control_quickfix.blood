@@ -1,0 +1,47 @@
+namespace marrow.frontend
+
+@derive(std.Json)
+priv struct ControlLocation { priv path: str, priv line: u64, priv column: u64, priv description: str }
+@derive(std.Json)
+priv struct ControlList { priv selected: Option<u64>, priv entries: Vec<ControlLocation> }
+
+pub fn Session.control_list(s: Session) -> str {
+    let out = ControlList { selected: .None, entries: [] }
+    if s.workspace.quickfix().list is .Some(list) {
+        out.selected = .Some(list.row()+1)
+        for e in list.entries {
+            out.entries.push(ControlLocation { path: e.path.clone(), line: e.line+1, column: e.column+1, description: e.excerpt.clone() })
+        }
+    }
+    std.json.encode<ControlList>(out)
+}
+
+pub fn Session.control_pin(mut s: Session, t: TerminalUi, input: str, append: bool) fails { marrow.control.Problem } {
+    let rows = try { std.json.decode<Vec<ControlLocation>>(input)? } catch { _ => fail marrow.control.problem("expected JSON locations: path, line, column, description") }
+    let existing = if append && s.workspace.quickfix().list is .Some(list) { list.entries.len() } else { 0 }
+    if rows.is_empty() || existing + rows.len() > marrow.quickfix.MAX_ENTRIES { fail marrow.control.problem("expected 1 to 4096 Quickfix entries in total") }
+    let entries: Vec<marrow.quickfix.Entry> = []
+    for row in rows {
+        let path = control_path(t, row.path)?
+        if row.line == 0 || row.column == 0 || row.line > 1000000000 || row.column > 1000000000 ||
+            row.description.len() > 4096 || terminal.has_term_hazard(row.description) || row.description.contains("\n") {
+            fail marrow.control.problem("invalid Quickfix location or description")
+        }
+        let entry = marrow.quickfix.Entry { path: path.clone(), label: row.path.clone(), line: row.line-1, column: row.column-1, excerpt: row.description.clone() }
+        if s.buffers.by_path(path) is .Some(id) && s.buffers.get(id) is .Some(b) {
+            let _ = s.control_offset(id, row.line, row.column)?
+            let text = b.editor().source()
+            if text.line(entry.line) is .Some(line) && line.end-line.start <= marrow.quickfix.MAX_LINE_BYTES {
+                entry.captured = .Some(text.slice(line.start, line.end))
+            }
+        }
+        entries.push(move entry)
+    }
+    let q = s.workspace.take_quickfix()
+    if append && move q.list.take() is .Some(list) {
+        list.append(move entries)
+        q.list = .Some(move list)
+        q.epoch += 1
+    } else { q.pin(move entries) }
+    s.workspace.put_quickfix(move q)
+}
