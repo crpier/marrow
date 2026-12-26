@@ -15,6 +15,7 @@ priv enum WebAction { Open, Refresh, RestoreSource }
 
 priv struct WebIntent {
     priv origin: marrow.windows.DocumentOrigin,
+    priv pi_epoch: Option<u64> = .None,
     priv terminal: Option<marrow.terminals.TerminalId>,
     priv url: std.url.Url,
     priv source: Option<FollowBuffer>,
@@ -70,11 +71,11 @@ pub fn Session.edit_web(mut s: Session, arg: str, focused: Option<marrow.termina
 }
 
 pub fn Session.open_web(mut s: Session, url: std.url.Url, render: bool, landing: marrow.follow.Landing,
-    focused: Option<marrow.terminals.TerminalId>, now: u64) -> bool fails { marrow.follow.Error }
+    focused: Option<marrow.terminals.TerminalId>, now: u64, pi_epoch: Option<u64> = .None) -> bool fails { marrow.follow.Error }
 {
     let source: Option<FollowBuffer> = if s.buffers.by_web(url.text) is .Some(id) { s.web_version(id) } else { .None }
     let reader: Option<FollowBuffer> = if render { s.web_reader(url.text) } else { .None }
-    let intent = WebIntent { origin: s.document_origin(), terminal: focused, url: url.clone(), source, reader,
+    let intent = WebIntent { origin: s.document_origin(), pi_epoch, terminal: focused, url: url.clone(), source, reader,
         render, action: .Open, landing: landing.clone() }
     let live: Option<FollowBuffer> = if !render { source }
         else if reader is .Some(found) && s.markdown.by_reader(found.id) is .Some(i) {
@@ -87,7 +88,8 @@ pub fn Session.open_web(mut s: Session, url: std.url.Url, render: bool, landing:
         let .Some(buffer) = s.buffers.get(found.id) else { fail web_changed() }
         let point = s.web_point(found.id, buffer.editor().source(), intent.landing)?
         if render && source is .Some(backing) { s.workspace.enroll_reader(s.resumed_visit(backing.id), found.id) }
-        s.land_web(found.id, point, now)
+        if pi_epoch.is_some() { s.land_pi_reference(found.id, point, false, now)? }
+        else { s.land_web(found.id, point, now) }
         return true
     }
     let input: WebInput = if source is .Some(found) && s.buffers.get(found.id) is .Some(buffer) {
@@ -186,7 +188,7 @@ pub fn Session.pump_web(mut s: Session, mut t: TerminalUi, work: std.sync.Channe
     if s.web.busy && move replies.try_recv() is .Ok(reply) {
         s.web.busy = false
         if reply.serial == s.web.serial && move s.web.intent.take() is .Some(intent) {
-            if !intent.origin.same_caret(s.document_origin()) || t.jobs.focused() != intent.terminal || s.document_mode() != .Normal {
+            if !s.follow_valid(intent.origin, intent.pi_epoch) || t.jobs.focused() != intent.terminal || s.document_mode() != .Normal {
                 s.notify("Web open canceled: focus changed", now)
                 return true
             }
@@ -209,7 +211,7 @@ pub fn Session.pump_web(mut s: Session, mut t: TerminalUi, work: std.sync.Channe
 priv fn Session.commit_web(mut s: Session, mut t: TerminalUi, move intent: WebIntent, move payload: WebPayload, now: u64)
     needs { std.sys.Fs } fails { marrow.follow.Error }
 {
-    let WebIntent { url, source, reader, action, landing, terminal, split, .. } = move intent
+    let WebIntent { url, source, reader, action, landing, terminal, split, pi_epoch, .. } = move intent
     let WebPayload { snapshot, projection } = move payload
     if source is .Some(stamp) && s.web_version(stamp.id) != source || reader is .Some(stamp) && s.web_version(stamp.id) != reader {
         fail web_changed()
@@ -250,6 +252,7 @@ priv fn Session.commit_web(mut s: Session, mut t: TerminalUi, move intent: WebIn
         return
     }
     if item != id { s.workspace.enroll_reader(s.resumed_visit(id), item) }
+    if pi_epoch.is_some() { s.land_pi_reference(item, point, source.is_none(), now)?; return }
     s.land_web(item, point, now)
     if terminal.is_some() { t.show_document(.Some(s.active.id)) }
 }

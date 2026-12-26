@@ -14,6 +14,7 @@ priv struct FollowIntent {
     priv serial: u64,
     priv origin: marrow.windows.DocumentOrigin,
     priv from_reader: bool,
+    priv pi_epoch: Option<u64>,
     priv landing: marrow.follow.Landing,
 }
 
@@ -34,6 +35,7 @@ priv struct FollowPrepared {
 }
 
 pub enum FollowRequest {
+    Pi { directory: str, path: str },
     Resolve { primary: str, fallback: str },
     Prepare { destination: FollowDestination, text: Option<str>, previous: Option<str> },
 }
@@ -46,6 +48,15 @@ pub fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowR
 {
     try {
         match move req {
+            .Pi { directory, path } => {
+                if !directory.is_empty() {
+                    let stat = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(directory))
+                    if !(stat is .Ok(info) && info.kind == .Dir) {
+                        fail marrow.follow.Error { message: "Pi working directory is unavailable" }
+                    }
+                }
+                .Resolved(marrow.files.local_target(path)?)
+            },
             .Resolve { primary, fallback } => .Resolved(marrow.files.follow_target(primary, fallback)?),
             .Prepare { destination, text, previous } => {
                 let target = destination.disk
@@ -63,6 +74,7 @@ pub fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowR
             },
         }
     } catch {
+        marrow.follow.Error { message } => fail marrow.follow.Error { message },
         marrow.markdown.TooLarge { limit } => fail marrow.follow.Error { message: "Markdown projection exceeds ${limit / 1024} KiB" },
         e => fail marrow.follow.Error { message: e.message() },
     }
@@ -110,7 +122,7 @@ pub fn Session.follow_key(mut s: Session, code: u32, mods: u8, kind: u8, pending
     if kind != terminal.KEY_PRESS { return true }
     s.buffers.cancel_pending(s.active.id)
     if count > 1 { s.recall_notice("File references do not take a count", now); return true }
-    s.hit_document(marrow.usage.append(marrow.usage.chord("g"), code.to_u8()))
+    s.hit(if s.pi_tab() { .Pi } else { .Document }, marrow.usage.append(marrow.usage.chord("g"), code.to_u8()), 'n')
     try { s.begin_follow(code == 'F', launch, now)? } catch {
         marrow.follow.Error { message } => s.report_notice(move message, "Cannot follow file reference", now),
     }
@@ -124,7 +136,11 @@ pub fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u
     let origin = s.document_origin()
     let reader = s.markdown.by_reader(s.active.id)
     let web: Option<view std.url.Url> = if buffer.web_info() is .Some(meta) { .Some(meta.url) } else { .None }
-    let reference = if reader is .Some(i) {
+    let pi_epoch: Option<u64> = if buffer.pi_transcript() { s.pi.follow_epoch() } else { .None }
+    let reference = if buffer.pi_transcript() {
+        if pi_epoch.is_none() { fail marrow.follow.Error { message: "Attach a Pi session to resolve transcript paths" } }
+        s.pi.reference(buffer.editor().source(), origin.cursor, with_line)?
+    } else if reader is .Some(i) {
         let .Some(link) = s.markdown.readers[i].metadata.link_at(origin.cursor) else {
             fail marrow.follow.Error { message: "No link under the caret" }
         }
@@ -140,7 +156,7 @@ pub fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u
     let marrow.follow.Reference { path, landing, web: destination } = move reference
     if move destination is .Some(url) {
         let render = reader.is_some() && marrow.buffers.markdown_path(url.path)
-        let _ = s.open_web(url, render, landing, .None, now)?
+        let _ = s.open_web(url, render, landing, .None, now, pi_epoch)?
         return
     }
     if path.is_empty() && reader is .Some(i) {
@@ -150,11 +166,22 @@ pub fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u
         return
     }
     let source: view str = if reader is .Some(i) { s.markdown.readers[i].path[0..] } else { buffer.path() }
-    let (primary, fallback) = follow_operands(path, source, launch, reader.is_some())?
+    let request: FollowRequest = if pi_epoch.is_some() {
+        if std.path.is_abs(path) || path.starts_with("~/") {
+            let (absolute, _) = follow_operands(path, "", "", false)?
+            .Pi { directory: "", path: move absolute }
+        } else {
+            if !std.path.is_abs(s.pi.directory) { fail marrow.follow.Error { message: "Cannot verify Pi working directory" } }
+            .Pi { directory: s.pi.directory.clone(), path: std.path.join(s.pi.directory, path) }
+        }
+    } else {
+        let (primary, fallback) = follow_operands(path, source, launch, reader.is_some())?
+        .Resolve { primary: move primary, fallback: move fallback }
+    }
     s.follow.serial += 1
     let serial = s.follow.serial
-    s.follow.pending = .Some(FollowIntent { serial, origin, from_reader: reader.is_some(), landing: move landing })
-    s.follow.queued = .Some(FollowWork { serial, request: .Resolve { primary: move primary, fallback: move fallback } })
+    s.follow.pending = .Some(FollowIntent { serial, origin, pi_epoch, from_reader: reader.is_some(), landing: move landing })
+    s.follow.queued = .Some(FollowWork { serial, request: move request })
 }
 
 pub fn Session.cancel_follow(mut s: Session, now: u64) {
@@ -177,7 +204,7 @@ pub fn Session.pump_follow(mut s: Session, work: std.sync.Channel<FollowWork>, r
     if s.follow.busy && move replies.try_recv() is .Ok(reply) {
         s.follow.busy = false
         if s.follow.pending is .Some(intent) && intent.serial == reply.serial {
-            if !document_focused || s.document_mode() != .Normal || !intent.origin.same_caret(s.document_origin()) {
+            if !document_focused || s.document_mode() != .Normal || !s.follow_valid(intent.origin, intent.pi_epoch) {
                 s.cancel_follow(now)
                 return true
             }
@@ -296,7 +323,7 @@ priv fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u6
 {
     let FollowPrepared { destination, file, projection } = move data
     let .Some(intent) = s.follow.pending else { return }
-    if !intent.origin.same_caret(s.document_origin()) || s.document_mode() != .Normal { fail changed_follow() }
+    if !s.follow_valid(intent.origin, intent.pi_epoch) || s.document_mode() != .Normal { fail changed_follow() }
     let path = destination.disk.canonical
     let live = destination.live
     let reader = destination.reader
@@ -319,10 +346,15 @@ priv fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u6
     // Last metadata-only guard. No real buffer ID, alternate, undo state or
     // jump is changed until every check, including the anchor, has succeeded.
     try { destination.disk.check()? } catch { e => fail marrow.follow.Error { message: e.message() } }
+    let pi = intent.pi_epoch.is_some()
+    if pi && !s.workspace.can_add_tab() && !(live is .Some(found) && s.workspace.displaying(found.id).is_some()) {
+        fail marrow.follow.Error { message: marrow.windows.Error.TabLimit.message() }
+    }
     s.follow.pending = .None
     let source = if move file is .Some(prepared) { s.buffers.adopt_lsp_file(move prepared) }
         else if live is .Some(found) { found.id } else { assert false; return }
     s.bind_navigation(source)
+    if pi { s.land_pi_reference(source, point, live.is_none(), now)?; return }
     let item = if move projection is .Some(projected) {
         let .Some(buffer) = s.buffers.get(source) else { assert false; return }
         let revision = buffer.revision()

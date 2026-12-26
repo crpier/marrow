@@ -200,7 +200,7 @@ priv fn hex(b: u8) -> u8 {
     else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 16 }
 }
 
-priv fn decode(raw: str) -> str fails { Error } {
+priv fn decode(raw: str, literal_colon: bool = false) -> str fails { Error } {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let at = 0u64
     while at < raw.len() {
@@ -212,7 +212,7 @@ priv fn decode(raw: str) -> str fails { Error } {
         let lo = hex(raw.byte(at + 1))
         if hi >= 16 || lo >= 16 { fail invalid() }
         let decoded = hi * 16 + lo
-        if decoded is '/' | '\\' | ':' { fail invalid() }
+        if decoded is '/' | '\\' || (!literal_colon && decoded == ':') { fail invalid() }
         out.push_byte(decoded)
         at += 2
     }
@@ -269,4 +269,34 @@ priv fn web_reference(target: str, with_line: bool, rendered: bool,
         }
     }
     Reference { path: "", web: .Some(move url), landing: move landing }
+}
+
+// Pi opens working files, not reader snapshots. Parse coordinates before
+// decoding Markdown escapes so %23 and %3A remain filename characters.
+pub fn pi_link(target: str, with_line: bool) -> Reference fails { Error } {
+    if marrow.web.http_candidate(target) { return link_reference(target, with_line)? }
+    if target.is_empty() || target.len() > MAX_PATH_BYTES || target.starts_with("//") { fail invalid() }
+    let hash = std.bytes.find_byte(target, 0, target.len(), '#')
+    let end = std.bytes.find_byte(target, 0, hash, '?')
+    let colon = std.bytes.find_byte(target, 0, end, ':')
+    let raw = target[0..colon]
+    if raw.is_empty() || (colon < end && url_scheme(raw)) { fail invalid() }
+    let landing = Landing.Remembered
+    if colon < end {
+        let position = cells(target[colon + 1..end])?
+        if with_line { landing = .Position(position) }
+    }
+    if hash + 2 < target.len() && target.byte(hash + 1) == 'L' && digit(target.byte(hash + 2)) {
+        let position = line_anchor(target[hash + 1..])?
+        if with_line { landing = .Position(position) }
+    }
+    let path = decode(raw, true)?
+    Reference { path: move path, landing: move landing }
+}
+
+pub fn pi_code(span: str, tail: str, with_line: bool) -> Option<Reference> fails { Error } {
+    // Distinguish `docs/my file.md` from `cat docs/file.md`.
+    let space = std.bytes.find_byte(span, 0, span.len(), ' ')
+    if space == span.len() || !span[0..space].contains("/") { return .None }
+    .Some(parse_source(span.replace(" ", "\\ "), tail, with_line)?)
 }

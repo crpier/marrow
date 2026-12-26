@@ -129,6 +129,16 @@ if (root / 'find-transcript').exists():
     messages[1]['content'].append({'type': 'thinking', 'thinking': 'fixture-thought'})
     messages.append({'role': 'toolResult', 'toolName': 'read', 'toolCallId': 'read-id', 'content': 'sample tool line'})
 
+if (root / 'follow-transcript').exists():
+    messages = [
+        {'role': 'assistant', 'content': [
+            {'type': 'text', 'text': '`docs/my file.md:2:3` [destination](docs/my%20file.md#L3) missing.txt [escape](../work/missing.txt)\n\n'
+                'https://fixture.invalid/code.txt#L2 [remote](https://fixture.invalid/code.txt#L3)'},
+            {'type': 'toolCall', 'id': 'read-id', 'name': 'read', 'arguments': {'path': 'with spaces.txt'}},
+        ]},
+        {'role': 'toolResult', 'toolName': 'read', 'toolCallId': 'read-id', 'content': 'printed.txt:2'},
+    ]
+
 if (root / 'long-transcript').exists():
     messages.append({'role': 'assistant', 'content':
         '```text\n' + 400 * 'projected source for quote\n' + '```'})
@@ -557,6 +567,79 @@ def settings(binary, parent):
             command(marrow, "qa!")
             marrow.finish()
         reaped(marrow, root)
+
+
+def transcript_follow(binary, parent):
+    with case(parent, "transcript-follow") as root:
+        checkout = session_rows(root)
+        (root / "follow-transcript").touch()
+        curl = root / "bin" / "curl"
+        curl.write_text(f"#!{sys.executable}\nimport sys\n"
+                        "assert sys.argv[-1] == 'https://fixture.invalid/code.txt'\n"
+                        "sys.stdout.write('snapshot\\nline two\\nline three200')\n")
+        curl.chmod(0o700)
+        (checkout / "docs").mkdir()
+        source = checkout / "docs" / "my file.md"
+        source.write_text("first\nsecond\nthird\n")
+        (checkout / "with spaces.txt").write_text("exact tool argument\n")
+        (checkout / "printed.txt").write_text("tool output target\nsecond line\n")
+        (root / "work" / "missing.txt").write_text("wrong checkout\n")
+        with start(binary, root, str(source), rows=32) as marrow:
+            marrow.see("first")
+            marrow.send(b"idirty-\x1b[27u")
+            marrow.status("NORMAL", dirty=True)
+            command(marrow, "pi " + OTHER)
+            marrow.see("destination")
+            marrow.send(b"\x03")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"skgF")
+            marrow.see("Follow a Pi reference")
+            marrow.send(b"\x03")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"ggj6lgF")
+            marrow.status("NORMAL", dirty=True, buffer=source.name, position="2:3")
+            marrow.see("dirty-first")
+            marrow.send(b"gt")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript", position="2:7")
+            marrow.send(b"/destination\rgF")
+            marrow.status("NORMAL", dirty=True, buffer=source.name, position="3:1")
+            marrow.send(b"gt")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"ggjgf")
+            marrow.status("NORMAL", dirty=True, buffer=source.name, position="3:1")
+            marrow.send(b"gt")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"/missing.txt\rgf")
+            marrow.see("File reference not found")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            assert not (checkout / "missing.txt").exists()
+            marrow.send(b"]tgf")
+            marrow.status("NORMAL", dirty=False, buffer="with spaces.txt")
+            marrow.see("exact tool argument")
+            marrow.send(b"gT")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"]tgf")
+            marrow.status("NORMAL", dirty=False, buffer="with spaces.txt")
+            marrow.send(b"gT")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"\r")
+            marrow.see("printed.txt:2")
+            marrow.send(b"jgF")
+            marrow.status("NORMAL", dirty=False, buffer="printed.txt", position="2:1")
+            marrow.send(b"2gt")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            # A fresh URL and a cached link both leave Pi in its own tab.
+            for query, position in [(b"fixture.invalid", "2:1"), (b"remote", "3:1")]:
+                marrow.send(b"/" + query + b"\rgF")
+                marrow.status("NORMAL", dirty=False, buffer="https://fixture.invalid/code.txt", position=position)
+                marrow.send(b"2gt")
+                marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            checkout.rename(root / "gone")
+            marrow.send(b"/escape\rgf")
+            marrow.see("Pi working directory is unavailable")
+            command(marrow, "qa!")
+            marrow.finish()
+        assert (root / "gone" / "docs" / source.name).read_text() == "first\nsecond\nthird\n"
 
 
 def transcript_find(binary, parent):
@@ -2484,7 +2567,7 @@ if __name__ == "__main__":
     assert os.environ.get("TMPDIR"), "run with a private TMPDIR"
     with tempfile.TemporaryDirectory(prefix="marrow-pi-offline.") as directory:
         parent = Path(directory).resolve()
-        tests = (availability, shortcut_coaching, sends, settings, slash_actions, transcript_find, switching, shutdown, limits, resize, session_choices,
+        tests = (availability, shortcut_coaching, sends, settings, slash_actions, transcript_find, transcript_follow, switching, shutdown, limits, resize, session_choices,
                      staged_session_switch, agent_choices, queue_reader, queue_recovery,
                      quote_selection, quote_choices, quote_stale_choices, quote_overlay, draft_images,
                      plain_register_picker, stashed_draft_register, full_draft_registers, review_inbox, review_guards)

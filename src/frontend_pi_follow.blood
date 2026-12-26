@@ -1,0 +1,62 @@
+namespace marrow.frontend
+
+pub fn PiUi.reference(pi: PiUi, text: marrow.text_store.Text, cursor: u64, with_line: bool)
+    -> marrow.follow.Reference fails { marrow.follow.Error }
+{
+    for link in pi.links {
+        if cursor >= link.range.start && cursor < link.range.end { return marrow.follow.pi_link(link.destination, with_line)? }
+    }
+    let .Some(row) = text.line(text.line_of(cursor)) else { fail marrow.follow.invalid() }
+    for entry in pi.entries {
+        if entry.offset > cursor { break }
+        if cursor >= entry.end || entry.path.is_empty() { continue }
+        // Both the call and its folded result have headers. Never redirect a
+        // reference printed inside expanded output to the tool's input path.
+        if row.start == entry.offset || (entry.tool.starts_with("id:") && !pi.expanded.contains(entry.tool)) {
+            if marrow.web.http_candidate(entry.path) { return marrow.follow.pi_link(entry.path, with_line)? }
+            return marrow.follow.Reference { path: entry.path.clone(), landing: .Remembered }
+        }
+    }
+    if row.end - row.start > marrow.follow.MAX_REFERENCE_BYTES {
+        fail marrow.follow.Error { message: "Line is too long to follow a Pi file reference" }
+    }
+    for span in pi.marks {
+        if !span.marks.code || cursor < span.range.start || cursor >= span.range.end { continue }
+        let start = std.num.max(row.start, span.range.start)
+        let end = std.num.min(row.end, span.range.end)
+        if move marrow.follow.pi_code(text.slice(start, end), text.slice(end, row.end), with_line)? is .Some(reference) {
+            return move reference
+        }
+    }
+    marrow.follow.source_reference(text.slice(row.start, row.end), cursor - row.start, with_line)?
+}
+
+pub fn PiUi.follow_epoch(pi: PiUi) -> Option<u64> {
+    if pi.connection.phase is .Idle | .Running { pi.connection.epoch } else { .None }
+}
+
+pub fn Session.follow_valid(s: Session, origin: marrow.windows.DocumentOrigin, epoch: Option<u64>) -> bool {
+    if epoch.is_some() {
+        // A streaming append can revise the transcript during a read.
+        return origin.same_document(s.document_origin()) && s.pi.follow_epoch() == epoch
+    }
+    origin.same_caret(s.document_origin())
+}
+
+pub fn Session.land_pi_reference(mut s: Session, id: marrow.buffers.Id, point: FollowPoint, fresh: bool, now: u64)
+    fails { marrow.follow.Error }
+{
+    if s.workspace.displaying(id) is .Some((tab, pane)) {
+        assert s.focus_window(pane, .Some(tab), true)
+    } else {
+        s.prepare_workspace()
+        if s.workspace.new_tab(s.resumed_visit(id)) is .Err(err) {
+            if fresh { s.release_buffer(id, false) }
+            fail marrow.follow.Error { message: err.message() }
+        }
+        s.activate_document()
+    }
+    s.pi.follow_tail = false
+    if point.offset is .Some(offset) { s.land_navigation(marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor: offset } }) }
+    s.report_follow_clamp(point, now)
+}

@@ -4,10 +4,15 @@ priv const PI_RENDER_BYTES: u64 = 512 * 1024
 priv const PI_RENDER_SPANS: u64 = 32768
 
 priv struct PiStop { priv offset: u64, priv kind: u8 }
-priv struct PiEntry { priv offset: u64, priv end: u64, priv kind: u8, priv text: str, priv tool: str = "", priv output: str = "" }
+priv struct PiEntry {
+    priv offset: u64, priv end: u64, priv kind: u8, priv text: str,
+    priv tool: str = "", priv output: str = "", priv path: str = "",
+}
 
 priv struct PiProjection {
     priv entries: Vec<PiEntry> = [],
+    priv links: Vec<marrow.markdown.Link> = [],
+    priv paths: Map<str, str> = Map.new(),
     priv thinking: bool = false,
     priv stops: Vec<PiStop> = [],
     priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -55,6 +60,15 @@ priv fn pi_json_text(node: std.json.DocNode, key: str) -> str {
     if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
 }
 
+// Never derive a destination from a sanitized or clipped argument preview.
+priv fn pi_tool_path(part: std.json.DocNode) -> str {
+    let .Some(args) = part.get("arguments") else { return "" }
+    let path = pi_json_text(args, "path")
+    if path.len() > 512 || path.starts_with("//") { return "" }
+    for c in path.chars() { if terminal.is_term_hazard(c) { return "" } }
+    move path
+}
+
 priv fn pi_offset(range: marrow.markdown.Range, by: u64) -> marrow.markdown.Range {
     marrow.markdown.Range { start: range.start + by, end: range.end + by }
 }
@@ -100,6 +114,7 @@ priv fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expand
     if kind != 0 {
         let label = if kind == 't' { "$name$status $clean" } else { text.clone() }
         p.entries.push(PiEntry { offset: start, end: p.out.len(), kind, text: safe_inspection_text(label, false),
+            path: if kind == 't' { p.paths.get(tool) ?? "" } else { "" },
             tool: if kind == 't' { identity.clone() } else { "" }, output: if kind == 't' { clean.clone() } else { "" } })
     }
     if p.marks.len() < PI_RENDER_SPANS {
@@ -111,6 +126,10 @@ priv fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expand
         p.syntax.push(marrow.syntax.Span { start, end: body - 1, role: color })
     }
     if document is .Some(md) {
+        for link in md.links {
+            if p.links.len() >= PI_RENDER_SPANS { break }
+            p.links.push(marrow.markdown.Link { range: pi_offset(link.range, body), destination: link.destination.clone() })
+        }
         for span in md.spans {
             if p.marks.len() >= PI_RENDER_SPANS { break }
             p.marks.push(marrow.markdown.StyleSpan { range: pi_offset(span.range, body), marks: span.marks })
@@ -135,6 +154,8 @@ priv fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expand
             let key = if id.is_empty() { "call:$ordinal:$index" } else { "call-id:$id" }
             index += 1
             let title = safe_inspection_text(pi_json_text(part, "name"), false)
+            let path = pi_tool_path(part)
+            if !id.is_empty() && !path.is_empty() { p.paths.insert(id.clone(), path.clone()) }
             let args = if part.get("arguments") is .Some(value) { std.text.from_utf8_lossy(value.raw_bytes()) } else { "{}" }
             let detail = safe_inspection_text("Arguments: $args", true)
             if detail.len() > 32768 { detail = "${detail[0..detail.floor_char_boundary(32768)]}\n[Arguments clipped]" }
@@ -144,7 +165,7 @@ priv fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expand
             let offset = p.out.len()
             p.out.push_str(line)
             p.stops.push(PiStop { offset, kind: 't' })
-            p.entries.push(PiEntry { offset, end: p.out.len(), kind: 't', tool: move key,
+            p.entries.push(PiEntry { offset, end: p.out.len(), kind: 't', tool: move key, path: move path,
                 text: "Call $title ${safe_inspection_text(detail, false)}", output: move detail })
             if p.literal.len() < PI_RENDER_SPANS {
                 p.literal.push(marrow.markdown.Range { start: offset, end: p.out.len() })
@@ -169,7 +190,8 @@ priv fn project_pi(raw: str, thinking: bool = false, expanded: Vec<str> = []) ->
 
 pub fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
     let .Some(pi) = s.pi.tab else { return }
-    let PiProjection { out, marks, literal, syntax, stops, entries, .. } = move view
+    let PiProjection { out, marks, literal, syntax, stops, entries, links, .. } = move view
+    s.pi.links = move links
     s.pi.entries = move entries
     s.pi.projection += 1
     s.pi.stops = move stops
