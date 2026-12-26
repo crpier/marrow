@@ -22,6 +22,49 @@ Only Lua first frame and reopen regressed. First styled keyword and the separate
 
 **Before/after, not Rust parity.** The first Blood build with the Pi fixes (`2ebc48eed615`) regressed on Lua and on reopening 1 MiB after 31 edits. A separate 25-pair repeat confirmed those misses. We then avoided repeated row lookups when sampling indent guides and lowered the threshold for concurrent startup work from 8 to 1 MiB. In 21 paired workflow runs against that earlier Blood build (`.blood/before-after.json`, previous Blood in the Rust slot), 1 MiB reopen improved 16.1% after 31 edits and 15.3% after 192 edits, clearing 5% in every pair. Lua edit throughput improved 15.2% and CPU time fell 9.1%; Lua startup and reopen were near ties. These compare the combined changes, not their individual contributions.
 
+### Lua startup investigation, Linux
+
+**Keep first-frame highlighting.** On the same releases and CPU set, Blood delivered a styled Lua frame to the PTY sooner than Rust delivered its unstyled frame at the median. The historical reader includes Python screen emulation *between* reads, which disproportionately affects the larger first frame. This explains the direction change without subtracting any estimated overhead. It does not change the audit above. A separate 25-pair rerun with the original workflow still gave a startup near tie (Rust 4.369 vs Blood 4.320 ms) and a reopen regression (3.459 vs 4.283 ms).
+
+[Startup probe](../scripts/benchmark_startup.py), 49,235-byte workflow fixture, 104×24, warm caches, fresh processes, one warm-up pair then 25 alternating measured pairs. Milliseconds, median / nearest-rank p95. The reopen tail was worse for Blood; with only 25 observations the p95 is the second slowest sample.
+
+| PTY receipt milestone | Rust | Blood |
+| --- | ---: | ---: |
+| First document frame | 2.928 / 4.833 | 2.592 / 4.436 |
+| First distinguishable `local` keyword | 11.321 / 16.405 | 2.592 / 4.436 |
+| Launch to first visible `rX` replacement | 9.814 / 15.223 | 2.827 / 5.261 |
+| Sending `rX` to that replacement | 6.719 / 11.293 | 0.365 / 0.625 |
+| Reopen after saved workflow | 3.270 / 5.570 | 2.838 / 6.096 |
+
+The probe timestamps raw reads and replays them through the screen oracle afterwards. It checks document rows, cursor, status and source-cell colors. A separate process receives `rX` at the cursor positioning/show sequence (opposite orders in these releases); replay must find a ready frame before input and a dirty Normal frame with the replacement after it. This measures a two-key command, not steady-state typing. Undo and file bytes are checked. Reopen uses the original workflow's saved edits, readiness predicate, undo and resave checks. Read boundaries may split or combine frames; the timestamps include process launch, scheduling and PTY transport, not terminal rendering. In private Ghostty recordings at 40 fps both first sampled file frames were styled; 25 ms sampling cannot resolve these differences.
+
+1. **Output.** Median bytes / SGR sequences through first paint: Rust 4,609 / 91, Blood 6,018 / 232. Through first styling: Rust 10,465 / 280, Blood unchanged. A 4,095-byte read preceded first paint in 11/25 Rust and 24/25 Blood launches.
+2. **Reader control.** In a separate 19-round experiment on CPUs 12–15, feeding the partial 4,095-byte Blood chunk to pyte took a median 1.478 ms on open and 1.453 ms on reopen. Draining immediately available chunks before emulation moved Blood's open/reopen medians from 4.181/4.451 to 2.832/2.958 ms; Rust went from 4.027/3.732 to 3.052/3.501 ms. The byte-identical `.txt` Blood control changed by under 0.03 ms. Draining can coalesce distinct frames; this is a control, not the probe or a new scoring rule.
+3. **Editor work.** Temporary monotonic markers in a separate Blood release build (19 rounds, CPUs 12–15) put main entry to first terminal show completion at 870 µs open, 1,088 µs reopen. Initial syntax refresh took 16 µs for the visible prefix; the resumed cursor required a full refresh taking 222 µs. History took 10/73 µs, terminal encoding 24/23 µs. These are real costs, measured separately from the unmodified binaries. The markers were removed.
+
+**Breadth check.** Seven pairs per cell, first-frame / launch-to-edit medians in ms (Rust → Blood). These synthetic fixtures vary in structure and syntax density; only Lua 48 KiB is the original workflow. The isolated tool path can trigger missing-server notices on the right in Rust. This is not a ranking of language implementations.
+
+| Source | 8 KiB | 48 KiB | 256 KiB |
+| --- | --- | --- | --- |
+| Lua | 2.65/8.88 → 2.29/2.58 | 2.80/9.42 → 2.50/2.73 | 2.99/9.57 → 2.78/4.27 |
+| Blood | 2.69/8.91 → 2.28/2.51 | 2.76/8.90 → 2.42/2.86 | 2.91/8.96 → 2.70/4.57 |
+| Rust | 2.66/9.36 → 2.31/2.46 | 2.69/9.38 → 2.44/2.98 | 2.80/9.47 → 2.57/4.57 |
+| Python | 2.68/9.56 → 2.38/2.52 | 2.76/9.32 → 2.43/2.97 | 2.96/9.75 → 2.74/4.51 |
+| TypeScript | 2.74/9.33 → 2.39/2.52 | 2.71/9.42 → 2.42/3.08 | 2.97/9.64 → 2.73/5.11 |
+| Markdown | 3.00/10.35 → 2.42/2.59 | 2.98/9.26 → 2.46/2.60 | 3.01/9.17 → 2.70/3.50 |
+| Plain text | 2.69/8.81 → 2.27/2.24 | 2.61/8.68 → 2.24/2.22 | 2.81/8.78 → 2.45/2.45 |
+
+Blood's first frame passed the color probe on all 126 syntax-bearing samples. Rust did not show the selected contrast within the capture window for Blood sources, Python 48/256 KiB or Lua 256 KiB. Missing contrast is not a latency or proof that no styling occurred. Plain text has no color probe. The JSON includes fixture and binary fingerprints, per-read timestamps and byte counts, individual observations and medians; `null` means unavailable, including incomplete sets.
+
+```sh
+taskset -c 4,6,8,10 uv run --no-project scripts/benchmark_startup.py \
+  --rust-binary "$R" --blood-binary "$B" --settle-ms 125 --repeats 25 --output .blood/raw.json
+taskset -c 4,6,8,10 uv run --no-project scripts/benchmark_startup.py \
+  --rust-binary "$R" --blood-binary "$B" --settle-ms 125 --repeats 7 --output .blood/matrix.json \
+  --language lua --language py --language blood --language ts --language md --language rs --language txt \
+  --kib 8 --kib 48 --kib 256
+```
+
 ## Explicit visibility, Linux, 2026-12-26
 
 Release `75f6f8ec1cf1` vs Rust `44b308244468`: seven pairs passed all basic metrics except 1 MiB startup (7.184 vs 6.617 ms). A 21-pair repeat of that case passed all seven metrics. Median startup was 4.595 vs 5.494 ms, with a margin of at least 5% in 17 pairs. Reports: `.blood/comparison-explicit.json` and `.blood/comparison-explicit-21.json`. These measurements cover basic editing and saving only.
