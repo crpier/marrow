@@ -267,7 +267,7 @@ test "LSP workspace roots follow Python, Node, Deno and Angular markers" {
     }
 }
 
-test "Blood LSP routes source by the nearest regular package manifest" {
+test "Blood LSP prefers the nearest workspace over member packages" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("marrow-blood-lsp-root")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -278,6 +278,7 @@ test "Blood LSP routes source by the nearest regular package manifest" {
         std.sys.Fs.make_dir_all(dir.join("outer/nested/src")?)?
         std.sys.Fs.make_dir_all(dir.join("outer/src")?)?
         std.sys.Fs.make_dir_all(dir.join("outer/src/package.blood")?)?
+        std.sys.Fs.make_dir_all(dir.join("outer/nested/src/workspace.blood")?)?
         let language = Language.Blood
         assert (try language.workspace_root("relative.blood")).is_err()
         std.sys.write_text(dir.join("outer/package.blood")?, "Package { name: \"outer\" }")?
@@ -285,6 +286,11 @@ test "Blood LSP routes source by the nearest regular package manifest" {
         assert language.workspace_root(nested)? == .Some(outer.clone())
         std.sys.write_text(dir.join("outer/nested/package.blood")?, "Package { name: \"inner\" }")?
         assert language.workspace_root(nested)? == .Some(inner)
+        std.sys.write_text(dir.join("workspace.blood")?, "Workspace { members: [\"outer\", \"outer/nested\"] }")?
+        assert language.workspace_root(origin)? == .Some(dir.path().clone())
+        assert language.workspace_root(nested)? == .Some(dir.path().clone())
+        std.sys.write_text(dir.join("outer/workspace.blood")?, "Workspace { members: [\".\", \"nested\"] }")?
+        assert language.workspace_root(nested)? == .Some(outer.clone())
         assert Language.for_path(origin) == .Some(language)
         assert language_id(language, origin) == .Some("blood")
         assert language.can_sync(outer, origin)

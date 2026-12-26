@@ -383,6 +383,8 @@ The initial trial captured Marrow displaying a real rust-analyzer type error in 
 
 From the repository root, run `./scripts/verify.sh` as in Linux CI. See the [build instructions](../README.md#run) and [optional comparison setup](BENCHMARKS.md#historical-reference). To exercise the installed Blood and TypeScript servers separately on Linux, first build `.blood/marrow-release` and use the network-isolated [Blood](../scripts/blood-lsp-pty.py) and [TypeScript](../scripts/rename-typescript-pty.py) smoke tests.
 
+For Blood editing, [the structural PTY suite](../scripts/structural-pty.py) checks saved text and undo without a server. It distinguishes a typed closer from a literal paste and covers multiline strings, detected tabs and spaces, CRLF and both comment prefixes. The Blood smoke accepts an absolute `BLOOD` path to version 0.0.22. It starts outside a two-member workspace, checks `gd` and Ctrl-T across members, then finds an unreferenced symbol in an unopened file with `grS` and returns with Ctrl-O. A Git marker alone must not enable the server.
+
 ### Historical highlighting regression
 
 The following commands are for the archived Rust checkout:

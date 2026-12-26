@@ -247,11 +247,15 @@ Normal exit saves paths, comparison names, digests and visit flags in private st
 
 ## Language tooling
 
-For `.blood` files, Marrow starts `blood lsp` in the nearest package containing `package.blood`. It checks an explicit absolute `BLOOD`, then `~/.blood/bin/blood`, then absolute PATH entries. Use `K`, `gd` and `grs` for hover, definition and document symbols. Unsaved package edits and versioned diagnostics are supported. Standalone files need a package. Blood 0.0.22 does not advertise server completion, rename, code actions, references or implementations.
+For `.blood` files, Marrow starts `blood lsp` at the nearest enclosing `workspace.blood` so `gd` can cross member packages. Without a workspace it uses the nearest `package.blood`. It checks an explicit absolute `BLOOD`, then `~/.blood/bin/blood`, then absolute PATH entries. Use `K`, `gd` and `grs` for hover, definition and document symbols. Unsaved package edits and versioned diagnostics are supported. A Git checkout alone doesn’t enable Blood language tooling. Blood 0.0.22 does not advertise server completion, rename, code actions, references or implementations.
+
+If the server supports workspace symbols, press `grS` (uppercase S), type a name and press Enter. Filter the results in **Workspace Symbols**, press Enter to visit one, then Ctrl-O to return. An empty query browses a limited list. Narrow the initial query for large projects: Blood 0.0.22 returns at most 200 symbols.
 
 Use `gd` to jump to one distinct definition or choose from several in a picker. `grr`, `gri` and `grs` open references, implementations and document symbols. New input cancels a pending lookup. Ctrl-O follows ordinary jump history. In Normal mode, Ctrl-T returns to the last definition origin in this pane; inside a picker, it still cycles filter modes.
 
-**Format the current buffer.** Press `gq` in Normal mode to format unsaved text in a named local file. Marrow runs the tool in the file’s directory and applies only the final result as one undoable edit. It preserves LF or CRLF and whether the file ends with a newline. It never saves. A second format that changes nothing adds no undo step.
+**Wrap a Blood comment.** In a `.blood` file, press `gq` in Normal mode on a `//` or `///` comment to reflow its paragraph at 80 display cells. Only standalone comment lines with matching prefixes wrap together. This preserves the prefix and surrounding code. Words don’t split, and files over 1 MiB are excluded. It doesn’t need a formatter or language server.
+
+**Format the current buffer in other languages.** Press `gq` in Normal mode to format unsaved text in a named local file. Marrow runs the tool in the file’s directory and applies only the final result as one undoable edit. It preserves LF or CRLF and whether the file ends with a newline. It never saves. A second format that changes nothing adds no undo step.
 
 | File | What `gq` runs |
 | --- | --- |
@@ -449,6 +453,8 @@ To isolate cached redraw cost from edits, run `~/.blood/bin/blood bench --frozen
 Token names are case-sensitive. Use `<<` to type a literal `<`; LF, CR or CRLF in the script is also an Enter key. Other Unicode scalars are replayed individually.
 
 ## Editing semantics and limits
+
+In `.blood` files, `o`, `O` and Insert Enter indent inside brackets and after continuation operators, even in unfinished functions. Marrow uses the file’s detected indentation or four spaces if detection is inconclusive. Use `=` with a motion or Visual selection, `==` for the current line or `gg=G` for the whole file. The indentation scan is limited to 64 KiB and 128 nested frames. Reindentation ignores delimiters in strings and comments and leaves multiline string contents alone. These edits work with `MARROW_LSP=off`.
 
 In Python files (`.py` and `.pyi`), `o`, Insert Enter and `gco` add an indentation level after recognized suite headers such as `if ready:`. `O` and `gcO` inherit the existing indentation. This is a lexical check, not a Python parser. Ambiguous input, nesting beyond 64 delimiters and documents over 64 KiB fall back to inherited whitespace. Pasting never reindents the text.
 

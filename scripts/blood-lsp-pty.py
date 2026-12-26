@@ -8,9 +8,9 @@
     python3 -B scripts/blood-lsp-pty.py .blood/marrow-release
 
 Requires the Python PTY dependencies already available, /usr/bin/bwrap with
-namespaces, and ~/.blood/bin/blood with its packaged std-store. No builds,
+namespaces, and Blood with its packaged std-store ($BLOOD or ~/.blood/bin/blood). No builds,
 installs, Git, or network. The sandbox only sees the binaries, their runtime,
-and a fresh two-file package and private HOME/XDG directories under ~/.cache.
+fresh package and workspace fixtures, and private HOME/XDG directories under ~/.cache.
 """
 
 import argparse
@@ -113,15 +113,61 @@ def smoke(Pty, root, args):
         print("Versioned unsaved diagnostics and empty clear passed; terminal state restored.", flush=True)
 
 
-def standalone(Pty, root, args):
-    # The package sibling has no package.blood ancestor, even though Marrow's cwd
-    # is the synthetic package. LSP root discovery must follow the file.
-    (root / "standalone.blood").write_bytes(SOURCE)
+def workspace(Pty, root, args):
+    # Start outside both members. Only the enclosing workspace declares both.
+    project = root / "workspace"
+    files = {
+        "workspace.blood": b'Workspace { members: ["app", "shared"] }\n',
+        "app/package.blood": b'Package { name: "app", deps: [Dep { name: "shared" }] }\n',
+        "app/usage.blood": b'namespace app;\npub fn caller() -> i64 { shared.helper() }\n',
+        "shared/extra.blood": b"namespace shared;\npub fn extra_target() -> i64 { 2 }\n",
+        "shared/package.blood": b'Package { name: "shared" }\n',
+        "shared/helper.blood": b'namespace shared;\n/// Shared helper.\npub fn helper() -> i64 { 1 }\n',
+    }
+    for name, body in files.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_bytes(body)
     with patch.dict(os.environ, HOST_ENV, clear=True), \
-            Pty(BWRAP, root, *args, "/marrow", "/smoke/standalone.blood", columns=112, rows=20) as marrow:
+            Pty(BWRAP, root, *args, "/marrow", "/smoke/workspace/app/usage.blood", columns=112, rows=20) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer="usage.blood")
+        marrow.send(b"/helper\r")
+        marrow.status("NORMAL", dirty=False, buffer="usage.blood", position="2:33")
+        marrow.send(b"gd")
+        marrow.status("NORMAL", dirty=False, buffer="helper.blood", position="3:8")
+        marrow.see("namespace shared;")
+        marrow.send(b"\x14")  # Ctrl-t
+        marrow.status("NORMAL", dirty=False, buffer="usage.blood", position="2:33")
+
+        # A declaration not referenced by the caller, in an unopened member file.
+        marrow.send(b"grs")
+        marrow.see("Document Symbols")
+        assert not any("extra_target" in row for row in marrow.screen.display)
+        marrow.send(b"\x03")
+        absent(marrow, "Document Symbols")
+        marrow.send(b"grSextra\r")
+        marrow.see("Workspace Symbols")
+        marrow.see("extra_target")
+        marrow.send(b"target\r")
+        marrow.status("NORMAL", dirty=False, buffer="extra.blood", position="2:8")
+        marrow.see("namespace shared;")
+        marrow.send(b"\x0f")  # Ctrl-O uses ordinary jump history.
+        marrow.status("NORMAL", dirty=False, buffer="usage.blood", position="2:33")
+        marrow.send(b":qa\r")
+        marrow.finish()
+    for name, body in files.items():
+        assert (project / name).read_bytes() == body, f"LSP smoke changed saved {name}"
+    print("Cross-package definition, workspace symbol and returns passed; workspace files unchanged.", flush=True)
+
+
+def standalone(Pty, root, args):
+    # A Git marker alone is not a Blood manifest, even when cwd is a package.
+    (root / "repo/.git").mkdir(parents=True)
+    (root / "repo/standalone.blood").write_bytes(SOURCE)
+    with patch.dict(os.environ, HOST_ENV, clear=True), \
+            Pty(BWRAP, root, *args, "/marrow", "/smoke/repo/standalone.blood", columns=112, rows=20) as marrow:
         marrow.status("NORMAL", dirty=False, buffer="standalone.blood")
         marrow.send(b"gd")
-        marrow.see("Blood language server requires package.blood")
+        marrow.see("Blood language server requires package.blood or workspace.blood")
         marrow.send(b":qa\r")
         marrow.finish()
 
@@ -132,7 +178,7 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
     if sys.platform != "linux":
         raise SystemExit("This smoke test requires Linux and bubblewrap namespaces.")
-    compiler = (Path.home() / ".blood/bin/blood").resolve(strict=True)
+    compiler = Path(os.environ.get("BLOOD") or Path.home() / ".blood/bin/blood").resolve(strict=True)
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("marrow_pty", Path(__file__).with_name("interactive-pty.py"))
     harness = importlib.util.module_from_spec(spec)
@@ -152,6 +198,7 @@ def main():
             raise SystemExit(f"Expected Blood 0.0.22, found {version.stdout.strip()!r}")
         print(version.stdout.strip(), flush=True)
         smoke(harness.Pty, root, args)
+        workspace(harness.Pty, root, args)
         standalone(harness.Pty, root, args)
         for name, body in files.items():
             assert (project / name).read_bytes() == body, f"LSP smoke changed saved {name}"

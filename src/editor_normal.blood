@@ -3,7 +3,7 @@ namespace marrow.editing
 const MAX_COUNT: u64 = 10000
 
 @derive(Copy)
-enum Operator { Delete, Change, Yank }
+enum Operator { Delete, Change, Yank, Reindent }
 
 @derive(Copy)
 priv enum Prefix { None, Leader, G, Comment, Shift(bool), Bracket(bool), Swap, Object(bool), Find(FindKind), Replace, Register, Record, Play }
@@ -94,6 +94,7 @@ priv fn Editor.parse_modal(mut e: Editor, key: Key) -> bool {
             if symbol == "q" && e.macros.recording.is_none() { return e.start_prefix(.Record, symbol) }
             if symbol == "@" { return e.start_prefix(.Play, symbol) }
             let next: Option<Operator> = match symbol {
+                "=" if e.file_kind is .Blood && e.command.register == UNNAMED => .Some(.Reindent),
                 "d" => .Some(.Delete), "c" => .Some(.Change), "y" => .Some(.Yank), _ => .None,
             }
             if next.is_some() {
@@ -269,6 +270,7 @@ priv fn Editor.finish_normal(mut e: Editor, symbol: str, move pending: Pending) 
         return false
     }
     if operator is .Some(op) {
+        if op is .Reindent { return symbol == "=" && e.dispatch_motion(move pending, .Lines, symbol) }
         if symbol == "s" && register != CLIPBOARD {
             let input: SurroundInput = if op is .Delete { .Delete } else { .Old }
             return e.begin_surround(move pending, move input, symbol)

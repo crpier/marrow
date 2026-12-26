@@ -105,9 +105,23 @@ test "Format: only Ruff safe fixes may empty nonblank input" {
     assert crlf.start == 0 && crlf.end == source.len() && crlf.replacement == "" && crlf.caret == 0
 }
 
+test "Blood format: compact comment prefixes, exact boundaries and caret on a joined word" {
+    let source = "// above\n\t///a\n\t///β eta\n\t/// other\n// below"
+    let editor = marrow.editing.Editor.new(source.clone())
+    editor.jump_to(source.find("eta")?)
+    let .Some(edit) = blood_comment(editor)? else { assert false; return }
+    assert edit.replacement == "\t///a β eta"
+    assert edit.caret == edit.start + edit.replacement.find("eta")?
+    assert source[edit.start..edit.end] == "\t///a\n\t///β eta"
+}
+
 namespace marrow.keymaps
 
 test "Format: gq discovery is scoped to the current tool and uncounted Normal mode" {
+    let blood = Scope { context: .File, named: true, blood: true }
+    assert continuations(blood, "g", 'n').any(|row| row.starts_with("gq  ") && row.ends_with("Blood comment"))
+    assert !continuations(blood, "2g", 'n').any(|row| row.starts_with("gq  "))
+    assert !continuations(blood, "g", 'v').any(|row| row.starts_with("gq  "))
     let rust = Scope { context: .File, named: true, formatter: .Some(.Rustfmt) }
     let other = Scope { context: .File, named: true }
     assert continuations(rust, "g", 'n').any(|row| row.starts_with("gq  "))

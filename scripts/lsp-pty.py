@@ -293,7 +293,7 @@ def blood_peer(root, opening):
     assert "utf-16" in params["capabilities"]["general"]["positionEncodings"]
     caps = dict(positionEncoding="utf-16", textDocumentSync={"openClose": True, "change": 1,
                 "save": {"includeText": False}}, definitionProvider=True, hoverProvider=True,
-                documentSymbolProvider=True, workspaceSymbolProvider=True, foldingRangeProvider=True)
+                documentSymbolProvider=True, workspaceSymbolProvider=root.name != "nested", foldingRangeProvider=True)
     respond(opening, {"capabilities": caps, "serverInfo": {"name": "blood", "version": "0.0.22"}})
     sources = {}
     prior_version = 0
@@ -363,6 +363,13 @@ def blood_peer(root, opening):
                     respond(request, None)
                 else:
                     respond(request, target)
+        elif method == "workspace/symbol":
+            assert caps["workspaceSymbolProvider"] and set(params) == {"query"}
+            assert sources[helper][1] == "// unsaved\r\n" + HELPER
+            note(root, "workspace_symbols", query=params["query"])
+            respond(request, [dict(name="workspace_first", kind=12, location=location(root / "src/helper.blood", 0, 0)),
+                              dict(name="workspace_choice", kind=12, location=target),
+                              dict(name="unresolved", kind=12, location={"uri": helper})])
         elif method == "textDocument/documentSymbol":
             if params["textDocument"]["uri"] != helper or sources[helper][1] != "// unsaved\r\n" + HELPER:
                 respond(request, [])
@@ -1603,9 +1610,29 @@ def blood_navigation(Pty, binary, root):
         # Open the nested package first, then return to the outer warm server.
         marrow.send(f":e {nested / 'src/main.blood'}\r".encode())
         await_event(marrow, nested, "open")
+        marrow.send(b"grS")
+        marrow.see("Language server does not support workspace symbols")
         marrow.send(f":e {work / 'src/main.blood'}\r".encode())
         status(marrow, "main.blood", "1:1")
-        marrow.send(b"05lK")
+        marrow.send(b"05lgrS")
+        marrow.see("Workspace Symbols:")
+        marrow.send(ESC)
+        status(marrow, "main.blood", "1:7")
+        marrow.send(b"grS\r")
+        marrow.see("workspace_first")
+        assert all("unresolved" not in row for row in marrow.screen.display)
+        marrow.send(CTRL_C)
+        status(marrow, "main.blood", "1:7")
+        marrow.send(b"grSworkspace\r")
+        marrow.see("workspace_first")
+        marrow.send(b"choice")
+        marrow.see("workspace_choice")
+        marrow.send(b"\r")
+        status(marrow, "helper.blood", "3:7")
+        marrow.send(CTRL_O)
+        status(marrow, "main.blood", "1:7")
+        assert [e["query"] for e in events(work, "workspace_symbols")] == ["", "workspace"]
+        marrow.send(b"K")
         marrow.see("Unsaved Blood hover docs")
         assert all("VERSIONLESS BLOOD DIAGNOSTIC" not in row for row in marrow.screen.display)
         marrow.send(ESC)

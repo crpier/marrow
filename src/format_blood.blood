@@ -1,0 +1,83 @@
+namespace marrow.format
+
+priv const COMMENT_WIDTH: u64 = 80
+
+priv fn skip_blanks(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() && line.byte(at) is ' ' | '\t' { at += 1 }
+    at
+}
+
+// Include the exact indentation and spacing after the marker. Blank comments,
+// different prefixes and separators like //// are paragraph boundaries.
+priv fn comment_prefix(line: str) -> view str {
+    let start = skip_blanks(line, 0)
+    let body: view str = line[start..]
+    if !body.starts_with("//") || body.starts_with("////") { return "" }
+    let marker = if body.starts_with("///") { 3u64 } else { 2u64 }
+    let end = skip_blanks(line, start + marker)
+    if end == line.len() { return "" }
+    line[..end]
+}
+
+// Plan one edit of the live paragraph, excluding its final line ending. Keep
+// the caret on its word even when the lines before that word join or split.
+fn blood_comment(editor: marrow.editing.Editor) -> Option<Change> fails { Error } {
+    let text = editor.source()
+    let cursor = editor.cursor()
+    let row = text.line_of(cursor)
+    let refusal = Error { message: "Place the caret on a Blood // or /// comment" }
+    let .Some(current) = text.line(row) else { fail refusal }
+    let source = editor.text()
+    let prefix = comment_prefix(source[current.start..current.end])
+    if prefix.is_empty() { fail refusal }
+    // Only earlier rows can put this line inside a string. From here on,
+    // consecutive full-line comments cannot change the lexical state.
+    let .Some(code) = marrow.editing.blood_code_rows(source[..current.start]) else {
+        fail Error { message: "Cannot verify Blood comments" }
+    }
+    if !code[row] { fail refusal }
+    let first = row
+    while first > 0 && code[first - 1] && text.line(first - 1) is .Some(prev) &&
+        comment_prefix(source[prev.start..prev.end]) == prefix { first -= 1 }
+    let .Some(start) = text.line_start(first) else { fail refusal }
+    let end = start
+    let margin = marrow.editing.column_at(prefix, 0, prefix.len())
+    if margin >= COMMENT_WIDTH { fail Error { message: "Comment prefix fills 80 columns" } }
+    let column = margin
+    let replacement = prefix.to_owned()
+    let caret = start
+    for i in first..text.line_count() {
+        let .Some(line) = text.line(i) else { break }
+        let body: view str = source[line.start..line.end]
+        if comment_prefix(body) != prefix { break }
+        end = line.end
+        let at = prefix.len()
+        while at < body.len() {
+            let word = at
+            while at < body.len() && !(body.byte(at) is ' ' | '\t') { at += 1 }
+            let width = marrow.editing.column_at(body, word, at)
+            if column > margin {
+                // A slash directly after a compact // prefix would turn it into ///.
+                if column + 1 + width > COMMENT_WIDTH && !(prefix.ends_with("/") && body.byte(word) == '/') {
+                    replacement.push(editor.line_ending())
+                    replacement.push(prefix)
+                    column = margin
+                } else {
+                    replacement.push(" ")
+                    column += 1
+                }
+            }
+            if line.start + word <= cursor {
+                caret = start + replacement.len() + std.num.min(cursor - line.start - word, at - word)
+            }
+            replacement.push(body[word..at])
+            column += width
+            at = skip_blanks(body, at)
+            if replacement.len() > MAX_BYTES { fail Error { message: "Formatted buffer exceeds 1 MiB" } }
+        }
+    }
+    if source[start..end] == replacement { return .None }
+    if source.len() - (end - start) + replacement.len() > MAX_BYTES { fail Error { message: "Formatted buffer exceeds 1 MiB" } }
+    .Some(Change { start, end, replacement: move replacement, caret })
+}

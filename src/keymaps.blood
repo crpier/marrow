@@ -60,7 +60,7 @@ pub fn Context.label(c: Context) -> str {
 }
 
 @derive(Copy, Eq)
-pub enum Ability { Always, Named, Markdown, Comment, Structural, Python, Format(marrow.format.Tool), Lsp, Occurrences, Navigation, ModalEscape, Registers, Filter, Open, Split, Marks, Pin, Path, Fallback, ProjectShell, PaneTerminal, TerminalFocusKeys, Changes, Conflict, Deleted, Tracked }
+pub enum Ability { Always, Named, Markdown, Comment, Structural, Python, Blood, BloodIndent, Format(marrow.format.Tool), Lsp, WorkspaceSymbols, Occurrences, Navigation, ModalEscape, Registers, Filter, Open, Split, Marks, Pin, Path, Fallback, ProjectShell, PaneTerminal, TerminalFocusKeys, Changes, Conflict, Deleted, Tracked }
 
 @derive(Copy, Eq)
 pub struct Scope {
@@ -90,6 +90,9 @@ pub struct Scope {
     pub deleted: bool = false,
     pub tracked: bool = true,
     pub python: bool = false,
+    pub blood: bool = false,
+    pub blood_indent: bool = false,
+    pub workspace_symbols: bool = false,
 }
 
 pub struct Binding {
@@ -147,7 +150,8 @@ pub fn Scope.includes(s: Scope, b: Binding) -> bool {
         .Always => true, .Navigation => s.navigation,
         .Changes => s.changes,
         .Conflict => s.conflict, .Deleted => s.deleted, .Tracked => s.tracked,
-        .Python => s.structural && s.python,
+        .Python => s.structural && s.python, .Blood => s.blood, .BloodIndent => s.blood_indent,
+        .WorkspaceSymbols => s.lsp && s.workspace_symbols,
         .Named => s.named, .Markdown => s.markdown, .Comment => s.comment, .Lsp => s.lsp,
         .Structural => s.structural, .Format(tool) => s.formatter == .Some(tool), .Occurrences => s.occurrences, .ModalEscape => s.modal_escape,
         .Registers => s.context == .Registers, .Filter => s.filter, .Open => s.open_row,
@@ -156,7 +160,7 @@ pub fn Scope.includes(s: Scope, b: Binding) -> bool {
     }
 }
 
-const CATALOG: [Binding; 720] = [
+const CATALOG: [Binding; 724] = [
     Binding { context: .File, mode: "nv", mapping: "h", description: "Move left" },
     Binding { context: .File, mode: "nv", mapping: "Left Arrow", alias: "h", description: "Move left" },
     Binding { context: .File, mode: "nv", mapping: "j", description: "Move down (screen row when wrapped)" },
@@ -183,6 +187,7 @@ const CATALOG: [Binding; 720] = [
     Binding { context: .File, mode: "nv", mapping: "$", description: "End of line" },
     Binding { context: .File, mode: "nv", mapping: "End", alias: "$", description: "End of line" },
     Binding { context: .File, mode: "nv", mapping: "gg", description: "First line" },
+    Binding { context: .File, mode: "n", mapping: "gq", description: "Reflow a Blood comment", ability: .Blood },
     Binding { context: .File, mode: "n", mapping: "gq", description: "Format the Rust buffer with rustfmt", ability: .Format(.Rustfmt) },
     Binding { context: .File, mode: "n", mapping: "gq", description: "Clean up and format Python with Ruff", ability: .Format(.Ruff) },
     Binding { context: .File, mode: "n", mapping: "gq", description: "Format the buffer with Prettier", ability: .Format(.Prettier) },
@@ -308,6 +313,8 @@ const CATALOG: [Binding; 720] = [
     Binding { context: .File, mode: "n", mapping: "gp", description: "Put after and move past inserted text" },
     Binding { context: .File, mode: "n", mapping: "gP", description: "Put before and move past inserted text" },
     Binding { context: .File, mode: "n", mapping: "@@", description: "Replay the last macro" },
+    Binding { context: .File, mode: "nv", mapping: "=", description: "Reindent Blood rows by motion or selection", sample: "=G", ability: .BloodIndent },
+    Binding { context: .File, mode: "n", mapping: "==", description: "Reindent current Blood line", ability: .BloodIndent },
     Binding { context: .File, mode: "n", mapping: ">p", description: "Indent rows of the last change" },
     Binding { context: .File, mode: "n", mapping: "<p", description: "Unindent rows of the last change" },
     Binding { context: .File, mode: "v", mapping: ">", description: "Indent selected rows" },
@@ -519,6 +526,7 @@ const CATALOG: [Binding; 720] = [
     Binding { context: .File, mode: "n", mapping: "sd", description: "Search diagnostics in loaded local buffers" },
     Binding { context: .File, mode: "n", mapping: "K", description: "Request symbol help" },
     Binding { context: .File, mode: "n", mapping: "gd", description: "Go to definition", ability: .Lsp },
+    Binding { context: .File, mode: "n", mapping: "grS", description: "Search workspace symbols", ability: .WorkspaceSymbols },
     Binding { context: .File, mode: "n", mapping: "grs", description: "Search document symbols", ability: .Lsp },
     Binding { context: .File, mode: "n", mapping: "grr", description: "Search references", ability: .Lsp },
     Binding { context: .File, mode: "n", mapping: "gri", description: "Search implementations", ability: .Lsp },
@@ -896,7 +904,7 @@ fn continuations(scope: Scope, echo: str, mode: u8, workspace_count: bool = fals
     if keys.is_empty() || !(mode is 'n' | 'v') || workspace_count && (keys is "[o" | "]o" | "yo") {
         return move rows
     }
-    let operator: view str = if mode == 'n' && keys.byte(0) is 'd' | 'c' | 'y' &&
+    let operator: view str = if mode == 'n' && (keys.byte(0) is 'd' | 'c' | 'y' || scope.blood_indent && keys.byte(0) == '=') &&
         after_count(keys[1..keys.len()]) is "i" | "a" | "[" | "]" { keys[0..1] } else { "" }
     let prefix: str = if !operator.is_empty() { after_count(keys[1..keys.len()]).to_owned() }
         else if keys.starts_with("^W") && after_count(keys[2..keys.len()]).is_empty() { "Ctrl-w " }
@@ -913,7 +921,7 @@ fn continuations(scope: Scope, echo: str, mode: u8, workspace_count: bool = fals
         // Named-key labels aren't sequences of printable keys.
         if mapping.starts_with("Ctrl-") && prefix != "Ctrl-w " ||
             mapping.starts_with("Space") && !prefix.starts_with("Space ") { continue }
-        if counted && (binding.ability is .Lsp | .Markdown | .Format(_) && keys == "g" ||
+        if counted && (binding.ability is .Lsp | .WorkspaceSymbols | .Markdown | .Blood | .Format(_) && keys == "g" ||
             keys == " " && !mapping.starts_with("Space y") || keys == "S") { continue }
         rows.push("$operator$mapping  ${binding.description}")
     }

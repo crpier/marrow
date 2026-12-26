@@ -3,7 +3,6 @@ namespace marrow.frontend
 struct RefactorUi {
     phase: Option<RefactorPhase> = .None,
     draining: bool = false,
-    name: str = "",
     pending: Option<EditCheck> = .None,
     group: Vec<RenameMember> = [],
     root: str = "",
@@ -46,17 +45,22 @@ fn Session.start_refactor(mut s: Session, rename: bool, now: u64) {
     s.navigation.jumps.end_run(s.active.pane)
     s.lsp.inspection = .None
     if rename {
-        let prompt = marrow.prompt.Prompt.new(.Rename, buffer.editor().rename_seed(marrow.prompt.RENAME_BYTES))
-        s.attach_prompt(mut prompt)
-        s.refactor.phase = .Some(.Naming { origin: s.picker_origin(), prompt: move prompt })
+        s.start_symbol_prompt(.Rename, buffer.editor().rename_seed(marrow.prompt.RENAME_BYTES))
     } else { s.request_refactor(.Actions, "", now) }
 }
 
+// Both symbol requests edit a single line and must retain the originating
+// buffer revision. Only rename enters the blocking review after submission.
+fn Session.start_symbol_prompt(mut s: Session, kind: marrow.prompt.Kind, seed: str) {
+    let prompt = marrow.prompt.Prompt.new(kind, seed)
+    s.attach_prompt(mut prompt)
+    s.refactor.phase = .Some(.Naming { origin: s.picker_origin(), prompt: move prompt })
+}
+
 fn Session.request_refactor(mut s: Session, kind: LspCommand, move name: str, now: u64) {
-    s.lookup_language(kind, now)
+    s.lookup_language(kind, now, move name)
     if s.lsp.query is .Some(query) && query.command == kind {
         s.refactor.phase = .Some(.Waiting)
-        s.refactor.name = move name
     }
     // Do not pass keys batched with submission to the source or a reply.
     s.refactor.draining = true
@@ -71,7 +75,6 @@ fn Session.cancel_refactor(mut s: Session) {
         s.lsp.query_at = 0
         s.lsp.generation += 1
     }
-    s.refactor.name = ""
     s.refactor.pending = .None
     if move s.refactor.phase.take() is .Some(.Naming { prompt, .. }) { s.detach_prompt(mut prompt) }
 }
@@ -93,9 +96,10 @@ fn Session.refactor_input(mut s: Session, event: terminal.Event, input: [u8], no
     if !handled { return true }
     if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
         let hide = s.refactor.phase is .Some(.Group(_))
+        let search = s.refactor.phase is .Some(.Naming { prompt, .. }) && prompt.kind() == .WorkspaceSymbols
         s.cancel_refactor()
         s.refactor.draining = true
-        if !hide { s.recall_notice("Refactor canceled", now) }
+        if !hide && !search { s.recall_notice("Refactor canceled", now) }
         return true
     }
     // Neither typing nor bracketed paste may reach a buffer while a plan
@@ -121,7 +125,12 @@ fn Session.refactor_input(mut s: Session, event: terminal.Event, input: [u8], no
                     if origin != s.picker_origin() {
                         s.detach_prompt(mut prompt)
                         s.refactor.draining = true
-                        s.recall_notice("Rename canceled: buffer changed", now)
+                        s.recall_notice("Symbol request canceled: buffer changed", now)
+                        return true
+                    }
+                    if prompt.kind() == .WorkspaceSymbols {
+                        s.detach_prompt(mut prompt)
+                        s.lookup_language(.Navigate(.WorkspaceSymbols), now, move name)
                         return true
                     }
                     if valid_rename_name(name) {

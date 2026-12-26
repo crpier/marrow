@@ -95,7 +95,7 @@ test "Blood structural commands edit unsaved text, repeat the new object and und
 test "Blood brace indent and comments ignore literal interiors and preserve undo" {
     let e = blood_editor("fn run() { // trailing {\n}\n")
     e.visual_keys("ohello\x1b")
-    assert e.text() == "fn run() { // trailing {\n  hello\n}\n"
+    assert e.text() == "fn run() { // trailing {\n    hello\n}\n"
     e.visual_keys("ugcc")
     assert e.text() == "// fn run() { // trailing {\n}\n"
     e.visual_keys("u")
@@ -105,9 +105,49 @@ test "Blood brace indent and comments ignore literal interiors and preserve undo
     assert docs.text() == "#!/usr/bin/env blood\n/// keep\nfn run() {}\n"
     for source in ["let s = \"raw {\nnext\"", "let s = r##\"raw {\nnext\"##", "let s = \"\"\"\nraw {\n\"\"\"", "// {\n"] {
         let at = source.find("{") ?? 0u64
-        assert !opens_brace(.Blood, source, line_start(source, at), at + 1)
+        let demo = blood_editor(source)
+        assert (blood_line_indent(demo.source(), at + 1, "", "    ") ?? "").is_empty()
     }
     let source = "let s = \"$${name(\"}\")}\"\nfn next() { // brace"
-    let row = source.find("fn next") ?? source.len()
-    assert opens_brace(.Blood, source, row, source.len())
+    let demo = blood_editor(source)
+    demo.visual_keys("Gox\x1b")
+    assert demo.text().ends_with("\n    x")
+}
+
+test "Blood indent nested brackets typed closers and continued statements" {
+    let e = blood_editor("fn run() {")
+    e.visual_keys("ocall(\n[\na,\nb\n]\n)\nlet sum = a +\nb +\nc\ndone()\n}\x1b")
+    assert e.text() == "fn run() {\n    call(\n        [\n            a,\n            b\n        ]\n    )\n    let sum = a +\n        b +\n        c\n    done()\n}"
+    e.visual_keys("u")
+    assert e.text() == "fn run() {"
+    let split = blood_editor("fn f() {\n  call(  )\n}")
+    split.visual_keys("jf(a\n\x1b")
+    assert split.text() == "fn f() {\n  call(\n  )\n}"
+    split.visual_keys("Ox\x1b")
+    assert split.text() == "fn f() {\n  call(\n    x\n  )\n}"
+}
+
+test "Blood indent uses untouched context for partial ranges, visual, dot and undo" {
+    let e = blood_editor("fn f() {\nfoo()\nbar()\nbaz()\n}")
+    e.visual_keys("j==j.")
+    assert e.text() == "fn f() {\n    foo()\n    bar()\nbaz()\n}"
+    e.visual_keys("uuVj=")
+    assert e.text() == "fn f() {\n    foo()\n    bar()\nbaz()\n}"
+    e.visual_keys("u2G=j")
+    assert e.text() == "fn f() {\n    foo()\n    bar()\nbaz()\n}"
+}
+
+test "Blood indent preserves multiline literals and ignores comments and quoted brackets" {
+    let content = "\n\t x }\n \"\"\""
+    let raw = "r##\"(\n #\" {\n\"##"
+    let start = "fn f() {\n    before()\n"
+    let e = blood_editor("${start}let s = \"\"\"${content}\nsee(${raw}, '}', \"(\") // {\nafter()\n}")
+    e.visual_keys("gg=G")
+    assert e.text() == "${start}    let s = \"\"\"${content}\n    see(${raw}, '}', \"(\") // {\n    after()\n}"
+}
+
+test "Blood indent handles clauses, leading joins and trailing joins in unfinished functions" {
+    let e = blood_editor("fn f()\nneeds { Host } {\nlet x =\n// why\na\n&& b\nif x\n&& y {\nprint(x)\n.trim()\n}")
+    e.visual_keys("gg=G")
+    assert e.text() == "fn f()\n    needs { Host } {\n    let x =\n        // why\n        a\n            && b\n    if x\n        && y {\n        print(x)\n            .trim()\n    }"
 }

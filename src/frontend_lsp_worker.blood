@@ -13,7 +13,7 @@ struct LspStamp { path: str, source: LspRevision }
 struct LspSnapshot { stamp: LspStamp, text: str, clean: bool }
 struct LspWorkspace {
     epoch: u64, root: str, language: marrow.lsp.Language, sent: Vec<LspStamp>,
-    completion: bool, triggers: Vec<str>, references: bool, indexing: bool = false,
+    completion: bool, triggers: Vec<str>, references: bool, workspace_symbols: bool = false, indexing: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -35,7 +35,7 @@ struct LspUpdate {
     close: Vec<str>,
     snapshots: Vec<LspSnapshot>,
     query: Option<LspQuery>,
-    rename: str = "",
+    argument: str = "",
 }
 
 enum LspWork { Focus { epoch: u64, path: str }, Update(LspUpdate), CheckEdits(EditCheck) }
@@ -78,7 +78,7 @@ struct LspWorker {
     update: Option<LspUpdate> = .None,
     lookup: Option<LspQuery> = .None,
     request: Option<u64> = .None,
-    rename: str = "",
+    argument: str = "",
     index_deadline: u64 = 0,
     completions: Option<WorkerCompletions> = .None,
     completion_retry: CompletionRetry = .None,
@@ -127,7 +127,7 @@ fn LspWorker.cancel_stale(mut w: LspWorker, generation: u64) needs { std.sys.Clo
     w.lookup = .None
     w.request = .None
     w.completion_retry = .None
-    w.rename = ""
+    w.argument = ""
 }
 
 fn LspWorker.focus(mut w: LspWorker, epoch: u64, move path: str,
@@ -145,7 +145,7 @@ fn LspWorker.focus(mut w: LspWorker, epoch: u64, move path: str,
     w.update = .None
     w.lookup = .None
     w.request = .None
-    w.rename = ""
+    w.argument = ""
     w.completions = .None
     w.completion_retry = .None
     if w.path.is_empty() { w.published = true; return }
@@ -293,7 +293,7 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
         let _ = replies.send(.Ready(LspWorkspace { epoch: w.epoch, root: server.session.root().to_owned(),
             language: server.session.language(), sent: server.sent.clone(),
             completion: server.session.supports(.Completion), triggers: server.session.completion_triggers().to_vec(),
-            references: server.session.supports(.Occurrences),
+            references: server.session.supports(.Occurrences), workspace_symbols: server.session.supports(.WorkspaceSymbols),
             indexing: server.session.language() == .Rust && server.indexing }))
     }
     if move progress is .Some(tasks) { let _ = replies.send(.Progress(w.epoch, move tasks)) }
@@ -319,7 +319,7 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
         let _ = replies.send(.Applied(w.epoch))
         if update.query is .Some(query) && query.generation == generation.load(.Acquire) {
             w.lookup = .Some(query)
-            w.rename = move update.rename
+            w.argument = move update.argument
             w.request = .None
             let patience = if query.command is .Complete { .. } { COMPLETION_READY_NS } else { INDEX_WAIT_NS }
             w.index_deadline = std.sys.Clock.now() + patience
@@ -371,7 +371,7 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
         let server = w.servers[active]
         let origin = query.origin
         w.request = .Some(match query.command {
-            .Navigate(kind) => w.servers[active].session.navigate(kind, w.path, origin.revision, origin.cursor, LOOKUP_NS)?,
+            .Navigate(kind) => w.servers[active].session.navigate(kind, w.path, origin.revision, origin.cursor, LOOKUP_NS, w.argument)?,
             .Occurrences(motion) => {
                 if !(lsp_stamp(server, w.path) is .Some(source) && origin.item == .Some(source.id) && source.revision == origin.revision) {
                     w.lookup = .None
@@ -389,7 +389,7 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
                 }
                 w.servers[active].session.hover(w.path, origin.revision, origin.cursor, LOOKUP_NS)?
             },
-            .Rename => w.servers[active].session.rename_for_review(w.path, origin.revision, origin.cursor, w.rename, LOOKUP_NS)?,
+            .Rename => w.servers[active].session.rename_for_review(w.path, origin.revision, origin.cursor, w.argument, LOOKUP_NS)?,
             .Actions => {
                 let batch: Option<marrow.lsp.Diagnostics> = server.fixes.get_cloned(w.path)
                 w.servers[active].session.actions_for_review(w.path, origin.revision, origin.cursor, batch, LOOKUP_NS)?

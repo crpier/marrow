@@ -12,6 +12,43 @@ Case, Step = CASES["Case"], CASES["Step"]
 ESC, paste = CASES["ESC"], CASES["paste"]
 
 
+def blood_comment_cases():
+    path = "runner.blood"
+    before = b"fn run() {\r\n    /// Not part of this paragraph.\r\n"
+    after = b"    //\r\n    // Leave   this alone.\r\n    run() // trailing    comment\r\n}"
+    # Seven prefix columns + 70 ASCII letters + a space + a two-cell crab.
+    start = b"    // " + b"a" * 70
+    crab = " 🦀".encode()
+    initial = {path: before + start + b"\r\n    // and\r\n    // more\r\n" + after}
+    typed = {path: initial[path].replace(start, start + crab)}
+    wrapped = {path: before + start + crab + b"\r\n    // and more\r\n" + after}
+    yield Case(
+        "blood-comment-live-middle-crlf-undo",
+        initial, initial, b":q\r", path=path,
+        steps=(
+            Step(b"3GA" + paste(" 🦀") + ESC + b"jgq:w\r", CASES["SAVED"], wrapped),
+            # Reflowing again must not create another history entry.
+            Step(b"gqu:w\r", disk=typed),
+            Step(b"u:w\r", disk=initial),
+        ),
+    )
+    header = b"fn before() {}\n///\n///  Different spacing.\n"
+    token = b"x" * 90
+    yield Case(
+        "blood-doc-comment-long-word-no-final-newline",
+        {path: header + b"/// one two " + token + b" three four"},
+        {path: header + b"/// one two\n/// " + token + b"\n/// three four"},
+        b"Ggq:wq\r", path=path,
+    )
+    source = (b'let s = """\n    /// literal   text\n    """\n'
+              b'let t = r#"\n// raw   text\n"#\n'
+              b'run() // trailing   text\n//\n// untouched   paragraph')
+    yield Case(
+        "blood-comment-skip-literals-trailing-and-blank",
+        {path: source}, {path: source}, b"2Ggq5Ggq7Ggqjgqj2gq:q\r", path=path,
+    )
+
+
 def cases():
     path = "component.jsx"
     header = b"// before\r\n"
@@ -48,6 +85,39 @@ def cases():
         path=path,
     )
     path = "runner.blood"
+    yield Case(
+        "blood-indent-incomplete-open-enter-closers",
+        {path: b"fn hello() {"},
+        {path: b"fn hello() {\n    foo()\n    call(\n        [\n            x\n        ]\n    )\n"
+               b"    let sum = a +\n        b\n    done()\n}"},
+        b"ofoo()\rcall(\r[\rx\r]\r)\rlet sum = a +\rb\rdone()\r}" + ESC + b":wq\r",
+        path=path,
+    )
+    yield Case(
+        "blood-indent-literal-closer-paste",
+        {path: b"fn f() {"},
+        {path: b"fn f() {\n    }"},
+        b"o" + paste("}") + ESC + b":wq\r",
+        path=path,
+    )
+    for name, unit in (("tabs", b"\t"), ("two", b"  ")):
+        start = b"fn f() {\r\n" + unit + b"call( // )"
+        yield Case(
+            "blood-indent-keep-" + name,
+            {path: start},
+            {path: start + b"\r\n" + unit * 2 + b"x\r\n" + unit + b")"},
+            b"GA\rx\r)" + ESC + b":wq\r",
+            path=path,
+        )
+    literal = b'let s = """\n\t } // keep\n """\n'
+    original = {path: b'fn f() {\nfoo()\n' + literal + b'call("}") // (\nlet sum = a +\nb\n}\n'}
+    fixed = {path: b'fn f() {\n    foo()\n    ' + literal + b'    call("}") // (\n    let sum = a +\n        b\n}\n'}
+    yield Case(
+        "blood-reindent-literal-and-single-undo",
+        original, fixed, b"gg=G:wq\r",
+        steps=(Step(b"gg=G:w\r", CASES["SAVED"], fixed), Step(b"u:w\r", disk=original)),
+        path=path,
+    )
     header = b"namespace demo;\r\n"
     doc = "/// Équipe 🦀\r\n".encode()
     first = b"fn Runner.first(x: str, y: str) -> str needs { Printer } {\r\n  outer(send(x, y), x)\r\n}\r\n"
@@ -411,7 +481,7 @@ def main():
     cli.add_argument("binary", type=CASES["binary_path"])
     args = cli.parse_args()
     with tempfile.TemporaryDirectory(prefix="marrow-structural-pty-") as temp:
-        for case in (*cases(), *motion_cases(), *swap_cases()):
+        for case in (*cases(), *blood_comment_cases(), *motion_cases(), *swap_cases()):
             root = Path(temp) / case.name
             # The existing PTY runner isolates user state and uses a foreign
             # working directory. Prepare only subdirectories for decoy files.

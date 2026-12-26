@@ -21,6 +21,7 @@ struct LspUi {
     prefix: bool = false,
     generation: u64 = 0,
     query: Option<LspQuery> = .None,
+    argument: str = "",
     submitted: bool = false,
     query_at: u64 = 0,
     path: str = "",
@@ -59,6 +60,18 @@ fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pendi
         if key_kind != terminal.KEY_PRESS { return true }
         s.lsp.prefix = false
         if !no_modifier(mods) { return true }
+        if code == 'S' {
+            s.hit_document(marrow.usage.chord("grS"))
+            let .Some(buffer) = s.buffers.get(s.active.id) else { return true }
+            if !s.lsp.enabled || marrow.lsp.Language.for_path(buffer.path()).is_none() {
+                s.recall_notice("No language server for this file", now)
+            } else if buffer.path() == s.lsp.path && s.lsp.workspace is .Some(space) && !space.workspace_symbols {
+                s.recall_notice("Language server does not support workspace symbols", now)
+            } else {
+                s.start_symbol_prompt(.WorkspaceSymbols, "")
+            }
+            return true
+        }
         if code == 'n' || code == 'a' {
             s.hit_document(marrow.usage.append(marrow.usage.chord("gr"), code.to_u8()))
             s.start_refactor(code == 'n', now)
@@ -101,7 +114,7 @@ fn Session.language_key(mut s: Session, code: u32, mods: u8, key_kind: u8, pendi
     false
 }
 
-fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64) {
+fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64, move argument: str = "") {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     if !s.lsp.enabled || marrow.lsp.Language.for_path(buffer.path()).is_none() {
         s.recall_notice("No language server for this file", now)
@@ -112,6 +125,7 @@ fn Session.lookup_language(mut s: Session, command: LspCommand, now: u64) {
         return
     }
     s.lsp.generation += 1
+    s.lsp.argument = move argument
     s.lsp.query = .Some(LspQuery { command, generation: s.lsp.generation, origin: s.picker_origin() })
     s.lsp.submitted = false
     s.lsp.query_at = now
@@ -214,7 +228,7 @@ fn Session.lsp_update(mut s: Session, now: u64, work: std.sync.Channel<LspWork>)
         !stamps.any(|next| old.source.id == next.source.id && old.path == next.path)]
     if query.is_none() && close.is_empty() && snapshots.is_empty() { s.lsp.sync_at = 0; return }
     if work.try_send(.Update(LspUpdate { epoch: space.epoch, close: move close, snapshots: move snapshots, query,
-        rename: if query is .Some(q) && q.command == .Rename { s.refactor.name.clone() } else { "" } })).is_ok() {
+        argument: if query is .Some(q) && q.command is .Rename | .Navigate(.WorkspaceSymbols) { s.lsp.argument.clone() } else { "" } })).is_ok() {
         let .Some(current) = s.lsp.workspace.take() else { return }
         current.sent = move stamps
         s.lsp.workspace = .Some(move current)
@@ -285,7 +299,7 @@ fn Session.pump_lsp(mut s: Session, t: TerminalUi, now: u64, idle: bool, work: s
                     }
                     if !silent && (requested || !problem.is_empty()) {
                         let message = if !problem.is_empty() { move problem }
-                            else if marrow.lsp.Language.for_path(s.lsp.path) == .Some(.Blood) { "Blood language server requires package.blood" }
+                            else if marrow.lsp.Language.for_path(s.lsp.path) == .Some(.Blood) { "Blood language server requires package.blood or workspace.blood" }
                             else { "No language workspace for this file" }
                         if requested {
                             let language = marrow.lsp.Language.for_path(s.lsp.path)

@@ -43,7 +43,8 @@ fn Session.format_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: 
     if pending != "g" { s.recall_notice("gq takes no count", now); return true }
     if recording { s.recall_notice("gq cannot be recorded in a macro", now); return true }
     let .Some(current) = s.buffers.get(s.active.id) else { return true }
-    let .Some(tool) = marrow.format.Tool.for_path(current.path()) else {
+    let tool = marrow.format.Tool.for_path(current.path())
+    if tool.is_none() && !current.editor().is_blood() {
         s.recall_notice("No formatter for this buffer's file type", now)
         return true
     }
@@ -54,6 +55,12 @@ fn Session.format_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: 
         return true
     }
     s.navigation.jumps.end_run(s.active.pane)
+    let .Some(tool) = tool else {
+        let revision = current.revision()
+        let result = try marrow.format.blood_comment(current.editor())
+        s.apply_format(t, revision, move result, "Reflowed Blood comment", now)
+        return true
+    }
     s.format = FormatUi { origin: .Some(FormatOrigin { caret: s.picker_origin(), tab: s.workspace.active_tab(),
         target: current.disk_target(), tool, budget: marrow.format.Budget { deadline: std.perf.now_ns() + marrow.format.TIME_NS } }) }
     s.notify(match tool {
@@ -101,6 +108,14 @@ fn Session.finish_format(mut s: Session, t: TerminalUi, move reply: FormatReply,
         return
     }
     let FormatReply { result } = move reply
+    let message = match origin.tool {
+        .Rustfmt => "Formatted Rust buffer", .Ruff => "Formatted with Ruff", .Prettier => "Formatted with Prettier",
+    }
+    s.apply_format(t, origin.caret.revision, move result, move message, now)
+}
+
+priv fn Session.apply_format(mut s: Session, t: TerminalUi, revision: u64,
+    move result: Result<Option<marrow.format.Change>, marrow.format.Error>, move message: str, now: u64) {
     match move result {
         .Err(error) => s.recall_notice("Formatting failed: ${error.message}", now),
         .Ok(.None) => s.recall_notice("Already formatted", now),
@@ -108,7 +123,7 @@ fn Session.finish_format(mut s: Session, t: TerminalUi, move reply: FormatReply,
             let id = s.active.id
             let .Some(current) = s.buffers.get(id) else { return }
             let generation = current.editor().text_revision()
-            if !s.buffers.replace_range(id, origin.caret.revision, change.start, change.end, change.replacement, change.caret) {
+            if !s.buffers.replace_range(id, revision, change.start, change.end, change.replacement, change.caret) {
                 s.format_canceled(t, now)
                 return
             }
@@ -117,9 +132,7 @@ fn Session.finish_format(mut s: Session, t: TerminalUi, move reply: FormatReply,
             s.queue_search_refresh(now)
             s.park_document()
             s.spell.activity(now)
-            s.recall_notice(match origin.tool {
-                .Rustfmt => "Formatted Rust buffer", .Ruff => "Formatted with Ruff", .Prettier => "Formatted with Prettier",
-            }, now)
+            s.recall_notice(move message, now)
         },
     }
 }

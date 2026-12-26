@@ -15,7 +15,7 @@ enum Edit {
 }
 
 enum InsertAction {
-    Text(str), Newline, Backspace, DeleteWord, DeleteToStart, Delete,
+    Text(str), Paste(str), Newline, Backspace, DeleteWord, DeleteToStart, Delete,
     Complete { left: u64, right: u64, text: str, back: u64 = 0 },
     MoveArgument { count: u64, forward: bool },
 }
@@ -152,6 +152,9 @@ fn Editor.operate_span(mut e: Editor, operator: Operator, span: Span, register: 
     let text = e.storage
     let start = span.start
     let end = span.end
+    if operator is .Reindent {
+        return e.reindent_blood(text.row_start(start), text.row_start(if end > start { end - 1 } else { start }))
+    }
     if operator is .Change && span.linewise && end > start && text.at_line_start(end) {
         // Replace the selected lines' contents, retaining the final separator.
         end = text.row_end(end - 1)
@@ -306,6 +309,7 @@ fn Editor.insert_key(mut e: Editor, key: Key) -> bool {
     if e.call.is_some() && e.call_key(key) { return true }
     match key {
         .Text(text) => e.record_insert_action(.Text(text.clone())),
+        .Paste(text) => e.record_insert_action(.Paste(text.clone())),
         .Tab => e.record_insert_action(.Text(e.indent_unit())),
         .Enter => e.record_insert_action(.Newline),
         .Backspace => e.record_insert_action(.Backspace),
@@ -361,7 +365,9 @@ fn Editor.place_insert(mut e: Editor, placement: Placement, leader: str) {
         .Below => { let _ = e.insert_newline(text.row_end(at), leader) },
         .Above => {
             let start = text.row_start(at)
-            let inserted = storage_indent(text, start, text.row_end(at))
+            let inserted = if e.file_kind is .Blood {
+                blood_line_indent(text, start, "", e.indent_unit()) ?? storage_indent(text, start, text.row_end(at))
+            } else { storage_indent(text, start, text.row_end(at)) }
             inserted.push(leader)
             let caret = start + inserted.len()
             inserted.push(e.newline)
@@ -376,12 +382,21 @@ fn Editor.insert_newline(mut e: Editor, at: u64, leader: str) -> bool {
     let indent = storage_indent(text, row, at)
     let unit = e.indent_unit()
     let inserted = e.newline.clone()
-    inserted.push(indent)
-    if indent.len() + unit.len() <= MAX_AUTO_INDENT && storage_opens_brace(e.file_kind, text, row, at) {
-        inserted.push(unit)
+    let through = at
+    if e.file_kind is .Blood && text.len() <= INDENT_SCAN_BYTES {
+        let tail = text.slice(at, text.row_end(at))
+        let body = indent_body(tail)
+        if blood_line_indent(text, at, body, unit) is .Some(target) {
+            indent = target.clone()
+            through += tail.len() - body.len()
+            if !text.grapheme_boundary(through) { through = at }
+        }
+    } else if indent.len() + unit.len() <= MAX_AUTO_INDENT && storage_opens_brace(e.file_kind, text, row, at) {
+        indent.push(unit)
     }
+    inserted.push(indent)
     inserted.push(leader)
-    e.splice(at, at, inserted, at + inserted.len())
+    e.splice(at, through, inserted, at + inserted.len())
 }
 
 // Like a small-word backward motion, bounded by the current Insert row (or
@@ -433,7 +448,8 @@ fn Editor.apply_insert_action(mut e: Editor, action: InsertAction) -> bool {
             e.cursor = end
             true
         },
-        .Text(text) => {
+        .Text(text) | .Paste(text) => {
+            if action is .Text(_) && e.file_kind is .Blood && e.blood_insert_prefix(at, text) { return true }
             // Paste is literal, but new line breaks use the buffer's opening style.
             if text.contains("\n") || text.contains("\r") {
                 let normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", e.newline)
@@ -518,7 +534,7 @@ fn Editor.expand_insert(mut e: Editor, recipe: Recipe) {
     let minimum = if open { e.newline.len() + leader.len() } else { 0u64 }
     for action in recipe.body {
         minimum += match action {
-            .Text(text) => normalized_size(text, e.newline.len()),
+            .Text(text) | .Paste(text) => normalized_size(text, e.newline.len()),
             .Newline => e.newline.len(),
             _ => 0u64,
         }

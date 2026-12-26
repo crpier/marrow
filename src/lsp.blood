@@ -250,7 +250,7 @@ pub fn Session.close_document(mut s: Session, path: str) needs { std.sys.Clock }
 pub fn Session.request(mut s: Session, kind: Lookup, path: str, text: str, revision: u64, offset: u64, timeout_ns: u64)
     -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
     if kind is .Completion { return s.request_completion(path, text, revision, ByteSpan { start: offset, end: offset }, .Invoked, timeout_ns)? }
-    if kind is .Rename | .CodeActions | .CompletionResolve | .Occurrences {
+    if kind is .Rename | .CodeActions | .CompletionResolve | .Occurrences | .WorkspaceSymbols {
         fail invalid_lsp("use the LSP request method with parameters for this operation")
     }
     s.check_request(kind, text, timeout_ns)?
@@ -401,13 +401,14 @@ priv fn Session.check_request(s: Session, kind: Lookup, text: str, timeout_ns: u
 
 /// The chosen document is already synchronized by the navigation owner, along with
 /// the other eligible snapshots. Do not copy or resynchronize it for each request.
-pub fn Session.navigate(mut s: Session, navigation: Navigation, path: str, revision: u64, offset: u64, timeout_ns: u64)
+pub fn Session.navigate(mut s: Session, navigation: Navigation, path: str, revision: u64, offset: u64, timeout_ns: u64,
+    query: str = "")
     -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
     let kind: Lookup = match navigation {
         .Definition => .Definition, .References => .References,
-        .Implementation => .Implementation, .Symbols => .Symbols,
+        .Implementation => .Implementation, .Symbols => .Symbols, .WorkspaceSymbols => .WorkspaceSymbols,
     }
-    s.inspect_synced(kind, path, revision, offset, timeout_ns)?
+    s.inspect_synced(kind, path, revision, offset, timeout_ns, query)?
 }
 
 /// Request help against the already synchronized workspace, without copying
@@ -425,7 +426,8 @@ fn Session.references_for_occurrences(mut s: Session, path: str, revision: u64, 
     s.inspect_synced(.Occurrences, path, revision, offset, timeout_ns)?
 }
 
-priv fn Session.inspect_synced(mut s: Session, kind: Lookup, path: str, revision: u64, offset: u64, timeout_ns: u64)
+priv fn Session.inspect_synced(mut s: Session, kind: Lookup, path: str, revision: u64, offset: u64, timeout_ns: u64,
+    query: str = "")
     -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
     let .Some(document) = s.documents.get_view(path) else { fail invalid_lsp("source is not synchronized") }
     let version = document.version
@@ -433,9 +435,14 @@ priv fn Session.inspect_synced(mut s: Session, kind: Lookup, path: str, revision
     if kind == .Occurrences && document.text.len() > OCCURRENCE_MAX_BYTES {
         fail invalid_lsp("source exceeds occurrence validation limit")
     }
-    s.check_request(kind, "", timeout_ns)?
-    let body = document_request(kind, s.next_id, path)
-    if !(kind is .Symbols | .Semantic) {
+    s.check_request(kind, query, timeout_ns)?
+    let body = if kind == .WorkspaceSymbols {
+        let params = message(lookup_method(kind), .Some(s.next_id))
+        params.push_str("{\"query\":")
+        push_json_string(mut params, query)
+        params
+    } else { document_request(kind, s.next_id, path) }
+    if !(kind is .Symbols | .WorkspaceSymbols | .Semantic) {
         let .Some(p) = s.encoding.position(document.text, offset) else { fail invalid_lsp("invalid LSP lookup position") }
         body.push_str(",\"position\":")
         push_position(mut body, p)
@@ -619,6 +626,7 @@ priv fn Session.decode_reply(s: Session, ticket: Ticket, query: Query, reply: st
         let value = reply.field("result")?
         match ticket.kind {
             .Definition | .References | .Implementation => return locations(value)?,
+            .WorkspaceSymbols => return workspace_symbols(value)?,
             .Hover => return hover_result(value)?,
             .Signature => return .Signature(signature_help(value)?),
             .Rename => {
@@ -687,6 +695,7 @@ priv fn Session.initialize(mut s: Session, reply: std.json.Cursor) needs { std.s
         if provider(caps, "referencesProvider") { s.supported.push(.References) }
         if provider(caps, "implementationProvider") { s.supported.push(.Implementation) }
         if provider(caps, "hoverProvider") { s.supported.push(.Hover) }
+        if provider(caps, "workspaceSymbolProvider") { s.supported.push(.WorkspaceSymbols) }
         if provider(caps, "documentSymbolProvider") { s.supported.push(.Symbols) }
         if s.language is .Rust | .Python {
             let parsed = try semantic_legend(caps, s.language)

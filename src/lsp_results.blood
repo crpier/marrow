@@ -6,7 +6,7 @@ priv const DIAGNOSTIC_LIMIT: u64 = 512
 
 @derive(Copy, Eq)
 pub enum Lookup {
-    Definition, References, Implementation, Hover, Symbols, Completion, CompletionResolve,
+    Definition, References, Implementation, Hover, Symbols, WorkspaceSymbols, Completion, CompletionResolve,
     Signature, Highlights, Rename, CodeActions, Occurrences, Semantic,
 }
 
@@ -17,6 +17,7 @@ priv fn lookup_method(kind: Lookup) -> str {
         .Implementation => "textDocument/implementation",
         .Hover => "textDocument/hover",
         .Symbols => "textDocument/documentSymbol",
+        .WorkspaceSymbols => "workspace/symbol",
         .Semantic => "textDocument/semanticTokens/full",
         .Completion => "textDocument/completion",
         .CompletionResolve => "completionItem/resolve",
@@ -44,7 +45,7 @@ pub fn Ticket.matches(ticket: Ticket, path: str, revision: u64) -> bool {
     ticket.path == path && ticket.revision == revision
 }
 
-pub struct Location { path: str, range: Range }
+pub struct Location { path: str, range: Range, symbol: str = "" }
 
 /// Use an open buffer's snapshot in preference to disk when resolving a destination.
 pub fn Location.byte_offset(location: Location, encoding: Encoding, text: str) -> Option<u64> {
@@ -176,6 +177,29 @@ priv fn add_location(mut items: Vec<Location>, c: std.json.Cursor) fails { std.j
         if old.path == clean && old.range.start == span.start { return }
     }
     items.push(Location { path: move clean, range: span })
+}
+
+// Only accept symbols with concrete local locations. We don't advertise
+// workspaceSymbol/resolve support for URI-only results.
+priv fn workspace_symbols(value: std.json.Cursor) -> LookupResult fails { std.json.Bad } {
+    let items = Vec.new<Location>()
+    let cursor = value
+    if cursor.kind()? is .Null { return .Locations(move items) }
+    if !(cursor.kind()? is .Array) { return .InvalidReply }
+    let budget = LOCATION_LIMIT
+    while cursor.next_elem()? is .Some(item) {
+        if budget == 0 { return .InvalidReply }
+        budget -= 1
+        let .Some(name) = field_text(item, "name") else { continue }
+        if name.len() > 512 || name.trim().is_empty() || controls(name, false) { continue }
+        let .Some(location) = field_cursor(item, "location") else { continue }
+        let .Some(uri) = field_text(location, "uri") else { continue }
+        let .Some(path) = uri_path(uri) else { continue }
+        let .Some(range) = field_cursor(location, "range") else { continue }
+        let .Some(span) = range_from_json(range) else { continue }
+        items.push(Location { path: std.path.normalize(path), range: span, symbol: move name })
+    }
+    .Locations(move items)
 }
 
 priv fn locations(c: std.json.Cursor) -> LookupResult fails { std.json.Bad } {

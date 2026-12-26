@@ -1,0 +1,269 @@
+namespace marrow.editing
+
+// A line-oriented lexer: unlike structural edits, indentation needs to work
+// before quotes, calls and even the enclosing function have been closed.
+@derive(Copy)
+priv enum Literal { Code, Quoted, Bytes, Block, Raw(u64) }
+
+@derive(Copy)
+priv enum Following { New, Value, Rest, Done }
+
+@derive(Copy)
+priv struct IndentFrame {
+    literal: Literal = .Code,
+    from: u64 = 0, // indent of the opening bracket
+    first: u64 = 0, // indent of the current statement within it
+    branch: bool = false,
+    arms: bool = false,
+}
+
+priv struct BloodIndent {
+    top: IndentFrame = IndentFrame {},
+    outer: Vec<IndentFrame> = [],
+    following: Following = .New,
+}
+
+priv fn BloodIndent.open(mut s: BloodIndent, frame: IndentFrame) -> bool {
+    if s.outer.len() >= 128 { return false }
+    s.outer.push(s.top)
+    s.top = frame
+    true
+}
+
+priv fn BloodIndent.close(mut s: BloodIndent) {
+    s.top = s.outer.pop() ?? IndentFrame {}
+}
+
+priv fn join_kind(word: str) -> Following {
+    match word {
+        "=" | "=>" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => .Value,
+        "is" | "->" | "??" | "||" | "&&" | "|" | "&" | "^" | "==" | "!=" | "<" | "<=" | ">" | ">=" |
+            "<<" | ">>" | "+" | "-" | "*" | "/" | "%" => .Rest,
+        _ => .Done,
+    }
+}
+
+priv fn indent_byte(line: str, i: u64) -> u8 { if i < line.len() { line.byte(i) } else { 0 } }
+
+priv fn first_word(body: str) -> view str {
+    let i = 0u64
+    while i < body.len() && !(body.byte(i) is ' ' | '\t') { i += 1 }
+    body[..i]
+}
+
+priv fn continued(body: str, word: str) -> bool {
+    let second = indent_byte(body, 1)
+    !(join_kind(word) is .Done) || word is "needs" | "fails" | "requires" | "ensures" | "where" ||
+        (body.starts_with(".") && (second == '_' || (second >= 'a' && second <= 'z')))
+}
+
+@derive(Copy)
+priv struct PlacementIndent { width: u64, starts: bool = false }
+
+priv fn BloodIndent.place(s: BloodIndent, body: str, unit: u64) -> PlacementIndent {
+    let frame = s.top
+    if indent_byte(body, 0) is ')' | ']' | '}' { return PlacementIndent { width: frame.from } }
+    if s.following is .Value | .Rest {
+        return PlacementIndent { width: frame.first + unit, starts: s.following is .Value }
+    }
+    if s.following is .Done {
+        let word = first_word(body)
+        if (frame.branch && word is "else" | "catch") || (frame.arms && word == "|") {
+            return PlacementIndent { width: frame.first }
+        }
+        if word is "else" | "catch" || (frame.arms && word == "if") || continued(body, word) {
+            return PlacementIndent { width: frame.first + unit }
+        }
+    }
+    PlacementIndent { width: if s.outer.is_empty() { 0 } else { frame.from + unit }, starts: true }
+}
+
+priv fn ident_byte(ch: u8) -> bool {
+    ch == '_' || (ch >= '0' && ch <= '9') || ((ch | 32) >= 'a' && (ch | 32) <= 'z')
+}
+
+// Track interpolation holes as code frames nested inside the string. A row
+// starting in a literal stays byte-for-byte intact, even its closing margin.
+priv fn BloodIndent.scan(mut s: BloodIndent, body: str, width: u64, starts: bool) -> bool {
+    let i = 0u64
+    let code = s.top.literal is .Code
+    let head = first_word(body)
+    if code && starts && !body.is_empty() && !body.starts_with("//") {
+        s.top.first = width
+        s.top.branch = head is "if" | "try"
+    }
+    if s.top.literal is .Block && body.starts_with("\"\"\"") { s.close(); i = 3 }
+    let word = i
+    let end = i
+    let arms = false
+    while i < body.len() {
+        let ch = body.byte(i)
+        let next = indent_byte(body, i + 1)
+        if s.top.literal is .Raw(hashes) {
+            i += 1
+            if ch == '"' {
+                let until = i + hashes
+                while i < until && indent_byte(body, i) == '#' { i += 1 }
+                if i == until { s.close(); end = i }
+            }
+            continue
+        }
+        if !(s.top.literal is .Code) {
+            i += 1
+            if ch == '\\' { i += 1 }
+            else if ch == '"' && !(s.top.literal is .Block) { s.close(); end = i }
+            else if ch == '$' && !(s.top.literal is .Bytes) {
+                if next == '$' { i += 1 }
+                else if next == '{' {
+                    if !s.open(IndentFrame { from: width, first: width }) { return false }
+                    i += 1
+                    end = i
+                }
+            }
+            continue
+        }
+        if ch == '/' && next == '/' { break }
+        if ch is ' ' | '\t' | '\r' { i += 1; continue }
+        if i > end { word = i }
+        let boundary = i == 0 || (!ident_byte(body.byte(i - 1)) && body.byte(i - 1) != '#')
+        if boundary && (ch is 'm' | 'c') && (body[i..].starts_with("match ") || body[i..].starts_with("catch ")) { arms = true }
+        if boundary && ch == 'r' {
+            let quote = i + 1
+            while indent_byte(body, quote) == '#' { quote += 1 }
+            if indent_byte(body, quote) == '"' {
+                if !s.open(IndentFrame { literal: .Raw(quote - i - 1) }) { return false }
+                i = quote + 1
+                continue
+            }
+        }
+        if ch == '"' {
+            let prefixed = i > 0 && body.byte(i - 1) is 'b' | 'c' &&
+                (i == 1 || (!ident_byte(body.byte(i - 2)) && body.byte(i - 2) != '#'))
+            let kind: Literal = if prefixed { .Bytes }
+                else if body[i..].starts_with("\"\"\"") { i += 2; .Block } else { .Quoted }
+            if !s.open(IndentFrame { literal: kind }) { return false }
+        } else if ch == '\'' {
+            i += 1
+            while i < body.len() && body.byte(i) != '\'' {
+                if body.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+            if i >= body.len() { return false }
+        } else if ch is '{' | '(' | '[' {
+            let block = ch == '{'
+            let own = arms || (code && head is "else" | "catch")
+            let from = if block && !own { s.top.first } else { width }
+            if !s.open(IndentFrame { from, first: width, arms: block && arms }) { return false }
+            if block { arms = false }
+        } else if ch is '}' | ')' | ']' { s.close() }
+        i += 1
+        end = i
+    }
+    if !(s.top.literal is .Code) { s.following = .Done }
+    else if end > 0 {
+        s.following = if body.byte(end - 1) is '{' | '(' | '[' | ',' { .New }
+            else { join_kind(body[word..end]) }
+    }
+    true
+}
+
+fn indent_body(line: str) -> view str {
+    let i = 0u64
+    while indent_byte(line, i) is ' ' | '\t' { i += 1 }
+    line[i..]
+}
+
+fn blood_code_rows(source: str) -> Option<Vec<bool>> {
+    let rows: Vec<bool> = []
+    let state = BloodIndent {}
+    let row = 0u64
+    loop {
+        let end = next_lf(source, row)
+        rows.push(state.top.literal is .Code)
+        if !state.scan(indent_body(source[row..end]), 0, false) { return .None }
+        if end == source.len() { break }
+        row = end + 1
+    }
+    .Some(move rows)
+}
+
+priv fn indent_string(width: u64, unit: str) -> str {
+    std.text.repeat(if unit == "\t" { "\t" } else { " " }, width)
+}
+
+// Read preceding rows at their real indentation. Within the target range,
+// feed the proposed widths back into the scanner so gg=G needs just one pass.
+priv fn BloodIndent.walk(mut state: BloodIndent, source: str, first: u64, unit: str, mut edits: Vec<Rewrite>) -> bool {
+    let row = 0u64
+    let added = 0u64
+    while row < source.len() {
+        let lf = next_lf(source, row)
+        let end = if lf > row && source.byte(lf - 1) == '\r' { lf - 1 } else { lf }
+        let body = indent_body(source[row..end])
+        let width = end - row - body.len()
+        let place = state.place(body, unit.len())
+        if row >= first && state.top.literal is .Code {
+            let target = if body.is_empty() { 0u64 } else { place.width }
+            if target > MAX_AUTO_INDENT { return false }
+            let indent = indent_string(target, unit)
+            if indent != source[row..row + width] {
+                added += target
+                if added > MAX_EXPANSION_BYTES { return false }
+                edits.push(Rewrite { span: SelectedSpan { start: row, end: row + width }, text: move indent })
+            }
+            width = target
+        }
+        if !state.scan(body, width, place.starts) { return false }
+        row = lf + 1
+    }
+    true
+}
+
+fn Editor.is_blood(e: Editor) -> bool { e.file_kind is .Blood }
+
+fn Editor.can_reindent_blood(e: Editor) -> bool {
+    e.is_blood() && e.storage.len() <= INDENT_SCAN_BYTES && !e.read_only
+}
+
+fn Editor.reindent_blood(mut e: Editor, first: u64, last: u64) -> bool {
+    if !e.can_reindent_blood() { return false }
+    let state = BloodIndent {}
+    let edits: Vec<Rewrite> = []
+    let source = e.storage.slice(0, e.storage.row_end(last))
+    if !state.walk(source, first, e.indent_unit(), mut edits) { return false }
+    for edit in edits {
+        if !e.storage.grapheme_boundary(edit.span.end) { return false }
+    }
+    if e.selection().is_some() { e.end_visual() }
+    e.rewrite_rows(edits, first)
+}
+
+fn blood_line_indent(text: marrow.text_store.Text, end: u64, body: str, unit: str) -> Option<str> {
+    if text.len() > INDENT_SCAN_BYTES { return .None }
+    let state = BloodIndent {}
+    let unused: Vec<Rewrite> = []
+    if !state.walk(text.slice(0, end), end, unit, mut unused) || !(state.top.literal is .Code) { return .None }
+    let width = state.place(body, unit.len()).width
+    if width > MAX_AUTO_INDENT { return .None }
+    .Some(indent_string(width, unit))
+}
+
+// Only a typed leading closer or continuation can revise new-line indent.
+// A paste, ordinary word or delimiter after code follows the literal path.
+fn Editor.blood_insert_prefix(mut e: Editor, at: u64, key: str) -> bool {
+    if key.len() != 1 || !(key is ")" | "]" | "}" | " " || (key.byte(0) >= 'a' && key.byte(0) <= 'z') || key == "_") { return false }
+    let row = e.storage.row_start(at)
+    if at - row > MAX_AUTO_INDENT + 10 { return false }
+    let close = key is ")" | "]" | "}"
+    if !close && key != " " && (at == row || e.storage.byte(at - 1) != '.') { return false }
+    let prefix = e.storage.slice(row, at)
+    let word = indent_body(prefix)
+    if close && !word.is_empty() { return false }
+    let body = word.to_owned()
+    body.push(key)
+    if !close && !(word is "else" | "catch" | "if") && !continued(body, word) { return false }
+    let .Some(indent) = blood_line_indent(e.storage, row, body, e.indent_unit()) else { return false }
+    if indent == prefix[..prefix.len() - word.len()] { return false }
+    indent.push(body)
+    e.splice(row, at, indent, row + indent.len())
+}
