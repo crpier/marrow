@@ -37,7 +37,7 @@ All available roles:
 
 - Editor: `background`, `foreground`, `line_number`, `current_line_number`, `pane_separator`, `indent_guide`, `active_indent_guide`, `selection`
 - Status line: `status_background`, `status_foreground`
-- Prompts, pickers, and highlights: `overlay_background`, `overlay_foreground`, `overlay_border`, `overlay_muted`, `progress_task`, `picker_selection`, `picker_title`, `picker_muted`, `picker_accent`, `picker_preview_line`, `search_match`, `symbol_occurrence`, `bracket_match`
+- Prompts, pickers, and highlights: `overlay_background`, `overlay_foreground`, `overlay_border`, `overlay_muted`, `progress_task`, `picker_selection`, `picker_title`, `picker_muted`, `picker_accent`, `picker_blood`, `picker_preview_line`, `search_match`, `symbol_occurrence`, `bracket_match`
 - File icon colors (inside `picker_icons`): `rust`, `python`, `toml`, `lua`, `markdown`, `javascript`, `jsx`, `typescript`, `tsx`, `json`, `yaml`, `shell`, `bash`, `lock`, `text`. Unrecognized types use `overlay_foreground`.
 - Completion: `completion_kind`, `completion_detail`, `completion_scroll_thumb`; label colors reuse `overlay_muted` and `overlay_foreground`.
 - End-of-line virtual text (inside `virtual_text`): `error_foreground`, `error_background`, `warn_foreground`, `warn_background`, `info_foreground`, `info_background`, `hint_foreground`, `hint_background`

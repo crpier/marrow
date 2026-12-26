@@ -1,5 +1,7 @@
 namespace marrow.picker_view;
 
+priv const BLOOD_SUFFIX: str = ".blood";
+
 priv struct TextStyle {
     priv ink: terminal.Style,
     priv accent: terminal.Color = .Default,
@@ -11,6 +13,8 @@ priv struct TextStyle {
     priv matches: [marrow.search.Span],
     priv hit: Option<marrow.search.Span> = .None,
     priv code: bool = false,
+    priv suffix_start: u64 = std.u64.MAX,
+    priv suffix_fg: terminal.Color = .Default,
 }
 
 /// Resolve styles against original byte ranges, then project a whole grapheme
@@ -26,6 +30,7 @@ priv fn paint_text(mut g: terminal.Grid, row: marrow.layout.Area, text: str, fro
         let next = text.next_grapheme(at)
         let cluster = text[at..next]
         let ink = style.ink
+        if at >= style.suffix_start { ink.fg = style.suffix_fg }
         while syntax < style.roles.len && style.roles[syntax].end <= style.base + at { syntax += 1 }
         if syntax < style.roles.len && style.roles[syntax].start < style.base + next {
             let role = style.roles[syntax].role
@@ -129,6 +134,8 @@ priv fn paint_result(mut g: terminal.Grid, area: marrow.layout.Area, row: marrow
         x = terminal.put_str_clipped(mut g, x, area.y, end - x, glyph, terminal.Style { fg: color(fg), ..ordinary }) + 1
     }
     if x >= end { return }
+    let file = row.target is .File(_) | .Buffer(_) | .Bookmark(_) | .Exploration(_) || row.target.location().is_some()
+    let blood: Option<terminal.Color> = if file && row.label.ends_with(BLOOD_SUFFIX) { .Some(color(theme.picker_blood)) } else { .None }
     if row.target.location() is .Some(loc) {
         let line = loc.line.saturating_add(1)
         let column = loc.column.saturating_add(1)
@@ -136,7 +143,7 @@ priv fn paint_result(mut g: terminal.Grid, area: marrow.layout.Area, row: marrow
         let reserved = coords.len() + 1
         let label_cap = if end - x > reserved + 8 { std.num.max(4, (end - x - reserved) / 2) }
             else { (end - x).saturating_sub(reserved) }
-        x = paint_path(mut g, marrow.layout.Area { x, width: label_cap, ..area }, row.label, picker, ordinary, muted, accent)
+        x = paint_path(mut g, marrow.layout.Area { x, width: label_cap, ..area }, row.label, picker, ordinary, muted, accent, blood)
         x = terminal.put_str_clipped(mut g, x, area.y, end - x, coords, muted)
         if x < end && !row.detail.is_empty() {
             x += 1
@@ -150,12 +157,12 @@ priv fn paint_result(mut g: terminal.Grid, area: marrow.layout.Area, row: marrow
             end -= count + 1
             let _ = terminal.put_str_clipped(mut g, end + 1, area.y, count, status, accent)
         }
-        let _ = paint_path(mut g, marrow.layout.Area { x, width: end - x, ..area }, row.label, picker, ordinary, muted, accent)
+        let _ = paint_path(mut g, marrow.layout.Area { x, width: end - x, ..area }, row.label, picker, ordinary, muted, accent, blood)
     }
 }
 
 priv fn paint_path(mut g: terminal.Grid, area: marrow.layout.Area, label: str, p: marrow.picker.Picker,
-    ordinary: terminal.Style, muted: terminal.Style, accent: terminal.Style) -> u64 {
+    ordinary: terminal.Style, muted: terminal.Style, accent: terminal.Style, blood: Option<terminal.Color>) -> u64 {
     if area.width == 0 { return area.x }
     let safe = visible(label)
     let split = try { std.text.rfind(safe, "/")? + 1 } catch { std.NotFound {} => 0u64 }
@@ -181,14 +188,24 @@ priv fn paint_path(mut g: terminal.Grid, area: marrow.layout.Area, label: str, p
         }
     }
     if name_width > right - x {
-        return terminal.put_str_fit(mut g, x, area.y, right - x, name, ordinary, .Middle)
+        let .Some(fg) = blood else { return terminal.put_str_fit(mut g, x, area.y, right - x, name, ordinary, .Middle) }
+        let fitted = ui.tokens.fit_with(name.to_owned(), right - x, .Middle, g.width_method)
+        // Middle clipping can leave only part of the ASCII suffix visible.
+        let n = 0u64
+        while n < BLOOD_SUFFIX.len() && n < fitted.len() &&
+            fitted.byte(fitted.len() - n - 1) == BLOOD_SUFFIX.byte(BLOOD_SUFFIX.len() - n - 1) { n += 1 }
+        let hits = filter_matches(p, fitted)
+        return paint_text(mut g, marrow.layout.Area { x, width: right - x, ..area }, fitted, 0,
+            TextStyle { ink: ordinary, accent: accent.fg, matches: hits.view_of(), roles: [],
+                suffix_start: fitted.len() - n, suffix_fg: fg }, [])
     }
     let local: Vec<marrow.search.Span> = []
     for span in paint {
         if span.end > split { local.push(marrow.search.Span { start: span.start.saturating_sub(split), end: span.end - split }) }
     }
     paint_text(mut g, marrow.layout.Area { x, width: right - x, ..area }, name, 0,
-        TextStyle { ink: ordinary, accent: accent.fg, matches: local.view_of(), roles: [] }, [])
+        TextStyle { ink: ordinary, accent: accent.fg, matches: local.view_of(), roles: [],
+            suffix_start: if blood.is_some() { name.len().saturating_sub(BLOOD_SUFFIX.len()) } else { name.len() }, suffix_fg: blood ?? .Default }, [])
 }
 
 priv fn filter_matches(p: marrow.picker.Picker, text: str) -> Vec<marrow.search.Span> {
