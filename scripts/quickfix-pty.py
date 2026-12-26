@@ -246,6 +246,9 @@ def named_commands(binary, root):
     with Pty(binary, root, "origin.txt", columns=127, rows=32) as marrow:
         status(marrow, "origin.txt", "1:1")
         files(marrow, ".txt", "3/4")
+        marrow.send(TO_EXACT + bracket(".txt"))
+        marrow.see("Exact · INSERT")
+        marrow.see("3/4")
         marrow.send(PIN)
         reader(marrow, "1:1")
         marrow.send(b"j:qname Tour A\r")
