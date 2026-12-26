@@ -2,6 +2,12 @@
 
 Use [the verifier](../scripts/verify.sh) to check Marrow in a controlling PTY with disposable user directories. Tests distinguish what appeared during input from the final frame. See [visual comparison and evidence](#visual-comparison-and-evidence) for offscreen Ghostty checks.
 
+## Post-migration Pi workflows
+
+Linux `37a873f` passed the full local verifier: 778 Blood tests, 42 benchmark checks and 106/106 archived Rust comparisons, with 87 advisory `unwired_export` warnings. The [offline Pi suite](../scripts/pi-pty.py) covers `session_info` and `transcript_follow`. All eight [Roam tests](roam.md#maintenance-and-tests) passed with the release editor and disposable servers. The message scenario opens the report, reads the model and context window, returns to the reply and follows its file reference. No production account or macOS run.
+
+A separate Ghostty capture on private headless Weston (1240×864, JetBrainsMono Nerd Font 12 pt, 90 frames at 10 fps) used synthetic Pi data. `Space Space S` opened the read-only snapshot above the draft, `q` returned, and a search for `main.blood` followed by `gF` landed at 4:5 in a working tab. See the [performance results](BENCHMARKS.md#post-migration-audit-linux) for separate timing evidence.
+
 ## Blood visibility and ownership audit
 
 The hand-written files directly under `src/` now declare visibility explicitly. The generated grammar tables retain their generator's output. Blood 0.0.23 allows sibling files in a namespace to share private helpers, but a private companion method is file-local. For example, the frontend can call the [Quickfix opening](../src/frontend_quickfix_open.blood) transitions while `Opening.queue` stays private. All 19 attempted writes described below were rejected again with `sealed_field_write` in a disposable copy.

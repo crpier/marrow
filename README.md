@@ -44,7 +44,7 @@ The [workflow specification](docs/workflows.md) records the intended behavior, i
 
 The [migration checklist](docs/migration.md) compares bindings with the archived Rust editor and distinguishes missing features from deliberate differences.
 
-**Remaining work:** the [performance target](docs/testing.md#blood-migration-performance-baseline) is not met on every workload. Smaller disk-backed saves remain slower; the undo directory flush stays in place. Native GitHub review, full session restoration and parts of language tooling remain incomplete. macOS is a target, not a verified platform.
+**Remaining work:** the [post-migration performance audit](docs/BENCHMARKS.md#post-migration-audit-linux) found slower Lua first frames and reopens, despite earlier syntax highlighting. Native GitHub review, full session restoration and parts of language tooling remain incomplete. macOS is a target, not a verified platform.
 
 ## Run
 

@@ -2,6 +2,26 @@
 
 The performance target is for Marrow to respond faster, sustain more edits per second, and use less CPU and memory than Rust Den on matched work. These are end-to-end comparisons of the supplied executables, not a language benchmark or evidence of full feature parity.
 
+## Post-migration audit, Linux
+
+Blood `2d257810acd4` (commit `37a873f`) vs archived Rust `44b308244468`, pinned to CPUs 4, 6, 8 and 10. Eleven alternating pairs per case after warm-up, one 24-edit batch run and one paced run (batch 1) for the basic fixtures, plus workflows and large files. The unchanged 5% rule passed 76 of 78 workload/metric combinations. Basic, paced and large-file audits passed. The workflow audit **did not pass**. Local reports: `.blood/{basic,paced,workflows,files,interior}.json`.
+
+| Workload and measure | Rust | Blood |
+| --- | ---: | ---: |
+| 1 MiB plain, paced edits/s | 1,193 | 5,101 |
+| 1 MiB plain, paced key p95 | 0.188 ms | 0.042 ms |
+| 48 KiB Unicode, paced key p95 | 0.153 ms | 0.056 ms |
+| 48 KiB Lua, first frame | 2.273 ms | 3.259 ms |
+| 48 KiB Lua, first styled keyword | 10.357 ms | 3.259 ms |
+| 48 KiB Lua, reopen | 3.055 ms | 3.785 ms |
+| 64 MiB plain, save | 198.99 ms | 104.11 ms |
+| 64 MiB plain, peak RSS | 253,220 KiB | 145,048 KiB |
+| 64 MiB interior insertion, growing key p95 | 0.518 ms | 0.109 ms |
+
+Only Lua first frame and reopen regressed. First styled keyword and the separate interior insertion diagnostic are not in the 78 audited metrics. Reopened undo restored all tested files, including warm-ups. PTY times are not display latency. In an additional instrumented Blood run, all 16 Lua open/reopen observations had a 4,095-byte first large read. A median 2,043 more bytes were already waiting while processing that chunk took about 1.31 ms in the Python reader. This can delay the next timestamp. Do not subtract it from the official results or trade away first-frame syntax to improve that number.
+
+**Before/after, not Rust parity.** The first Blood build with the Pi fixes (`2ebc48eed615`) regressed on Lua and on reopening 1 MiB after 31 edits. A separate 25-pair repeat confirmed those misses. We then avoided repeated row lookups when sampling indent guides and lowered the threshold for concurrent startup work from 8 to 1 MiB. In 21 paired workflow runs against that earlier Blood build (`.blood/before-after.json`, previous Blood in the Rust slot), 1 MiB reopen improved 16.1% after 31 edits and 15.3% after 192 edits, clearing 5% in every pair. Lua edit throughput improved 15.2% and CPU time fell 9.1%; Lua startup and reopen were near ties. These compare the combined changes, not their individual contributions.
+
 ## Explicit visibility, Linux, 2026-12-26
 
 Release `75f6f8ec1cf1` vs Rust `44b308244468`: seven pairs passed all basic metrics except 1 MiB startup (7.184 vs 6.617 ms). A 21-pair repeat of that case passed all seven metrics. Median startup was 4.595 vs 5.494 ms, with a margin of at least 5% in 17 pairs. Reports: `.blood/comparison-explicit.json` and `.blood/comparison-explicit-21.json`. These measurements cover basic editing and saving only.
