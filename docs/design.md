@@ -261,7 +261,7 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — agent Quickfix actions.** Set creates a new list in the tab and retains the previous list in normal Quickfix history. Append adds locations to the current list as the agent discovers them. Inspect returns the current list and selected entry. Each location can carry a custom description explaining why it matters in the walkthrough.
 
-**Deferred proposal — [named Quickfix lists](https://github.com/crpier/marrow/issues/19).** A name could help users return to a repository walkthrough after pinning other results. Whether names label history entries or retain lists independently needs separate design.
+**Agreed target — [named Quickfix lists](https://github.com/crpier/marrow/issues/19).** Naming a list keeps it independently of Quickfix history rather than just labeling a history entry. Users can return to a walkthrough by name at their previous position even after new grep results or diagnostics evict older lists or branch history. Unnamed lists keep their current history behavior. Tab scope, restart persistence, list management and agent targeting remain open.
 
 **Open proposal — [editor highlights first](https://github.com/crpier/marrow/issues/18).** The preference is to let users temporarily highlight code ranges with optional annotations for their own reading before exposing the same feature to agents guiding a tour. The interaction and lifetime are open.
 
