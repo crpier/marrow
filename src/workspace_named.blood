@@ -1,0 +1,144 @@
+namespace marrow.workspace
+
+// Named lists can span projects. These are inert Quickfix targets, never
+// members of the layout file table: don't probe or open them at startup.
+priv fn valid_target(path: str) -> bool {
+    marrow.files.safe_local_path(path) && !path.contains("\n") &&
+        path.starts_with("/") && marrow.files.workspace_relative(path[1..])
+}
+
+priv fn safe_field(value: str) -> bool {
+    value.len() <= 4096 && !terminal.has_term_hazard(value) && !value.contains("\n")
+}
+
+// A review pin depends on a live private session. Never turn it into an
+// ordinary file visit. Keep coordinates but not evidence from live buffers.
+priv fn project_named(mut named: marrow.windows.NamedSnapshot) {
+    for list in mut named.lists {
+        let kept: Vec<marrow.quickfix.Entry> = []
+        let before: Vec<u64> = []
+        for entry in move std.mem.take(mut list.entries) {
+            before.push(kept.len())
+            if entry.review.is_some() || !valid_target(entry.path) { continue }
+            entry.captured = .None
+            if entry.transient_excerpt || !safe_field(entry.excerpt) { entry.excerpt = "" }
+            if !safe_field(entry.label) { entry.label = entry.path.clone() }
+            kept.push(move entry)
+        }
+        if kept.len() != before.len() {
+            for tab in mut named.tabs {
+                let positions: Vec<(u64, u64)> = []
+                for (id, row) in tab.positions {
+                    if id != list.id { positions.push((id, row)) }
+                    else if !kept.is_empty() && row < before.len() {
+                        // Deleted selection: next surviving row, else previous.
+                        positions.push((id, std.num.min(before[row], kept.len() - 1)))
+                    }
+                }
+                tab.positions = move positions
+            }
+        }
+        list.entries = move kept
+    }
+}
+
+// Apply the same projection at capture (scratch/tool-only tabs) and
+// restoration (files that have disappeared). If none survive, use the
+// focused tab's positions on the single startup scratch instead.
+priv fn project_tabs(mut named: marrow.windows.NamedSnapshot, kept: [u64], focused: u64) {
+    let tabs: Vec<marrow.windows.NamedTab> = []
+    if kept.len == 0 { tabs.push(named.tabs.get_cloned(focused) ?? marrow.windows.NamedTab {}) }
+    for index in kept { tabs.push(named.tabs.get_cloned(index) ?? marrow.windows.NamedTab {}) }
+    named.tabs = move tabs
+}
+
+priv fn write_field(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_u16_le(value.len().to_u16())
+    bytes.push_str(value)
+}
+
+priv fn write_named(mut bytes: std.bytes.Bytes, named: marrow.windows.NamedSnapshot) {
+    bytes.push_u64_le(named.next_id)
+    bytes.push_byte(named.lists.len().to_u8())
+    for list in named.lists {
+        bytes.push_u64_le(list.id)
+        write_field(mut bytes, list.name)
+        bytes.push_u16_le(list.entries.len().to_u16())
+        for entry in list.entries {
+            write_field(mut bytes, entry.path)
+            write_field(mut bytes, entry.label)
+            bytes.push_u64_le(entry.line)
+            bytes.push_u64_le(entry.column)
+            bytes.push_byte(if entry.bookmark { 1 } else { 0 })
+            write_field(mut bytes, entry.excerpt)
+        }
+    }
+    for tab in named.tabs {
+        bytes.push_u64_le(tab.current ?? 0)
+        bytes.push_byte(tab.positions.len().to_u8())
+        for (id, row) in tab.positions {
+            bytes.push_u64_le(id)
+            bytes.push_u16_le(row.to_u16())
+        }
+    }
+}
+
+priv fn read_field(mut reader: std.bytes.Reader) -> str fails { Error } {
+    let size = (reader.u16_le() ?? fail .Invalid).to_u64()
+    if size > 4096 { fail .Limit }
+    let raw = reader.take(size) ?? fail .Invalid
+    let value = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail .Invalid }
+    if !safe_field(value) { fail .Invalid }
+    move value
+}
+
+priv fn read_target(mut reader: std.bytes.Reader) -> marrow.quickfix.Entry fails { Error } {
+    let path = read_field(mut reader)?
+    if !valid_target(path) { fail .Invalid }
+    let label = read_field(mut reader)?
+    let line = reader.u64_le() ?? fail .Invalid
+    let column = reader.u64_le() ?? fail .Invalid
+    let bookmark = reader.u8() ?? fail .Invalid
+    // Display and agent control convert both coordinates to one-based.
+    if line == std.u64.MAX || column == std.u64.MAX || bookmark > 1 { fail .Invalid }
+    marrow.quickfix.Entry { path: move path, label: move label, line, column,
+        bookmark: bookmark == 1, excerpt: read_field(mut reader)? }
+}
+
+priv fn read_named(mut reader: std.bytes.Reader, tabs: u64) -> marrow.windows.NamedSnapshot fails { Error } {
+    let next_id = reader.u64_le() ?? fail .Invalid
+    let count = (reader.u8() ?? fail .Invalid).to_u64()
+    if count > marrow.windows.MAX_NAMED { fail .Limit }
+    let named = marrow.windows.NamedSnapshot { next_id }
+    let remaining = marrow.windows.NAMED_BYTES
+    for _ in 0..count {
+        let id = reader.u64_le() ?? fail .Invalid
+        let name = read_field(mut reader)?
+        let size = (reader.u16_le() ?? fail .Invalid).to_u64()
+        if size > marrow.quickfix.MAX_ENTRIES { fail .Limit }
+        let entries: Vec<marrow.quickfix.Entry> = []
+        for _ in 0..size {
+            let entry = read_target(mut reader)?
+            let cost = entry.captured_bytes()
+            if cost > remaining { fail .Limit }
+            remaining -= cost
+            entries.push(move entry)
+        }
+        named.lists.push(marrow.windows.SavedList { id, name: move name, entries: move entries })
+    }
+    for _ in 0..tabs {
+        let current = reader.u64_le() ?? fail .Invalid
+        let num = (reader.u8() ?? fail .Invalid).to_u64()
+        if num > count { fail .Invalid }
+        let tab = marrow.windows.NamedTab {}
+        if current != 0 { tab.current = .Some(current) }
+        for _ in 0..num {
+            let id = reader.u64_le() ?? fail .Invalid
+            let row = (reader.u16_le() ?? fail .Invalid).to_u64()
+            tab.positions.push((id, row))
+        }
+        named.tabs.push(move tab)
+    }
+    if !named.valid() { fail .Invalid }
+    move named
+}

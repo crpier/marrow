@@ -104,7 +104,7 @@ test "workspace captures a saved file behind generated and scratch views, not pe
         let fresh = marrow.buffers.Store.new()
         fresh.set_state_root(.Some(state.clone()))
         let (next, saved) = Store.open(state, project)?
-        let restored = next.restore(saved, mut fresh)?
+        let restored = next.restore(move saved, mut fresh)?
         let .Some(workspace) = move restored.workspace else { assert false; return }
         assert workspace.tab_count() == 1 && workspace.pane_count() == 1 && fresh.open_ids().len() == 1
         let visit = workspace.active().current
@@ -163,4 +163,118 @@ test "workspace budget stops actual reads even when metadata underreports length
         let .Some(tail) = move marrow.files.read_budget(fd, 3, mut budget)? else { assert false; return }
         assert std.bytes.eq(tail.view_of(), "fgh") && budget == 0
     }
+}
+
+priv fn walkthrough() -> marrow.windows.NamedSnapshot {
+    let opening = marrow.quickfix.Entry { path: "/application/Jenkinsfile", label: "Jenkinsfile",
+        line: 12, column: 3, captured: .Some("unsaved source"), excerpt: "Deployment starts here" }
+    let shared = marrow.quickfix.Entry { path: "/pipelines/shared", label: "shared", bookmark: true,
+        excerpt: "unsaved diagnostic", transient_excerpt: true }
+    marrow.windows.NamedSnapshot { next_id: 14, lists: [
+        marrow.windows.SavedList { id: 8, name: "Deployment", entries: [move opening, move shared] },
+        marrow.windows.SavedList { id: 11, name: "Pending", entries: [] }],
+        tabs: [marrow.windows.NamedTab { current: .Some(8), positions: [(8, 1)] }] }
+}
+
+test "workspace named Quickfix persists independently of documents without reopening targets or retaining source" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-named")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        let state = std.path.join(root, "state")
+        let (store, _) = Store.open(state, root)?
+        let buffers = marrow.buffers.Store.new()
+        let w = marrow.windows.Workspace.new(marrow.windows.Visit { item: buffers.open("")? })
+        assert w.restore_named(walkthrough())
+        let snap = Snapshot.capture(w, buffers, root)?
+        assert snap.tabs.is_empty() && snap.paths.is_empty()
+        store.save(snap)?
+        let raw = std.sys.Fs.read(std.path.join(std.path.join(state, "marrow/workspaces"), store.leaf))?
+        assert !std.bytes.to_str(raw.view_of())?.contains("unsaved")
+        let (next, saved) = Store.open(state, root)?
+        let fresh = marrow.buffers.Store.new()
+        let restored = next.restore(move saved, mut fresh)?
+        assert restored.workspace.is_none() && fresh.open_ids().is_empty()
+        let scratch = marrow.windows.Workspace.new(marrow.windows.Visit { item: fresh.open("")? })
+        assert scratch.restore_named(move restored.named)
+        let named = scratch.snapshot_named()
+        assert named.next_id == 14 && named.lists.len() == 2 && named.lists[1].entries.is_empty()
+        assert named.tabs[0].current == .Some(8) && named.tabs[0].positions.contains((8, 1))
+        let list = named.lists[0]
+        assert list.id == 8 && list.name == "Deployment" && list.entries.len() == 2
+        assert list.entries[0].excerpt == "Deployment starts here" && list.entries[0].captured.is_none()
+        assert list.entries[0].line == 12 && list.entries[0].column == 3
+        assert list.entries[1].bookmark && list.entries[1].path == "/pipelines/shared" && list.entries[1].excerpt.is_empty()
+    }
+}
+
+test "workspace aligns named selections with surviving tabs at save and restore" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-named-tabs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        let buffers = marrow.buffers.Store.new()
+        let w = marrow.windows.Workspace.new(marrow.windows.Visit { item: buffers.open("")? })
+        for path in ["missing", "a", "b"] {
+            let file = std.path.join(root, path)
+            std.sys.write_text(file, "source")?
+            assert w.new_tab(marrow.windows.Visit { item: buffers.open(file)? }).is_ok()
+        }
+        let named = walkthrough()
+        named.tabs.push(marrow.windows.NamedTab {})
+        named.tabs.push(marrow.windows.NamedTab { current: .Some(11), positions: [(8, 0)] })
+        named.tabs.push(marrow.windows.NamedTab { current: .Some(8), positions: [(8, 1)] })
+        assert w.restore_named(move named)
+        let bytes = Snapshot.capture(w, buffers, root)?.encode()
+        let snapshot = decode_snapshot(bytes.view_of())?
+        assert snapshot.tabs.len() == 3 && snapshot.named.tabs[0].current.is_none()
+        std.sys.Fs.rename(std.path.join(root, "missing"), std.path.join(root, "gone"))?
+        let (store, _) = Store.open(std.path.join(root, "state"), root)?
+        let fresh = marrow.buffers.Store.new()
+        let restored = store.restore(move snapshot, mut fresh)?
+        let .Some(workspace) = move restored.workspace else { assert false; return }
+        assert workspace.tab_count() == 2 && workspace.restore_named(move restored.named)
+        let result = workspace.snapshot_named()
+        assert result.tabs[0].current == .Some(11) && result.tabs[0].positions.contains((8, 0))
+        assert result.tabs[1].current == .Some(8) && result.tabs[1].positions.contains((8, 1))
+    }
+}
+
+test "workspace removes private review pins without retargeting the selected survivor" {
+    let named = walkthrough()
+    let pin = marrow.quickfix.ReviewPin {
+        scope: marrow.quickfix.ReviewScope { lifetime: 1, person: "me", session: "private", root: "/repo",
+            checkout: marrow.files.ReviewCheckout { device: 1, directory: 1, git_device: 1, git: 2 } },
+        anchor: marrow.roam.ReviewAnchor { id: "pin", path: "test", side: .New, first: 1, last: 1, quote: "secret" } }
+    named.lists[0].entries[0].review = .Some(move pin)
+    project_named(mut named)
+    assert named.lists[0].entries.len() == 1 && named.lists[0].entries[0].path == "/pipelines/shared"
+    assert named.tabs[0].positions == [(8, 0)]
+}
+
+test "workspace named codec rejects malformed references and truncated records" {
+    let snap = Snapshot { named: walkthrough() }
+    project_named(mut snap.named)
+    let bytes = snap.encode()
+    for i in 0..bytes.len() { assert (try decode_snapshot(bytes.view_of()[0..i])).is_err() }
+    for path in ["relative", "/tmp/../home", "/tmp//home", "/bad\0path", "/bad\npath"] {
+        snap.named.lists[0].entries[0].path = path.clone()
+        assert (try decode_snapshot(snap.encode().view_of())).is_err()
+    }
+    snap.named = walkthrough()
+    snap.named.tabs[0].positions.push((8, 0))
+    assert (try decode_snapshot(snap.encode().view_of())).is_err()
+    snap.named.tabs[0].positions = [(8, 2)]
+    assert (try decode_snapshot(snap.encode().view_of())).is_err()
+    snap.named.tabs[0].positions = []
+    snap.named.tabs[0].current = .Some(12)
+    assert (try decode_snapshot(snap.encode().view_of())).is_err()
+    snap.named.tabs[0].current = .None
+    snap.named.lists[1].id = 8
+    assert (try decode_snapshot(snap.encode().view_of())).is_err()
+    snap.named.lists[1].id = 11
+    snap.named.lists[1].name = "DEPLOYMENT"
+    assert (try decode_snapshot(snap.encode().view_of())).is_err()
+    snap.named.lists = []
+    assert decode_snapshot(snap.encode().view_of())?.named.next_id == 14
 }

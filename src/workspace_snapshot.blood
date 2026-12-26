@@ -23,8 +23,13 @@ pub fn Snapshot.capture(w: marrow.windows.Workspace, buffers: marrow.buffers.Sto
     let paths: Vec<str> = []
     let files: Vec<marrow.buffers.Id> = []
     let tabs: Vec<SavedTab> = []
-    for id in w.tab_ids() {
+    let kept: Vec<u64> = []
+    let focused = 0u64
+    let ids = w.tab_ids()
+    for i in 0..ids.len() {
+        let id = ids[i]
         let .Some(tab) = move w.snapshot_tab(id) else { continue }
+        if tab.focused { focused = i }
         let items: Vec<Place> = []
         for visit in tab.items {
             let .Some(buffer) = buffers.get(visit.item) else { continue }
@@ -60,14 +65,19 @@ pub fn Snapshot.capture(w: marrow.windows.Workspace, buffers: marrow.buffers.Sto
         }
         let active: Option<marrow.layout.PaneId> = if tab.active is .Some(pane) { mapped.lookup(pane) } else { .None }
         let layout = move original.filter_map_ids(|pane| mapped.lookup(pane)).ok() ?? fail .Invalid
+        kept.push(i)
         tabs.push(SavedTab { items: move items, recent: move recent, layout: move layout, windows: move windows,
             active, focused: tab.focused })
     }
-    Snapshot { paths: move paths, tabs: move tabs }
+    let named = w.snapshot_named()
+    project_tabs(mut named, kept.view_of(), focused)
+    project_named(mut named)
+    Snapshot { paths: move paths, tabs: move tabs, named: move named }
 }
 
 pub struct Skipped { priv path: str, priv reason: str }
 priv struct Restored {
+    priv named: marrow.windows.NamedSnapshot,
     priv workspace: Option<marrow.windows.Workspace> = .None,
     priv skipped: Vec<Skipped> = [],
     priv warning: str = "",
@@ -105,9 +115,8 @@ priv fn SavedTab.restore(t: SavedTab, buffers: marrow.buffers.Store, files: [Opt
         recent: move recent, active: t.active, focused: t.focused })
 }
 
-pub fn Store.restore(s: Store, snap: Snapshot, mut buffers: marrow.buffers.Store) -> Restored
+pub fn Store.restore(s: Store, move snap: Snapshot, mut buffers: marrow.buffers.Store) -> Restored
     needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    if snap.paths.is_empty() { return Restored {} }
     try {
         let root = marrow.files.open_plain_dir(s.root)?
         defer std.os.DirFd.close_quiet(move root)
@@ -134,9 +143,18 @@ pub fn Store.restore(s: Store, snap: Snapshot, mut buffers: marrow.buffers.Store
             }
         }
         let tabs: Vec<marrow.windows.TabVisits> = []
-        for tab in snap.tabs { if move tab.restore(buffers, files.view_of()) is .Some(saved) { tabs.push(move saved) } }
+        let kept: Vec<u64> = []
+        let focused = 0u64
+        for i in 0..snap.tabs.len() {
+            if snap.tabs[i].focused { focused = i }
+            if move snap.tabs[i].restore(buffers, files.view_of()) is .Some(saved) {
+                kept.push(i)
+                tabs.push(move saved)
+            }
+        }
+        project_tabs(mut snap.named, kept.view_of(), focused)
         let workspace = marrow.windows.Workspace.from_tab_visits(move tabs)
-        Restored { workspace: move workspace, skipped: move skipped, warning: move warning }
+        Restored { named: move snap.named, workspace: move workspace, skipped: move skipped, warning: move warning }
     } catch {
         std.os.Errno { code } => fail Error.Io(std.sys.io_of(code, "").kind),
         _ => ?,

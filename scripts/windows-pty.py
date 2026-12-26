@@ -10,6 +10,7 @@ Drives a frozen Blood build through a POSIX PTY; pyte observes the screen.
 
 import argparse
 import importlib.util
+import json
 import os
 from pathlib import Path
 import stat
@@ -1254,6 +1255,55 @@ def restore_options(binary, root):
     assert not (root / "state" / "marrow" / "workspaces").exists()
 
 
+def restore_named(binary, root):
+    def quick(*args, data=None):
+        env = os.environ.copy()
+        env.pop("MARROW_SOCKET", None)
+        result = subprocess.run([binary, "ctl", "quickfix", *args], cwd=root, env=env,
+                                input=json.dumps(data) if data else "", text=True, capture_output=True, timeout=6)
+        assert result.returncode == 0, (args, result.stderr)
+        return json.loads(result.stdout)
+
+    (root / "one").write_text("first\nsecond\n")
+    (root / "two").write_text("second tab\n")
+    with Pty(binary, root, "--restore", "--listen", columns=100, rows=18) as marrow:
+        caret(marrow, position="1:1", buffer="[No Name]")
+        marrow.send(b":e one\riPRIVATE-DRAFT\x1b[27u0")
+        caret(marrow, position="1:1", buffer="one", dirty=True)
+        tour = quick("create", "--name", "Tour")["id"]
+        target = ("--id", str(tour))
+        rows = [dict(path=str(root / "one"), line=i, column=1, description=f"Step {i}") for i in (1, 2)]
+        quick("append", *target, data=rows)
+        quick("activate", *target)
+        marrow.send(b"]Q")
+        caret(marrow, position="2:1", buffer="one", dirty=True)
+        assert quick("inspect")["selected"] == 2
+        marrow.send(b":tabnew two\r")
+        caret(marrow, position="1:1", buffer="two")
+        quick("activate", *target)
+        quick("rename", *target, "--name", "Review")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+
+    snapshot, = (root / "state/marrow/workspaces").glob("*.bin")
+    assert b"PRIVATE-DRAFT" not in snapshot.read_bytes()
+    with Pty(binary, root, "--listen") as marrow:
+        caret(marrow, position="1:1", buffer="[No Name]")
+        assert quick("list") == []
+        marrow.send(b":qa\r")
+        marrow.finish()
+
+    with Pty(binary, root, "--restore", "--listen", columns=100, rows=18) as marrow:
+        caret(marrow, position="1:1", buffer="two")
+        assert quick("inspect") == dict(id=tour, name="Review", entries=rows, selected=1)
+        marrow.send(b"gt")
+        caret(marrow, position="2:1", buffer="one")
+        assert quick("inspect") == dict(id=tour, name="Review", entries=rows, selected=2)
+        assert quick("append", *target, data=rows)["skipped"] == 2
+        marrow.send(b":qa\r")
+        marrow.finish()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -1268,6 +1318,9 @@ def main():
         for case in cases:
             with pty.isolated_case(Path(temp).resolve(), case.__name__) as root:
                 case(binary, root)
+    # Keep the control socket below the platform's Unix path limit.
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp, pty.isolated_case(Path(temp).resolve(), "qf") as root:
+        restore_named(binary, root)
     print("Blood Marrow window, tab, shared-edit, and syntax PTY checks passed")
 
 
