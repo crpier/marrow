@@ -265,6 +265,8 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **User preference — one task, multiple views.** A new tab gives another arrangement for the same task, not a separate task. Keep a review visible in one tab and read the implementation in another. For an unrelated task the user starts a separate Marrow instance; this is a workflow preference, not a restriction. Use “split” for the layout division and “window” for each view.
 
+**Preference, not yet decided — instance-wide buffers.** Let the buffer picker find documents opened in any tab so users need not remember which view they used to open a file. This would change the current tab-local working set for documents, not the independent window layouts. Whether buffer cycling uses the same scope remains open.
+
 **Agreed target — project context follows the focused document.** An explicit project root pin overrides automatic selection. Otherwise, when an application’s Jenkinsfile and shared pipeline configuration are open in separate windows, focusing either window selects its document’s project for project tools. This works across windows in one tab or across tabs, regardless of the launch directory. The scope of named Quickfix lists remains open.
 
 **Open proposal — [editor highlights first](https://github.com/crpier/marrow/issues/18).** The preference is to let users temporarily highlight code ranges with optional annotations for their own reading before exposing the same feature to agents guiding a tour. The interaction and lifetime are open.
