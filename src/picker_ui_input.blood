@@ -14,6 +14,9 @@ pub fn Input.open_mode(input: Input, insert: bool) -> Option<marrow.picker.OpenM
 /// Maps decoded press/repeat events, not release events. A caller must still
 /// swallow unsupported events while the picker owns input.
 pub fn key(code: u32, mods: u8) -> Option<Input> {
+    // Legacy Ctrl-Shift-Q is indistinguishable from Ctrl-Q. Accept the
+    // distinct extended-key event as an alias for portable Ctrl-X.
+    if mods == (terminal.MOD_CTRL | terminal.MOD_SHIFT) && code is 'q' | 'Q' { return .Some(.Control('x')) }
     if mods == terminal.MOD_CTRL { return .Some(.Control(code)) }
     if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .None }
     let edit: marrow.editing.Key = match code {
@@ -169,8 +172,8 @@ pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: mar
         c.fit(rows)
         return .Stay
     }
-    if input is .Control('q') {
-        let action = c.pin(rows, origin)
+    if input is .Control('q') || input is .Control('x') && c.core.pinnable() {
+        let action = c.pin(rows, origin, input is .Control('x'))
         if action is .Commit(_) { c.bind_key(.Picker, input) }
         return move action
     }

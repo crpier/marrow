@@ -150,6 +150,40 @@ def inspect_and_isolate(binary, root):
         quit(marrow)
 
 
+def collect_named(binary, root):
+    with Pty(binary, root, "origin.txt", columns=127, rows=32) as marrow:
+        status(marrow, "origin.txt", "1:1")
+        files(marrow, ".txt", "3/4")
+        marrow.send(b"\t")
+        marrow.see("1 marked")
+        marrow.send(b"\x1b[113;6u")  # Distinct Ctrl-Shift-Q via CSI-u.
+        marrow.see("Append to Quickfix")
+        marrow.send(bracket("Deploy plan") + b"\x0edd")  # Ctrl-N creates; drain tail.
+        marrow.see("Deploy plan: 1 added, 0 duplicates skipped")
+        marrow.see("1 marked")
+        marrow.send(b"\x18")  # Portable Ctrl-X.
+        marrow.see("Append to Quickfix")
+        marrow.send(CANCEL + b"zz")
+        marrow.see("Git Files")
+        marrow.see("1 marked")
+        marrow.send(b"\x1a\x18")  # Clear marks, collect all three filtered rows.
+        marrow.see("Append to Quickfix")
+        marrow.send(bracket("dpln") + b"\r")
+        marrow.see("Deploy plan: 2 added, 1 duplicates skipped")
+        marrow.see("3/4")
+        marrow.send(CANCEL)
+        status(marrow, "origin.txt", "1:1")
+        marrow.send(b":qlists\r")
+        marrow.see("Quickfix lists")
+        marrow.see("1/3")
+        marrow.send(bracket("dpln") + b"\rdd")
+        marrow.see("alpha.txt|1 col 1|")
+        marrow.see("beta.txt|1 col 1|")
+        marrow.send(b"q")
+        status(marrow, "origin.txt", "1:1")
+        quit(marrow)
+
+
 def marks_and_tabs(binary, root):
     with Pty(binary, root, "origin.txt", columns=127, rows=32) as marrow:
         status(marrow, "origin.txt", "1:1")
@@ -648,7 +682,7 @@ def main():
     if not git or not rg:
         parser.error("Git and ripgrep are required")
     with tempfile.TemporaryDirectory(prefix="marrow-quickfix-pty-") as temp:
-        for case in (inspect_and_isolate, marks_and_tabs, named_commands, loaded_evidence, additional_sources,
+        for case in (inspect_and_isolate, collect_named, marks_and_tabs, named_commands, loaded_evidence, additional_sources,
                      changed_disk_offer, failed_visits, picked_identity, picked_atomic_batch, picked_cramped_split, exploration):
             parent = Path(temp) / case.__name__
             with fixture.case_environment(parent, git, rg):

@@ -1,0 +1,102 @@
+namespace marrow.frontend
+
+// A separate controller keeps the source picker installed: its marks, filter
+// drafts, preview and live grep editor are never rebuilt from resume data.
+priv struct NamedPicker {
+    priv control: marrow.picker_ui.Controller,
+    priv origin: marrow.windows.DocumentOrigin,
+    priv pin: Option<marrow.picker.PinPlan>,
+    priv feedback: str = "",
+    priv drawn: bool = false,
+}
+
+pub fn Session.open_named_picker(mut s: Session, now: u64) {
+    s.begin_picker_input(now)
+    s.choose_named_list(.None)
+}
+
+pub fn Session.choose_named_list(mut s: Session, pin: Option<marrow.picker.PinPlan>) {
+    let c = marrow.picker_ui.Controller.new()
+    let origin = s.document_origin()
+    let work = c.begin(.NamedLists(pin.is_some()), origin)
+    let current = s.workspace.named_current()
+    let rows: Vec<marrow.picker.Candidate> = []
+    for list in s.workspace.named_lists() {
+        let position = if list.selected is .Some(i) { i + 1 } else { 0 }
+        let flag = if current == .Some(list.id) { "* " } else { "" }
+        rows.push(marrow.picker.Candidate { target: .NamedList(list.id), label: list.name.clone(),
+            status: "$flag$position/${list.count}" })
+    }
+    let _ = c.install(work.ticket, move rows)
+    s.picker.named = .Some(NamedPicker { control: move c, origin, pin })
+}
+
+pub fn Session.draw_named_picker(mut s: Session, mut g: terminal.Grid, frame: marrow.layout.Area,
+    body: marrow.layout.Area, line: u64, column: u64) -> terminal.CursorShape {
+    let .Some(choice) = move s.picker.named.take() else { return .Default }
+    let layout = marrow.picker_view.geometry(body, false, .FullList)
+    choice.control.fit(layout.list.height)
+    let drawing = marrow.picker_view.draw(mut g, layout, choice.control, .None, s.theme)
+    let active = choice.control.status()
+    let status = marrow.view.Status { mode: move active.mode, pending: move active.pending, path: "Quickfix lists", line, column }
+    let feedback = if choice.feedback.is_empty() { choice.control.problem().to_owned() } else { choice.feedback.clone() }
+    choice.drawn = layout.list.height > 0
+    s.picker.named = .Some(move choice)
+    marrow.view.draw_chrome_themed(mut g, frame, status, drawing.caret, drawing.shape, .None, feedback, s.theme)
+}
+
+pub fn Session.named_event(mut s: Session, event: terminal.Event, data: [u8], body: marrow.layout.Area,
+    launch: str, now: u64) needs { std.sys.Fs } {
+    let .Some(active) = s.picker.named else { return }
+    let .Some(input) = move overlay_input(event, data, active.drawn) else { return }
+    if event is .Key { kind, .. } && kind != terminal.KEY_PRESS && input is .Control('n') { return }
+    let .Some(choice) = move s.picker.named.take() else { return }
+    let rows = marrow.picker_view.geometry(body, false, .FullList).list.height
+    choice.control.fit(rows)
+    choice.feedback = ""
+    let create = input is .Control('n') && choice.pin.is_some()
+    let close = if (input is .Edit(.Enter) || create) && !choice.control.draft_blocked() {
+        choice.control.bind_key(.Picker, input)
+        if !choice.drawn || rows == 0 { choice.feedback = "Resize to view Quickfix lists" }
+        else if !create && !choice.control.has_visible_selection(rows) { choice.feedback = "Select a named Quickfix list" }
+        else {
+            choice.feedback = try {
+                s.accept_named_list(choice, create, body, launch, now)?
+                ""
+            } catch { e => e.message.clone() }
+        }
+        choice.feedback.is_empty()
+    } else {
+        choice.control.handle(input, rows, s.document_origin()) is .Closed
+    }
+    s.hit_picker(choice.control.binding())
+    if !close { s.picker.named = .Some(move choice); return }
+    if event is .Key { code, .. } { s.keys.consume(code) }
+    s.picker.input.drain()
+}
+
+priv fn Session.accept_named_list(mut s: Session, choice: NamedPicker, create: bool, body: marrow.layout.Area,
+    launch: str, now: u64) needs { std.sys.Fs } fails { marrow.picker.Error } {
+    if choice.origin != s.document_origin() { fail picker_open_error("Original pane or buffer changed; reopen the picker") }
+    let picker = choice.control.picker()
+    let (id, name) = if create { (Option<u64>.None, picker.query().trim()) }
+        else if picker.selected() is .Some(row) && row.target is .NamedList(target) {
+            (Option<u64>.Some(target), row.label.clone())
+        } else { fail picker_open_error("Select a named Quickfix list") }
+    if choice.pin is .Some(plan) {
+        if !s.picker.control.picker().pin_is_current(plan) { fail picker_open_error("Picker results changed; choose again") }
+        let entries = s.pin_entries(plan, launch)?
+        let (added, skipped) = try {
+            if id is .Some(target) { s.workspace.named_append(target, move entries)? }
+            else { s.workspace.named_collect(name, move entries)? }
+        } catch { e => fail picker_open_error(e.message()) }
+        s.picker.feedback = "$name: $added added, $skipped duplicates skipped"
+        s.reports.messages.remember("Named Quickfix: $added added, $skipped duplicates skipped")
+    } else if id is .Some(target) {
+        try { s.workspace.named_activate(target)? } catch { e => fail picker_open_error(e.message()) }
+        s.quickfix.opening.dismiss()
+        if s.workspace.quickfix().list is .Some(list) && !list.entries.is_empty() {
+            let _ = s.show_quickfix(body, now)
+        } else { s.report_notice("Quickfix: $name is empty", "Empty named Quickfix list", now) }
+    }
+}

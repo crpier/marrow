@@ -226,23 +226,7 @@ pub fn Session.help_chord(mut s: Session, t: TerminalUi, event: terminal.Event, 
 }
 
 pub fn Session.keymap_event(mut s: Session, event: terminal.Event, data: [u8], body: marrow.layout.Area, now: u64) {
-    let mapped: Option<marrow.picker_ui.Input> = match event {
-        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => {
-            if code == terminal.KEY_ENTER && (kind != terminal.KEY_PRESS || !s.picker.keymaps_drawn) { return }
-            if kind != terminal.KEY_PRESS && (code == terminal.KEY_ESCAPE || code == 'Q' ||
-                mods == terminal.MOD_CTRL && code is 'c' | 'g') { return }
-            if code >= 57344 && code <= 57454 && document_key(code, mods, .Insert).is_none() { return }
-            marrow.picker_ui.key(code, mods)
-        },
-        .Paste { span } => {
-            let at = span.off.to_u64()
-            let end = at + span.len.to_u64()
-            if end > data.len || span.len.to_u64() > marrow.picker.MAX_FILTER_BYTES { return }
-            try { .Some(.Paste(std.bytes.to_str(data[at..end])?)) } catch { std.Malformed { .. } => .None }
-        },
-        _ => .None,
-    }
-    let .Some(input) = move mapped else { return }
+    let .Some(input) = move overlay_input(event, data, s.picker.keymaps_drawn) else { return }
     let example = input is .Edit(.Enter)
     let action = if move s.picker.help.take() is .Some(c) {
         let rows = marrow.picker_view.keymap_input_rows(body, c, example)
@@ -290,4 +274,23 @@ pub fn Session.draw_keymap_frame(mut s: Session, mut g: terminal.Grid, frame: ma
     s.picker.keymaps_drawn = true
     let status = marrow.view.Status { mode: move active.mode, pending: move active.pending, path: "Keymaps", line, column }
     marrow.view.draw_chrome_themed(mut g, frame, status, drawing.caret, drawing.shape, .None, feedback, s.theme)
+}
+
+priv fn overlay_input(event: terminal.Event, data: [u8], drawn: bool) -> Option<marrow.picker_ui.Input> {
+    match event {
+        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => {
+            if code == terminal.KEY_ENTER && (kind != terminal.KEY_PRESS || !drawn) { return .None }
+            if kind != terminal.KEY_PRESS && (code == terminal.KEY_ESCAPE || code == 'Q' ||
+                mods == terminal.MOD_CTRL && code is 'c' | 'g') { return .None }
+            if code >= 57344 && code <= 57454 && document_key(code, mods, .Insert).is_none() { return .None }
+            marrow.picker_ui.key(code, mods)
+        },
+        .Paste { span } => {
+            let at = span.off.to_u64()
+            let end = at + span.len.to_u64()
+            if end > data.len || span.len.to_u64() > marrow.picker.MAX_FILTER_BYTES { return .None }
+            try { .Some(.Paste(std.bytes.to_str(data[at..end])?)) } catch { std.Malformed { .. } => .None }
+        },
+        _ => .None,
+    }
 }

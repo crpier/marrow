@@ -1,0 +1,45 @@
+namespace marrow.frontend
+
+test "named Quickfix collection keeps live grep marks, draft and selection through failed creation and append" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-named-picker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("hits.txt")?
+        let s = navigation_edit_fixture(path, "hit\nhit\n")?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scope = marrow.project.Facts { launch: root.clone() }.resolve()?
+        let frame = marrow.layout.Area { width: 132, height: 32 }
+        let t = TerminalUi { launch_dir: root.clone(), config: marrow.config.Config.load()?, frame }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let roam = marrow.roam.Client.new()
+        defer marrow.roam.Client.close(move roam)
+        let body = document_body(t)
+        let origin = s.document_origin()
+        let list = s.workspace.named_create("Deploy")?
+        s.start_live_grep(move scope, .Regex, origin, 0)
+        s.picker_input(.Paste("hi"), body, 1)
+        let .Some(.Discover(work)) = move s.picker.work.take() else { assert false; return }
+        let rows: Vec<marrow.picker.Candidate> = []
+        for line in 0..2 {
+            rows.push(marrow.picker.Candidate { label: "hits.txt", target: .Location(marrow.picker.Location {
+                path: std.path.OsPath.from_str(path), line, column: 0, expected: "hit" }) })
+        }
+        assert s.picker.control.install(work.ticket, move rows)
+        s.picker_input(.Edit(.Tab), body, 2)
+        s.picker_input(.Control('x'), body, 3)
+        s.commit_picker(mut t, roam, 4)
+        assert s.picker.named.is_some()
+        let g = terminal.new_grid(frame.width, frame.height)
+        let _ = s.draw_named_picker(mut g, frame, body, 1, 1)
+        for c in "deploy".chars() { s.named_event(.Key { code: c, mods: 0, kind: terminal.KEY_PRESS }, "", body, root, 5) }
+        s.named_event(.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "", body, root, 6)
+        assert s.picker.named is .Some(choice) && choice.feedback.contains("already in use")
+        assert s.workspace.named_entries(list) is .Some(entries) && entries.is_empty()
+        s.named_event(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, "", body, root, 7)
+        assert s.picker.named.is_none() && s.picker.active() && !s.picker.control.has_pending_open()
+        assert s.workspace.named_current().is_none() && s.document_origin() == origin
+        assert s.workspace.named_entries(list) is .Some(entries) && entries.len() == 1 && entries[0].line == 0
+        assert s.picker.control.picker().is_marked(0) && s.picker.control.picker().selection() == .Some(1u64)
+        assert s.picker.live is .Some(live) && live.draft.editor().text() == "hi" && live.draft.editor().cursor() == 2
+    }
+}

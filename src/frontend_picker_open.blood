@@ -23,7 +23,7 @@ pub fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roa
             snapshot.owner != t.owner() {
             fail picker_open_error("Picker input owner changed; reopen Open Buffers")
         }
-        if handoff.intent is .Pin(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) && t.jobs.focused().is_some() {
+        if handoff.intent is .Pin(_) | .Collect(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) && t.jobs.focused().is_some() {
             fail picker_open_error("Picker input owner changed")
         }
         let rows = picker_rows(body, s.picker.control, s.picker.path_only())
@@ -58,6 +58,11 @@ pub fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roa
                 s.remove_picked_quickfix(key, rows)?
                 // Removal is an in-place list edit, not picker dismissal.
                 let _ = s.picker.control.keep_open(handoff)
+            },
+            .Collect(plan) => {
+                if s.picker.path_only() { fail picker_open_error("Quickfix is not available in a path prompt") }
+                let _ = s.picker.control.keep_open(handoff)
+                s.choose_named_list(.Some(plan))
             },
             .Pin(plan) => {
                 if s.picker.path_only() { fail picker_open_error("Quickfix is not available in a path prompt") }
@@ -189,7 +194,7 @@ priv fn Session.stage_picker_landing(mut s: Session, landing: marrow.picker.Land
         .Buffer(_) => fail picker_open_error("Buffer is no longer open"),
         .Terminal(_) => fail picker_open_error("Terminal jobs are not files"),
         .Heading(_) => fail picker_open_error("Markdown headings are local to their window"),
-        .Exploration(_) | .Branch(_) | .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) | .Project(_) | .Keymap(_) => fail picker_open_error("This choice does not open a file"),
+        .Exploration(_) | .Branch(_) | .NamedList(_) | .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) | .Project(_) | .Keymap(_) => fail picker_open_error("This choice does not open a file"),
     }
     let text = try { path.to_str()? } catch {
         std.Malformed { .. } => return try { s.buffers.open_raw(path)? } catch { e => fail picker_open_error(e.message()) },
