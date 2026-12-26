@@ -267,6 +267,8 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — instance-wide document buffers.** The buffer picker (`s Space`) and cycling (`]b` and `[b`) use the same list of documents across all tabs and projects in the instance. This replaces tab-local document lists as the target: users should not have to remember where they opened a file or change tabs to reach it. Each window retains its own alternate buffer (`Ctrl-6`). The scope of persistent tools is still open.
 
+**Agreed target — closing a view keeps its content.** Closing a window or tab removes only the view or layout. Even if it was the last view of ten modified documents, all ten buffers remain available without a discard prompt while the instance stays open. Explicitly closing a buffer removes it from the instance and guards unsaved changes. Quitting the instance guards all unsaved buffers, including hidden ones.
+
 **Agreed target — project context follows the focused document.** An explicit project root pin overrides automatic selection. Otherwise, when an application’s Jenkinsfile and shared pipeline configuration are open in separate windows, focusing either window selects its document’s project for project tools. This works across windows in one tab or across tabs, regardless of the launch directory. The scope of named Quickfix lists remains open.
 
 **Open proposal — [editor highlights first](https://github.com/crpier/marrow/issues/18).** The preference is to let users temporarily highlight code ranges with optional annotations for their own reading before exposing the same feature to agents guiding a tour. The interaction and lifetime are open.
