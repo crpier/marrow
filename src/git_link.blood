@@ -1,0 +1,270 @@
+namespace marrow.git
+
+// A bounded slice of whole live lines (including their original separators),
+// not a disk read or a copy of the rest of the buffer. Rows are zero-based.
+struct LinkLines { first: u64, last: u64, text: str }
+
+priv struct LinkLookup {
+    started: u64,
+    serial: u64,
+}
+
+@derive(Eq)
+priv struct LinkUpstream {
+    branch: str,
+    repo: str,
+    commit: str,
+    head: str,
+    tracking: str,
+    remote: str,
+}
+
+fn github_link(path: str, selected: Option<LinkLines>, generation: std.sync.Atomic<u64>, serial: u64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let read = LinkLookup { started: std.sys.Clock.now(), serial }
+    let _ = read.wait_ns(generation)?
+    let before = link_file_stat(path)?
+    let file = read.file(path, generation)?
+    let upstream = read.upstream(file.repo.directory, generation)?
+    let oid = read.blob_oid(file, upstream.commit, generation)?
+    let link = "https://github.com/${upstream.repo}/blob/"
+    append_link_path(mut link, upstream.branch)
+    link.push("/")
+    append_link_path(mut link, file.name.view_of())
+    if selected is .Some(lines) {
+        let content = read.git(generation, file.repo.directory, ["cat-file", "blob", oid], TEXT_LIMIT,
+            "Cannot read the local upstream file", "Upstream file exceeds 1 MiB")?
+        check_link_lines(lines, content.view_of())?
+        link.push("#L${lines.first + 1}")
+        if lines.last != lines.first { link.push("-L${lines.last + 1}") }
+    }
+    // Pin the tree lookup to the verified commit, then reject a change of
+    // upstream, destination or backing file observed during the read.
+    let after = read.upstream(file.repo.directory, generation)?
+    if after != upstream || link_file_stat(path)? != before {
+        fail Error { message: "GitHub link target changed; try again" }
+    }
+    let _ = read.wait_ns(generation)?
+    move link
+}
+
+priv fn link_file_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    if !marrow.files.safe_local_path(path) {
+        fail Error { message: "GitHub links require a safe local file path" }
+    }
+    let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail Error { message: "Cannot read the local file" } }
+    if stat.kind != .File { fail Error { message: "GitHub links require a regular local file" } }
+    stat
+}
+
+priv fn LinkLookup.file(read: LinkLookup, path: str, generation: std.sync.Atomic<u64>) -> File
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let dir = try { std.path.parent(path)? } catch { _ => fail Error { message: "Cannot locate the file's Git worktree" } }
+    let root = read.git(generation, dir, ["rev-parse", "--show-toplevel"], PATH_LIMIT + 1, "Cannot locate a trusted Git worktree")?
+    let directory = utf8(lf_record(root.view_of())?, "Git worktree path")?
+    let prefix = if directory.ends_with("/") { directory.clone() } else { "$directory/" }
+    if !directory.starts_with("/") || !path.starts_with(prefix) { fail Error { message: "File is outside the Git worktree" } }
+    let repo = Repository { directory: move directory }
+    repo.file(std.path.OsPath.from_bytes(path[prefix.len()..path.len()]))?
+}
+
+priv fn LinkLookup.upstream(read: LinkLookup, dir: str, generation: std.sync.Atomic<u64>) -> LinkUpstream
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let no_upstream = "No configured remote upstream branch"
+    let branch_prefix = "refs/heads/"
+    let symbolic = read.git(generation, dir, ["symbolic-ref", "--quiet", "HEAD"], PATH_LIMIT, no_upstream)?
+    let head = utf8(lf_record(symbolic.view_of())?, "Git branch name")?
+    if !head.starts_with(branch_prefix) { fail Error { message: no_upstream } }
+    let raw = read.git(generation, dir, ["for-each-ref", "--count=1",
+        "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", "--", head.clone()],
+        PATH_LIMIT, no_upstream)?
+    if raw.len() == 0 { fail Error { message: no_upstream } }
+    let row = lf_record(raw.view_of())?
+    let first = std.bytes.find_byte(row, 0, row.len, 0)
+    if first == row.len || !std.bytes.eq(row[0..first], head) { fail Error { message: no_upstream } }
+    let second = std.bytes.find_byte(row, first + 1, row.len, 0)
+    if second == row.len || second == first + 1 { fail Error { message: no_upstream } }
+    let third = std.bytes.find_byte(row, second + 1, row.len, 0)
+    if third == row.len || std.bytes.find_byte(row, third + 1, row.len, 0) != row.len { fail Error { message: no_upstream } }
+    let remote = utf8(row[first + 1..second], "Git remote name")?
+    let remote_ref = utf8(row[second + 1..third], "Git remote branch")?
+    let tracking = utf8(row[third + 1..row.len], "Git upstream ref")?
+    if remote == "." || !remote_ref.starts_with(branch_prefix) || remote_ref.len() == branch_prefix.len() || !tracking.starts_with("refs/") {
+        fail Error { message: no_upstream }
+    }
+    let commit_raw = read.git(generation, dir, ["show-ref", "--verify", "--hash", "--", tracking.clone()], PATH_LIMIT,
+        "Upstream ref is not available locally")?
+    let commit = lf_record(commit_raw.view_of())?
+    if !valid_oid(commit) { fail malformed("Git upstream object ID") }
+
+    let unsupported = "Upstream remote is not a trusted github.com URL"
+    // Inspect the configured URL as well as Git's effective URL: an insteadOf
+    // rewrite must not hide credentials or silently select a different repo.
+    let config = read.git(generation, dir, ["config", "--null", "--get-all", "remote.$remote.url"], PATH_LIMIT, unsupported)?
+    let raw_url = config.view_of()
+    if raw_url.len == 0 || std.bytes.find_byte(raw_url, 0, raw_url.len, 0) != raw_url.len - 1 {
+        fail Error { message: unsupported }
+    }
+    let .Some(repo) = github_destination(raw_url[0..raw_url.len - 1]) else { fail Error { message: unsupported } }
+    let effective = read.git(generation, dir, ["remote", "get-url", "--", remote.clone()], PATH_LIMIT, unsupported)?
+    if github_destination(lf_record(effective.view_of())?) != .Some(repo.clone()) { fail Error { message: unsupported } }
+    let branch: view str = remote_ref[branch_prefix.len()..remote_ref.len()]
+    LinkUpstream { head: move head, branch: branch.to_owned(), tracking: move tracking,
+        remote: move remote, repo: move repo, commit: utf8(commit, "Git upstream object ID")? }
+}
+
+priv fn LinkLookup.blob_oid(read: LinkLookup, file: File, commit: str, generation: std.sync.Atomic<u64>) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let name = utf8(file.name.view_of(), "Git file path")?
+    let raw = read.git(generation, file.repo.directory, ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", "$commit^{commit}", "--", move name],
+        PATH_LIMIT + 128, "Upstream snapshot is not available locally")?
+    let bytes = raw.view_of()
+    let tab = std.bytes.find_byte(bytes, 0, bytes.len, 9)
+    if tab + 1 < bytes.len && bytes[bytes.len - 1] == 0 && file.name.eq_bytes(bytes[tab + 1..bytes.len - 1]) {
+        let meta = utf8(bytes[0..tab], "Git tree entry")?
+        if meta.starts_with("100644 blob ") || meta.starts_with("100755 blob ") {
+            let oid = bytes[12..tab]
+            if valid_oid(oid) { return utf8(oid, "Git blob object ID")? }
+        }
+    }
+    fail Error { message: "File is not a regular file on the locally known upstream branch" }
+}
+
+priv fn valid_github_component(text: str) -> bool {
+    if text is "" | "." | ".." { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !url_alnum(b) && !(b is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn url_alnum(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }
+
+priv fn ascii_prefix(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let b = text.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn github_destination(raw: [u8]) -> Option<str> {
+    let .Ok(url) = move try utf8(raw, "Git remote URL") else { return .None }
+    let hosts = ["https://github.com/", "https://github.com:443/", "ssh://git@github.com/",
+        "ssh://git@github.com:22/", "git@github.com:"]
+    let path_start = 0u64
+    for host in hosts {
+        if ascii_prefix(url, host) {
+            path_start = host.len()
+            break
+        }
+    }
+    if path_start == 0 { return .None }
+    let end = if url.ends_with("/") { url.len() - 1 } else { url.len() }
+    if end <= path_start { return .None }
+    let path: view str = url[path_start..end]
+    let slash = std.bytes.find_byte(path, 0, path.len(), '/')
+    if slash == path.len() { return .None }
+    let owner: view str = path[0..slash]
+    let repo_end = if path.ends_with(".git") { path.len() - 4 } else { path.len() }
+    if repo_end <= slash { return .None }
+    let repo: view str = path[slash + 1..repo_end]
+    if !valid_github_component(owner) || !valid_github_component(repo) { return .None }
+    .Some("$owner/$repo")
+}
+
+priv fn append_link_path(mut url: str, raw: [u8]) {
+    let hex = "0123456789ABCDEF"
+    for b in raw {
+        if url_alnum(b) || b is '-' | '_' | '.' | '~' | '/' { std.text.push_char(mut url, std.text.Char(b.to_u32())) }
+        else {
+            let high = (b >> 4).to_u64()
+            let low = (b & 15).to_u64()
+            url.push("%")
+            url.push(hex[high..high + 1])
+            url.push(hex[low..low + 1])
+        }
+    }
+}
+
+priv fn next_link_line(raw: [u8], mut at: u64) -> Option<[u8]> from { raw } {
+    // A final LF terminates the last file line; the editor's phantom EOF
+    // row is not a line GitHub can display.
+    if at == raw.len { return .None }
+    let end = std.bytes.find_byte(raw, at, raw.len, 10)
+    let start = at
+    at = if end < raw.len { end + 1 } else { end }
+    let stop = if end < raw.len && end > start && raw[end - 1] == 13 { end - 1 } else { end }
+    .Some(raw[start..stop])
+}
+
+priv fn check_link_lines(lines: LinkLines, upstream: [u8]) fails { Error } {
+    let live: [u8] = lines.text
+    if live.len > TEXT_LIMIT || upstream.len > TEXT_LIMIT { fail Error { message: "Visual GitHub links are limited to 1 MiB per side" } }
+    let _ = utf8(upstream, "Upstream file")?
+    if std.bytes.find_byte(upstream, 0, upstream.len, 0) != upstream.len || std.bytes.find_byte(live, 0, live.len, 0) != live.len {
+        fail Error { message: "Cannot verify selected lines in a binary file" }
+    }
+    let mismatch = "Selected lines do not match upstream at those line numbers"
+    if lines.first > lines.last || lines.last >= TEXT_LIMIT { fail Error { message: mismatch } }
+    let remote = 0u64
+    let local = 0u64
+    for _ in 0..lines.first {
+        if next_link_line(upstream, mut remote).is_none() { fail Error { message: mismatch } }
+    }
+    for _ in lines.first..lines.last + 1 {
+        if !(next_link_line(upstream, mut remote) is .Some(a) && next_link_line(live, mut local) is .Some(b) && std.bytes.eq(a, b)) {
+            fail Error { message: mismatch }
+        }
+    }
+    if local != live.len { fail Error { message: mismatch } }
+}
+
+priv fn LinkLookup.wait_ns(read: LinkLookup, generation: std.sync.Atomic<u64>) -> u64 needs { std.sys.Clock } fails { Error } {
+    if generation.load(.Acquire) != read.serial { fail Error { message: "GitHub link canceled" } }
+    let left = JOB_NS.saturating_sub(std.sys.Clock.now().saturating_sub(read.started))
+    if left == 0 { fail Error { message: "GitHub link lookup timed out" } }
+    std.num.min(left, 10_000_000u64)
+}
+
+// Same hardened argv/environment as other Git reads. Keep one deadline across
+// the entire lookup, check cancellation during pipes/wait, and discard stderr
+// instead of forwarding output that may contain a private path or credential.
+priv fn LinkLookup.git(read: LinkLookup, generation: std.sync.Atomic<u64>, dir: str, args: [str], limit: u64, failed: str,
+    too_large: str = "GitHub link metadata exceeds its output limit") -> std.bytes.Bytes
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let _ = read.wait_ns(generation)?
+    let child = try {
+        std.sys.spawn_io(command(dir, args, read.started)?, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+    } catch { std.sys.IoError { .. } => fail Error { message: failed.clone() }, _ => ? }
+    defer std.sys.IoChild.abort(move child)
+    let output = std.bytes.Bytes.new()
+    loop {
+        let wait = read.wait_ns(generation)?
+        let count = try { child.read_stdout_within(mut output, wait)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => continue,
+            _ => fail Error { message: failed.clone() },
+        }
+        if output.len() > limit { fail Error { message: too_large.clone() } }
+        if count == 0 { break }
+    }
+    loop {
+        let wait = read.wait_ns(generation)?
+        let exit = try { child.try_wait()? } catch { _ => fail Error { message: failed.clone() } }
+        if exit is .Some(status) {
+            if !(status is .Code { code: 0 }) { fail Error { message: failed.clone() } }
+            return move output
+        }
+        std.sys.Clock.sleep(std.time.nanos(wait))
+    }
+}

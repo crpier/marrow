@@ -10,6 +10,7 @@ import importlib.util
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import tempfile
 
 
@@ -158,6 +159,11 @@ def changes(binary, r):
     disk.write_text("DISK changes\n")
     gone.unlink()
     (r.repo / "untracked.txt").write_text("untracked\n")
+    (r.repo / ".git/info").mkdir(exist_ok=True)
+    (r.repo / ".git/info/exclude").write_text("ignored.txt\n")
+    (r.repo / "ignored.txt").write_text("ignored\n")
+    (r.repo / "binary.txt").write_bytes(b"binary\x00data")
+    (r.repo / "link.txt").symlink_to("untracked.txt")
     # Neither scanning nor comparing raw tracked text runs configured filters.
     r.git("config", "filter.diff-fixture.clean", f": > {shlex.quote(str(spy))}; exec /bin/cat")
     index = r.index.read_bytes()
@@ -168,11 +174,46 @@ def changes(binary, r):
         marrow.see("z-live.txt")
         marrow.see("zz-disk.txt")
         marrow.see("BASELINE UNSAVED")
-        for name in (clean.name, gone.name, "untracked.txt"):
+        marrow.send(b"skg.")
+        marrow.see("Keymaps: Working diff")
+        marrow.see("Stage the current saved hunk")
+        marrow.send(b"\r")
+        marrow.see("Example: Normal · g.")
+        marrow.send(b"\x03")
+        marrow.status("NORMAL", buffer=live.name, dirty=True)
+        marrow.see("+untracked.txt")
+        for name, counts in (("untracked.txt", "+1 −0"), (live.name, "+1 −1"), (disk.name, "+1 −1")):
+            assert any(name in row and counts in row for row in marrow.screen.display)
+        marrow.see("-a-deleted.txt")
+        for name in (clean.name, "ignored.txt", "binary.txt", "link.txt"):
             assert all(name not in row for row in marrow.screen.display)
         assert live.read_bytes() == b"BASELINE\n" and r.index.read_bytes() == index and not spy.exists()
+        marrow.send(b"[f")
+        marrow.status("NORMAL", buffer="untracked.txt", dirty=False)
+        marrow.send(b"A fresh\rsecond line" + ESC)
+        marrow.see("untracked fresh")
+        marrow.see("+2 −0")
+        marrow.send(b"u]f")
+        marrow.status("NORMAL", buffer=live.name, dirty=True)
+        assert (r.repo / "untracked.txt").read_text() == "untracked\n" and not spy.exists()
         marrow.send(b"99]f")
         marrow.see("DISK changes")
+        marrow.status("NORMAL", buffer=disk.name, dirty=False)
+        marrow.send(b"[f")
+        marrow.status("NORMAL", buffer=live.name, dirty=True)
+        marrow.see("BASELINE UNSAVED")
+        marrow.send(b"99[f")
+        marrow.see("Deleted · Index (read-only)")
+        marrow.see("BASELINE")
+        marrow.send(b"g/g/")
+        marrow.see("Hunk 1/1 · read-only ·")
+        marrow.send(b"q")
+        marrow.see("Deleted · Index (read-only)")
+        marrow.send(b":w\r")
+        marrow.see("is read-only")
+        marrow.send(b":gitdiffrefresh\r")
+        marrow.see("Refreshed Git Changes")
+        marrow.send(b"99]f")
         marrow.status("NORMAL", buffer=disk.name, dirty=False)
         marrow.send(b"[f")
         marrow.status("NORMAL", buffer=live.name, dirty=True)
@@ -180,6 +221,12 @@ def changes(binary, r):
         marrow.send(CTRL_H + b"j")
         marrow.wait(lambda: marrow.screen.display[-1].startswith(" CHANGES ") and
                  disk.name in marrow.screen.display[marrow.screen.cursor.y], "selected disk path without moving comparison")
+        marrow.send(b"skEnter")
+        marrow.see("Keymaps: Changes list")
+        marrow.see("Show the selected comparison")
+        marrow.send(b"\x03")
+        marrow.wait(lambda: marrow.screen.display[-1].startswith(" CHANGES ") and
+                    disk.name in marrow.screen.display[marrow.screen.cursor.y], "help retained Changes selection")
         marrow.resize(34, 8)
         marrow.wait(lambda: marrow.screen.display[1].startswith(" Git diff ·") and
                  marrow.screen.display[-1].startswith(" CHANGES "), "narrow sidebar retains input ownership")
@@ -207,6 +254,230 @@ def changes(binary, r):
         marrow.finish()
     assert live.read_bytes() == b"BASELINE\n" and disk.read_bytes() == b"DISK changes\n"
     assert r.index.read_bytes() == index and not spy.exists() and not gone.exists()
+
+
+def tree(binary, r):
+    swapped = r.repo / "swap"
+    swapped.write_text("removed file contents\n")
+    r.git("add", "--", swapped.name)
+    swapped.unlink()
+    swapped.mkdir()
+    (swapped / "nested.txt").write_text("new nested file\n")
+    child = r.repo / "z-dir" / "inside.txt"
+    child.parent.mkdir()
+    child.write_text("hidden file contents\n")
+    with r.editor(binary, NAME) as marrow:
+        marrow.see("SAVED FIVE")
+        marrow.send(b":gitdiff --tree --here --unified\r")
+        marrow.see("▾ nested space")
+        marrow.see("▸ z-dir")
+        marrow.see("[tracked].txt")
+        assert all(child.name not in row for row in marrow.screen.display)
+        marrow.send(CTRL_H + b"gg\r")
+        marrow.see("▸ nested space")
+        marrow.see("-swap")
+        marrow.see("▸ swap")
+        marrow.send(b"/swap\rn\r")
+        marrow.see("nested.txt")
+        marrow.send(b":e\r")
+        marrow.see("Refreshed Git Changes")
+        marrow.wait(lambda: "▾ swap" in marrow.screen.display[marrow.screen.cursor.y][:34],
+                    "refresh retains the directory highlight")
+        marrow.send(b"gf")
+        marrow.see("▾ nested space")
+        marrow.wait(lambda: "[tracked].txt" in marrow.screen.display[marrow.screen.cursor.y][:34],
+                    "gf expands the compared path")
+        marrow.send(CTRL_L + b"]f")
+        marrow.see("Deleted · Index (read-only)")
+        marrow.see("removed file contents")
+        marrow.send(b"2]f")
+        marrow.see("hidden file contents")
+        marrow.see("▾ z-dir")
+        marrow.send(b":gitdiff --no-tree\r")
+        wait_absent(marrow, "▾ z-dir")
+        marrow.send(b":gitdiff --tree\r")
+        marrow.see("▾ z-dir")
+        marrow.send(b":q\r")
+        marrow.see("SAVED FIVE")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+
+
+def hunk_reader(binary, r):
+    source = r.repo / "hunk.txt"
+    source.write_text("first\n" + "".join(f"removed_{i:04}\n" for i in range(1000)) +
+                      "x" * 5000 + "long-row-tail界\nlast\n")
+    r.git("add", "--", source.name)
+    source.write_bytes(b"first\nlast\n")
+    index = r.index.read_bytes()
+    with r.editor(binary, source.name) as marrow:
+        marrow.see("first")
+        marrow.send(b":gitdiffall --here --unified\r")
+        marrow.see("Git diff · Index")
+        marrow.send(b"g/")
+        marrow.see("Hunk 1/1 · read-only")
+        marrow.see("removed_0000")
+        marrow.send(b"g/")
+        marrow.see("Hunk 1/1 · read-only ·")
+        marrow.see("Changes")
+        marrow.send(b"G$")
+        marrow.see("long-row-tail界")
+        marrow.send(b"0k")
+        marrow.wait(lambda: "removed_0999" in marrow.screen.display[marrow.screen.cursor.y], "last short deletion")
+        marrow.resize(75, 15)
+        marrow.wait(lambda: marrow.screen.cursor.y < 15 and "removed_0999" in
+                    marrow.screen.display[marrow.screen.cursor.y], "hunk caret after resize")
+        marrow.send(b"gg")
+        marrow.wait(lambda: "removed_0000" in marrow.screen.display[marrow.screen.cursor.y], "first deletion")
+        marrow.send(b"\x04")
+        marrow.wait(lambda: "removed_0006" in marrow.screen.display[marrow.screen.cursor.y], "half page in hunk")
+        marrow.resize(150, 23)
+        source.write_bytes(b"external replacement\nlast\n")
+        marrow.send(b"\x1b[O\x1b[I")
+        marrow.see("read-only snapshot")
+        marrow.send(b"dd:w\r")
+        marrow.see("removed_0006")
+        marrow.send(b"q")
+        marrow.see("external replacement")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    assert r.index.read_bytes() == index and source.read_bytes() == b"external replacement\nlast\n"
+
+
+def path_reader(binary, r):
+    for i in range(32):
+        (r.repo / f"note-{i:02}.txt").write_text(f"document {i}\n")
+    with r.editor(binary, "note-00.txt") as marrow:
+        marrow.see("document 0")
+        marrow.send(b"gD")
+        marrow.see("+note-00.txt")
+        marrow.send(CTRL_H)
+
+        def at(name, column=None):
+            marrow.wait(lambda: marrow.screen.display[-1].startswith(" CHANGES ") and
+                        name in marrow.screen.display[marrow.screen.cursor.y][:34] and
+                        (column is None or marrow.screen.cursor.x == column), f"selected {name} at {column}")
+
+        at("note-00.txt")
+        marrow.send(b"/note-2")
+        marrow.see("Changes · Exact")
+        marrow.send(b"\r")
+        at("note-20.txt", 2)
+        marrow.send(b"2n")
+        at("note-22.txt")
+        marrow.send(b"N")
+        at("note-21.txt")
+        marrow.send(b"?note-1\r")
+        at("note-19.txt")
+        marrow.send(b"gf")
+        at("note-00.txt")
+        marrow.send(b"5G")
+        at("note-03.txt")
+        marrow.send(b"\x06")
+        marrow.wait(lambda: "note-03.txt" not in marrow.screen.display[marrow.screen.cursor.y], "page forward")
+        marrow.send(b"gg")
+        at(NAME)
+        marrow.send(b"j05l")
+        at("note-00.txt", 7)
+        marrow.send(b"v")
+        marrow.see("CHANGES VISUAL")
+        marrow.send(b"ly")
+        at("note-00.txt")
+        marrow.see("document 0")
+        marrow.send(CTRL_L + b"0P")
+        marrow.see("00document 0")
+        marrow.send(b"u:qa!\r")
+        marrow.finish()
+    assert (r.repo / "note-00.txt").read_text() == "document 0\n"
+
+
+def renames(binary, r):
+    old = r.repo / "deleted.txt"
+    new = r.repo / "moved.txt"
+    old.write_bytes(b"deleted original\n")
+    r.git("add", "--", old.name)
+    old.rename(new)
+    index = r.index.read_bytes()
+    with r.editor(binary, new.name) as marrow:
+        marrow.see("deleted original")
+        marrow.send(b":gitdiffall --here --unified\r")
+        marrow.see("Rename · deleted.txt → moved.txt")
+        marrow.see("→moved.txt")
+        marrow.see("+0 −0")
+        marrow.send(b"ccdifferent" + ESC)
+        marrow.see("different")
+        marrow.see("+1 −1")
+        marrow.see("deleted original")
+        marrow.send(b"g,")
+        marrow.see("Cannot stage or reset hunks")
+        marrow.see("different")
+        marrow.send(b":gitdiffrefresh\r")
+        marrow.see("Refreshed Git Changes")
+        marrow.see("+moved.txt")
+        marrow.see("-deleted.txt")
+        wait_absent(marrow, "Rename ·")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    (r.repo / "copy.txt").write_bytes(new.read_bytes())
+    with r.editor(binary, new.name) as marrow:
+        marrow.see("deleted original")
+        marrow.send(b"gD")
+        marrow.see("+copy.txt")
+        marrow.see("+moved.txt")
+        marrow.see("-deleted.txt")
+        assert all("Rename ·" not in row for row in marrow.screen.display)
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    assert new.read_bytes() == b"deleted original\n" and not old.exists() and r.index.read_bytes() == index
+
+
+def conflicts(binary, r):
+    source = r.repo / "conflict.txt"
+    added = r.repo / "both-added.txt"
+    source.write_bytes(b"working merge\n")
+    added.write_bytes(b"added on both sides\n")
+    records = bytearray()
+    for stage, text in enumerate((b"original base", b"our version", b"their version"), 1):
+        oid = subprocess.run([r.real_git, "hash-object", "-w", "--stdin"], input=text + b"\n",
+                             cwd=r.repo, env=r.env, capture_output=True, check=True, timeout=5).stdout.strip()
+        for path in (source, added) if stage != 1 else (source,):
+            records.extend(b"100644 " + oid + f" {stage}\t{path.name}\n".encode())
+    subprocess.run([r.real_git, "update-index", "--index-info"], input=records, check=True,
+                   cwd=r.repo, env=r.env, capture_output=True, timeout=5)
+    index = r.index.read_bytes()
+    with r.editor(binary, source.name) as marrow:
+        marrow.see("working merge")
+        marrow.send(b"iLIVE " + ESC + b":gitdiffall --here --unified\r")
+        marrow.see("Conflict: Ours")
+        marrow.see("!conflict.txt")
+        marrow.see("our version")
+        marrow.see("LIVE working merge")
+        marrow.send(b":diffbase\r")
+        marrow.see("Conflict: Base")
+        marrow.see("original base")
+        marrow.send(b":difftheirs\r")
+        marrow.see("Conflict: Theirs")
+        marrow.see("their version")
+        marrow.send(b"dd:w\r")
+        marrow.see("is read-only")
+        marrow.send(b":q\r")
+        marrow.status("NORMAL", buffer=source.name, dirty=True)
+        marrow.see("LIVE working merge")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    with r.editor(binary, added.name) as marrow:
+        marrow.see("added on both sides")
+        marrow.send(b":gitdiff --side-by-side\r")
+        marrow.see("Conflict: Ours")
+        marrow.send(b":diffbase\r")
+        marrow.see("Conflict: Base (absent)")
+        marrow.see("added on both sides")
+        marrow.send(b":diffours\r")
+        marrow.see("our version")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    assert r.index.read_bytes() == index
+    assert source.read_bytes() == b"working merge\n" and added.read_bytes() == b"added on both sides\n"
 
 
 def stale_and_unsafe(binary, r):
@@ -259,7 +530,7 @@ def main():
     if not git:
         parser.error("real Git is required on the isolated PATH")
     with tempfile.TemporaryDirectory(prefix="marrow-git-diff-pty-") as temp:
-        for case in (shared_review, in_place_and_resize, changes, stale_and_unsafe):
+        for case in (shared_review, in_place_and_resize, changes, conflicts, renames, path_reader, tree, hunk_reader, stale_and_unsafe):
             root = Path(temp) / case.__name__
             root.mkdir(mode=0o700)
             case(args.binary, git_pty.Repo(root, str(Path(git).resolve(strict=True))))

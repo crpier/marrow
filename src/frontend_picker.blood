@@ -1,7 +1,7 @@
 namespace marrow.frontend
 
 @derive(Copy)
-enum PickerScopeAction { Git, Filesystem, Changed, Grep(marrow.project.GrepPattern), CaretWord, PiSessions }
+enum PickerScopeAction { Git, Filesystem, Changed, Branches, Grep(marrow.project.GrepPattern), CaretWord, Todo, PiSessions, Bookmark(BookmarkKey) }
 
 struct PickerLaunch {
     serial: u64,
@@ -17,7 +17,11 @@ struct PickerAccept { code: u32, mods: u8 }
 struct PickerUi {
     control: marrow.picker_ui.Controller = marrow.picker_ui.Controller.new(),
     prefix: u8 = 0,
+    help: Option<marrow.picker_ui.Controller> = .None,
+    help_prefix: Option<marrow.keymaps.Context> = .None,
+    keymaps_drawn: bool = false,
     pin: str = "",
+    pin_identity: Option<marrow.explorer.Identity> = .None,
     serial: u64 = 0,
     launch: Option<PickerLaunch> = .None,
     work: Option<PickerWork> = .None,
@@ -26,14 +30,16 @@ struct PickerUi {
     live: Option<LivePicker> = .None,
     accept: Option<PickerAccept> = .None,
     handoff: Option<marrow.picker_ui.Handoff> = .None,
+    project_visit: Option<ProjectVisit> = .None,
     path_from: Option<PathOrigin> = .None,
     draining: bool = false,
     feedback: str = "",
     preview: Option<PickerPreview> = .None,
     preview_reply: Option<marrow.picker.PreviewReply> = .None,
-    quickfix_preview: Option<QuickfixPreviewWork> = .None,
+    disk_preview: Option<DiskPickerPreviewWork> = .None,
     preview_serial: u64 = 0,
     ids: Vec<marrow.buffers.Id> = [],
+    buffers_view: Option<BufferPicker> = .None,
     registers: Option<RegisterPicker> = .None,
     guard_register_repeats: bool = false,
     register_fresh: Option<(u32, u8)> = .None,
@@ -57,29 +63,33 @@ fn Session.project_facts(s: Session, launch: str) -> marrow.project.Facts {
 
 fn Session.project_command(mut s: Session, clear: bool, path: str, launch: str, now: u64) needs { std.sys.Fs } {
     if clear {
-        if !path.is_empty() { s.notify(":project! takes no arguments", now); return }
+        if !path.is_empty() { s.recall_notice(":project! takes no arguments", now); return }
         s.picker.pin = ""
+        s.picker.pin_identity = .None
     } else if !path.is_empty() {
         let operand = std.path.OsPath.from_str(path)
-        if operand.has_nul() { s.notify("Invalid project path", now); return }
+        if operand.has_nul() { s.recall_notice("Invalid project path", now); return }
         let absolute = if operand.is_absolute() { path.clone() } else { std.path.join(launch, path) }
         s.picker.pin = try {
             let resolved = std.sys.Fs.resolve(absolute)?
-            if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))?.kind != .Dir {
-                s.notify("Project scope is not a directory", now)
+            let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))?
+            if stat.kind != .Dir {
+                s.recall_notice("Project scope is not a directory", now)
                 return
             }
+            s.picker.pin_identity = .Some(marrow.explorer.Identity { device: stat.dev, inode: stat.inode })
             move resolved
-        } catch { e => { s.notify("Project directory: ${e.kind.message()}", now); return } }
+        } catch { e => { s.recall_notice("Project directory: ${e.kind.message()}", now); return } }
     }
-    if s.picker.pin.is_empty() { s.notify("Project scope follows the focused document", now) }
-    else { s.notify("Project pinned: ${s.picker.pin}", now) }
+    if s.picker.pin.is_empty() { s.recall_notice("Project scope follows the focused document", now) }
+    else { s.report_notice("Project pinned: ${s.picker.pin}", "Project pinned", now) }
 }
 
 fn Session.begin_picker_input(mut s: Session, now: u64) {
     s.completion.menu = .None
     s.cancel_path_queue()
     s.picker.path_from = .None
+    s.picker.buffers_view = .None
     s.picker.ids = marrow.picker.buffer_ids(s.buffers, s.active.id)
     s.clear_picker_preview()
     s.picker.not_before = 0
@@ -91,17 +101,32 @@ fn Session.begin_picker_input(mut s: Session, now: u64) {
     }
 }
 
-fn Session.launch_picker(mut s: Session, launch: marrow.picker_ui.Launch, dir: str, now: u64)
+fn Session.launch_picker(mut s: Session, launch: marrow.picker_ui.Launch, t: TerminalUi, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 {
+    let dir = t.launch_dir
     if launch is .Registers { s.open_registers(now); return }
     if launch is .Files { s.resolve_picker(.Git, dir, now); return }
     if launch is .Grep(pattern) { s.resolve_picker(.Grep(pattern), dir, now); return }
     if launch is .WordAtCaret { s.resolve_picker(.CaretWord, dir, now); return }
+    if launch == .Resume && t.jobs.focused().is_some() && !s.picker.control.resuming_buffers() {
+        s.recall_notice("No Open Buffers search to resume", now)
+        return
+    }
     s.begin_picker_input(now)
     if launch is .Resume | .Recent { s.picker.path_from = s.picker_path_origin(dir) }
     let origin = s.picker_origin()
     let action = s.picker.control.launch(launch, marrow.project.Facts { launch: dir.clone() }, origin, s.buffers)
+    if action is .Discover(work) && work.source is .Buffers {
+        let snapshot = t.buffer_choices()
+        let rows = s.open_buffer_rows(t.projects)
+        s.append_terminal_picker_rows(t, snapshot, mut rows)
+        if s.picker.control.install(work.ticket, move rows) && launch == .Buffers && t.projects.focused is .Some(v) {
+            s.picker.control.select_current_terminal(v.job)
+        }
+        s.picker.buffers_view = .Some(move snapshot)
+        return
+    }
     if action is .Discover(work) && work.source is .Grep(req) && req.pattern is .Regex | .RegexWord {
         s.live_picker_begin(req, origin)
     }
@@ -116,7 +141,7 @@ fn Session.resolve_picker(mut s: Session, action: PickerScopeAction, dir: str, n
     if action is .CaretWord {
         let .Some(buffer) = s.buffers.get(s.active.id) else { return }
         let .Some(found) = marrow.picker.word_under(buffer.editor().source(), origin.cursor) else {
-            s.notify("No word under the caret", now)
+            s.recall_notice("No word under the caret", now)
             return
         }
         word = found
@@ -136,7 +161,11 @@ fn Session.picker_scope(mut s: Session, serial: u64, move result: Result<marrow.
     if launch.origin != s.picker_origin() { return true }
     let scope = match move result {
         .Ok(value) => move value,
-        .Err(error) => { s.picker.draining = true; s.notify(move error.message, now); return true },
+        .Err(error) => {
+            s.picker.draining = true
+            s.report_notice(move error.message, "Picker scope resolution failed", now)
+            return true
+        },
     }
     if launch.action is .PiSessions { s.pi_begin_sessions(scope.directory().to_owned(), now) }
     else if launch.action is .Grep(pattern) {
@@ -144,9 +173,11 @@ fn Session.picker_scope(mut s: Session, serial: u64, move result: Result<marrow.
         else { s.picker.control.start_grep(move scope, pattern, launch.origin) }
     } else {
         let source: marrow.picker.Source = match launch.action {
+            .Branches => .Branches(move scope),
             .Git => .Files(move scope), .Filesystem => .Filesystem(move scope), .Changed => .Changed(move scope),
             .CaretWord => .Grep(marrow.project.Grep { scope: move scope, query: move launch.word, pattern: .Word }),
-            .Grep(_) | .PiSessions => return true,
+            .Todo => .Grep(marrow.project.Grep { scope: move scope, query: "", pattern: .Todo }),
+            .Grep(_) | .PiSessions | .Bookmark(_) => return true,
         }
         let work = s.picker.control.begin(move source, launch.origin)
         s.picker_action(.Discover(move work), now)
@@ -158,13 +189,27 @@ fn Session.picker_scope(mut s: Session, serial: u64, move result: Result<marrow.
     true
 }
 
-fn Session.picker_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, dir: str, now: u64) -> bool
+fn Session.picker_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, t: TerminalUi, now: u64) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 {
+    let dir = t.launch_dir
     if s.picker.prefix != 0 {
         if kind != terminal.KEY_PRESS { return true }
         let prefix = std.mem.replace(mut s.picker.prefix, 0)
+        if prefix == 's' && s.file_keymaps(code, mods, now) { return true }
+        if prefix == 's' && no_modifier(mods) && code is 'u' | 'U' && !s.pi_tab() && (!s.read_only() || s.staged_active()) {
+            s.hit_document(marrow.usage.append(marrow.usage.chord("s"), code.to_u8()))
+            s.exploration_picker(if code == 'u' { 0u8 } else { 1u8 }, now)
+            return true
+        }
+        // Only help is available on these snapshots. Keep the read-only
+        // substitute guard for other suffixes, including queued draft input.
+        if prefix == 's' && (s.staged_active() || s.pi_tab()) {
+            if !cancel_key(code, mods) { s.document_input(.Text("s"), now) }
+            return true
+        }
         if prefix == 's' && no_modifier(mods) && code == 'h' && s.outline_space().is_some() {
+            s.hit_document(marrow.usage.chord("sh"))
             s.open_markdown_outline(now)
             return true
         }
@@ -182,15 +227,20 @@ fn Session.picker_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending: 
         }
         if !no_modifier(mods) { return true }
         if prefix == 'g' {
-            if code == 'c' { s.resolve_picker(.Changed, dir, now) }
+            if code == 'c' { s.hit_document(marrow.usage.chord("sgc")); s.resolve_picker(.Changed, dir, now) }
+            else if code == 'b' { s.hit_document(marrow.usage.chord("sgb")); s.resolve_picker(.Branches, dir, now) }
         } else if prefix == 't' {
-            let seed = match code { 'p' => "!tests .py", 'P' => "tests .py", 'l' => ".lua", _ => "" }
-            if !seed.is_empty() { s.resolve_picker(.Git, dir, now, seed) }
+            if code == 'o' { s.hit_document(marrow.usage.chord("sto")); s.resolve_picker(.Todo, dir, now) }
+            else {
+                let seed = match code { 'p' => "!tests .py", 'P' => "tests .py", 'l' => ".lua", _ => "" }
+                if !seed.is_empty() { s.hit_document(marrow.usage.append(marrow.usage.chord("st"), code.to_u8())); s.resolve_picker(.Git, dir, now, seed) }
+            }
         } else if marrow.picker_ui.shortcut(code) is .Some(launch) {
-            s.launch_picker(launch, dir, now)
-        } else if code == 'F' { s.resolve_picker(.Filesystem, dir, now) }
-        else if code == 'l' { s.resolve_picker(.Grep(.Regex), dir, now) }
-        else if code == 'W' { s.resolve_picker(.Grep(.RegexWord), dir, now) }
+            s.hit_document(marrow.usage.append(marrow.usage.chord("s"), code.to_u8()))
+            s.launch_picker(launch, t, now)
+        } else if code == 'F' { s.hit_document(marrow.usage.chord("sF")); s.resolve_picker(.Filesystem, dir, now) }
+        else if code == 'l' { s.hit_document(marrow.usage.chord("sl")); s.resolve_picker(.Grep(.Regex), dir, now) }
+        else if code == 'W' { s.hit_document(marrow.usage.chord("sW")); s.resolve_picker(.Grep(.RegexWord), dir, now) }
         else if code == 'g' || code == 't' { s.picker.prefix = code.to_u8() }
         return true
     }
@@ -214,34 +264,40 @@ fn Session.picker_action(mut s: Session, move action: marrow.picker_ui.Action, n
             s.picker.work = .None
             s.picker.live = .None
             s.picker.path_from = .None
+            s.picker.buffers_view = .None
             s.markdown.pick = .None
             s.clear_picker_preview()
             s.picker.accept = .None
             s.picker.draining = true
         },
-        .Notice(message) => s.notify(move message, now),
+        .Notice(message) => s.report_notice(move message, "Picker could not open", now),
         .Commit(handoff) => s.picker.handoff = .Some(move handoff),
         .Discover(work) => {
             s.picker.accept = .None
             s.picker.not_before = 0
             s.picker.work = .None
-            if work.source is .MarkdownHeadings(_) {
+            if work.source is .Keymaps(scope, all) {
+                s.picker.keymaps_drawn = false
+                let _ = s.picker.control.install(work.ticket, marrow.picker.keymap_rows(scope, all))
+            } else if work.source is .MarkdownHeadings(_) {
                 s.queue_markdown_outline(work.ticket)
+            } else if work.source is .Bookmarks(root) {
+                let rows = s.bookmark_rows(root)
+                s.picker.work = .Some(.BookmarkRows(work.ticket, move rows))
             } else if work.source is .Quickfix {
                 let rows = s.quickfix_rows()
                 let _ = s.picker.control.install(work.ticket, move rows)
             } else if work.source is .Diagnostics {
                 let rows = s.diagnostic_picker_rows()
                 let _ = s.picker.control.install(work.ticket, move rows)
-            } else if work.source is .Buffers {
-                let rows = s.open_buffer_rows()
-                let _ = s.picker.control.install(work.ticket, move rows)
+            } else if work.source is .Projects(launch) {
+                s.queue_projects(work.ticket, launch)
             } else if work.source is .Recent {
                 let recent = s.navigation.positions.recent_paths()
                 let paths: Vec<std.path.OsPath> = []
                 for path in recent { paths.push(std.path.OsPath.from_str(path)) }
                 let _ = s.picker.control.install(work.ticket, marrow.picker.recent_rows(paths.view_of()))
-            } else if work.source is .Grep(req) && req.query.is_empty() {
+            } else if work.source is .Grep(req) && !req.has_pattern() {
                 let _ = s.picker.control.install(work.ticket, [])
             } else {
                 s.picker.work = .Some(.Discover(PickerDiscovery { ticket: work.ticket, source: move work.source }))
@@ -250,11 +306,12 @@ fn Session.picker_action(mut s: Session, move action: marrow.picker_ui.Action, n
     }
 }
 
-fn Session.open_buffer_rows(s: Session) -> Vec<marrow.picker.Candidate> {
-    let listed = [id for id in s.picker.ids if !s.workspace.hidden_markdown(id) &&
-        (s.buffers.get(id) is .Some(buffer) && !buffer.pi_private())]
-    let rows = marrow.picker.buffer_rows(s.buffers, listed.view_of())
+fn Session.open_buffer_rows(s: Session, terminals: ProjectShells) -> Vec<marrow.picker.Candidate> {
     let tabs = s.workspace.tab_ids()
+    let listed = [id for id in s.picker.ids if !s.workspace.hidden_markdown(id) &&
+        (s.buffers.get(id) is .Some(buffer) && !buffer.pi_private()) &&
+        s.listed_picker_buffer(terminals, id, tabs.view_of())]
+    let rows = marrow.picker.buffer_rows(s.buffers, listed.view_of())
     let prefix = ""
     if s.buffers.get(s.active.id) is .Some(active) && !active.path().is_empty() {
         let parent = std.path.parent(active.path()) ?? ""
@@ -271,10 +328,8 @@ fn Session.open_buffer_rows(s: Session) -> Vec<marrow.picker.Candidate> {
         if tabs.len() < 2 { continue }
         let label = "["
         for i in 0..tabs.len() {
-            if !memberships[i].contains(id) { continue }
-            if label.len() > 1 { label.push(",") }
-            std.text.push_u64(mut label, i + 1)
-            if s.workspace.picker_window(tabs[i], id).is_some() { label.push("*") }
+            if !memberships[i].contains(id) || s.covered_placeholder(terminals, tabs[i], id) { continue }
+            append_buffer_membership(mut label, i + 1, terminals.document_window(s.workspace, tabs[i], id).is_some())
         }
         label.push("] ")
         label.push(row.label)
@@ -284,8 +339,8 @@ fn Session.open_buffer_rows(s: Session) -> Vec<marrow.picker.Candidate> {
 }
 
 fn picker_rows(body: marrow.layout.Area, control: marrow.picker_ui.Controller, path_only: bool = false) -> u64 {
-    let full = path_only || control.picker().source() is .Some(source) && source.pi_choices()
-    marrow.picker_view.geometry(body, control.grep_prompt().is_some(), if full { .FullList } else { .Preview }).list.height
+    let full = path_only || control.picker().source() is .Some(source) && source.pi_choices() && !(source is .PiFind { .. })
+    marrow.picker_view.geometry(body, control.grep_prompt().is_some(), if full { .FullList } else { .Preview }, control.search_matches().len()).list.height
 }
 
 fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body: marrow.layout.Area, now: u64) {
@@ -296,7 +351,9 @@ fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body:
             if code >= 57344 && code <= 57454 && document_key(code, mods, .Insert).is_none() { return }
             if kind != terminal.KEY_PRESS && (code == terminal.KEY_ENTER || code == terminal.KEY_TAB
                 || code == terminal.KEY_ESCAPE || code == 'd' && s.picker.control.picker().source() is .Some(.Quickfix)
-                || mods == terminal.MOD_CTRL && (code is 's' | 'v' | 'y' ||
+                || (code is 'd' | 'J' | 'K') && s.picker.control.picker().source() is .Some(.Bookmarks(_))
+                    && s.picker.control.editor().mode() == .Normal
+                || mods == terminal.MOD_CTRL && (code is 's' | 'v' | 'y' | 'o' ||
                 s.picker.registers.is_some() && code == 'd')) { return }
             if move marrow.picker_ui.key(code, mods) is .Some(input) { s.picker_input(move input, body, now) }
         },
@@ -319,12 +376,20 @@ fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body:
 fn Session.picker_input(mut s: Session, move input: marrow.picker_ui.Input, body: marrow.layout.Area, now: u64) {
     s.picker.feedback = ""
     let cancel = input is .Edit(.Escape | .Cancel) | .Control('c')
+    if s.picker.project_visit.is_some() || s.picker.handoff is .Some(h) && h.intent is .VisitProject(_) {
+        if cancel { s.cancel_project_visit("Open canceled") }
+        return
+    }
     if s.picker.launch.is_some() {
+        if s.picker.launch is .Some(launch) && launch.action is .Bookmark(.Add | .Slot(_)) && !cancel { return }
         if cancel {
-            s.picker.launch = .None
-            s.picker.work = .None
-            s.picker.path_from = .None
-            s.picker.draining = true
+            if s.picker.launch is .Some(launch) && launch.action is .Bookmark(_) { s.cancel_bookmark_input(now) }
+            else {
+                s.picker.launch = .None
+                s.picker.work = .None
+                s.picker.path_from = .None
+                s.picker.draining = true
+            }
         }
         else if input is .Control('y') && s.picker.launch is .Some(launch) && launch.action is .Git | .Filesystem | .Changed {
             s.picker.feedback = "Wait for visible files before inserting a path"
@@ -337,7 +402,7 @@ fn Session.picker_input(mut s: Session, move input: marrow.picker_ui.Input, body
             if launch.input.len() >= 64 {
                 s.picker.work = .None
                 s.picker.draining = true
-                s.notify("Project resolution input was too long; reopen the picker", now)
+                s.recall_notice("Project resolution input was too long; reopen the picker", now)
                 return
             }
             launch.input.push(move input)
@@ -358,7 +423,8 @@ fn Session.picker_input(mut s: Session, move input: marrow.picker_ui.Input, body
         return
     }
     let rows = picker_rows(body, s.picker.control, path_only)
-    s.picker.control.fit(rows)
+    if s.picker.control.grep_prompt().is_none() { s.picker.control.fit(rows) }
+    if s.exploration_input(input, rows, now) { return }
     if s.picker.control.picker().source() is .Some(.Quickfix) &&
         !(input is .Edit(.Enter) | .Control('s') || input is .Control('v') && s.picker.control.editor().mode() == .Insert) {
         s.quickfix.offer = .None
@@ -366,21 +432,29 @@ fn Session.picker_input(mut s: Session, move input: marrow.picker_ui.Input, body
     if s.live_picker_input(input, rows, now) { return }
     if s.picker.control.picker().source() is .Some(source) && source.pi_choices() {
         if input is .Control('f') && source is .PiSessions(_) { s.pi_toggle_scope(rows); return }
+        if input is .Control('f') && source is .PiFind { tools: false, replies, projection } {
+            if projection != s.pi.projection { s.picker.feedback = "Transcript changed; reopen the picker"; return }
+            let candidates = s.pi_find_rows(false, !replies)
+            s.picker.control.pi_replies(!replies, move candidates)
+            s.picker.control.fit(rows)
+            return
+        }
         if s.pi.sessions is .Some(session) && session.check.is_some() {
             if cancel { s.picker.control.close(); s.picker_action(.Closed, now) }
             else { s.picker.feedback = "Checking session · Esc cancels" }
             return
         }
         let action = s.picker.control.handle(input, rows, s.picker_origin())
+        s.hit_picker(s.picker.control.binding())
         s.picker_action(move action, now)
         return
     }
-    if s.picker.control.picker().pending() && rows > 0 {
-        let heading = s.picker.control.picker().source() is .Some(.MarkdownHeadings(_))
+    if s.picker.control.grep_prompt().is_none() && s.picker.control.picker().pending() && rows > 0 {
+        let enter_only = s.picker.control.picker().source() is .Some(.MarkdownHeadings(_) | .Projects(_) | .Branches(_))
         let accept: Option<PickerAccept> = match input {
             .Edit(.Enter) => .Some(PickerAccept { code: terminal.KEY_ENTER, mods: 0 }),
-            .Control('s') if !heading => .Some(PickerAccept { code: 's', mods: terminal.MOD_CTRL }),
-            .Control('v') if !heading && s.picker.control.editor().mode() == .Insert => .Some(PickerAccept { code: 'v', mods: terminal.MOD_CTRL }),
+            .Control('s') if !enter_only => .Some(PickerAccept { code: 's', mods: terminal.MOD_CTRL }),
+            .Control('v') if !enter_only && s.picker.control.editor().mode() == .Insert => .Some(PickerAccept { code: 'v', mods: terminal.MOD_CTRL }),
             _ => .None,
         }
         if accept.is_some() {
@@ -389,15 +463,26 @@ fn Session.picker_input(mut s: Session, move input: marrow.picker_ui.Input, body
             return
         }
     }
+    if s.picker.buffers_view is .Some(snapshot) && s.picker.handoff.is_none() &&
+        s.picker.control.picker().mark_count() == 0 &&
+        s.picker.control.picker().selected() is .Some(row) && row.target is .Terminal(id) && snapshot.drawn != .Some(id) &&
+        input is .Edit(.Enter) | .Control('o' | 's' | 'v') {
+        s.picker.feedback = "Wait for visible terminal results"
+        return
+    }
     let revision = s.picker.control.editor().text_revision()
     let mode = s.picker.control.picker().mode()
     let action = s.picker.control.handle(input, rows, s.picker_origin())
+    s.hit_picker(s.picker.control.binding())
     if cancel || revision != s.picker.control.editor().text_revision() || mode != s.picker.control.picker().mode() {
         s.picker.accept = .None
     } else if s.picker.accept.is_some() {
         s.picker.feedback = "Opening when ready · Esc cancels"
     }
-    if !s.picker.control.has_pending_open() { s.picker.handoff = .None }
+    if !s.picker.control.has_pending_open() {
+        s.picker.handoff = .None
+        s.cancel_bookmark_open(now)
+    }
     s.picker_action(move action, now)
 }
 

@@ -1,0 +1,101 @@
+namespace marrow.replay
+
+priv fn python_indent_keys(mut e: marrow.editing.Editor, keys: str) {
+    for key in keys.chars() { assert e.handle(.Text(std.text.from_scalar(key))) }
+}
+
+test "Python indentation uses an unsaved header for Enter and repeats in context" {
+    let source = "async def run()\r\nplain = 0"
+    let e = marrow.editing.Editor.new(source.clone())
+    e.set_file_path("service.pyi")
+    python_indent_keys(mut e, "A:")
+    assert e.handle(.Enter)
+    python_indent_keys(mut e, "pass")
+    assert e.handle(.Escape)
+    assert e.text() == "async def run():\r\n    pass\r\nplain = 0"
+    assert e.is_dirty()
+    python_indent_keys(mut e, "2Goagain")
+    assert e.handle(.Escape)
+    python_indent_keys(mut e, "gg.")
+    assert e.text() == "async def run():\r\n    again\r\n    pass\r\n    again\r\nplain = 0"
+    python_indent_keys(mut e, "uuu")
+    assert e.text() == source && !e.is_dirty()
+}
+
+test "Python indentation follows suite headers across comments and continued lines" {
+    for (source, indent) in [
+        ("if ready:  # tail: \"", "    "),
+        ("elif score >= 1:", "    "),
+        ("while item := read():", "    "),
+        ("async for item in reader:", "    "),
+        ("async with reader as obj:", "    "),
+        ("try:", "    "),
+        ("except* Error as exc:", "    "),
+        ("except:", "    "),
+        ("finally:", "    "),
+        ("else:", "    "),
+        ("class Box[T](Base):", "    "),
+        ("def détailler[T](x: T = data[1:]) -> T:", "    "),
+        ("def f(\r\n  x: int = 0,\r\n) -> int: # ready", "  "),
+        ("if ready \\\r\n  and waiting: # continued", "    "),
+        ("if f\"{value:>4}\" == 'a\\\'#:':", "    "),
+        ("text = r'''\n  trace: \"#\"\n'''\nif ready:", "  "),
+        ("match value:", "    "),
+        ("match(value):\n    case [item] if item:", "        "),
+    ] {
+        let newline = if source.contains("\r\n") { "\r\n" } else { "\n" }
+        assert apply_with_path(source.clone(), "Gox<Esc>", "suite.py")? == "${source}${newline}${indent}x"
+        assert apply_with_path(source.clone(), "GA<Enter>x<Esc>", "suite.py")? == "${source}${newline}${indent}x"
+    }
+}
+
+test "Python indentation only inherits after non-suite colons and ambiguous input" {
+    for (source, indent) in [
+        ("  # if ready:", "  "),
+        ("  text = 'if ready:'", "  "),
+        ("  text = r\"\"\"\n  if ready:", "  "),
+        ("  text = 'a\\\r\n  if ready:", "  "),
+        ("text = fr'''{value:>4}\n  if ready:", "  "),
+        ("text = f\"{mapping[\"key\"]}\"\nif ready:", ""),
+        ("  table = {\n    'key':", "    "),
+        ("  values = items[\n    lower:", "    "),
+        ("  value: int  # not a suite:", "  "),
+        ("  match:", "  "),
+        ("  match[key]:", "  "),
+        ("  match .attr:", "  "),
+        ("  lambda value:", "  "),
+        ("  if lambda value:", "  "),
+        ("  if value: pass  # not a suite:", "  "),
+        ("  if value +:", "  "),
+        ("  if ([value)]:", "  "),
+        ("value = \\\n  lambda x:", "  "),
+    ] {
+        let newline = if source.contains("\r\n") { "\r\n" } else { "\n" }
+        assert apply_with_path(source.clone(), "Gox<Esc>", "suite.py")? == "${source}${newline}${indent}x"
+    }
+    assert apply_with_path("if ready: pass", "f:a<Enter><Esc>", "suite.py")? == "if ready:\n     pass"
+    assert apply_with_path("match [key]: Type", "f:a<Enter><Esc>", "suite.py")? == "match [key]:\n Type"
+    assert apply_with_path("if ready:", "ox<Esc>", "suite.txt")? == "if ready:\nx"
+}
+
+test "Python indentation shares detected tabs with counted comment opens and undo" {
+    let source = "if outer:\r\n\tif inner: # opener\r\n\t\tpass"
+    let script = "j2gconote<Esc>"
+    assert apply_with_path(source.clone(), script, "suite.py")? ==
+        "if outer:\r\n\tif inner: # opener\r\n\t\t# note\r\n\t\t# note\r\n\t\tpass"
+    assert apply_with_path(source.clone(), "${script}u", "suite.py")? == source
+    assert apply_with_path(source.clone(), "jOabove<Esc>", "suite.py")? ==
+        "if outer:\r\n\tabove\r\n\tif inner: # opener\r\n\t\tpass"
+    assert apply_with_path(source, "jgcOabove<Esc>", "suite.py")? ==
+        "if outer:\r\n\t# above\r\n\tif inner: # opener\r\n\t\tpass"
+}
+
+test "Python indentation falls back to inherited whitespace when context is too large" {
+    let tail = std.text.repeat("x", 64 * 1024)
+    let opens = std.text.repeat("(", 65)
+    let closes = std.text.repeat(")", 65)
+    let oversized = "if outer:\n  if inner:\n  # $tail"
+    assert apply_with_path(oversized, "jox<Esc>", "suite.py")? == "if outer:\n  if inner:\n  x\n  # $tail"
+    let deep = "  if ${opens}ready${closes}:"
+    assert apply_with_path(deep.clone(), "ox<Esc>", "suite.py")? == "${deep}\n  x"
+}

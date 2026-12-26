@@ -31,6 +31,8 @@ priv struct Pending { ticket: Ticket, deadline: u64, query: Query }
 /// Owns the child. Even after an error or orderly exit, consume with `Session.abort` to
 /// release all descriptors (and kill/reap the process group if still running).
 pub struct Session {
+    priv progress: Progress = Progress {},
+    priv legend: SemanticLegend = SemanticLegend {},
     priv child: std.sys.IoChild,
     priv wire: Wire,
     priv root: str,
@@ -94,9 +96,11 @@ pub fn Session.start_command(language: Language, root: str, cmd: std.sys.Command
     })
     body.push_str(",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\",\"utf-8\",\"utf-32\"]},")
     body.push_str("\"experimental\":{\"serverStatusNotification\":true},")
+    body.push_str("\"window\":{\"workDoneProgress\":true},")
     body.push_str("\"textDocument\":{\"definition\":{\"linkSupport\":true},\"implementation\":{\"linkSupport\":true},")
     body.push_str("\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"publishDiagnostics\":{\"versionSupport\":true,\"dataSupport\":true},")
     body.push_str("\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},")
+    if language is .Rust | .Python { body.push_str(SEMANTIC_CAPABILITY) }
     body.push_str("\"completion\":{\"contextSupport\":true,\"completionItem\":{\"snippetSupport\":true,\"insertReplaceSupport\":true,\"labelDetailsSupport\":true,")
     body.push_str("\"documentationFormat\":[\"markdown\",\"plaintext\"],\"resolveSupport\":{\"properties\":[\"documentation\",\"detail\",\"additionalTextEdits\"]}},")
     body.push_str("\"completionList\":{\"itemDefaults\":[\"editRange\",\"insertTextFormat\",\"data\"]}},")
@@ -128,7 +132,9 @@ pub fn Session.phase(s: Session) -> Phase { s.phase }
 pub fn Session.root(s: Session) -> view str { s.root }
 pub fn Session.language(s: Session) -> Language { s.language }
 pub fn Session.encoding(s: Session) -> Encoding { s.encoding }
-pub fn Session.supports(s: Session, kind: Lookup) -> bool { s.supported.contains(kind) }
+pub fn Session.supports(s: Session, kind: Lookup) -> bool {
+    s.supported.contains(if kind == .Occurrences { .References } else { kind })
+}
 pub fn Session.completion_triggers(s: Session) -> [str] { s.completion_triggers }
 
 /// The same connection and all workspace inputs must still match. The owner additionally
@@ -244,12 +250,12 @@ pub fn Session.close_document(mut s: Session, path: str) needs { std.sys.Clock }
 pub fn Session.request(mut s: Session, kind: Lookup, path: str, text: str, revision: u64, offset: u64, timeout_ns: u64)
     -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
     if kind is .Completion { return s.request_completion(path, text, revision, ByteSpan { start: offset, end: offset }, .Invoked, timeout_ns)? }
-    if kind is .Rename || kind is .CodeActions || kind is .CompletionResolve {
+    if kind is .Rename | .CodeActions | .CompletionResolve | .Occurrences {
         fail invalid_lsp("use the LSP request method with parameters for this operation")
     }
     s.check_request(kind, text, timeout_ns)?
     let body = document_request(kind, s.next_id, path)
-    if kind != .Symbols {
+    if !(kind is .Symbols | .Semantic) {
         let .Some(p) = s.encoding.position(text, offset) else { fail invalid_lsp("invalid LSP lookup position") }
         body.push_str(",\"position\":")
         push_position(mut body, p)
@@ -411,19 +417,31 @@ pub fn Session.hover(mut s: Session, path: str, revision: u64, offset: u64, time
     s.inspect_synced(.Hover, path, revision, offset, timeout_ns)?
 }
 
+fn Session.references_for_occurrences(mut s: Session, path: str, revision: u64, offset: u64, timeout_ns: u64)
+    -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    if !occurrences_supported(path) || Language.for_path(path) != .Some(s.language) {
+        fail invalid_lsp("no syntax validator for symbol occurrences on this server")
+    }
+    s.inspect_synced(.Occurrences, path, revision, offset, timeout_ns)?
+}
+
 priv fn Session.inspect_synced(mut s: Session, kind: Lookup, path: str, revision: u64, offset: u64, timeout_ns: u64)
     -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
     let .Some(document) = s.documents.get_view(path) else { fail invalid_lsp("source is not synchronized") }
     let version = document.version
     if document.revision != revision { fail invalid_lsp("source changed before lookup") }
+    if kind == .Occurrences && document.text.len() > OCCURRENCE_MAX_BYTES {
+        fail invalid_lsp("source exceeds occurrence validation limit")
+    }
     s.check_request(kind, "", timeout_ns)?
     let body = document_request(kind, s.next_id, path)
-    if kind != .Symbols {
+    if !(kind is .Symbols | .Semantic) {
         let .Some(p) = s.encoding.position(document.text, offset) else { fail invalid_lsp("invalid LSP lookup position") }
         body.push_str(",\"position\":")
         push_position(mut body, p)
     }
     if kind is .References { body.push_str(",\"context\":{\"includeDeclaration\":false}") }
+    if kind is .Occurrences { body.push_str(",\"context\":{\"includeDeclaration\":true}") }
     body.push_byte('}')
     let _ = s.cancel()
     s.enqueue_lookup(kind, path, revision, version, mut body, .Simple, timeout_ns)?
@@ -562,6 +580,8 @@ priv fn Session.dispatch(mut s: Session, body: str, mut events: Vec<Event>) need
         } else if params is .Some(value) {
             if s.phase == .Ready && method == "textDocument/publishDiagnostics" {
                 s.publish_diagnostics(value, mut events)
+            } else if method == "$/progress" {
+                s.progress.update(value, std.sys.Clock.now())
             } else if method == "experimental/serverStatus" {
                 if field_bool(value, "quiescent") is .Some(quiescent) { events.push(.ServerStatus { quiescent }) }
             }
@@ -612,8 +632,12 @@ priv fn Session.decode_reply(s: Session, ticket: Ticket, query: Query, reply: st
             _ => (),
         }
         let .Some(doc) = s.documents.get_view(ticket.path) else { return .InvalidReply }
+        if ticket.kind == .Occurrences {
+            return .Occurrences(occurrence_ranges(value, file_uri(ticket.path) ?? "", doc.text, ticket.encoding)?)
+        }
         let map = source_map(doc.text, ticket.encoding)
         match ticket.kind {
+            .Semantic => .Semantic(semantic_spans(s.legend, value, map)?),
             .Symbols => .Symbols(symbols(value, ticket.path, map)?),
             .Highlights => .Highlights(highlights(value, map)?),
             .Completion => {
@@ -664,6 +688,13 @@ priv fn Session.initialize(mut s: Session, reply: std.json.Cursor) needs { std.s
         if provider(caps, "implementationProvider") { s.supported.push(.Implementation) }
         if provider(caps, "hoverProvider") { s.supported.push(.Hover) }
         if provider(caps, "documentSymbolProvider") { s.supported.push(.Symbols) }
+        if s.language is .Rust | .Python {
+            let parsed = try semantic_legend(caps, s.language)
+            if move parsed is .Ok(legend) {
+                s.legend = move legend
+                s.supported.push(.Semantic)
+            }
+        }
         if provider(caps, "signatureHelpProvider") { s.supported.push(.Signature) }
         if provider(caps, "documentHighlightProvider") { s.supported.push(.Highlights) }
         if s.language.can_refactor() && provider(caps, "renameProvider") { s.supported.push(.Rename) }
@@ -732,6 +763,28 @@ priv fn Session.answer_request(mut s: Session, id: std.json.Cursor, method: str,
 
 /// Start at most one read-only TypeScript pull for this dirty, synchronized
 /// focused file and workspace generation. Ordinary lookup IDs are independent.
+fn Session.semantic_tokens(mut s: Session, path: str, revision: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    s.inspect_synced(.Semantic, path, revision, 0, 2_000_000_000)?
+}
+
+fn Session.angular_generation(s: Session, path: str) -> Option<u64> {
+    if s.language != .Angular || !path.ends_with(".html") || s.phase != .Ready { return .None }
+    let doc = s.documents.get_view(path)?
+    if doc.diagnosed == .Some(s.generation) || (doc.clean_first && !s.changed_component) { return .None }
+    .Some(s.generation)
+}
+
+// Only an isolated connection can treat unsaved bytes as its first and
+// only snapshot. Never permit a change or reopen through this entry point.
+fn Session.open_angular_snapshot(mut s: Session, path: str, text: str, revision: u64)
+    needs { std.sys.Clock } fails { std.sys.IoError }
+{
+    if s.language != .Angular || s.documents.get_view(path).is_some() || !s.closed.is_empty() {
+        fail invalid_lsp("expected a fresh Angular snapshot")
+    }
+    let _ = s.sync_snapshot(path, text, revision, true)?
+}
+
 pub fn Session.check_diagnostics(mut s: Session, path: str) needs { std.sys.Clock } {
     if !s.ts_enabled || s.phase != .Ready || s.ts_check.is_some() || s.output_pending() { return }
     let .Some(doc) = s.documents.get_view(path) else { return }

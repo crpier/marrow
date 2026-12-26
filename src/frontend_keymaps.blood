@@ -1,0 +1,305 @@
+namespace marrow.frontend
+
+fn PickerUi.keymaps_active(p: PickerUi) -> bool {
+    p.help.is_some() || p.control.picker().source() is .Some(.Keymaps(_, _))
+}
+
+fn Session.begin_keymaps(mut s: Session, scope: marrow.keymaps.Scope, nested: bool, now: u64) {
+    s.picker.keymaps_drawn = false
+    if nested {
+        // Keep the actual owner installed, so revision-checked replies can
+        // still update its data. Help has its own modal editor and no handoffs.
+        let c = marrow.picker_ui.Controller.new()
+        let work = c.begin(.Keymaps(scope, false), s.picker_origin())
+        let _ = c.install(work.ticket, marrow.picker.keymap_rows(scope, false))
+        s.picker.help = .Some(move c)
+    } else {
+        if scope.context == .File { s.begin_picker_input(now) }
+        let work = s.picker.control.begin(.Keymaps(scope, false), s.picker_origin())
+        s.picker_action(.Discover(move work), now)
+    }
+}
+
+fn Session.file_keymaps(mut s: Session, code: u32, mods: u8, now: u64) -> bool {
+    if code != 'k' || !no_modifier(mods) { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    let scope = if s.active_diff() is .Some(i) {
+            let view = s.diff.views[i]
+            let stage: Option<u8> = if view.staged_rows is .Some(rows) && rows.inspection is .Some(info) {
+                .Some(info.stage)
+            } else { .None }
+            marrow.keymaps.Scope { context: if buffer.staged_comparison() { .Staged } else { .Working },
+                changes: view.list.is_some(), deleted: stage == .Some(0), conflict: stage.is_some() && stage != .Some(0),
+                tracked: view.rename_source().is_empty() && s.diff.paint(s.active.id, buffer.revision(), false, "") is .Some(paint) &&
+                    !paint.patch.addition() }
+        } else if buffer.pi_private() {
+            marrow.keymaps.Scope { context: if s.pi_queue_focused() { .PiQueue }
+                else if buffer.read_only() { .PiTranscript } else { .PiDraft } }
+        } else if buffer.explorer() { marrow.keymaps.Scope { context: .Explorer } }
+        else if buffer.markdown_reader() { marrow.keymaps.Scope { context: .Reader, tracked: buffer.web_info().is_none() } }
+        else if buffer.web_info().is_some() { marrow.keymaps.Scope { context: .Web } }
+        else if buffer.read_only() { return false }
+        else { s.file_keymap_scope(buffer) }
+    if scope.context == .Explorer { s.hit(.Explorer, marrow.usage.chord("sk"), 'n') }
+    else { s.hit_document(marrow.usage.chord("sk")) }
+    s.consumed_suffix = .Some(code)
+    s.begin_keymaps(scope, scope.context != .File, now)
+    true
+}
+
+priv fn Session.file_keymap_scope(s: Session, buffer: marrow.buffers.Buffer) -> marrow.keymaps.Scope {
+    marrow.keymaps.Scope { context: .File, named: !buffer.path().is_empty(), markdown: buffer.markdown_source(),
+        comment: buffer.editor().has_line_comment(), structural: buffer.editor().has_structural_objects(),
+        python: marrow.lsp.Language.for_path(buffer.path()) == .Some(.Python),
+        formatter: if buffer.pi_private() || buffer.editor().source().len() > marrow.format.MAX_BYTES { .None }
+            else { marrow.format.Tool.for_path(buffer.path()) },
+        occurrences: s.lsp.enabled && buffer.editor().source().len() <= marrow.lsp.OCCURRENCE_MAX_BYTES &&
+            marrow.lsp.occurrences_supported(buffer.path()),
+        lsp: s.lsp.enabled && buffer.editor().source().len() <= marrow.lsp.MAX_SOURCE_BYTES &&
+            marrow.lsp.Language.for_path(buffer.path()).is_some() }
+}
+
+// The status line and discovery observe the same chord without owning its keys.
+fn Session.document_pending(s: Session, move editor_pending: str) -> str {
+    if s.pi.chord != .Idle { "Space Space" }
+    else if s.window_keys.pending() { s.window_keys.label() }
+    else if s.picker.prefix == PI_CHANGED_PREFIX { "sg" }
+    else if s.picker.prefix != 0 {
+        if s.picker.prefix == 's' || s.picker.prefix == PI_PICKER_PREFIX { "s" }
+        else { "s${std.text.from_scalar(s.picker.prefix.to_u32())}" }
+    }
+    else if s.item_prefix == 'z' { "${editor_pending}z" }
+    else if s.item_prefix == 'l' { " l" }
+    else if s.item_prefix == 'x' { " x" }
+    else if s.wrap_prefix != 0 { "${std.text.from_scalar(s.wrap_prefix.to_u32())}o" }
+    else if s.item_prefix != 0 { std.text.from_scalar(s.item_prefix.to_u32()) }
+    else if s.lsp.prefix { "gr" }
+    else { move editor_pending }
+}
+
+const PREFIX_PAUSE_NS: u64 = 500_000_000
+
+@derive(Eq)
+struct DocumentPrefix {
+    origin: marrow.picker_ui.Origin,
+    mode: u8,
+    echo: str,
+    count: Option<u64>,
+}
+
+struct PrefixHelp {
+    chord: DocumentPrefix,
+    due: u64,
+    rows: Vec<str> = [],
+}
+
+fn Session.discovery_owner(s: Session, t: TerminalUi, allow_comparison: bool = false) -> bool {
+    s.completion.focused && t.jobs.focused().is_none() && t.confirm.is_none() && !s.pi_tab() &&
+        s.reports.open.is_none() && s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() && !s.picker.active() &&
+        s.picker.help.is_none() && !s.picker.draining && s.picker.handoff.is_none() &&
+        !s.workspace.quickfix().focused && s.quickfix.search.is_none() && s.quickfix.visit.is_none() &&
+        s.navigation.list.is_none() && (allow_comparison || s.active_diff().is_none()) && s.refactor.phase.is_none() &&
+        s.explorer.review.is_none() && !s.explorer.applying() && s.inbox.report.is_none() &&
+        s.pi.annotation.is_none() && s.pi.quote.is_none() && s.git.preview.is_none() && s.lsp.inspection.is_none() &&
+        s.web.intent.is_none() && s.follow.pending.is_none() && s.markdown.pending.is_none() &&
+        s.bookmarks.open.is_none() && t.projects.pending.is_none() && !s.git.writing && !s.diff.pending
+}
+
+priv fn Session.document_prefix(s: Session, t: TerminalUi) -> Option<DocumentPrefix> {
+    let buffer = s.buffers.get(s.active.id)?
+    let editor = buffer.editor()
+    let mode: u8 = match editor.mode() { .Normal => 'n', .Visual(_) => 'v', .Insert => return .None }
+    let pending = editor.pending()
+    if pending.is_empty() && s.pi.chord == .Idle && !s.window_keys.pending() && s.picker.prefix == 0 &&
+        s.item_prefix == 0 && !s.lsp.prefix { return .None }
+    if buffer.read_only() || buffer.pi_private() || editor.discarding_insert_body() ||
+        editor.discarding_clipboard_change() || !s.discovery_owner(t) { return .None }
+    let echo = s.document_pending(move pending)
+    if modal_count(echo).is_some() { return .None }
+    .Some(DocumentPrefix { origin: s.picker_origin(), mode, echo: move echo, count: s.item_count })
+}
+
+fn Session.track_prefix(mut s: Session, t: TerminalUi, now: u64) {
+    if move s.document_prefix(t) is .Some(chord) {
+        if s.prefix_help is .Some(help) && help.chord == chord { return }
+        s.prefix_help = .Some(PrefixHelp { chord: move chord, due: now + PREFIX_PAUSE_NS })
+    } else { s.prefix_help = .None }
+}
+
+fn Session.prefix_deadline(s: Session) -> u64 {
+    if s.prefix_help is .Some(help) { help.due } else { 0 }
+}
+
+fn Session.tick_prefix(mut s: Session, t: TerminalUi, now: u64) -> bool {
+    let .Some(help) = s.prefix_help else { return false }
+    if !(s.document_prefix(t) is .Some(chord) && chord == help.chord) {
+        let visible = !help.rows.is_empty()
+        s.prefix_help = .None
+        return visible
+    }
+    if help.due == 0 || now < help.due { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    let scope = s.file_keymap_scope(buffer)
+    let rows = marrow.keymaps.continuations(scope, help.chord.echo, help.chord.mode, help.chord.count.is_some())
+    let .Some(ready) = move s.prefix_help.take() else { return false }
+    // Consume this deadline even when the scope has no matches. A resize
+    // uses the cached rows and does not have to run discovery again.
+    let visible = !rows.is_empty()
+    ready.due = 0
+    ready.rows = move rows
+    s.prefix_help = .Some(move ready)
+    visible
+}
+
+fn Session.paint_discovery(s: Session, t: TerminalUi, mut g: terminal.Grid, caret: Option<marrow.view.ScreenCaret>) {
+    if !s.startup_hint && !(s.prefix_help is .Some(help) && !help.rows.is_empty()) { return }
+    if !s.discovery_owner(t) { return }
+    let .Some(area) = s.document_area(t) else { return }
+    if s.startup_hint && s.startup == .Some(s.active.id) && s.buffers.get(s.active.id) is .Some(buffer) &&
+        buffer.path().is_empty() && !buffer.read_only() && !buffer.dirty() &&
+        buffer.editor().mode() == .Normal && buffer.editor().source().len() == 0 &&
+        s.workspace.pane_count() == 1 && s.workspace.tab_count() == 1 {
+        marrow.view.paint_startup_hint(mut g, area, s.theme)
+    } else if s.prefix_help is .Some(help) {
+        marrow.view.paint_prefix_help(mut g, area, caret, help.rows.view_of(), s.theme)
+    }
+}
+
+priv fn PickerUi.help_scope(p: PickerUi) -> Option<marrow.keymaps.Scope> {
+    if p.launch.is_some() || p.handoff.is_some() || p.project_visit.is_some() || p.control.has_pending_open() ||
+        p.accept.is_some() || p.registers is .Some(r) && r.input is .Pending(_) { return .None }
+    if p.live is .Some(live) {
+        if !bare_help_editor(live.draft.editor()) || live.draft.draft_blocked() { return .None }
+    } else {
+        if !bare_help_editor(p.control.editor()) || p.control.draft_blocked() { return .None }
+        if p.control.grep_prompt().is_some() {
+            return .Some(marrow.keymaps.Scope { context: .GrepDraft, picker: true, navigation: false })
+        }
+    }
+    let source = p.control.picker().source()?
+    .Some(source.keymap_scope(p.live.is_some(), p.path_only(), p.path_from.is_some()))
+}
+
+priv fn bare_help_editor(e: marrow.editing.Editor) -> bool {
+    e.mode() == .Normal && e.pending().is_empty() && !e.discarding_insert_body() && !e.discarding_clipboard_change()
+}
+
+priv fn ready_help_prompt(p: marrow.prompt.Prompt) -> bool { p.mode() == .Normal && p.ready() }
+
+// Called only after enclosing guards (reviews, visits, terminal paste, etc.)
+// have decided not to own this key. Do not query or copy any draft on Insert
+// input, and do not steal an operator's s or k suffix.
+fn Session.help_chord(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.picker.help_prefix.is_none() && !(event is .Key { code: 's', mods: 0, .. }) { return false }
+    let .Key { code, mods, kind, .. } = event else { return s.picker.help_prefix.is_some() }
+    if kind == terminal.KEY_RELEASE { return false }
+    if kind != terminal.KEY_PRESS && s.picker.help_prefix.is_some() { return true }
+    let pending = s.picker.help_prefix.take()
+    if pending.is_none() && (code != 's' || mods != 0) { return false }
+    let scope: Option<marrow.keymaps.Scope> = if s.picker.active() {
+        if s.pi.sessions is .Some(list) && list.check.is_some() { .None } else { s.picker.help_scope() }
+    } else if s.command is .Some(p) && ready_help_prompt(p) {
+        .Some(marrow.keymaps.Scope { context: .Command })
+    } else if s.quickfix.search is .Some(p) && ready_help_prompt(p) {
+        .Some(marrow.keymaps.Scope { context: .QuickfixSearch })
+    } else if s.search.prompt is .Some(p) && !p.submitting && ready_help_prompt(p.draft.input) {
+        .Some(marrow.keymaps.Scope { context: .Search })
+    } else if s.command.is_none() && s.search.prompt.is_none() && t.jobs.can_open_keymaps() {
+        let kind: Option<marrow.terminals.Kind> = if t.jobs.focused() is .Some(id) { t.jobs.kind(id) } else { .None }
+        .Some(marrow.keymaps.Scope { context: .Terminal, pane_terminal: t.projects.focused.is_some(),
+            terminal_focus_keys: kind is .Some(.Shell | .ProjectShell),
+            project_shell: kind is .Some(.ProjectShell | .LazyGit) })
+    } else { .None }
+    let .Some(origin) = scope else { return pending == .Some(.Terminal) }
+    if pending == .Some(.Terminal) && origin.context == .Terminal && no_modifier(mods) && code is ' ' | 'r' {
+        s.hit(.Terminal, marrow.usage.append(marrow.usage.chord("s"), code.to_u8()), 'n')
+        s.consumed_suffix = .Some(code)
+        s.launch_picker(if code == ' ' { .Buffers } else { .Resume }, t, now)
+        return true
+    }
+    if pending == .Some(origin.context) && code == 'k' && no_modifier(mods) {
+        let ctx: marrow.usage.Context = if s.picker.active() { .Picker }
+            else if origin.context == .Terminal { .Terminal }
+            else if origin.context == .Command { .Prompt }
+            else if origin.context == .Search { .Search } else { .QuickfixSearch }
+        s.hit(ctx, marrow.usage.chord("sk"), 'n')
+        s.consumed_suffix = .Some(code)
+        s.begin_keymaps(origin, origin.context != .Terminal, now)
+        return true
+    }
+    if code == 's' && mods == 0 {
+        if kind == terminal.KEY_PRESS { s.picker.help_prefix = .Some(origin.context) }
+        return true
+    }
+    // An unknown terminal s suffix is still part of that chord. In
+    // particular, it must not accidentally hand the keyboard to the child.
+    pending == .Some(.Terminal)
+}
+
+fn Session.keymap_event(mut s: Session, event: terminal.Event, data: [u8], body: marrow.layout.Area, now: u64) {
+    let mapped: Option<marrow.picker_ui.Input> = match event {
+        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => {
+            if code == terminal.KEY_ENTER && (kind != terminal.KEY_PRESS || !s.picker.keymaps_drawn) { return }
+            if kind != terminal.KEY_PRESS && (code == terminal.KEY_ESCAPE || code == 'Q' ||
+                mods == terminal.MOD_CTRL && code is 'c' | 'g') { return }
+            if code >= 57344 && code <= 57454 && document_key(code, mods, .Insert).is_none() { return }
+            marrow.picker_ui.key(code, mods)
+        },
+        .Paste { span } => {
+            let at = span.off.to_u64()
+            let end = at + span.len.to_u64()
+            if end > data.len || span.len.to_u64() > marrow.picker.MAX_FILTER_BYTES { return }
+            try { .Some(.Paste(std.bytes.to_str(data[at..end])?)) } catch { std.Malformed { .. } => .None }
+        },
+        _ => .None,
+    }
+    let .Some(input) = move mapped else { return }
+    let example = input is .Edit(.Enter)
+    let action = if move s.picker.help.take() is .Some(c) {
+        let rows = marrow.picker_view.keymap_input_rows(body, c, example)
+        let action = c.handle(input, rows, s.picker_origin())
+        s.hit_picker(c.binding())
+        if !(action is .Closed) { s.picker.help = .Some(move c) }
+        move action
+    } else {
+        let rows = marrow.picker_view.keymap_input_rows(body, s.picker.control, example)
+        let action = s.picker.control.handle(input, rows, s.picker_origin())
+        s.hit_picker(s.picker.control.binding())
+        s.picker_action(move action, now)
+        return
+    }
+    if action is .Closed {
+        // Drain the closing burst, and don't let a held cancellation close
+        // the restored prompt or picker after the drain has ended.
+        if event is .Key { code, .. } { s.consumed_suffix = .Some(code) }
+        s.picker.draining = true
+    }
+}
+
+fn Session.paint_prompt_help_prefix(s: Session, mut p: marrow.view.Prompt) {
+    if s.picker.help_prefix.is_none() { return }
+    if move p.input.take() is .Some(status) {
+        status.pending = "s"
+        p.input = .Some(move status)
+    }
+}
+
+fn Session.draw_keymap_frame(mut s: Session, mut g: terminal.Grid, frame: marrow.layout.Area,
+    body: marrow.layout.Area, terminal_focused: bool, line: u64, column: u64) -> terminal.CursorShape {
+    let dest = if terminal_focused { "Terminal buffer" } else { "File buffer" }
+    let (drawing, active, feedback) = if move s.picker.help.take() is .Some(c) {
+        if c.picker().source() is .Some(.Keymaps(scope, _)) { dest = scope.context.label() }
+        let drawing = marrow.picker_view.draw_keymaps(mut g, body, mut c, dest, s.theme)
+        let active = c.status()
+        let feedback = c.problem().to_owned()
+        s.picker.help = .Some(move c)
+        (drawing, move active, move feedback)
+    } else {
+        let drawing = marrow.picker_view.draw_keymaps(mut g, body, mut s.picker.control, dest, s.theme)
+        (drawing, s.picker.control.status(), s.picker.control.problem().to_owned())
+    }
+    s.picker.keymaps_drawn = true
+    let status = marrow.view.Status { mode: move active.mode, pending: move active.pending, path: "Keymaps", line, column }
+    marrow.view.draw_chrome_themed(mut g, frame, status, drawing.caret, drawing.shape, .None, feedback, s.theme)
+}

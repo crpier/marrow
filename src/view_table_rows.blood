@@ -1,0 +1,137 @@
+namespace marrow.display_rows
+
+@derive(Copy)
+struct Blocks { literal: [marrow.markdown.Range], tables: [marrow.markdown.Table] }
+
+@derive(Copy)
+struct CellRun {
+    x: u64, width: u64, from: u64, to: u64, area: u64, end: u64,
+    pad: u64 = 0, alignment: marrow.markdown.Alignment = .Default,
+}
+
+struct TableWalk {
+    cells: Vec<CellRun> = [], rule: bool = false, next_byte: Option<u64> = .None,
+}
+
+// Each continuation is identified by its first remaining source byte. This
+// increases monotonically even when later columns finish before earlier ones.
+fn table_walk(text: marrow.text_store.Text, space: Space, tables: [marrow.markdown.Table],
+    line: marrow.text_store.Line, start: Start) -> Option<TableWalk> from {} {
+    let lo = 0u64
+    let hi = tables.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tables[mid].range.end <= line.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == tables.len || tables[lo].range.start > line.start { return .None }
+    let table = tables[lo]
+    let n = table.columns.len()
+    if n == 0 { return .None }
+    let rails = (n - 1) * 3
+    let natural = rails
+    for column in table.columns { natural += column.width }
+    if natural <= space.width { return .None }
+    if space.width < rails + n * 3 || natural > 16384 { return .Some(TableWalk {}) }
+    let index = start.row - text.line_of(table.range.start)
+    if index >= table.lines.len() || table.lines[index].start != line.start { return .None }
+    let row = table.lines[index]
+    let cap = 1u64
+    let high = space.width - rails
+    while cap < high {
+        let mid = (cap + high + 1) / 2
+        let used = rails
+        for column in table.columns { used += std.num.min(column.width, mid) }
+        if used > space.width { high = mid - 1 } else { cap = mid }
+    }
+    let walk = TableWalk { rule: row.cells.is_none() }
+    let x = 0u64
+    for i in 0..n {
+        let column = table.columns[i]
+        let width = std.num.min(cap, column.width)
+        let cell = if row.cells is .Some(cells) { cells[i] } else {
+            marrow.markdown.TableCell { area_start: line.start, text: marrow.markdown.Range { start: line.start, end: line.start } }
+        }
+        walk.cells.push(CellRun { x, width, from: cell.text.start, to: cell.text.end, area: cell.area_start,
+            end: cell.text.end, alignment: column.alignment })
+        x += width + 3
+    }
+    if start.byte > line.start {
+        let scratch = ""
+        let at = first(text, start.row)
+        while at.byte < start.byte {
+            let _ = walk.next(text, space, line, at, mut scratch)
+            let byte = walk.next_byte?
+            at.byte = byte
+        }
+    }
+    .Some(move walk)
+}
+
+fn TableWalk.next(mut w: TableWalk, text: marrow.text_store.Text, space: Space, line: marrow.text_store.Line,
+    start: Start, mut scratch: str) -> Row {
+    let row = Row { start, line, end: line.end, indent: 0, last: true, rule: w.rule, horizontal: w.cells.is_empty() }
+    w.next_byte = .None
+    for i in 0..w.cells.len() {
+        let run = w.cells[i]
+        let at = run.from
+        let used = 0u64
+        let word = at
+        let word_width = 0u64
+        while at < run.end {
+            let glyph = stored_glyph(text, run.end, at, used, space.method, mut scratch)
+            if used + glyph.width > run.width && at > run.from { break }
+            used += glyph.width
+            if breakable(text, at, glyph.end, mut scratch) { word = glyph.end; word_width = used }
+            at = glyph.end
+        }
+        if at < run.end && word > run.from && text.byte_at(at) != .Some(' ') { at = word; used = word_width }
+        let spare = run.width.saturating_sub(used)
+        run.pad = match run.alignment { .Right => spare, .Center => spare / 2, _ => 0 }
+        run.to = at
+        row.cells.push(run)
+        w.cells[i].from = at
+        if at < run.end && w.next_byte.is_none() { w.next_byte = .Some(at); row.last = false }
+    }
+    move row
+}
+
+fn Row.contains_byte(row: Row, byte: u64) -> bool {
+    if row.cells.is_empty() { return byte < row.end }
+    for i in 0..row.cells.len() {
+        let run = row.cells[i]
+        if i + 1 < row.cells.len() && byte >= row.cells[i + 1].area { continue }
+        if byte < run.from || byte >= run.end { return row.start.byte == row.line.start }
+        return byte < run.to
+    }
+    false
+}
+
+priv fn CellRun.fragment(run: CellRun, row: Row) -> Row {
+    Row { start: Start { row: row.start.row, byte: run.from }, line: row.line, indent: 0, end: run.to, last: false }
+}
+
+fn table_point(text: marrow.text_store.Text, space: Space, row: Row, byte: u64, mut scratch: str) -> Point {
+    if row.rule { return Point { byte, column: std.num.min(space.width - 1, (byte - row.line.start) / 3) } }
+    for i in 0..row.cells.len() {
+        let run = row.cells[i]
+        if i + 1 < row.cells.len() && byte >= row.cells[i + 1].area { continue }
+        let p = point(text, space, run.fragment(row), byte, mut scratch)
+        return Point { byte, column: run.x + std.num.min(run.width - 1, run.pad + p.column), span: p.span }
+    }
+    Point { byte, column: 0 }
+}
+
+fn table_destination(text: marrow.text_store.Text, space: Space, row: Row, cell: u64, mut scratch: str) -> Point {
+    if row.rule { return Point { byte: std.num.min(row.end - 3, row.line.start + cell * 3), column: cell } }
+    let closest = Point { byte: row.start.byte, column: 0 }
+    let distance = u64.MAX
+    for run in row.cells {
+        if run.from == run.to { continue }
+        let x = run.x + run.pad
+        let p = destination(text, space, run.fragment(row), cell.saturating_sub(x), false, mut scratch)
+        let col = x + p.column
+        let delta = if cell > col { cell - col } else { col - cell }
+        if delta < distance { closest = Point { column: col, ..p }; distance = delta }
+    }
+    closest
+}

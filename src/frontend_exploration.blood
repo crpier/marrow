@@ -1,0 +1,634 @@
+namespace marrow.frontend
+
+struct ExploreScan {
+    comparison: Option<ReviewScan> = .None,
+    staged_root: str = "",
+    paths: Vec<str> = [],
+    project_refresh: bool = false,
+    excluded: Vec<str> = [],
+    project: Option<marrow.project.Facts> = .None,
+    pinned: bool = false,
+}
+
+struct ExploreUi {
+    book: marrow.navigation.Explorations = marrow.navigation.Explorations.new(),
+    loaded: bool = false,
+    current: Option<u64> = .None,
+    previous: Option<u64> = .None,
+    paused: bool = true,
+    show: bool = false,
+    watch: Option<marrow.picker_ui.Origin> = .None,
+    due: u64 = 0,
+    queued: Option<ExploreScan> = .None,
+    busy: bool = false,
+    pending: bool = false,
+    refreshing: Option<u64> = .None,
+    rescan: u64 = 0,
+    automatic: bool = false,
+    directories: Vec<str> = [],
+    landing: Option<(u64, u64, bool)> = .None,
+    hunk_cursor: Option<u64> = .None,
+    transfer: Option<marrow.navigation.Exploration> = .None,
+    staging: Option<marrow.navigation.Exploration> = .None,
+    action: Option<(u8, u64)> = .None,
+    confirm: Option<(u8, u64)> = .None,
+}
+
+priv fn explored_lines(text: str) -> u64 {
+    std.bytes.count_byte(text, 10) + (if text.is_empty() || text.ends_with("\n") { 0u64 } else { 1u64 })
+}
+
+priv fn source_file(path: str, text: str) -> Option<marrow.navigation.ExploredFile> from {} {
+    let total = explored_lines(text)
+    if total > 262144 || text.len() > 4 * 1024 * 1024 || text.contains("\0") { return .None }
+    .Some(marrow.navigation.ExploredFile { path: path.clone(), digest: std.crypto.sha256(text), lines: [0u8 for _ in 0..total] })
+}
+
+fn ExploreScan.run(move scan: ExploreScan) -> marrow.navigation.Exploration
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Clock } fails { marrow.project.Error }
+{
+    if move scan.comparison.take() is .Some(review) { return ReviewScan.run(move review)? }
+    if !scan.staged_root.is_empty() {
+        let .Ok(list) = move (try marrow.git.staged_paths(scan.staged_root, scan.staged_root, "")) else {
+            fail marrow.project.Error { message: "Cannot check staged visits" }
+        }
+        let files = [ReviewInput { path: p.path.clone() } for p in list.paths]
+        return ReviewScan.run(ReviewScan { root: scan.staged_root.clone(), name: "Staged", stamp: .Some(move list.stamp), files: move files })?
+    }
+    let set = marrow.navigation.Exploration { project: scan.project.is_some() || scan.project_refresh, pinned: scan.pinned }
+    if scan.project is .Some(facts) {
+        let scope = facts.resolve()?
+        set.root = scope.directory().to_owned()
+        if scan.project_refresh && set.root != facts.pin {
+            fail marrow.project.Error { message: "Exploration directory was redirected" }
+        }
+        set.excluded = scan.excluded.clone()
+        let rows = if scope.checkout().is_some() { marrow.project.files(scope)? } else { marrow.project.filesystem(scope)? }
+        for row in rows {
+            if move (try row.path.to_str()) is .Ok(path) {
+                if set.excludes(path) { continue }
+                if scope.checkout().is_none() {
+                    let local = path[set.root.len()..path.len()]
+                    if local.contains("/node_modules/") || local.contains("/target/") || local.contains("/.venv/") { continue }
+                }
+                scan.paths.push(move path)
+            }
+        }
+    }
+    let bytes = 0u64
+    let unique = Map.new<str, bool>()
+    for path in scan.paths {
+        if unique.contains_str(path) { continue }
+        unique.insert(path.clone(), true)
+        let .Ok(target) = move (try marrow.files.bookmark_target(path)) else { continue }
+        if target.canonical != path || target.observed.len > 4 * 1024 * 1024 { continue }
+        bytes += target.observed.len
+        if bytes > 256 * 1024 * 1024 || set.files.len() >= (if set.project { 8192u64 } else { 256u64 }) {
+            fail marrow.project.Error { message: "Exploration exceeds the file or byte limit" }
+        }
+        let .Ok(text) = move (try target.read(4 * 1024 * 1024)) else { continue }
+        if move source_file(path, text) is .Some(file) { set.files.push(move file) }
+    }
+    move set
+}
+
+fn Session.load_explorations(mut s: Session, now: u64) -> bool needs { std.sys.Fs } {
+    if s.explore.loaded { return true }
+    if s.navigation.root is .Some(root) {
+        let result: Option<marrow.navigation.Explorations> = try marrow.navigation.Explorations.load(root)
+        let .Some(book) = move result else { s.notify("Cannot load private exploration state", now); return false }
+        s.explore.book = move book
+    }
+    s.explore.loaded = true
+    true
+}
+
+fn Session.persist_explorations(mut s: Session) needs { std.sys.Fs, std.sys.Stdio } {
+    if !s.explore.book.dirty { return }
+    for id in s.buffers.open_ids() { s.seal_visits(id) }
+    if s.navigation.root is .Some(root) {
+        let saved: Option<bool> = try s.explore.book.save(root)
+        if saved == .Some(true) { return }
+    }
+    std.sys.Stdio.eprintln("marrow: exploration state changed or unavailable; progress not saved")
+}
+
+fn Session.activate_exploration(mut s: Session, index: u64, now: u64, fresh: bool = false) {
+    if index >= s.explore.book.sets.len() { return }
+    if index != s.explore.current.unwrap_or(u64.MAX) { s.explore.previous = s.explore.current }
+    s.explore.current = .Some(index)
+    let active = s.explore.book.sets[index]
+    s.explore.rescan = if active.root.is_empty() || active.review.starts_with("Commit ") { 0u64 } else { now + 3_000_000_000 }
+    s.explore.paused = false
+    s.explore.watch = .Some(s.picker_origin())
+    s.explore.due = 0
+    let _ = s.explored_file(index)
+    let set = s.explore.book.sets[index]
+    let title = if fresh { "Exploration started: ${set.files.len()}" } else { "Exploration resumed" }
+    s.notify("$title · ${set.status()}", now)
+}
+
+fn Session.finish_exploration(mut s: Session, move result: Result<marrow.navigation.Exploration, marrow.project.Error>, now: u64) {
+    if !std.mem.replace(mut s.explore.pending, false) { return }
+    let refresh = s.explore.refreshing.take()
+    let automatic = std.mem.replace(mut s.explore.automatic, false)
+    if move s.explore.transfer.take() is .Some(credit) {
+        if move result is .Ok(staged) { s.install_staged_visits(move staged, credit) }
+        return
+    }
+    let set = match move result {
+        .Ok(value) => move value,
+        .Err(error) => { if !automatic { s.notify(move error.message, now) }; return },
+    }
+    if set.files.is_empty() && (refresh.is_none() || set.review.is_empty()) { if !automatic { s.notify("No eligible files for exploration", now) }; return }
+    if refresh is .Some(i) {
+        let old = s.explore.book.sets[i]
+        let paths = Map.new<str, u64>()
+        for j in 0..old.files.len() { paths.insert(old.files[j].path.clone(), j) }
+        for j in 0..set.files.len() {
+            if (try paths.get(set.files[j].path)) is .Ok(k) {
+                let prev = old.files[k]
+                if !old.review.is_empty() { set.files[j].inherit(prev); continue }
+                if prev.live is .Some((id, rev)) && s.buffers.get(id) is .Some(b) && b.revision() == rev && b.dirty() {
+                    set.files[j] = prev.clone()
+                    continue
+                }
+                if prev.digest == set.files[j].digest && !prev.changed && prev.lines.len() == set.files[j].lines.len() {
+                    set.files[j].lines = prev.lines.clone()
+                    set.files[j].seen = prev.seen
+                }
+            }
+        }
+        set.project = old.project
+        if old.review is "Staged" | "Unstaged" && old.index_stamp.is_some() && set.index_stamp.is_some() &&
+            old.index_stamp != set.index_stamp {
+            let credit = marrow.navigation.Exploration { root: old.root.clone(), review: old.review.clone() }
+            for file in old.files {
+                if file.seen == 0 { continue }
+                let moved = file.clone()
+                if set.index(file.path) is .Some(j) {
+                    let remaining = set.files[j].rows
+                    let present = Map.new<u64, bool>()
+                    for row in remaining { let _ = present.insert(marrow.navigation.review_key(row), true) }
+                    for k in 0..file.rows.len() {
+                        if present.contains(marrow.navigation.review_key(file.rows[k])) { let _ = moved.mark(k, k + 1, false) }
+                    }
+                }
+                if moved.seen > 0 { credit.files.push(move moved) }
+            }
+            let dest = if old.review == "Staged" { "Unstaged" } else { "Staged" }
+            if !credit.files.is_empty() && move s.live_review_scan(old.root.clone(), dest) is .Some(scan) {
+                s.explore.transfer = .Some(move credit)
+                s.explore.queued = .Some(ExploreScan { comparison: .Some(move scan) })
+                s.explore.pending = true
+            }
+        }
+        s.explore.book.sets[i] = move set
+        s.explore.book.dirty = true
+        let _ = s.explored_file(i)
+        if !automatic { s.notify("Exploration refreshed · ${s.explore.book.sets[i].status()}", now) }
+        return
+    }
+    let index = s.explore.book.sets.len()
+    s.explore.book.sets.push(move set)
+    s.explore.book.dirty = true
+    s.activate_exploration(index, now, true)
+}
+
+fn Session.coverage(mut s: Session, arg: str, launch: str, now: u64) needs { std.sys.Fs } {
+    if !s.load_explorations(now) { return }
+    if s.explore.pending { s.notify("Exploration scan pending", now); return }
+    if arg is "menu" | "files" | "exclude" {
+        s.exploration_picker(match arg { "menu" => 0, "files" => 1, _ => 2 }, now)
+        return
+    }
+    if arg is "staged" | "unstaged" || arg.starts_with("commit ") || arg.starts_with("range ") {
+        if s.explore.book.sets.len() >= 64 { s.notify("Delete an exploration first", now); return }
+        let revision = if arg.starts_with("commit ") { arg[7..arg.len()].trim() }
+            else if arg.starts_with("range ") { arg[6..arg.len()].trim() } else { "" }
+        if !revision.is_empty() && revision.contains("..") != arg.starts_with("range ") {
+            s.notify("Use :coverage commit REF or :coverage range A..B", now)
+            return
+        }
+        let path = if s.active_diff() is .Some(v) { s.diff.views[v].path.clone() }
+            else if s.buffers.get(s.active.id) is .Some(b) { b.path().to_owned() } else { "" }
+        s.scan_diff_list(path, launch, DiffOptions { staged: arg != "unstaged", explore: true }, false, now, move revision)
+        return
+    }
+    if arg == "comparison" || arg.is_empty() && s.active_diff().is_some() {
+        if s.explore.book.sets.len() >= 64 { s.notify("Delete an exploration first", now); return }
+        s.scan_review_visits(.None, now)
+        return
+    }
+    if arg is "" | "file" | "quickfix" | "project" {
+        if s.explore.book.sets.len() >= 64 { s.notify("Delete an exploration first", now); return }
+        let scan = ExploreScan {}
+        if arg == "quickfix" {
+            let .Some(list) = s.workspace.quickfix().list else { s.notify("Pin files to Quickfix first", now); return }
+            scan.pinned = true
+            for entry in list.entries {
+                if entry.review.is_none() && !scan.paths.contains(entry.path) { scan.paths.push(entry.path.clone()) }
+                if scan.paths.len() > 256 { s.notify("Select up to 256 files", now); return }
+            }
+        } else if arg == "project" { scan.project = .Some(s.project_facts(launch)) }
+        else {
+            let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+            if buffer.read_only() || buffer.pi_private() || buffer.path().is_empty() || buffer.editor().source().len() > 4 * 1024 * 1024 {
+                s.notify("Choose a local text file up to 4 MiB", now)
+                return
+            }
+            let .Some(file) = move source_file(buffer.path().to_owned(), buffer.editor().text()) else { s.notify("File exceeds exploration limits", now); return }
+            s.explore.pending = true
+            s.finish_exploration(.Ok(marrow.navigation.Exploration { files: [move file] }), now)
+            return
+        }
+        s.explore.queued = .Some(move scan)
+        s.explore.pending = true
+        s.notify("Scanning exploration files", now)
+        return
+    }
+    if arg == "previous" {
+        if s.explore.previous is .Some(i) { s.activate_exploration(i, now) }
+        else { s.notify("No previous exploration", now) }
+        return
+    }
+    let .Some(i) = s.explore.current else { s.notify("No exploration in progress", now); return }
+    if arg == "refresh" {
+        s.refresh_exploration(i, false, now)
+        if s.explore.pending { s.notify("Refreshing exploration", now) }
+    } else if arg == "show" {
+        s.explore.show = !s.explore.show
+        s.notify(if s.explore.show { "Exploration colors on" } else { "Exploration colors off" }, now)
+    } else if arg == "status" {
+        let _ = s.explored_file(i)
+        let prefix = if s.explore.paused { "Paused" } else { "Seen" }
+        s.notify("$prefix ${s.explore.book.sets[i].status()}", now)
+    } else if arg == "pause" && !s.explore.paused {
+        s.explore.paused = true
+        s.explore.rescan = 0
+        s.explore.due = 0
+        s.notify("Exploration paused", now)
+    } else if arg is "pause" | "resume" { s.activate_exploration(i, now) }
+    else if arg == "stop" { s.delete_exploration(i, now) }
+    else { s.notify("Use :coverage [project|quickfix|status|show|refresh|pause|resume|previous|stop]", now) }
+}
+
+fn Session.refresh_exploration(mut s: Session, i: u64, automatic: bool, now: u64) {
+    let set = s.explore.book.sets[i]
+    let scan = ExploreScan { pinned: set.pinned, project_refresh: set.project }
+    if !set.review.is_empty() {
+        let .Some(review) = move s.live_review_scan(set.root.clone(), set.review.clone()) else {
+            if !automatic { s.notify("Exploration exceeds open buffer budget", now) }
+            return
+        }
+        review.excluded = set.excluded.clone()
+        scan.comparison = .Some(move review)
+        if !s.explore.paused && !set.review.starts_with("Commit ") { s.explore.rescan = now + 3_000_000_000 }
+    } else if set.root.is_empty() { scan.paths = [f.path.clone() for f in set.files] }
+    else {
+        scan.project = .Some(marrow.project.Facts { launch: set.root.clone(), pin: set.root.clone() })
+        scan.excluded = set.excluded.clone()
+        if !s.explore.paused { s.explore.rescan = now + 3_000_000_000 }
+    }
+    s.explore.queued = .Some(move scan)
+    s.explore.pending = true
+    s.explore.automatic = automatic
+    s.explore.refreshing = .Some(i)
+}
+
+fn Session.seal_visits(mut s: Session, id: marrow.buffers.Id) {
+    if !s.explore.loaded { return }
+    let .Some(b) = s.buffers.get(id) else { return }
+    for i in 0..s.explore.book.sets.len() {
+        for j in 0..s.explore.book.sets[i].files.len() {
+            let file = s.explore.book.sets[i].files[j]
+            if !file.changed || !(file.live is .Some((owner, _)) && owner == id) { continue }
+            if file.live == .Some((id, b.revision())) {
+                s.explore.book.sets[i].files[j].digest = b.editor().source().sha256()
+            } else {
+                let _ = s.explore.book.sets[i].files[j].mark(0, u64.MAX, false)
+            }
+            s.explore.book.sets[i].files[j].changed = false
+        }
+    }
+}
+
+fn Session.exploration_splice(mut s: Session, id: marrow.buffers.Id, generation: u64, patch: NavigationSplice) {
+    let .Some(b) = s.buffers.get(id) else { return }
+    let text = b.editor().source()
+    if text.len() > 4 * 1024 * 1024 || text.line_count() > 262144 { return }
+    let total = text.line_count() - (if text.len() == 0 || text.byte(text.len() - 1) == 10 { 1u64 } else { 0u64 })
+    let first = text.line_of(patch.start)
+    let before = b.revision() - b.editor().text_revision() + generation
+    for i in 0..s.explore.book.sets.len() {
+        if !s.explore.book.sets[i].review.is_empty() { continue }
+        let .Some(j) = s.explore.book.sets[i].index(b.path()) else { continue }
+        if s.explore.book.sets[i].files[j].live != .Some((id, before)) { continue }
+        s.explore.book.sets[i].files[j].splice(first, patch.removed_lines, patch.inserted_lines, total)
+        s.explore.book.sets[i].files[j].live = .Some((id, b.revision()))
+        s.explore.book.dirty = true
+    }
+}
+
+fn Session.delete_exploration(mut s: Session, index: u64, now: u64) {
+    if index >= s.explore.book.sets.len() { return }
+    let _ = s.explore.book.sets.try_remove(index)
+    if s.explore.current is .Some(i) {
+        if i == index { s.explore.current = .None; s.explore.paused = true; s.explore.due = 0; s.explore.rescan = 0 }
+        else if i > index { s.explore.current = .Some(i - 1) }
+    }
+    if s.explore.previous is .Some(i) {
+        if i == index { s.explore.previous = .None }
+        else if i > index { s.explore.previous = .Some(i - 1) }
+    }
+    s.explore.book.dirty = true
+    s.notify("Exploration deleted", now)
+}
+
+fn Session.explored_file(mut s: Session, index: u64) -> Option<u64> {
+    if !s.explore.book.sets[index].review.is_empty() { return s.review_file_index(index) }
+    if s.active_diff().is_some() { return .None }
+    let b = s.buffers.get(s.active.id)?
+    if b.read_only() || b.pi_private() || b.editor().source().len() > 4 * 1024 * 1024 { return .None }
+    let j = s.explore.book.sets[index].index(b.path())?
+    let live = (s.active.id, b.revision())
+    let file = s.explore.book.sets[index].files[j]
+    if file.live != .Some(live) {
+        let current = source_file(b.path().to_owned(), b.editor().text())?
+        if file.changed || current.digest != file.digest || current.lines.len() != file.lines.len() {
+            s.explore.book.sets[index].files[j] = move current
+            s.explore.book.dirty = true
+        }
+        s.explore.book.sets[index].files[j].live = .Some(live)
+    }
+    .Some(j)
+}
+
+fn Session.observe_exploration(mut s: Session, t: TerminalUi, now: u64) -> bool {
+    if s.explore.paused { return false }
+    let .Some(i) = s.explore.current else { return false }
+    if s.explore.rescan != 0 && now >= s.explore.rescan {
+        s.explore.rescan = now + 2_000_000_000
+        if !s.explore.pending && !s.picker.active() && !s.picker.draining && s.input_worker_idle() && s.completion.focused {
+            s.refresh_exploration(i, true, now)
+        }
+    }
+    if s.diff.hunk is .Some(reader) {
+        if reader.focused && !reader.stale && !s.explore.book.sets[i].review.is_empty() && s.completion.focused {
+            return s.observe_review_reader(i, now)
+        }
+    }
+    s.explore.hunk_cursor = .None
+    if s.search.prompt.is_some() || s.command.is_some() || s.picker.active() || s.workspace.quickfix().focused ||
+        s.diff_list_focused() || s.diff.pending || s.diff.hunk.is_some() ||
+        s.active_diff().is_some() == s.explore.book.sets[i].review.is_empty() ||
+        !s.completion.focused || t.jobs.focused().is_some() || s.close_ui.review.is_some() {
+        s.explore.due = 0
+        return false
+    }
+    let here = s.picker_origin()
+    let old = s.explore.watch
+    if old != .Some(here) {
+        s.explore.watch = .Some(here)
+        if !(old is .Some(prev) && prev.item == here.item) { let _ = s.explored_file(i) }
+        s.explore.due = if old is .Some(prev) && prev.item == here.item && prev.revision != here.revision { 0u64 } else { now + 350_000_000 }
+        return false
+    }
+    if s.explore.due == 0 || now < s.explore.due { return false }
+    s.explore.due = 0
+    let .Some(j) = s.explored_file(i) else { return false }
+    let .Some(b) = s.buffers.get(s.active.id) else { return false }
+    let .Some(area) = s.document_area(t) else { return false }
+    let .Some(window) = s.workspace.window(s.active.pane) else { return false }
+    let wrapped = document_wrap(window.wrap, b, false)
+    let text = b.editor().source()
+    let line = text.line_of(here.cursor)
+    if !s.explore.book.sets[i].review.is_empty() { return s.mark_review_window(i, j, area, line) }
+    let changed = false
+    for row in line.saturating_sub(4)..std.num.min(line + 5, text.line_count()) {
+        if s.active.viewport.mark_row(text, row, area.height, wrapped).is_some() &&
+            s.explore.book.sets[i].files[j].mark(row, row + 1, true) { changed = true }
+    }
+    if changed { s.explore.book.dirty = true }
+    changed
+}
+
+fn Session.exploration_picker(mut s: Session, page: u8, now: u64) needs { std.sys.Fs } {
+    if !s.load_explorations(now) { return }
+    if s.explore.pending { s.notify("Wait for the exploration scan", now); return }
+    let rows: Vec<marrow.picker.Candidate> = []
+    s.explore.directories.clear()
+    if page == 0 {
+        for label in ["New · Current file", "New · Pinned files", "New · Project", "New · Open comparison",
+            "New · Unstaged changes", "New · Staged changes", "New · Single commit", "New · Compare Git revisions"] {
+            rows.push(marrow.picker.Candidate { target: .Exploration(rows.len()), label: label.clone() })
+        }
+        for i in 0..s.explore.book.sets.len() {
+            let set = s.explore.book.sets[i]
+            let name = if !set.review.is_empty() { set.review.clone() } else if set.project { "Project" } else if set.pinned { "${set.files.len()} selected" } else { set.files[0].path.clone() }
+            let state = if !s.explore.paused && s.explore.current == .Some(i) { "active" } else { "paused" }
+            rows.push(marrow.picker.Candidate { target: .Exploration(8 + i), label: "$name · ${set.status()} · $state" })
+        }
+    } else {
+        let .Some(index) = s.explore.current else { s.notify("No exploration in progress", now); return }
+        let set = s.explore.book.sets[index]
+        if page == 2 {
+            let unique = Map.new<str, bool>()
+            for file in set.files {
+                let dir = std.path.parent(file.path) ?? ""
+                while dir.len() > std.num.max(1, set.root.len()) && !unique.contains_str(dir) {
+                    unique.insert(dir.clone(), true)
+                    let label = "$dir/"
+                    rows.push(marrow.picker.Candidate { target: .Exploration(set.files.len() + s.explore.directories.len()), label: label.clone(), detail: "Directory" })
+                    s.explore.directories.push(move label)
+                    dir = std.path.parent(dir) ?? ""
+                }
+            }
+        }
+        let order = [i for i in 0..set.files.len()]
+        order.sort_by(|a, b| {
+            let left = set.files[a]
+            let right = set.files[b]
+            let cmp = (left.seen * right.lines.len()).cmp(right.seen * left.lines.len())
+            if cmp == .Equal { std.text.cmp(left.path, right.path) } else { cmp }
+        })
+        for i in order {
+            let file = set.files[i]
+            rows.push(marrow.picker.Candidate { target: .Exploration(i), label: file.path.clone(), detail: "${file.seen}/${file.lines.len()} lines" })
+        }
+    }
+    s.begin_picker_input(now)
+    s.explore.confirm = .None
+    let work = s.picker.control.begin(.Explorations(page), s.picker_origin())
+    let _ = s.picker.control.install(work.ticket, move rows)
+}
+
+fn Session.exploration_input(mut s: Session, input: marrow.picker_ui.Input, rows: u64, now: u64) -> bool {
+    let .Some(.Explorations(page)) = s.picker.control.picker().source() else { return false }
+    if s.explore.confirm.is_some() && !(input is .Edit(.Enter)) {
+        s.explore.confirm = .None
+        if input is .Edit(.Escape) { return true }
+    }
+    if input is .Control('s' | 'v' | 'q') { return true }
+    if !(input is .Edit(.Enter) || page == 0 && input is .Control('r' | 'd' | 'p')) { return false }
+    if !s.picker.control.has_visible_selection(rows) { s.picker.feedback = "Choose a visible exploration row"; return true }
+    let .Some(row) = s.picker.control.picker().selected() else { return true }
+    let .Exploration(key) = row.target else { return true }
+    let action = page
+    if page == 0 && input is .Control(code) {
+        if key < 8 { s.picker.feedback = "Select a saved exploration"; return true }
+        if code != 'p' {
+            s.explore.confirm = .Some((code.to_u8(), key))
+            s.picker.draining = true
+            s.picker.feedback = if code == 'd' { "Enter deletes this exploration · Esc cancels" } else { "Enter resets visits · Esc cancels" }
+            return true
+        }
+        action = 'p'
+    } else if s.explore.confirm.take() is .Some((code, target)) {
+        if target != key { return true }
+        action = code
+    }
+    s.explore.action = .Some((action, key))
+    s.picker.control.close()
+    s.picker_action(.Closed, now)
+    true
+}
+
+fn Session.commit_exploration(mut s: Session, launch: str, now: u64) needs { std.sys.Fs } {
+    let .Some((action, key)) = s.explore.action.take() else { return }
+    if action is 1 | 2 {
+        let .Some(i) = s.explore.current else { return }
+        let set = s.explore.book.sets[i]
+        let n = set.files.len()
+        if action == 1 && key >= n { return }
+        if action == 1 { s.visit_explored(i, key, .None, now) }
+        else {
+            if key >= n + s.explore.directories.len() { return }
+            let rule = if key < n { set.files[key].path.clone() } else { s.explore.directories[key - n].clone() }
+            if set.files.all(|f| f.path == rule || key >= n && f.path.starts_with(rule)) { s.notify("Cannot exclude the last file", now); return }
+            if !set.root.is_empty() {
+                if set.excluded.len() >= 8192 { s.notify("Exploration exclusion limit reached", now); return }
+                s.explore.book.sets[i].excluded.push(rule.clone())
+            }
+            for offset in 0..n {
+                let j = n - 1 - offset
+                if j == key || key >= n && s.explore.book.sets[i].files[j].path.starts_with(rule) {
+                    let _ = s.explore.book.sets[i].files.try_remove(j)
+                }
+            }
+            s.explore.book.dirty = true
+            s.explore.due = 0
+            s.notify(if key < n { "File excluded" } else { "Directory excluded" }, now)
+        }
+        return
+    }
+    if key < 8 {
+        if key >= 6 { s.begin_document_command(if key == 6 { "coverage commit " } else { "coverage range " }); return }
+        s.coverage(match key { 0 => "file", 1 => "quickfix", 2 => "project", 3 => "comparison", 4 => "unstaged", _ => "staged" }, launch, now)
+        return
+    }
+    let i = key - 8
+    if i >= s.explore.book.sets.len() { return }
+    if action == 'd' { s.delete_exploration(i, now) }
+    else if action == 'r' {
+        for j in 0..s.explore.book.sets[i].files.len() {
+            let _ = s.explore.book.sets[i].files[j].mark(0, u64.MAX, false)
+        }
+        s.explore.due = 0
+        s.explore.book.dirty = true
+        s.notify("Exploration reset", now)
+    } else if action == 'p' && s.explore.current == .Some(i) { s.coverage("pause", launch, now) }
+    else { s.activate_exploration(i, now) }
+}
+
+fn Session.visit_explored(mut s: Session, index: u64, j: u64, line: Option<u64>, now: u64) needs { std.sys.Fs } {
+    if !s.explore.book.sets[index].review.is_empty() { s.visit_review_row(index, j, line, now); return }
+    let path = s.explore.book.sets[index].files[j].path.clone()
+    if s.buffers.by_path(path).is_none() && !(try marrow.files.bookmark_target(path)).is_ok() {
+        s.notify("Exploration file unavailable", now)
+        return
+    }
+    let .Some(id) = s.load_document(path, now) else { return }
+    let .Some(b) = s.buffers.get(id) else { return }
+    let text = b.editor().source()
+    if text.len() > 4 * 1024 * 1024 { s.notify("Exploration file too large", now); return }
+    let file = s.explore.book.sets[index].files[j]
+    let row = if text.sha256() == file.digest { line ?? file.next(0, false).unwrap_or(0) } else { 0u64 }
+    let at = text.line_start(row) ?? 0
+    let origin = s.here()
+    s.land_navigation(marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor: at } })
+    s.record_jump(origin)
+    let _ = s.explored_file(index)
+}
+
+fn Session.unseen(mut s: Session, backward: bool, now: u64) needs { std.sys.Fs } {
+    let .Some(i) = s.explore.current else { s.notify("No exploration in progress", now); return }
+    let here = s.explored_file(i)
+    let set = s.explore.book.sets[i]
+    let n = set.files.len()
+    if n == 0 { s.notify("No unexplored regions", now); return }
+    let first = here ?? (if backward { n - 1 } else { 0u64 })
+    let row = if s.buffers.get(s.active.id) is .Some(b) { b.editor().source().line_of(b.editor().cursor()) } else { 0u64 }
+    if !set.review.is_empty() && here is .Some(j) {
+        let display = s.review_display(row) ?? 0
+        row = 0
+        while row < set.files[j].rows.len() && set.files[j].rows[row].display < display { row += 1 }
+        if !backward && (row == set.files[j].rows.len() || set.files[j].rows[row].display != display) {
+            row = row.saturating_sub(1)
+            if row == 0 && !set.files[j].rows.is_empty() && display < set.files[j].rows[0].display { here = .None }
+        }
+    }
+    for step in 0..n + 1 {
+        let j = if backward { (first + n - step) % n } else { (first + step) % n }
+        let from = if step == 0 && here.is_some() { if backward { row } else { row + 1 } }
+            else if backward { u64.MAX } else { 0u64 }
+        if set.files[j].next(from, backward) is .Some(line) {
+            s.visit_explored(i, j, .Some(line), now)
+            return
+        }
+    }
+    s.notify("No unexplored regions", now)
+}
+
+fn Session.exploration_key(mut s: Session, key: u32, launch: str, now: u64) needs { std.sys.Fs } {
+    let visual = s.document_mode() is .Visual(_)
+    if !(key is 'v' | 'u' || !visual && key is 's' | 'p' | 'e' | 'r') { return }
+    s.hit(.Document, marrow.usage.append(marrow.usage.chord(" x"), key.to_u8()), if visual { 'v' } else { 'n' })
+    if key == 'r' { s.coverage("refresh", launch, now); return }
+    if key == 's' { s.coverage("show", launch, now); return }
+    if key == 'p' { s.coverage("pause", launch, now); return }
+    if key == 'e' { s.exploration_picker(2, now); return }
+    let .Some(i) = s.explore.current else { s.notify("No exploration in progress", now); return }
+    let .Some(j) = s.explored_file(i) else { s.notify("File outside this exploration", now); return }
+    if !(key is 'v' | 'u') { return }
+    let .Some(b) = s.buffers.get(s.active.id) else { return }
+    let text = b.editor().source()
+    let (first, end) = if b.editor().selection() is .Some(sel) {
+        (text.line_of(std.num.min(sel.anchor, sel.head)), text.line_of(std.num.max(sel.anchor, sel.head)) + 1)
+    } else { (0u64, u64.MAX) }
+    if !s.explore.book.sets[i].review.is_empty() && end != u64.MAX {
+        let start = s.review_display(first) ?? 0
+        let last = s.review_display(end - 1) ?? start
+        let rows = s.explore.book.sets[i].files[j].rows
+        first = 0
+        while first < rows.len() && rows[first].display < start { first += 1 }
+        end = first
+        while end < rows.len() && rows[end].display <= last { end += 1 }
+    }
+    if s.explore.book.sets[i].files[j].mark(first, end, key == 'v') { s.explore.book.dirty = true }
+    let _ = s.buffers.handle(s.active.id, .Escape)
+    s.explore.watch = .Some(s.picker_origin())
+    s.explore.due = 0
+    s.notify(s.explore.book.sets[i].status(), now)
+}
+
+fn Session.exploration_colors(s: Session, id: marrow.buffers.Id, revision: u64) -> Option<[u8]> from s {
+    if !s.explore.show || s.explore.paused { return .None }
+    let index = s.explore.current?
+    let set = s.explore.book.sets[index]
+    if !set.review.is_empty() { return .None }
+    for file in set.files {
+        if file.live == .Some((id, revision)) { return .Some(file.lines.view_of()) }
+    }
+    .None
+}

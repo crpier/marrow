@@ -1,0 +1,48 @@
+namespace marrow.frontend
+
+const HISTORY_TEST_AREA: marrow.layout.Area = marrow.layout.Area { width: 72, height: 8 }
+
+fn history_test_key(mut s: Session, t: TerminalUi, code: u32) {
+    s.history_input(t, .Key { code, kind: terminal.KEY_PRESS, mods: 0 }, 3)
+}
+
+fn history_test_paint(mut s: Session) {
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor, undercurl: true }, 72, 8)
+    s.paint_history(mut screen.grid, HISTORY_TEST_AREA)
+}
+
+test "history input requires a painted selection and refuses another generation or buffer" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        let t = TerminalUi { launch_dir: "", config: marrow.config.Config.load()?, frame: HISTORY_TEST_AREA }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.document_input(.Text("i"), 1)
+        s.document_input(.Text("x"), 1)
+        s.document_input(.Escape, 1)
+        let .Some(b) = s.buffers.get(id) else { assert false; return }
+        let generation = b.revision()
+        assert s.open_history(false, 2)
+        history_test_paint(mut s)
+        history_test_key(mut s, t, terminal.KEY_HOME)
+        history_test_key(mut s, t, terminal.KEY_ENTER)
+        assert s.history is .Some(browser) && browser.selected == 0 && !browser.shown
+        assert s.buffers.get(id) is .Some(before) && before.revision() == generation
+        history_test_paint(mut s)
+        s.invalidate_history_frame()
+        history_test_key(mut s, t, terminal.KEY_ENTER)
+        assert s.history.is_some() && s.buffers.get(id) is .Some(resized) && resized.revision() == generation
+        history_test_paint(mut s)
+        assert s.buffers.replace_range(id, generation, 0, 1, "Z", 0)
+        history_test_key(mut s, t, terminal.KEY_ENTER)
+        assert s.history.is_none() && s.buffers.get(id) is .Some(edited) && edited.editor().text() == "Z"
+        assert s.open_history(false, 5)
+        history_test_key(mut s, t, terminal.KEY_HOME)
+        history_test_paint(mut s)
+        assert s.open("", 6) && s.active.id != id
+        history_test_key(mut s, t, terminal.KEY_ENTER)
+        assert s.history.is_none() && s.buffers.get(s.active.id) is .Some(other) && other.editor().text() == ""
+        assert s.buffers.get(id) is .Some(unchanged) && unchanged.editor().text() == "Z"
+    }
+}

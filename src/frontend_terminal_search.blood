@@ -1,0 +1,56 @@
+namespace marrow.frontend
+
+struct TerminalSearchPrompt {
+    id: marrow.terminals.TerminalId,
+    backward: bool,
+    count: u64,
+    input: marrow.prompt.Prompt,
+}
+
+fn TerminalUi.cancel_terminal_search(mut t: TerminalUi) {
+    t.search = .None
+    t.search_due = 0
+    t.jobs.cancel_search()
+}
+
+fn Session.terminal_search_input(mut s: Session, mut t: TerminalUi, event: terminal.Event, input: [u8], now: u64) {
+    let .Some(draft) = move t.search.take() else { return }
+    if t.jobs.focused() != .Some(draft.id) || t.jobs.mode() == .Some(.Input) {
+        s.navigation.fence = true
+        return
+    }
+    let action: marrow.prompt.Action = match event {
+        .Key { code, mods, kind, .. } if kind == terminal.KEY_PRESS && cancel_key(code, mods) => .Dismiss,
+        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE && !(kind == terminal.KEY_REPEAT && code == terminal.KEY_ENTER) => {
+            if move document_key(code, mods, draft.input.mode()) is .Some(key) { draft.input.handle(key) }
+            else { .None }
+        },
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end <= input.len() { draft.input.paste(input[start..end]) } else { .None }
+        },
+        _ => .None,
+    }
+    match move action {
+        .Dismiss => s.navigation.fence = true,
+        .Submit(query) => {
+            s.navigation.fence = true
+            if t.jobs.search_start(draft.id, move query, draft.backward, draft.count) { t.search_due = now }
+            else { s.notify(marrow.terminal_inspection.Issue.NoQuery.message(), now) }
+        },
+        .Refused(message) => { s.notify(move message, now); t.search = .Some(move draft) },
+        _ => t.search = .Some(move draft),
+    }
+}
+
+fn Session.tick_terminal_search(mut s: Session, mut t: TerminalUi, now: u64) -> bool {
+    if t.search_due == 0 || now < t.search_due { return false }
+    t.search_due = 0
+    match t.jobs.search_step() {
+        .Some(.Continue) => { t.search_due = now + 1_000_000; false },
+        .Some(.Match(_)) => true,
+        .Some(.Missing) => { s.notify(marrow.terminal_inspection.Issue.NoMatch.message(), now); true },
+        .None => true,
+    }
+}

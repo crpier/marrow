@@ -189,6 +189,10 @@ def startup(binary, work, log):
         marrow.send(b"\x16")  # The buffer picker may split a loaded web snapshot.
         markdown.windows.caret(marrow, buffer=f"{BASE}/app.ts", position="1:1", dirty=False, side="right")
         assert urls(log) == [url]
+        command(marrow, "tabnew")
+        marrow.wait(lambda: marrow.screen.display[0].endswith(f" [1] {BASE}/app.ts -  [2*] [No Name 1] "),
+                    "parked tab has only the safe web identity and read-only flag")
+        assert SECRET.encode() not in marrow.output and b"#private" not in marrow.output
         markdown.quit(marrow)
     for operand, diagnostic in [(f"{BASE}/missing", "HTTP 404"), ("https://name:password@fixture.invalid/a", "Credentials"),
                                 ("https:///fixture.invalid/a", "Invalid HTTP(S) URL")]:
@@ -214,6 +218,13 @@ def workflow(binary, work, log):
         marrow.send(b"A dirty" + ESC)
         caret(marrow, origin.name, "1:16", dirty=True)
         command(marrow, f"edit {url}#first")
+        caret(marrow, f"{BASE}/app.ts", "1:1")
+        marrow.send(b"sk:e")
+        marrow.see("Keymaps: Web document")
+        marrow.see("Refetch this web snapshot")
+        marrow.send(b"\r")
+        marrow.see("Ctrl-c: return to Web document")
+        marrow.send(b"\x03")
         caret(marrow, f"{BASE}/app.ts", "1:1")
         assert urls(log) == [url]
         marrow.send(b"/web target\r")
@@ -259,7 +270,9 @@ def workflow(binary, work, log):
         markdown.absent(marrow, "Buffers")
         caret(marrow, f"{BASE}/app.ts", "2:4")
         command(marrow, "qa")
-        marrow.see("Unsaved changes")
+        marrow.see("s Save · d Discard")
+        marrow.send(CTRL_C)
+        caret(marrow, f"{BASE}/app.ts", "2:4")
         marrow.send(CTRL_O)
         caret(marrow, f"{BASE}/app.ts", "1:1")  # Return across the accepted search first.
         marrow.send(CTRL_O)
@@ -354,6 +367,26 @@ def links(binary, work, log):
     assert files(work) == before
 
 
+def splits(binary, work, log):
+    (work / "origin.txt").write_text("one\nkeep this position\nthree\n")
+    url = f"{BASE}/app.ts"
+    with start(binary, work, "origin.txt") as marrow:
+        caret(marrow, "origin.txt", "1:1")
+        marrow.send(b"2G4l")
+        caret(marrow, "origin.txt", "2:5")
+        command(marrow, f"vs {BASE}/missing")
+        marrow.see("HTTP 404")
+        caret(marrow, "origin.txt", "2:5")
+        for verb in ("sp", "vs", "new", "vnew", "split", "vsplit"):
+            command(marrow, f"{verb} {url}")
+            caret(marrow, url, "1:1")
+            marrow.see("keep this position")
+            command(marrow, "close")
+            caret(marrow, "origin.txt", "2:5")
+        assert urls(log) == [f"{BASE}/missing", url]
+        markdown.quit(marrow)
+
+
 def failures(binary, work, log):
     (work / "origin.txt").write_text("one\nkeep this position\nthree\n")
     before = files(work)
@@ -407,11 +440,11 @@ def failures(binary, work, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--case", choices=("startup", "workflow", "links", "failures"))
+    parser.add_argument("--case", choices=("startup", "workflow", "links", "failures", "splits"))
     args = parser.parse_args()
     binary = str(args.binary.absolute())
     with tempfile.TemporaryDirectory(prefix="marrow-web-pty-") as temp:
-        for suite in (startup, workflow, links, failures):
+        for suite in (startup, workflow, links, failures, splits):
             if args.case is None or suite.__name__ == args.case:
                 with case(Path(temp), suite.__name__) as (work, log):
                     suite(binary, work, log)

@@ -1,0 +1,141 @@
+namespace marrow.frontend
+
+const PI_ACTIONS: [(str, str); 6] = [
+    ("/model", "Choose a model"), ("/resume", "Find a saved conversation"),
+    ("/thinking", "Choose thinking effort"), ("/new", "Start a fresh conversation"),
+    ("/name", "Name this conversation"), ("/compact", "Compact after pending work"),
+]
+
+fn native_pi_action(name: str) -> bool {
+    name is "/settings" | "/scoped-models" | "/login" | "/logout" | "/llama" | "/session" |
+        "/tree" | "/fork" | "/clone" | "/import" | "/copy" | "/export" | "/share" | "/bug" | "/trust" |
+        "/mcp" | "/reload" | "/hotkeys" | "/changelog" | "/quit"
+}
+
+fn pi_command_rows(templates: [marrow.roam.Template]) -> Vec<marrow.picker.Candidate> {
+    let rows: Vec<marrow.picker.Candidate> = []
+    for (name, detail) in PI_ACTIONS {
+        rows.push(marrow.picker.Candidate { target: .PiChoice { key: name.clone(), accent: true },
+            label: name.clone(), detail: detail.clone(), status: "Action" })
+    }
+    for item in templates {
+        if for (name, _) in PI_ACTIONS { if item.label == name { break true } } else { false } { continue }
+        if native_pi_action(item.label) { continue }
+        rows.push(marrow.picker.Candidate { target: .PiChoice { key: item.label.clone(), accent: false },
+            label: safe_inspection_text(item.label, false), detail: safe_inspection_text(item.detail, false), status: "Template" })
+    }
+    move rows
+}
+
+// Keep explicit actions out of agent messages. A draft action remains
+// editable; only an acknowledged submission can clear the sent revision.
+fn Session.pi_route_action(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, steer: bool, now: u64) -> bool
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    let text = roam.draft().text
+    if !text.starts_with("/") { return false }
+    let end = for i in 0..text.len() { if text.byte(i) <= ' ' { break i } } else { text.len() }
+    let name = text[0..end]
+    if native_pi_action(name) { s.notify("$name is a native Pi terminal action; draft kept", now); return true }
+    if !(for (key, _) in PI_ACTIONS { if name == key { break true } } else { false }) { return false }
+    if steer { s.notify("Use Ctrl-y to open a Pi action; draft kept", now); return true }
+    if name == "/compact" { return false }
+    let args = text[end..text.len()].trim()
+    if !args.is_empty() {
+        if name != "/name" || args.len() > 256 || safe_inspection_text(args, false) != args || !roam.draft().notes.is_empty() {
+            s.notify("Use $name on its own; draft kept", now)
+            return true
+        }
+        s.begin_document_command("piname $args")
+    } else {
+        let action = name.clone()
+        s.pi_choose_command(mut t, mut roam, action, now)
+    }
+    s.pi_fence()
+    true
+}
+
+fn Session.pi_complete(mut s: Session, source: marrow.text_store.Text, origin: marrow.picker_ui.Origin,
+    previous: Option<InsertMenu>, explicit: bool) -> bool {
+    let .Some(epoch) = s.pi.epoch else { return false }
+    if origin.cursor == 0 || origin.cursor > 4096 || source.byte(0) != '/' || origin.cursor != source.len() { return false }
+    let prefix = source.slice(0, origin.cursor)
+    if prefix.contains(" ") || prefix.contains("\n") { return false }
+    let menu = InsertMenu { origin, prefix: WordPrefix { start: 0, text: prefix.clone() }, slash: .Some(epoch) }
+    for (name, _) in PI_ACTIONS {
+        if name.starts_with(prefix) { menu.words.push(NearbyWord { label: name.clone(), distance: 0 }) }
+    }
+    for label in s.pi.templates {
+        if label.starts_with(prefix) { menu.words.push(NearbyWord { label: label.clone(), distance: 0 }) }
+        if menu.words.len() >= MENU_CANDIDATES { break }
+    }
+    if menu.words.is_empty() { return false }
+    menu.dismissed = !explicit && previous is .Some(old) && old.slash == .Some(epoch) && old.dismissed
+    if !menu.dismissed { for i in 0..menu.words.len() { menu.ranked.push(.Word(i)) } }
+    s.completion.menu = .Some(move menu)
+    true
+}
+
+fn Session.pi_accept_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, now: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    let .Some(menu) = s.completion.menu.take() else { return }
+    if menu.origin != s.picker_origin() || menu.slash != s.pi.epoch || s.pi.attaching() { return }
+    let .Word(index) = menu.ranked[menu.selected] else { return }
+    let word = menu.words[index]
+    if !pi_action(word.label) {
+        let _ = s.accept_word(menu, "${word.label} ", now)
+        return
+    }
+    if s.pi.pending { s.notify("Wait for the pending Pi request; draft kept", now); return }
+    s.document_input(.Escape, now, .None, .None, .None, false)
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if buffer.editor().text() != menu.prefix.text ||
+        !s.buffers.replace_range(s.active.id, buffer.revision(), 0, menu.origin.cursor, "", 0) { return }
+    s.active.viewport.wrap_splice(0)
+    s.pi_choose_command(mut t, mut roam, word.label, now)
+    s.pi_fence()
+}
+
+fn pi_action(label: str) -> bool {
+    for (name, _) in PI_ACTIONS { if label == name { return true } }
+    false
+}
+
+fn Session.pi_commands(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
+    let .Some(epoch) = s.pi.epoch else { s.notify("Attach to Pi first", now); return }
+    if !s.pi_tab() || s.pi_queue_focused() { s.notify("Open the Pi prompt or transcript first", now); return }
+    let id = try { roam.discover(epoch)? } catch { e => { s.notify(safe_inspection_text(e.message, false), now); return } }
+    s.begin_picker_input(now)
+    let pick = s.picker.control.begin(.PiCommands(epoch, id), s.pi_picker_origin())
+    s.pi.commands = .Some(pick.ticket)
+    let _ = s.picker.control.install(pick.ticket, pi_command_rows([]))
+    s.pi.poll_at = now
+}
+
+fn Session.pi_choose_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, key: str, now: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    match key {
+        "/model" => s.pi_configure(mut roam, .Models, now),
+        "/thinking" => s.pi_configure(mut roam, .Thinking, now),
+        "/resume" => s.pi_sessions(t, now),
+        "/name" => s.begin_document_command("piname "),
+        "/new" => s.begin_document_command("pinew"),
+        "/compact" => s.begin_document_command("picompact "),
+        _ => {
+            s.pi_focus(mut t, true, now)
+            let .Some(tab) = s.pi.tab else { return }
+            if s.active.id != tab.prompt { return }
+            let .Some(b) = s.buffers.get(tab.prompt) else { return }
+            let text = if b.editor().source().byte_at(0) is .Some(' ' | '\t' | '\r' | '\n') { key.clone() } else { "$key " }
+            if s.pi_bytes() + text.len() > marrow.roam.MAX_DRAFT_BYTES ||
+                !s.buffers.replace_range(tab.prompt, b.revision(), 0, 0, text, text.len()) {
+                s.notify("Pi command does not fit; draft kept", now)
+                return
+            }
+            s.active.viewport.wrap_splice(0)
+            s.document_input(.Text("i"), now)
+        },
+    }
+}

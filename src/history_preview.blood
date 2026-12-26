@@ -1,0 +1,129 @@
+namespace marrow.history
+
+const EXCERPT_BYTES: u64 = 256
+priv const PREVIEW_EDITS: u64 = 512
+priv const PREVIEW_COMPARE_BYTES: u64 = 8 * 1024 * 1024
+
+struct Difference {
+    from: u64,
+    removed: str = "",
+    added: str = "",
+}
+
+// Only visible rows ask for an excerpt. Borrow existing patches, and never
+// scan a long transaction for a later nonempty patch just to fill a row.
+fn History.excerpt(h: History, id: u64) -> str {
+    if id == 0 || id >= h.len() { return "" }
+    let c = h.nodes[id].changes[0]
+    if !c.inserted.is_empty() { return preview_clip(c.inserted, EXCERPT_BYTES).to_owned() }
+    "−${preview_clip(c.removed, EXCERPT_BYTES - 3)}"
+}
+
+priv fn preview_clip(s: str, max: u64) -> view str {
+    let end = std.num.min(s.len(), max)
+    while !s.is_char_boundary(end) { end -= 1 }
+    s[0..end]
+}
+
+// UI projection only: the owning editor lends the immutable live Text and
+// its committed tree. Route pieces point into that text or existing history
+// bytes; never copy them into a temporary editor or update the redo route.
+// A real visit still checks every preimage through History.visit_storage.
+fn History.difference(h: History, text: marrow.text_store.Text, selected: u64) -> Difference fails { Error } {
+    if h.grouping || selected >= h.len() { fail Error.Invalid }
+    let current = selected == h.current
+    let target = if current { h.nodes[selected].parent } else { selected }
+    let from = if current { target } else { h.current }
+    if target == h.current { return Difference { from } }
+    let route = h.route(target, PREVIEW_EDITS)?
+    let r = new_replay(text.len(), ReplayBudget { pieces_left: 8192 })?
+    let left = PREVIEW_EDITS
+    for edge in route {
+        let changes = h.nodes[edge.id].changes
+        if changes.len() > left { fail Error.Limit }
+        left -= changes.len()
+        for i in 0..changes.len() {
+            let index = if edge.forward { i } else { changes.len() - 1 - i }
+            let c = changes[index]
+            let old = if edge.forward { c.removed.len() } else { c.inserted.len() }
+            let len = if edge.forward { c.inserted.len() } else { c.removed.len() }
+            UndoReplay.project_splice(mut r, c.start, old, ReplayPiece {
+                source: PieceSource { revision: edge.id, change: index, inserted: edge.forward }, len })?
+        }
+    }
+    let at = preview_prefix(r, h.nodes, text)?
+    if at == r.len && at == text.len() { return Difference { from } }
+    while !text.is_boundary(at) { at -= 1 }
+    // Exclude the untouched suffix (which may have shifted). This leaves an
+    // empty side for a pure insertion or deletion rather than showing context
+    // as if it were changed. Stop at the first difference for distant edits.
+    let tail = if r.len > at { UndoReplay.piece_at(r, r.left.len() + r.right.len() - 1) } else { ReplayPiece { len: 0 } }
+    let suffix = if tail.source.revision == 0 && tail.start + tail.len == text.len() {
+        std.num.min(tail.len, std.num.min(text.len(), r.len) - at)
+    } else { 0u64 }
+    let end = at + std.num.min(EXCERPT_BYTES, text.len() - suffix - at)
+    while !text.is_boundary(end) { end -= 1 }
+    let old = text.slice(at, end)
+    let new = projected_excerpt(r, h.nodes, text, at, r.len - suffix)
+    if current { Difference { from, removed: move new, added: move old } }
+    else { Difference { from, removed: move old, added: move new } }
+}
+
+priv fn preview_prefix(r: UndoReplay, nodes: [Revision], text: marrow.text_store.Text) -> u64 fails { Error } {
+    let at = 0u64
+    let budget = PREVIEW_COMPARE_BYTES
+    for i in 0..(r.left.len() + r.right.len()) {
+        let p = UndoReplay.piece_at(r, i)
+        // Identity proves equality for untouched and unshifted live pieces,
+        // even if the differing line is many MiB into the document.
+        if p.source.revision == 0 && p.start == at { at += p.len; continue }
+        if p.source.revision != 0 {
+            let bytes: [u8] = ReplayPiece.patch_text(p, nodes)
+            if !match_preview_bytes(text, bytes[p.start..p.start + p.len], mut at, mut budget)? { return at }
+        } else {
+            let .Some(parts) = move text.pieces(marrow.text_store.Span { start: p.start, end: p.start + p.len }) else {
+                fail Error.Invalid
+            }
+            while parts.next() is .Some(chunk) {
+                if !match_preview_bytes(text, chunk, mut at, mut budget)? { return at }
+            }
+        }
+    }
+    at
+}
+
+priv fn match_preview_bytes(text: marrow.text_store.Text, bytes: [u8], mut at: u64, mut budget: u64) -> bool fails { Error } {
+    let len = std.num.min(bytes.len, text.len() - at)
+    let cap = std.num.min(len, budget)
+    let common = text.common_prefix_at(at, bytes[0..cap])
+    at += common
+    budget -= common
+    if common < cap { return false }
+    if cap < len { fail Error.Limit }
+    len == bytes.len
+}
+
+priv fn projected_excerpt(r: UndoReplay, nodes: [Revision], text: marrow.text_store.Text, start: u64, stop: u64) -> str {
+    let at = 0u64
+    let out = ""
+    let end = start + std.num.min(EXCERPT_BYTES, stop - start)
+    for i in 0..(r.left.len() + r.right.len()) {
+        let p = UndoReplay.piece_at(r, i)
+        let next = at + p.len
+        if next > start && at < end {
+            let lo = std.num.max(start, at) - at
+            let hi = std.num.min(end, next) - at
+            if p.source.revision == 0 {
+                while !text.is_boundary(p.start + hi) { hi -= 1 }
+                out.push(text.slice(p.start + lo, p.start + hi))
+            } else {
+                let s = ReplayPiece.patch_text(p, nodes)
+                while !s.is_char_boundary(p.start + hi) { hi -= 1 }
+                out.push(s[p.start + lo..p.start + hi])
+            }
+        }
+        if next >= end { break }
+        at = next
+    }
+    move out
+}

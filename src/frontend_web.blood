@@ -21,6 +21,7 @@ struct WebIntent {
     reader: Option<FollowBuffer>,
     render: bool,
     action: WebAction,
+    split: Option<marrow.layout.Axis> = .None,
     landing: marrow.follow.Landing,
 }
 
@@ -44,12 +45,28 @@ fn Session.web_reader(s: Session, url: str) -> Option<FollowBuffer> {
 
 fn web_changed() -> marrow.follow.Error { marrow.follow.Error { message: "Web open canceled: destination changed" } }
 
-fn Session.edit_web(mut s: Session, arg: str, focused: Option<marrow.terminals.TerminalId>, now: u64) -> bool {
+fn Session.edit_web(mut s: Session, arg: str, focused: Option<marrow.terminals.TerminalId>, now: u64,
+    split: Option<marrow.layout.Axis>, body: marrow.layout.Area) -> bool {
     try {
         let marrow.web.Target { url, .. } = marrow.web.parse(arg)?
+        if split is .Some(axis) {
+            let cached = s.buffers.by_web(url.text)
+            let expands = !(cached is .Some(id) && s.workspace.has_item(id))
+            if !s.workspace.can_split(axis, expands, body) {
+                s.notify(marrow.windows.Error.Layout(.NoRoom).message(), now)
+                return false
+            }
+            if cached is .Some(id) {
+                s.prepare_workspace()
+                return s.split_loaded(id, axis, body, now)
+            }
+            s.queue_web(WebIntent { origin: s.picker_origin(), terminal: focused, url: move url,
+                source: .None, reader: .None, render: false, action: .Open, landing: .Remembered, split }, .Fetch {}, now)
+            return false
+        }
         s.open_web(url, false, .Remembered, focused, now)?
     } catch {
-        marrow.web.Error { message } | marrow.follow.Error { message } => { s.notify(move message, now); false },
+        marrow.web.Error { message } | marrow.follow.Error { message } => { s.report_notice(move message, "Cannot open web document", now); false },
     }
 }
 
@@ -177,9 +194,9 @@ fn Session.pump_web(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<We
             try {
                 match move reply.result {
                     .Ok(payload) => s.commit_web(mut t, move intent, move payload, now)?,
-                    .Err(error) => s.notify(move error.message, now),
+                    .Err(error) => s.report_notice(move error.message, "Web document request failed · :health curl", now),
                 }
-            } catch { e => s.notify(move e.message, now) }
+            } catch { e => s.report_notice(move e.message, "Cannot install web document", now) }
             s.navigation.fence = false
             return true
         }
@@ -194,7 +211,7 @@ fn Session.pump_web(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<We
 fn Session.commit_web(mut s: Session, mut t: TerminalUi, move intent: WebIntent, move payload: WebPayload, now: u64)
     needs { std.sys.Fs } fails { marrow.follow.Error }
 {
-    let WebIntent { url, source, reader, action, landing, terminal, .. } = move intent
+    let WebIntent { url, source, reader, action, landing, terminal, split, .. } = move intent
     let WebPayload { snapshot, projection } = move payload
     if source is .Some(stamp) && s.web_version(stamp.id) != source || reader is .Some(stamp) && s.web_version(stamp.id) != reader {
         fail web_changed()
@@ -203,6 +220,19 @@ fn Session.commit_web(mut s: Session, mut t: TerminalUi, move intent: WebIntent,
         follow_point(rendered.editor.source(), .Some(rendered.metadata), landing, s.width_method)?
     } else if snapshot is .Some(ready) { follow_point(ready.editor.source(), .None, landing, s.width_method)? }
     else { fail web_changed() }
+    if split is .Some(axis) {
+        let body = document_body(t)
+        if !s.workspace.can_split(axis, true, body) {
+            s.notify(marrow.windows.Error.Layout(.NoRoom).message(), now)
+            return
+        }
+        if s.buffers.by_web(url.text).is_some() { fail web_changed() }
+        let .Some(ready) = move snapshot else { fail web_changed() }
+        let id = s.install_web_source(url, .None, move ready, now)
+        s.prepare_workspace()
+        if s.split_loaded(id, axis, body, now) && terminal.is_some() { t.show_document(.Some(id)) }
+        return
+    }
     let id = if move snapshot is .Some(ready) { s.install_web_source(url, source, move ready, now) }
         else if source is .Some(stamp) { stamp.id } else { fail web_changed() }
     if reader is .Some(stamp) && s.markdown.by_reader(stamp.id) is .Some(i) { s.markdown.readers[i].source = id }
@@ -219,12 +249,12 @@ fn Session.commit_web(mut s: Session, mut t: TerminalUi, move intent: WebIntent,
     } else { id }
     if action is .Refresh {
         if item != id && s.active.id == item { s.workspace.enroll_reader(s.resumed_visit(id), item) }
-        s.notify("Web snapshot refreshed", now)
+        s.recall_notice("Web snapshot refreshed", now)
         return
     }
     if item != id { s.workspace.enroll_reader(s.resumed_visit(id), item) }
     s.land_web(item, point, now)
-    if terminal.is_some() { t.show_document() }
+    if terminal.is_some() { t.show_document(.Some(s.active.id)) }
 }
 
 fn Session.install_web_source(mut s: Session, url: std.url.Url, source: Option<FollowBuffer>,
@@ -254,21 +284,24 @@ fn Session.resume_snapshot_view(mut s: Session, id: marrow.buffers.Id, now: u64)
 
 // The only allowed web-context Ex actions do not invoke local project tools
 // or write. Explicitly opening another local document still works.
-fn Session.web_command(mut s: Session, mut t: TerminalUi, draft: str, name: str, arg: str, now: u64)
+fn Session.web_command(mut s: Session, mut t: TerminalUi, draft: str, name: str, arg: str, now: u64, source: ExSource)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 {
+    let coach = source.coached()
+    let interactive = source.audited()
     if arg.is_empty() {
-        if name == "e" || name == "edit" { s.refresh_web(now); return }
-        if name == "render" { s.toggle_markdown(now); return }
-        if name == "buffers" { s.launch_picker(.Buffers, t.launch_dir, now); return }
-        if name == "copy" { s.clipboard_command(draft, now); return }
-        if name == "noh" || name == "nohlsearch" { s.search.view_state.hide(); return }
-        if name == "jumps" { s.show_jumps(document_body(t).height); return }
-        if name == "nearback" { s.nearby_back(now); return }
-        if line_address(name) is .Some(line) { s.address_jump(line); return }
+        if name == "e" || name == "edit" { s.hit_ex(name, interactive); s.refresh_web(now); return }
+        if name == "render" { s.hit_ex(name, interactive); s.ex_render(now, coach); return }
+        if name == "buffers" { s.hit_ex(name, interactive); s.ex_picker(.Buffers, t, now, coach); return }
+        if name == "copy" { s.hit_ex(name, interactive); s.clipboard_command(draft, now); return }
+        if name == "noh" || name == "nohlsearch" { s.hit_ex(name, interactive); s.ex_clear_search(now, coach); return }
+        if name == "jumps" { s.hit_ex(name, interactive); s.show_jumps(document_body(t).height); return }
+        if name == "nearback" { s.hit_ex(name, interactive); s.nearby_back(now); return }
+        if line_address(name) is .Some(line) { s.hit_ex("#address", interactive); s.address_jump(line); return }
         if name.is_empty() { return }
     }
     if move marrow.windows.parse_command(draft) is .Some(command) {
-        s.window_command(command, document_body(t), now)
+        s.hit_ex(name, interactive)
+        s.ex_window(command, document_body(t), now, coach && !name.ends_with("!"))
     } else { s.notify("Web documents are read-only", now) }
 }

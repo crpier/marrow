@@ -18,6 +18,52 @@ test "display j and k replay as editing commands while operator and arrow motion
     assert e.text() == "end"
 }
 
+test "macro pages replay at the new wrap width and screen operators reuse the line distance" {
+    let rows = DisplayInput { space: marrow.display_rows.Space { width: 3 } }
+    let e = Editor.new("abcdefghijklmnop\nsecond\nthird\nlast")
+    display_keys(mut e, rows, "qa2")
+    e.display_page(rows, true, 2)
+    assert e.cursor() == 6
+    display_keys(mut e, rows, "q0")
+    let wider = DisplayInput { space: marrow.display_rows.Space { width: 4 } }
+    display_keys(mut e, wider, "@a")
+    assert e.cursor() == 8 && e.pending().is_empty()
+    e.visual_keys("0@a")
+    assert e.cursor() == 24
+    e.visual_keys("ggqbd")
+    assert e.handle_screen_operator(1, .Text("M"))
+    e.visual_keys("q")
+    assert e.text() == "third\nlast"
+    e.visual_keys("u2G@b")
+    assert e.text() == "abcdefghijklmnop\nlast" && e.macro_error().is_none()
+    e.visual_keys("G@b")
+    assert e.text() == "abcdefghijklmnop\nlast" && e.macro_error() is .Some(.Refused)
+}
+
+test "macro screen motions replay relative to the caret across wrap settings" {
+    let rows = DisplayInput { space: marrow.display_rows.Space { width: 3 } }
+    let e = Editor.new("abcdefghijkl\n  second\n third\nfourth")
+    let scratch = ""
+    let target = marrow.display_rows.forward(e.source(), rows.space, marrow.display_rows.first(e.source(), 0), 2, .None, mut scratch)
+    display_keys(mut e, rows, "qa")
+    e.display_jump(rows, target)
+    display_keys(mut e, rows, "q")
+    assert e.cursor() == 6
+    let wider = DisplayInput { space: marrow.display_rows.Space { width: 4 } }
+    display_keys(mut e, wider, "0@a")
+    assert e.cursor() == 8
+    e.visual_keys("0@a")
+    assert e.cursor() == 23
+    e.visual_keys("qb")
+    e.viewport_move(1, true)
+    e.visual_keys("qG@b")
+    assert e.cursor() == 23 && e.macro_error().is_none()
+    e.visual_keys("ggqc2")
+    e.viewport_move(2, false)
+    e.visual_keys("qgg@c")
+    assert e.cursor() == 22 && e.pending().is_empty()
+}
+
 test "display column survives plain Visual entry but not a horizontal move" {
     let rows = DisplayInput { space: marrow.display_rows.Space { width: 6 } }
     let e = Editor.new("abcdef\nx\n0123456789")
@@ -28,4 +74,74 @@ test "display column survives plain Visual entry but not a horizontal move" {
     assert e.text()[e.cursor()..e.cursor() + 1] == "x"
     display_keys(mut e, rows, "k")
     assert e.text()[e.cursor()..e.cursor() + 1] == "d"
+}
+
+test "screen operators consume parsed counts and registers and dot retains only a relative line motion" {
+    let e = Editor.new("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\n")
+    let rows = DisplayInput { space: marrow.display_rows.Space { width: 10 } }
+    display_keys(mut e, rows, "4G\"a2d2")
+    assert e.screen_operator_count() == .Some(4)
+    assert e.handle_screen_operator(1)
+    assert e.text() == "a\r\ne\r\nf\r\ng\r\n"
+    assert e.pending() == ""
+    assert e.registers.lookup('a') is .Some(value) && value.kind == .Linewise && value.text == "b\nc\nd\n"
+    display_keys(mut e, rows, "3G.")
+    // From the new caret, repeat the two-line backward distance (three lines inclusive).
+    assert e.text() == "g\r\n"
+    display_keys(mut e, rows, "u")
+    assert e.text() == "a\r\ne\r\nf\r\ng\r\n"
+}
+
+test "a screen Change and its Insert body are a single undoable edit" {
+    let e = Editor.new("a\r\nb\r\nc\r\nd\r\n")
+    let rows = DisplayInput { space: marrow.display_rows.Space { width: 10 } }
+    display_keys(mut e, rows, "2Gc")
+    assert e.handle_screen_operator(2)
+    assert e.text() == "a\r\n\r\nd\r\n"
+    assert e.mode() == .Insert && !e.discarding_insert_body()
+    display_keys(mut e, rows, "new")
+    assert e.handle(.Escape)
+    assert e.text() == "a\r\nnew\r\nd\r\n"
+    display_keys(mut e, rows, "u")
+    assert e.text() == "a\r\nb\r\nc\r\nd\r\n"
+}
+
+test "screen operators don't claim find or surround suffixes and protect refused Changes" {
+    let e = Editor.new("first H\nsecond\n")
+    let rows = DisplayInput { space: marrow.display_rows.Space { width: 10 } }
+    display_keys(mut e, rows, "df")
+    assert e.screen_operator_count().is_none()
+    display_keys(mut e, rows, "Hys")
+    assert e.text() == "\nsecond\n"
+    assert e.screen_operator_count().is_none()
+    assert e.handle(.Cancel)
+    display_keys(mut e, rows, "10001c")
+    assert e.screen_operator_count() == .Some(10_001)
+    assert e.handle_screen_operator(0)
+    assert e.mode() == .Insert && e.discarding_insert_body()
+    display_keys(mut e, rows, "body")
+    assert e.text() == "\nsecond\n"
+    assert e.handle(.Cancel)
+    assert e.mode() == .Normal
+}
+
+test "viewport moves preserve the logical goal, selection and text revision" {
+    let original = "  ab界cd\r\nx\r\n\t   e\u{301}fg\r\n"
+    let e = Editor.new(original.clone())
+    let rows = DisplayInput { space: marrow.display_rows.Space { width: 3 } }
+    display_keys(mut e, rows, "5lv")
+    let at = e.cursor()
+    let revision = e.text_revision()
+    assert e.source().column_at(0, at) == 6
+    e.viewport_move(0, false)
+    assert e.cursor() == at
+    e.viewport_move(1, false)
+    e.viewport_move(0, false)
+    assert e.cursor() == at
+    e.viewport_move(2, true)
+    assert e.mode() == .Visual(.Characterwise)
+    assert e.visual_endpoints() is .Some(span) && span.start == at
+    assert e.source().column_at(e.source().row_start(e.cursor()), e.cursor()) == 5
+    assert e.source().next(e.cursor()) - e.cursor() == 3
+    assert e.text_revision() == revision && e.text() == original
 }

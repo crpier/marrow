@@ -201,13 +201,16 @@ fn File.check_stat(file: File, st: std.sys.Stat) -> std.sys.Stat fails { Error }
     st
 }
 
-fn File.read(file: File, observed: std.sys.Stat) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+fn File.read(file: File, observed: std.sys.Stat) -> marrow.files.File needs { std.sys.Fs, std.os.Libc } fails { Error } {
     if !std.os.linux() { fail Error { message: "Safe Explorer file reads require Linux procfs" } }
     try {
         let fd = file.pin()?
         defer std.os.close_quiet(move fd)
-        try { marrow.files.read_pinned_file(fd, file.path(), observed, READ_LIMIT)? }
-        catch { e => fail Error { message: e.message() } }
+        try {
+            let path = file.path()
+            let source = marrow.files.checked_source(path, observed)?
+            let text = marrow.files.read_pinned_file(fd, path, observed, READ_LIMIT)?
+            source.capture(move text)?
+        } catch { e => fail Error { message: e.message() } }
     } catch { std.os.Errno { .. } => fail path_error(), _ => ? }
-
 }

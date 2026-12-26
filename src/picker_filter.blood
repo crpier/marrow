@@ -24,16 +24,18 @@ fn Picker.refilter(mut p: Picker, narrow: bool) {
     p.filter_problem = ""
     let mode = p.filter
     let query = p.drafts[draft_slot(mode)]
+    let keymaps = p.active is .Some(.Keymaps(_, _))
     try {
         if query.is_empty() { source_order(mut p.matches, p.rows.len()) }
         else {
             match mode {
                 .Fuzzy => fuzzy_rows(p.rows, p.search_bytes, query, narrow, mut p.ranks, mut p.matches)?,
                 .Regex => regex_rows(p.rows, query, mut p.matches)?,
-                .Exact => exact_rows(p.rows, query, narrow, mut p.matches)?,
+                .Exact => exact_rows(p.rows, query, narrow && !keymaps, mut p.matches)?,
             }
         }
     } catch { Error { message } => { p.matches.clear(); p.filter_problem = message.clone() } }
+    if keymaps && !query.is_empty() && mode != .Regex { p.rank_keymap_actions(query) }
     p.rank_marks()
 }
 
@@ -244,10 +246,12 @@ fn Picker.restore_anchors(mut p: Picker) {
     p.first = std.num.min(first ?? 0, p.cursor)
     p.rank_marks()
     if missing || saved.check {
-        p.source_problem = "Results changed; check selection and marks"
+        p.source_problem = if p.active is .Some(.Projects(_)) { "Results changed; check project selection" }
+            else { "Results changed; check selection and marks" }
         // A dismissed fallback is not a new confirmed selection. Preserve the
         // warning across another sr, but never resurrect missing marks.
-        p.anchor_check = p.active is .Some(.MarkdownHeadings(_) | .Quickfix | .Diagnostics)
+        p.anchor_check = saved.check || saved.selected is .Some(.Terminal(_)) ||
+            p.active is .Some(.Explorations(_) | .MarkdownHeadings(_) | .Quickfix | .Diagnostics | .Bookmarks(_) | .Projects(_) | .Branches(_))
     }
 }
 
@@ -261,7 +265,7 @@ fn ranked_identity(p: Picker, target: Option<Target>) -> Option<u64> {
 fn unique_id(rows: Vec<Candidate>, target: Target) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..rows.len() {
-        if same_identity(rows[i].target, target) {
+        if !rows[i].anchor_missing && same_identity(rows[i].target, target) {
             if found.is_some() { return .None }
             found = .Some(i)
         }

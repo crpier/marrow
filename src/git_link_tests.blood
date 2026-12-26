@@ -1,0 +1,101 @@
+namespace marrow.git
+
+fn link_refusal(reason: str, result: Result<str, Error>) -> bool {
+    result is .Err(err) && err.message.contains(reason)
+}
+
+fn link_upstream(dir: str, url: str, branch: str) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    fixture_git(dir, ["remote", "add", "fork", url.clone()])?
+    fixture_git(dir, ["update-ref", "refs/remotes/fork/$branch", "HEAD"])?
+    fixture_git(dir, ["branch", "--set-upstream-to=fork/$branch"])?
+}
+
+test "git copylink uses the configured remote and matches only whole rows at the original line numbers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-git-copylink")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.sys.Fs.resolve(temp.path())?
+        let name = "[β] 100%#.txt"
+        let path = std.path.join(dir, name)
+        let body = "first\r\nα界 \r\n\r\nlast\r"
+        init(dir)?
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+        fixture_git(dir, ["--literal-pathspecs", "add", "--", name.clone()])?
+        commit_fixture(dir, "link snapshot")?
+        link_upstream(dir, "ssh://git@GitHub.com:22/team/project.git/", "review/tøpic#yes")?
+        let generation = std.sync.Atomic.new(2u64)
+        let base = "https://github.com/team/project/blob/review/t%C3%B8pic%23yes/%5B%CE%B2%5D%20100%25%23.txt"
+        assert github_link(path, .None, generation, 2)? == base
+        assert github_link(path, .Some(LinkLines { first: 1, last: 2, text: "α界 \n\n" }), generation, 2)? == "$base#L2-L3"
+        assert github_link(path, .Some(LinkLines { first: 1, last: 1, text: "α界 " }), generation, 2)? == "$base#L2"
+        let same_text_wrong_line = LinkLines { first: 0, last: 0, text: "α界 \n" }
+        let trimmed_space = LinkLines { first: 1, last: 1, text: "α界\r\n" }
+        let bare_cr = LinkLines { first: 3, last: 3, text: "last" }
+        for selected in [same_text_wrong_line, trimmed_space, bare_cr] {
+            assert link_refusal("Selected lines do not match", try github_link(path, .Some(selected.clone()), generation, 2))
+        }
+        assert link_refusal("canceled", try github_link(path, .None, generation, 1))
+        assert std.sys.Fs.read_text(path)? == body
+    }
+}
+
+test "git copylink refuses untrusted remotes, missing upstreams, unavailable files and nonregular paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-git-copylink-refusal")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.sys.Fs.resolve(temp.path())?
+        let name = "file"
+        let path = std.path.join(dir, name)
+        let link = std.path.join(dir, "local-link")
+        init(dir)?
+        std.sys.Fs.write(path, std.bytes.of_str("a\n"))?
+        std.sys.Fs.symlink(name, link)?
+        fixture_git(dir, ["add", "--", "."])?
+        commit_fixture(dir, "link snapshot")?
+        let generation = std.sync.Atomic.new(0u64)
+        assert link_refusal("No configured", try github_link(path, .None, generation, 0))
+        link_upstream(dir, "https://github.com/team/repo.git", "main")?
+        let other = std.path.join(dir, "local-only")
+        std.sys.Fs.write(other, std.bytes.of_str("untracked\n"))?
+        assert link_refusal("not a regular file on", try github_link(other, .None, generation, 0))
+        assert link_refusal("regular local file", try github_link(link, .None, generation, 0))
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.write(link, std.bytes.of_str("regular on disk\n"))?
+        assert link_refusal("not a regular file on", try github_link(link, .None, generation, 0))
+        for url in ["https://ghp_private@github.com/team/repo", "https://github.com.evil/team/repo",
+            "https://github.com/team/repo?token=private", "ssh://alice@github.com/team/repo", "https://github.com/team/.."] {
+            fixture_git(dir, ["remote", "set-url", "fork", url.clone()])?
+            let response = try github_link(path, .None, generation, 0)
+            assert response is .Err(err) && err.message == "Upstream remote is not a trusted github.com URL"
+        }
+        fixture_git(dir, ["remote", "set-url", "fork", "https://github.com/team/repo"])?
+        fixture_git(dir, ["config", "url.https://github.com/other/.insteadOf", "https://github.com/team/"])?
+        assert link_refusal("not a trusted github.com URL", try github_link(path, .None, generation, 0))
+        fixture_git(dir, ["update-ref", "-d", "refs/remotes/fork/main"])?
+        assert link_refusal("not available locally", try github_link(path, .None, generation, 0))
+    }
+}
+
+test "git copylink bounds upstream reads only when checking Visual lines" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-git-copylink-limit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.sys.Fs.resolve(temp.path())?
+        let path = std.path.join(dir, "file")
+        init(dir)?
+        let boundary = "a\n${std.text.repeat("x", TEXT_LIMIT - 2)}"
+        std.sys.Fs.write(path, std.bytes.of_str(boundary))?
+        fixture_git(dir, ["add", "--", "file"])?
+        commit_fixture(dir, "at limit")?
+        link_upstream(dir, "git@github.com:team/repo.git", "main")?
+        let generation = std.sync.Atomic.new(0u64)
+        let range = LinkLines { first: 0, last: 0, text: "a\n" }
+        assert github_link(path, .Some(range.clone()), generation, 0)?.ends_with("/file#L1")
+        std.sys.Fs.write(path, std.bytes.of_str("$boundary\n"))?
+        fixture_git(dir, ["add", "--", "file"])?
+        commit_fixture(dir, "over limit")?
+        fixture_git(dir, ["update-ref", "refs/remotes/fork/main", "HEAD"])?
+        assert github_link(path, .None, generation, 0)?.ends_with("/file")
+        assert link_refusal("exceeds 1 MiB", try github_link(path, .Some(range.clone()), generation, 0))
+    }
+}

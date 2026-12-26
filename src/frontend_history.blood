@@ -1,0 +1,201 @@
+namespace marrow.frontend
+
+struct HistoryBrowser {
+    pane: marrow.layout.PaneId,
+    buffer: marrow.buffers.Id,
+    generation: u64,
+    current: u64,
+    saved: u64,
+    count: u64,
+    selected: u64,
+    first: u64 = 0,
+    shown: bool = false,
+    previewed: bool = false,
+    difference: Option<marrow.history.Difference> = .None,
+}
+
+fn Session.ordinary_document(s: Session) -> bool {
+    if s.pi_tab() || s.workspace.quickfix().focused || s.active_diff().is_some() { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    !buffer.pi_private() && !buffer.read_only()
+}
+
+fn Session.history_buffer(s: Session, browser: HistoryBrowser) -> Option<view marrow.buffers.Buffer> from s {
+    if s.active.pane != browser.pane || s.active.id != browser.buffer || !s.ordinary_document() { return .None }
+    let buffer = s.buffers.get(browser.buffer)?
+    let editor = buffer.editor()
+    let tree = editor.history()
+    if buffer.revision() != browser.generation || editor.mode() != .Normal || !editor.pending().is_empty() ||
+        editor.recording_macro().is_some() || tree.current_id() != browser.current || tree.saved_id() != browser.saved ||
+        tree.len() != browser.count || browser.selected >= browser.count { return .None }
+    .Some(buffer)
+}
+
+fn Session.open_history(mut s: Session, terminal_focused: bool, now: u64) -> bool {
+    if terminal_focused || !s.ordinary_document() {
+        s.recall_notice(":history needs a focused file or scratch pane", now)
+        return false
+    }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    let editor = buffer.editor()
+    if editor.mode() != .Normal || !editor.pending().is_empty() || editor.recording_macro().is_some() {
+        s.recall_notice(":history needs idle Normal mode", now)
+        return false
+    }
+    let tree = editor.history()
+    let selected = tree.current_id()
+    s.history = .Some(HistoryBrowser { pane: s.active.pane, buffer: s.active.id, generation: buffer.revision(),
+        current: selected, selected, saved: tree.saved_id(), count: tree.len() })
+    s.navigation.fence = true
+    true
+}
+
+fn Session.history_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) {
+    let .Key { code, mods, kind, .. } = event else { return }
+    if kind == terminal.KEY_RELEASE { return }
+    if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
+        s.hit_key(.History, code, mods)
+        s.close_history(code)
+        return
+    }
+    let .Some(browser) = move s.history.take() else { return }
+    let source: Option<view marrow.buffers.Buffer> = if t.jobs.focused().is_none() { s.history_buffer(browser) } else { .None }
+    let .Some(buffer) = source else {
+        s.close_history(code)
+        s.recall_notice("History source changed; reopen :history", now)
+        return
+    }
+    if !no_modifier(mods) { s.history = .Some(move browser); return }
+    if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS && browser.shown {
+        let before = buffer.editor().text_revision()
+        let selected = browser.selected
+        s.hit_key(.History, code, mods)
+        s.close_history(code)
+        if selected == browser.current { return }
+        if !s.buffers.visit_revision(browser.buffer, selected) {
+            s.recall_notice("Could not visit undo revision", now)
+            return
+        }
+        s.finish_external_edit(before, now)
+        s.park_document()
+        return
+    }
+    let selected = match code {
+        key if key == 'j' || key == terminal.KEY_DOWN => std.num.min(browser.selected + 1, browser.count - 1),
+        key if key == 'k' || key == terminal.KEY_UP => browser.selected - std.num.min(1, browser.selected),
+        key if key == terminal.KEY_HOME => 0u64,
+        key if key == terminal.KEY_END => browser.count - 1,
+        _ => browser.selected,
+    }
+    if code is 'j' | 'k' || code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_HOME || code == terminal.KEY_END {
+        s.hit_key(.History, code, mods)
+    }
+    if selected != browser.selected {
+        browser.selected = selected
+        browser.shown = false
+        browser.previewed = false
+        browser.difference = .None
+    }
+    s.history = .Some(move browser)
+}
+
+fn Session.close_history(mut s: Session, code: u32) {
+    s.history = .None
+    s.consumed_suffix = .Some(code)
+    s.navigation.fence = true
+}
+
+fn Session.invalidate_history_frame(mut s: Session) {
+    if move s.history.take() is .Some(browser) {
+        browser.shown = false
+        s.history = .Some(move browser)
+    }
+}
+
+fn Session.paint_history(mut s: Session, mut grid: terminal.Grid, area: marrow.layout.Area) {
+    let .Some(browser) = move s.history.take() else { return }
+    let .Some(buffer) = s.history_buffer(browser) else {
+        browser.shown = false
+        s.history = .Some(move browser)
+        return
+    }
+    if area.width == 0 || area.height == 0 {
+        browser.shown = false
+        s.history = .Some(move browser)
+        return
+    }
+    let theme = s.theme
+    let normal = terminal.style_fg_bg(row_color(theme.overlay_foreground), row_color(theme.overlay_background))
+    let accent = terminal.style_fg_bg(row_color(theme.overlay_foreground), row_color(theme.picker_selection))
+    accent.attr = terminal.ATTR_BOLD
+    let muted = terminal.style_fg_bg(row_color(theme.overlay_muted), row_color(theme.overlay_background))
+    let clip = terminal.rect(area.x, area.y, area.width, area.height)
+    terminal.push_clip(mut grid, clip)
+    defer { terminal.pop_clip(mut grid) }
+    terminal.clear_rect(mut grid, clip, normal)
+    let preview = if area.height >= 5 { 3u64 } else if area.height >= 3 { 2u64 } else { 0u64 }
+    let page = area.height - preview
+    browser.first = std.num.min(browser.first, browser.count - std.num.min(browser.count, page))
+    if browser.selected < browser.first { browser.first = browser.selected }
+    if browser.selected - browser.first >= page { browser.first = browser.selected - page + 1 }
+    let tree = buffer.editor().history()
+    for i in 0..std.num.min(page, browser.count - browser.first) {
+        let id = browser.first + i
+        let .Some(entry) = tree.entry(id) else { break }
+        let row = area.y + i
+        let ink = if id == browser.selected { accent } else { normal }
+        if id == browser.selected { terminal.clear_rect(mut grid, terminal.rect(area.x, row, area.width, 1), ink) }
+        let label = history_row(entry, area.width, history_inline(tree.excerpt(id)))
+        let _ = terminal.put_str_fit(mut grid, area.x, row, area.width, label, ink, .Right)
+    }
+    if preview != 0 {
+        if !browser.previewed {
+            browser.difference = buffer.editor().history_difference(browser.selected)
+            browser.previewed = true
+        }
+        let y = area.y + page
+        if browser.difference is .Some(diff) {
+            let target = browser.selected
+            if preview == 3 {
+                let _ = terminal.put_str_fit(mut grid, area.x, y, area.width, "#${diff.from} → #$target", muted, .Right)
+            }
+            let y = area.y + area.height - 2
+            if diff.removed.is_empty() && diff.added.is_empty() {
+                let _ = terminal.put_str_fit(mut grid, area.x, y, area.width, "No text difference", muted, .Right)
+            } else {
+                history_preview_line(mut grid, area, y, '-', diff.removed, theme.git.deleted, theme.overlay_background)
+                history_preview_line(mut grid, area, y + 1, '+', diff.added, theme.git.added, theme.overlay_background)
+            }
+        } else {
+            let _ = terminal.put_str_fit(mut grid, area.x, y, area.width, "Change too large to preview", muted, .Right)
+        }
+    }
+    browser.shown = area.width >= ("#${browser.selected}".len())
+    s.history = .Some(move browser)
+}
+
+priv fn history_row(entry: marrow.history.Entry, width: u64, excerpt: str) -> str {
+    let id = entry.id
+    let parent = if entry.parent is .Some(p) { if width < 32 { "←$p" } else { " from #$p" } } else { " root" }
+    let child = if entry.preferred_child is .Some(c) { if width < 32 { "→$c" } else { " → #$c" } } else { "" }
+    if width < 32 {
+        let mark = if entry.current && entry.saved { " C/S" } else if entry.current { " C" } else if entry.saved { " S" } else { "" }
+        return "#$id$mark$parent$child  $excerpt"
+    }
+    let mark = if entry.current && entry.saved { " current, saved" } else if entry.current { " current" } else if entry.saved { " saved" } else { "" }
+    "#$id$parent$child$mark  $excerpt"
+}
+
+priv fn history_preview_line(mut grid: terminal.Grid, area: marrow.layout.Area, y: u64, sign: u32, text: str,
+    fg: marrow.theme.ThemeColor, bg: marrow.theme.ThemeColor)
+{
+    if text.is_empty() { return }
+    let ink = terminal.style_fg_bg(row_color(fg), row_color(bg))
+    let prefix = std.text.from_scalar(sign)
+    let excerpt = history_inline(text)
+    let _ = terminal.put_str_fit(mut grid, area.x, y, area.width, "$prefix $excerpt", ink, .Right)
+}
+
+priv fn history_inline(text: str) -> str {
+    terminal.sanitize_visible(text.replace("\r\n", "\n").replace("\n", "↵").replace("\t", "→"))
+}

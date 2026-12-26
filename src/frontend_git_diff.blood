@@ -4,7 +4,8 @@ namespace marrow.frontend
 enum DiffLayout { Auto, Unified, Split }
 
 @derive(Copy)
-struct DiffOptions { here: bool = false, layout: DiffLayout = .Auto, show_list: bool = true, staged: bool = false }
+struct DiffOptions { here: bool = false, layout: DiffLayout = .Auto, show_list: bool = true, staged: bool = false,
+    hierarchy: bool = false, explore: bool = false }
 
 struct DiffView {
     pane: marrow.layout.PaneId,
@@ -25,6 +26,7 @@ struct DiffSnapshot {
 }
 
 struct DiffUi {
+    hunk: Option<HunkReader> = .None,
     views: Vec<DiffView> = [],
     snapshots: Vec<DiffSnapshot> = [],
     queued: Option<GitJob> = .None,
@@ -35,6 +37,8 @@ struct DiffUi {
 }
 
 struct DiffOpen {
+    stage: u8 = 0,
+    renamed_from: str = "",
     path: str,
     root: str = "",
     live: Option<str>,
@@ -44,6 +48,17 @@ struct DiffOpen {
     epoch: u64,
     options: DiffOptions,
     switching: bool = false,
+}
+
+enum OpenedReview { Working(marrow.git.ReviewFile), Snapshot(marrow.git.Inspection, StagedProjection) }
+
+fn open_review(request: DiffOpen) -> OpenedReview
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.git.Error }
+{
+    match move marrow.git.review_file(request.path, request.root, request.live, request.stage, request.renamed_from)? {
+        .Working(file) => .Working(move file),
+        .Snapshot(info, patch) => .Snapshot(move info, staged_projection(move patch)),
+    }
 }
 
 fn Session.diff_view(s: Session, pane: marrow.layout.PaneId, id: marrow.buffers.Id) -> Option<u64> {
@@ -93,46 +108,89 @@ fn DiffUi.set_patch(mut d: DiffUi, id: marrow.buffers.Id, revision: u64, move pa
     d.snapshots.push(DiffSnapshot { id, revision, patch })
 }
 
-fn Session.git_diff_command(mut s: Session, name: str, args: str, launch: str, now: u64) -> Option<bool> {
+fn Session.git_diff_command(mut s: Session, name: str, args: str, launch: str, now: u64, coach: bool = false) -> Option<bool> {
+    if name is "diffbase" | "diffours" | "difftheirs" {
+        if !args.trim_view().is_empty() || !(s.active_diff() is .Some(i) && s.diff.views[i].staged_rows is .Some(rows) &&
+            rows.inspection is .Some(info) && info.stage != 0) {
+            s.recall_notice("Use :diffbase, :diffours or :difftheirs in a conflict comparison", now)
+            return .Some(false)
+        }
+        let .Some(i) = s.active_diff() else { return .Some(false) }
+        let path = s.diff.views[i].path.clone()
+        let root = s.diff.views[i].root.clone()
+        let stage: u8 = if name == "diffbase" { 1 } else if name == "diffours" { 2 } else { 3 }
+        s.queue_diff_open(move path, move root, DiffOptions {}, true, now, stage)
+        return .Some(true)
+    }
     if name == "gitdiffrefresh" {
-        if !args.trim_view().is_empty() { s.notify(":gitdiffrefresh takes no arguments", now); return .Some(false) }
+        if !args.trim_view().is_empty() { s.recall_notice(":gitdiffrefresh takes no arguments", now); return .Some(false) }
         s.refresh_diff_list(now)
         return .Some(true)
     }
     let all = name == "gitdiffall"
     if !all && name != "gitdiff" { return .None }
     let options = DiffOptions {}
+    let revision = ""
     let tree_flag = false
     for word in std.text.words_views(args) {
         if word == "--here" && !options.here { options.here = true }
         else if word == "--unified" && options.layout is .Auto { options.layout = .Unified }
         else if word == "--side-by-side" && options.layout is .Auto { options.layout = .Split }
         else if word == "--staged" && all && !options.staged { options.staged = true }
-        else if (word == "--no-tree" || word == "--tree") && all && !tree_flag {
+        else if word.starts_with("--commit=") && word.len() > 9 && all && !options.staged && !word.contains("..") {
+            options.staged = true
+            let value: view str = word[9..word.len()]
+            revision = value.to_owned()
+        }
+        else if word.starts_with("--range=") && word.contains("..") && all && !options.staged {
+            options.staged = true
+            let value: view str = word[8..word.len()]
+            revision = value.to_owned()
+        }
+        else if (word == "--no-tree" || word == "--tree") && !tree_flag {
             options.show_list = word == "--tree"
+            options.hierarchy = !all && options.show_list
             tree_flag = true
         }
-        else { s.notify("Unsupported Git diff option: $word", now); return .Some(false) }
+        else { s.report_notice("Unsupported Git diff option: $word", "Unsupported Git diff option", now); return .Some(false) }
     }
     if !all && s.active_diff() is .Some(i) {
         s.diff.views[i].layout = options.layout
+        if tree_flag {
+            if move s.diff.views[i].list.take() is .Some(list) {
+                list.visible = options.show_list
+                list.focused = false
+                s.diff.views[i].list = .Some(move list)
+            } else if options.hierarchy {
+                let path = s.diff.views[i].path.clone()
+                s.scan_diff_list(path, launch, options, true, now)
+            }
+        }
         if s.diff.views[i].staged_rows.is_none() { s.git.probe = true }
         return .Some(true)
     }
     if options.here && s.active_diff().is_some() {
-        s.notify("Close this Git diff before opening another in place", now)
+        s.recall_notice("Close this Git diff before opening another in place", now)
         return .Some(true)
     }
-    if !options.here && !s.workspace.can_add_tab() { s.notify("No more tabs can be opened", now); return .Some(true) }
+    if !options.here && !s.workspace.can_add_tab() { s.recall_notice("No more tabs can be opened", now); return .Some(true) }
     let path = if s.buffers.get(s.active.id) is .Some(b) { b.path().to_owned() } else { "" }
-    if all { s.scan_diff_list(path, launch, options, false, now) }
-    else if path.is_empty() { s.notify("Git diff requires a named text file up to 1 MiB", now) }
+    if options.hierarchy && path.is_empty() {
+        s.recall_notice("Git diff requires a named text file up to 1 MiB", now)
+        return .Some(false)
+    }
+    if all || options.hierarchy {
+        s.scan_diff_list(path, launch, options, false, now, move revision)
+        if coach && args.trim_view().is_empty() && s.diff.queued is .Some(.ScanDiff { .. }) {
+            s.coaching.deferred = .Some(.Changes)
+        }
+    } else if path.is_empty() { s.recall_notice("Git diff requires a named text file up to 1 MiB", now) }
     else { s.queue_diff_open(move path, "", options, false, now) }
     .Some(true)
 }
 
 fn Session.queue_diff_open(mut s: Session, move path: str, move root: str, options: DiffOptions,
-    switching: bool, now: u64)
+    switching: bool, now: u64, stage: u8 = 0, move renamed_from: str = "")
 {
     let target = s.buffers.by_path(path)
     let live: Option<str> = .None
@@ -140,14 +198,14 @@ fn Session.queue_diff_open(mut s: Session, move path: str, move root: str, optio
     if target is .Some(id) && s.buffers.get(id) is .Some(buffer) {
         if buffer.editor().source().len() > marrow.git.LIVE_LIMIT {
             s.cancel_diff()
-            s.notify("Git diff requires a text file up to 1 MiB", now)
+            s.recall_notice("Git diff requires a text file up to 1 MiB", now)
             return
         }
         revision = buffer.revision()
         live = .Some(buffer.editor().text())
     }
     s.begin_diff_load()
-    s.diff.queued = .Some(.OpenDiff(DiffOpen { path, root, live, target, revision, switching,
+    s.diff.queued = .Some(.OpenDiff(DiffOpen { path, root, live, target, revision, switching, stage, renamed_from,
         origin: s.picker_origin(), epoch: s.diff.epoch, options }))
     s.notify("Opening Git diff…", now)
 }
@@ -172,33 +230,52 @@ fn Session.diff_pending_input(mut s: Session, event: terminal.Event, now: u64) -
     if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
         s.cancel_diff()
         s.diff.draining = true
-        s.notify("Git diff canceled", now)
+        s.recall_notice("Git diff canceled", now)
     }
     true
 }
 
 fn Session.finish_diff_open(mut s: Session, move request: DiffOpen,
-    move result: Result<marrow.git.ReviewFile, marrow.git.Error>, now: u64) needs { std.sys.Fs }
+    move result: Result<OpenedReview, marrow.git.Error>, now: u64) needs { std.sys.Fs }
 {
     if !s.diff.pending || request.epoch != s.diff.epoch { return }
     let initial = s.diff.initial.take()
+    let changes = initial.is_some()
     s.diff.pending = false
     let DiffOpen { path, origin, options, target, revision, switching, .. } = move request
-    if origin != s.picker_origin() { s.notify("Git diff target changed", now); return }
+    if origin != s.picker_origin() { s.recall_notice("Git diff target changed", now); return }
     let file = match move result {
-        .Ok(file) => move file,
-        .Err(err) => { s.notify("Git diff: ${safe_inspection_text(err.message, false)}", now); return },
+        .Ok(.Working(file)) => move file,
+        .Ok(.Snapshot(info, patch)) => {
+            try { info.validate(path)? } catch { err => { s.notify(err.message, now); return } }
+            if target != s.buffers.by_path(path) || (target is .Some(id) &&
+                !(s.buffers.get(id) is .Some(b) && b.revision() == revision)) {
+                s.recall_notice("Git diff buffer changed during open", now)
+                return
+            }
+            let root = info.root.clone()
+            patch.rows.inspection = .Some(move info)
+            let list = if switching && s.active_diff() is .Some(i) { s.diff.views[i].list.take() } else { move initial }
+            if move list.take() is .Some(paths) {
+                paths.select_path(path)
+                paths.focused = false
+                list = .Some(move paths)
+            }
+            s.publish_snapshot(move root, move path, options, move list, move patch, switching, false, now)
+            return
+        },
+        .Err(err) => { s.report_notice("Git diff: ${safe_inspection_text(err.message, false)}", "Git diff failed · :health git", now); return },
     }
     try { file.validate(path)? } catch { err => { s.notify(err.message, now); return } }
     let id = if target is .Some(id) {
         if !(s.buffers.get(id) is .Some(b) && b.path() == path && b.revision() == revision) {
-            s.notify("Git diff buffer changed during open", now)
+            s.recall_notice("Git diff buffer changed during open", now)
             return
         }
         id
     } else {
         let id = try { s.buffers.open_review(path, file.stamp.disk)? } catch {
-            e => { s.notify("Git diff: ${safe_inspection_text(e.message(), false)}", now); return },
+            e => { s.report_notice("Git diff: ${safe_inspection_text(e.message(), false)}", "Cannot open Git diff", now); return },
         }
         try { file.validate(path)? } catch {
             err => {
@@ -212,11 +289,18 @@ fn Session.finish_diff_open(mut s: Session, move request: DiffOpen,
     }
     let .Some(buffer) = s.buffers.get(id) else { return }
     let revision = buffer.revision()
+    let opened_path = path.clone()
     s.prepare_workspace()
     let visit = if id == s.active.id { s.workspace.active().current } else { s.resumed_visit(id) }
     if switching {
         let .Some(i) = s.active_diff() else { return }
         s.workspace.review_visit(visit, false)
+        if s.diff.views[i].staged_rows.is_some() {
+            let old = s.diff.views[i].id
+            s.workspace.forget_review_item(old)
+            s.release_buffer(old, false)
+            s.diff.views[i].staged_rows = .None
+        }
         if move s.diff.views[i].list.take() is .Some(list) {
             list.select_path(path)
             list.focused = false
@@ -240,28 +324,36 @@ fn Session.finish_diff_open(mut s: Session, move request: DiffOpen,
         s.diff.views.push(DiffView { pane: s.workspace.active().id, id, path: move path, root: move file.root,
             layout: options.layout, return_tab, list: move initial })
     }
-    s.diff.set_patch(id, revision, .Some(move file.patch))
+    s.update_diff_patch(id, opened_path, revision, .Some(move file.patch))
     s.activate_document()
     s.prune_diffs()
     s.notify("", now)
+    s.finish_review_visit(now)
+    if options.explore { s.scan_review_visits(.None, now) }
+    if changes && !switching { s.coaching.finish(.Changes, now) }
 }
 
 fn Session.update_diff_patch(mut s: Session, id: marrow.buffers.Id, path: str, revision: u64, move patch: Option<marrow.git.ReviewPatch>) {
     if !s.diff.follows(id) || !(s.buffers.get(id) is .Some(b) && b.path() == path && b.revision() == revision) { return }
     if patch is .Some(current) {
         for v in mut s.diff.views {
-            if v.id == id && v.path == path && move v.list.take() is .Some(list) {
-                list.update_path(v.root, path, !current.blocks.is_empty())
+            if v.id == id && v.path == path && v.rename_source() == current.renamed_from && move v.list.take() is .Some(list) {
+                list.update_path(v.root, path, current)
                 v.list = .Some(move list)
             }
         }
     }
     s.diff.set_patch(id, revision, move patch)
+    if s.explore.current is .Some(i) && !s.explore.book.sets[i].review.is_empty() &&
+        s.explore.book.sets[i].index(path) is .Some(j) {
+        s.explore.book.sets[i].files[j].live = .None
+    }
 }
 
-fn DiffUi.paint(d: DiffUi, id: marrow.buffers.Id, revision: u64, split: bool) -> Option<marrow.view.DiffPaint> from { d } {
+fn DiffUi.paint(d: DiffUi, id: marrow.buffers.Id, revision: u64, split: bool, renamed_from: str) -> Option<marrow.view.DiffPaint> from { d } {
     for i in 0..d.snapshots.len() {
-        if d.snapshots[i].id == id && d.snapshots[i].revision == revision && d.snapshots[i].patch is .Some(patch) {
+        if d.snapshots[i].id == id && d.snapshots[i].revision == revision && d.snapshots[i].patch is .Some(patch) &&
+            patch.renamed_from == renamed_from {
             return .Some(marrow.view.DiffPaint { patch, split })
         }
     }
@@ -286,7 +378,7 @@ fn Session.diff_screen_motion(mut s: Session, code: u32, count: u64, body: marro
     let lines = text.line_count()
     let top = s.active.viewport.top_line()
     let row = std.num.min(lines - 1, top + wanted)
-    if s.diff.paint(s.active.id, b.revision(), review_split(view.layout, width)) is .Some(paint) {
+    if s.diff.paint(s.active.id, b.revision(), review_split(view.layout, width), view.rename_source()) is .Some(paint) {
         let origin = paint.display_top(top, text.line_of(b.editor().cursor()), lines, height)
         row = paint.visible_working(origin, height, wanted, lines, code == 'L') ?? text.line_of(b.editor().cursor())
     }
@@ -302,11 +394,18 @@ fn review_split(layout: DiffLayout, width: u64) -> bool {
     match layout { .Unified => false, .Auto => width >= 100, .Split => width >= 36 }
 }
 
-fn paint_diff_header(mut grid: terminal.Grid, area: marrow.layout.Area, diff: Option<marrow.view.DiffPaint>, theme: marrow.theme.Theme) {
+fn paint_diff_header(mut grid: terminal.Grid, area: marrow.layout.Area, diff: Option<marrow.view.DiffPaint>, theme: marrow.theme.Theme,
+    view: DiffView) {
     if area.height == 0 || area.width == 0 { return }
     let ink = marrow.view.style(theme.status_foreground, theme.status_background)
     terminal.clear_rect(mut grid, terminal.rect(area.x, area.y, area.width, 1), ink)
-    if diff is .Some(paint) && paint.split {
+    let old = view.rename_source()
+    if !old.is_empty() && diff.is_some() {
+        let prefix = repo_prefix(view.root)
+        let before = safe_inspection_text(old[prefix.len()..old.len()], false)
+        let after = safe_inspection_text(view.path[prefix.len()..view.path.len()], false)
+        let _ = terminal.put_str_fit(mut grid, area.x, area.y, area.width, " Rename · $before → $after", ink, .Left)
+    } else if diff is .Some(paint) && paint.split {
         let divider = area.width / 2
         let _ = terminal.put_str_clipped(mut grid, area.x, area.y, divider, " Git diff · Index", ink)
         let _ = terminal.put_str_clipped(mut grid, area.x + divider, area.y, area.width - divider, "│ Working buffer", ink)

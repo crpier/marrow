@@ -3,25 +3,33 @@ namespace marrow.frontend
 struct Review {
     origin: SearchOrigin,
     choices: marrow.search.SubstituteReview,
+    visual: bool = false,
 }
 
-fn Session.submit_substitute(mut s: Session, draft: str, now: u64) -> bool {
-    let .Some(origin) = s.search_origin() else { return false }
-    let .Some(buffer) = s.buffers.get(origin.id) else { return false }
-    let planned = try {
-        marrow.search.enforce_limits(buffer.editor().source().len(), "")?
-        let plan = marrow.search.preview_substitute(buffer.editor().text(), origin.revision, draft,
-            origin.cursor, .None, s.search.repeat_state)?
-        if plan.matched() == 0 { s.notify("No matches", now); return true }
-        marrow.search.SubstitutePlan.accept(move plan, origin.revision)?
-    } catch { marrow.search.SearchError { message } => {
-        s.notify(move message, now)
+const VISUAL_COMMAND_RANGE: str = "'<,'>"
+
+fn Session.begin_visual_command(mut s: Session) {
+    s.navigation.jumps.end_run(s.active.pane)
+    s.begin_document_command(VISUAL_COMMAND_RANGE)
+}
+
+fn Session.commit_substitute(mut s: Session, origin: SearchOrigin, move plan: marrow.search.SubstitutePlan,
+    visual: bool, now: u64) -> bool
+{
+    if !s.is_current(origin) {
+        s.notify("Substitute canceled: document changed", now)
+        return false
+    }
+    let planned = try { marrow.search.SubstitutePlan.accept(move plan, origin.revision)? }
+    catch { marrow.search.SearchError { message } => {
+        s.report_notice(move message, "Substitute could not apply the preview", now)
         return false
     } }
+    if visual { s.document_input(.Escape, now, .None, .None, .None, false) }
     match move planned {
         .Apply(batch) => s.apply_substitute(origin, batch, now),
         .Review(choices) => {
-            s.review = .Some(Review { origin, choices: move choices })
+            s.review = .Some(Review { origin, choices: move choices, visual })
             s.reveal_substitute_hit()
         },
     }
@@ -35,7 +43,7 @@ fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: marrow.
     }
     s.restore_origin(origin)
     let count = batch.edits.len()
-    if count == 0 { s.notify("No changes", now); return }
+    if count == 0 { s.recall_notice("No changes", now); return }
     let .Some(buffer) = s.buffers.get(origin.id) else { return }
     let generation = buffer.editor().text_revision()
     let start = batch.edits[0].span.start
@@ -45,12 +53,12 @@ fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: marrow.
         edits.push(marrow.editing.RangeEdit { span, text: edit.text.clone() })
     }
     if !s.buffers.replace_ranges(origin.id, origin.revision, move edits, start) {
-        s.notify("Substitute made no changes", now)
+        s.recall_notice("Substitute made no changes", now)
         return
     }
     let _ = s.remap_navigation_edit(generation, false)
     s.queue_search_refresh(now)
-    s.notify("Replaced $count", now)
+    s.recall_notice("Replaced $count", now)
 }
 
 fn Session.substitute_hit(s: Session) -> Option<marrow.search.Span> {
@@ -81,16 +89,15 @@ fn source_excerpt(text: marrow.text_store.Text, start: u64, end: u64) -> str {
     move label
 }
 
-fn Session.review_feedback(s: Session) -> str {
-    let .Some(review) = s.review else { return "" }
+fn Session.substitute_status(s: Session, review: Review) -> marrow.view.SubstituteStatus {
     let revision = review.origin.revision
-    if !s.is_current(review.origin) { return "Document changed; Esc cancels review" }
-    let .Some(edit) = review.choices.current(revision) else { return "" }
-    let .Some(buffer) = s.buffers.get(review.origin.id) else { return "" }
-    let position = position_text(review.choices.position(revision))
+    if !s.is_current(review.origin) { return .Stale }
+    let .Some(edit) = review.choices.current(revision) else { return .Stale }
+    let .Some(buffer) = s.buffers.get(review.origin.id) else { return .Stale }
+    let count = position_text(review.choices.position(revision))
     let old = source_excerpt(buffer.editor().source(), edit.span.start, edit.span.end)
     let new = excerpt(edit.text)
-    "$position y/n/a, q cancel: \"$old\" → \"$new\""
+    .Match { count: move count, excerpt: "\"$old\" → \"$new\"" }
 }
 
 fn Session.review_key(mut s: Session, code: u32, mods: u8, now: u64) {
@@ -104,7 +111,11 @@ fn Session.review_key(mut s: Session, code: u32, mods: u8, now: u64) {
     if cancel_key(code, mods) || (no_modifier(mods) && code == 'q') {
         let _ = marrow.search.SubstituteReview.cancel(move review.choices)
         s.restore_origin(origin)
-        s.notify("Substitute canceled", now)
+        if review.visual {
+            s.buffers.restore_visual(origin.id)
+            s.park_document()
+        }
+        s.recall_notice("Substitute canceled", now)
         return
     }
     let choice: Option<marrow.search.SubstituteChoice> = if no_modifier(mods) {
@@ -115,6 +126,9 @@ fn Session.review_key(mut s: Session, code: u32, mods: u8, now: u64) {
             marrow.search.SearchError { message } => { s.restore_origin(origin); s.notify(move message, now); return },
         }
         if move accepted is .Some(batch) {
+            // A canceled review never changes @:. Completed Normal-mode
+            // substitutions remain sensitive and are not recalled or repeated.
+            if !review.visual { s.commands.record("", .Sensitive) }
             s.apply_substitute(origin, batch, now)
             return
         }

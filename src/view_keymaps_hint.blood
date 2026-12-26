@@ -1,0 +1,48 @@
+namespace marrow.view
+
+fn paint_startup_hint(mut g: terminal.Grid, pane: marrow.layout.Area, theme: marrow.theme.Theme) {
+    let area = bounded_area(g, pane)
+    let label = "sk  Find a shortcut"
+    let width = ui.tokens.str_width_with(label, g.width_method)
+    if area.height < 4 || area.width < width + 6 { return }
+    let _ = terminal.put_str(mut g, area.x + (area.width - width) / 2, area.y + area.height / 2,
+        label, style(theme.overlay_muted, theme.background))
+}
+
+// A passive companion to showcmd. Unlike a notice it never draws in the
+// status row, takes a cursor, or replaces another overlay.
+fn paint_prefix_help(mut g: terminal.Grid, pane: marrow.layout.Area, caret: Option<ScreenCaret>,
+    rows: [str], theme: marrow.theme.Theme)
+{
+    let area = bounded_area(g, pane)
+    if rows.len == 0 || area.height < 2 || area.width < 18 { return }
+    let count = std.num.min(rows.len, area.height - 1)
+    let desired = 0u64
+    for row in rows[..count] {
+        desired = std.num.max(desired, ui.tokens.str_width_with(row, g.width_method) + 2)
+    }
+    let left = area.width
+    let right = area.width
+    if caret is .Some(at) && at.y >= area.y && at.y - area.y < count &&
+        at.x >= area.x && at.x - area.x < area.width {
+        left = at.x - area.x
+        right = area.width - left - std.num.min(at.span, area.width - left)
+    }
+    let use_right = right >= desired || (left < desired && right >= left)
+    let width = std.num.min(desired, if use_right { right } else { left })
+    if width < std.num.min(18, desired) { return }
+    let x = if use_right { area.x + area.width - width } else { area.x }
+    let ink = style(theme.overlay_foreground, theme.overlay_background)
+    terminal.push_clip(mut g, terminal.rect(x, area.y, width, count))
+    defer { terminal.pop_clip(mut g) }
+    for i in 0..count {
+        let y = area.y + i
+        // Leave wide glyphs straddling a side of the toast intact.
+        let row = scissor_row(g, y)
+        if row.w < 3 { continue }
+        terminal.push_clip(mut g, row)
+        terminal.clear_rect(mut g, row, ink)
+        let _ = terminal.put_str_fit(mut g, row.x.to_u64() + 1, y, row.w.to_u64() - 2, rows[i], ink, .Right)
+        terminal.pop_clip(mut g)
+    }
+}

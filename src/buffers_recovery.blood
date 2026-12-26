@@ -1,0 +1,172 @@
+namespace marrow.buffers
+
+@derive(Copy)
+struct CompareStamp { id: Id, revision: u64, baseline: u64 }
+
+fn Buffer.disk_stamp(b: Buffer) -> CompareStamp {
+    CompareStamp { id: b.id, revision: b.revision(), baseline: b.file.baseline_version }
+}
+
+struct Refresh {
+    disk: marrow.files.DiskSnapshot,
+    priv prepared: Option<marrow.editing.Editor>,
+}
+
+// Hash and index clean replacements on the reader worker. Keep the two
+// copies together until the owner revalidates the file and buffer stamps.
+fn Refresh.new(move disk: marrow.files.DiskSnapshot, clean: bool) -> Refresh {
+    let prepared: Option<marrow.editing.Editor> = if clean { .Some(reload_editor(disk.path(), disk.text)) } else { .None }
+    Refresh { disk: move disk, prepared: move prepared }
+}
+
+fn Store.refresh_snapshot(mut s: Store, stamp: CompareStamp, move refresh: Refresh)
+    needs { std.sys.Fs } fails { Error }
+{
+    let Refresh { disk, prepared } = move refresh
+    if !s.compare_current(stamp) { fail .Gone }
+    let i = s.index(stamp.id) ?? fail .Gone
+    let b = s.entries[i]
+    if !b.workspace_file() || b.path() != disk.path() || b.dirty() { fail .Dirty }
+    try { disk.check_current()? } catch { e => fail .File(move e) }
+    let cursor = b.editor().cursor()
+    let .Some(edit) = move prepared else { fail .Dirty }
+    edit.jump_to(std.num.min(cursor, disk.text.len()))
+    if s.bank_owner == .Some(stamp.id) { s.park_bank() }
+    s.entries[i].revision_base = stamp.revision + 1
+    s.entries[i].edit = move edit
+    let _ = s.entries[i].file.accept_disk(move disk)
+}
+
+struct CompareRequest {
+    stamp: CompareStamp,
+    priv target: marrow.files.DiskTarget,
+    priv text: str,
+}
+
+@derive(Copy, Eq)
+enum DiskChoice { Mine, Disk }
+
+struct DiskReview {
+    stamp: CompareStamp,
+    priv mine: str,
+    priv disk: marrow.files.DiskSnapshot,
+    priv a: CompareLines,
+    priv b: CompareLines,
+    priv blocks: Vec<DiskBlock>,
+    priv choices: Vec<Option<DiskChoice>>,
+    priv unresolved: u64,
+}
+
+struct DiskResolution {
+    stamp: CompareStamp,
+    priv disk: marrow.files.DiskSnapshot,
+    priv edits: Vec<marrow.editing.RangeEdit>,
+    priv matches_disk: bool,
+}
+
+fn Store.compare_request(s: Store, id: Id) -> CompareRequest fails { Error } {
+    let buffer = s.get(id) ?? fail .Gone
+    if buffer.read_only() || buffer.pi_private() || buffer.path().is_empty() { fail .Path(":compare needs a backed file") }
+    let editor = buffer.editor()
+    if editor.mode() != .Normal || !editor.pending().is_empty() || editor.recording_macro().is_some() {
+        fail .Path(":compare needs idle Normal mode")
+    }
+    let source = editor.source()
+    if source.len() > marrow.files.REVIEW_BYTES { fail .Path("Comparison limited to 4 MiB per side") }
+    let rows = source.line_count() - if source.len() == 0 || source.byte_at(source.len() - 1) == .Some(10u8) { 1u64 } else { 0u64 }
+    if rows > marrow.files.REVIEW_LINES { fail .Path("Comparison limited to 100,000 lines per side") }
+    CompareRequest { stamp: CompareStamp { id, revision: buffer.revision(), baseline: buffer.file.baseline_version },
+        target: buffer.file.disk_target(), text: editor.text() }
+}
+
+fn Store.compare_current(s: Store, stamp: CompareStamp) -> bool {
+    let .Some(b) = s.get(stamp.id) else { return false }
+    !b.read_only() && !b.pi_private() && b.revision() == stamp.revision && b.file.baseline_version == stamp.baseline &&
+        b.editor().mode() == .Normal && b.editor().pending().is_empty() && b.editor().recording_macro().is_none()
+}
+
+fn CompareRequest.read(move r: CompareRequest) -> DiskReview needs { std.sys.Fs } fails { Error } {
+    let CompareRequest { stamp, target, text } = move r
+    let disk = try { marrow.files.DiskTarget.read(move target)? } catch { e => fail .File(move e) }
+    let a = compare_lines(text)?
+    let b = compare_lines(disk.text)?
+    let blocks = disk_blocks(text, disk.text, a, b)
+    let choices: Vec<Option<DiskChoice>> = Vec.with_capacity(blocks.len())
+    for _ in blocks { choices.push(.None) }
+    let unresolved = blocks.len()
+    DiskReview { stamp, mine: move text, disk: move disk, a: move a, b: move b,
+        blocks: move blocks, choices: move choices, unresolved }
+}
+
+fn DiskReview.count(r: DiskReview) -> u64 { r.blocks.len() }
+fn DiskReview.block(r: DiskReview, index: u64) -> DiskBlock { r.blocks[index] }
+fn DiskReview.choice(r: DiskReview, index: u64) -> Option<DiskChoice> { r.choices[index] }
+fn DiskReview.path(r: DiskReview) -> view str { r.disk.path() }
+fn DiskReview.unresolved(r: DiskReview) -> u64 { r.unresolved }
+
+fn DiskReview.first_unresolved(r: DiskReview) -> Option<u64> {
+    if r.unresolved != 0 {
+        for i in 0..r.count() { if r.choices[i].is_none() { return .Some(i) } }
+    }
+    .None
+}
+
+fn DiskReview.line(r: DiskReview, index: u64, side: DiskChoice, row: u64) -> Option<view str> from r {
+    let block = r.blocks[index]
+    let span = if side == .Mine { block.mine } else { block.disk }
+    if row >= span.end - span.start { return .None }
+    .Some(if side == .Mine { r.a.line(r.mine, span.start + row) } else { r.b.line(r.disk.text, span.start + row) })
+}
+
+fn DiskReview.choose(mut r: DiskReview, index: u64, side: DiskChoice) {
+    if r.choices[index].is_none() { r.unresolved -= 1 }
+    r.choices[index] = .Some(side)
+}
+
+/// The worker rechecks the exact observation; never substitute bytes from a
+/// fresh read for the source that was on screen.
+fn DiskReview.resolve(move r: DiskReview) -> DiskResolution needs { std.sys.Fs } fails { Error } {
+    if r.unresolved != 0 { fail .Path("Choose mine or disk for every change first") }
+    try { r.disk.check_bytes()? } catch { e => fail .File(move e) }
+    let edits: Vec<marrow.editing.RangeEdit> = []
+    for i in 0..r.count() {
+        if r.choices[i] != .Some(.Disk) { continue }
+        let block = r.blocks[i]
+        let old = r.a.bytes(block.mine)
+        let new = r.b.bytes(block.disk)
+        let replacement: view str = r.disk.text[new.start..new.end]
+        edits.push(marrow.editing.RangeEdit { span: old, text: replacement.to_owned() })
+    }
+    let matches_disk = edits.len() == r.count()
+    let DiskReview { stamp, disk, .. } = move r
+    DiskResolution { stamp, disk: move disk, edits: move edits, matches_disk }
+}
+
+/// Either install the entire checked edit and its baseline, or change neither.
+/// A mixed result cannot keep the old saved node if the backing bytes changed.
+fn Store.apply_disk_review(mut s: Store, move result: DiskResolution) -> bool needs { std.sys.Fs } fails { Error } {
+    if !s.compare_current(result.stamp) { fail .Path("Comparison expired; use :compare again") }
+    let DiskResolution { stamp, disk, edits, matches_disk } = move result
+    let .Some(i) = s.index(stamp.id) else { fail .Gone }
+    try { disk.check_current()? } catch { e => fail .File(move e) }
+    if !edits.is_empty() {
+        let caret = edits[0].span.start
+        if !s.replace_ranges(stamp.id, stamp.revision, move edits, caret) { fail .Path("Comparison edits refused") }
+    }
+    let unchanged = s.entries[i].file.accept_disk(move disk)
+    if matches_disk { s.record_backing_save(i) }
+    else if !unchanged { s.entries[i].edit.forget_saved() }
+    matches_disk
+}
+
+fn Store.recreate(mut s: Store, id: Id) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(i) = s.index(id) else { fail .Gone }
+    let b = s.entries[i]
+    if b.read_only() || b.pi_private() || b.path().is_empty() { fail .Path(":recreate needs a previously existing backing file") }
+    if b.editor().mode() != .Normal || !b.editor().pending().is_empty() || b.editor().recording_macro().is_some() {
+        fail .Path(":recreate needs idle Normal mode")
+    }
+    try { s.entries[i].file.recreate(s.entries[i].edit.text())? } catch { e => fail .File(move e) }
+    s.record_backing_save(i)
+    s.entries[i].path().to_owned()
+}

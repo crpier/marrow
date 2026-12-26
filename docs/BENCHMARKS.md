@@ -2,6 +2,30 @@
 
 The performance target is for Marrow to respond faster, sustain more edits per second, and use less CPU and memory than Rust Den on matched work. These are end-to-end comparisons of the supplied executables, not a language benchmark or evidence of full feature parity.
 
+## Linux migration check, 2026-12-25
+
+### Final reader and parser build
+
+Blood `5f73d7ad11ad` passed the seven-pair basic and workflow audits against Rust `44b308244468`. The combined large-file audit passed all 8 MiB metrics but **missed 64 MiB startup repeatability**. Blood opened in 50.41 ms versus 54.65 ms at the median; only three of seven pairs cleared the 5% margin. The separate 64 MiB growing insertion test measured p95 of 0.199 ms versus 0.622 ms. Local reports: `.blood/{comparison,workflows,files,interior}-cells.json`.
+
+A separate 21-pair run of `plain-64m` on the same binaries passed every audited metric (`.blood/files-64m-cells-21.json`). Startup was a narrow win: 49.78 vs 52.59 ms, with 12 of 21 pairs clearing the margin. Save took 101.7 vs 190.2 ms and reopen took 50.7 vs 81.13 ms. All reopened undo checks passed, including warm-ups. The extended sample was selected after seeing the seven-pair result.
+
+### Earlier builds
+
+Seven alternating pairs after warm-up, Rust `44b308244468` and Blood `991d1b7a27ef` (release executable SHA-256 prefixes). The basic and workflow reports passed `benchmark_compare.py`. Lua reopen took 4.21 ms in Blood and 5.37 ms in Rust after switching initial syntax highlighting to a single pass over text pieces. An earlier Blood build took 4.71 ms against Rust's 4.02 ms; the baseline also varied between runs. Reopened undo restored all tested files, including warm-ups.
+
+The large-file report **did not pass validation**: the first measured Rust 8 MiB trial reported a decreasing Linux `VmHWM`. Keep the raw samples. Median quit times were higher in Blood: 36.14 vs 25.61 ms at 8 MiB and 40.40 vs 31.43 ms at 64 MiB. In the separate 64 MiB interior insertion test, growing-edit p95 was 0.110 ms in Blood and 0.634 ms in Rust. Local reports are `.blood/{comparison,workflows,files,interior}-scan.json`.
+
+### Follow-up measurements
+
+Large-file schema 2 uses the maximum of the three raw Linux `VmHWM` samples, matching the basic benchmark's approach to approximate kernel counters. The [auditor](../scripts/benchmark_compare.py) recomputes that maximum, reports how often readings decreased and treats any missing checkpoint as unavailable. Schema 1 retains the original monotonicity check. The old reports above remain rejected. Quit latency is reported separately from the audited metrics.
+
+On the same Linux machine, overlapping independent durable command, navigation and usage writes brought Blood quit medians down to 26.13 and 29.47 ms for 8 and 64 MiB (`7082bfb706b0`, `.blood/files-flush-v2.json`). Lua startup regressed in that build: 3.91 ms vs 3.63 ms. The next build (`36cb4f60c4f8`) highlighted the visible prefix on first paint and rebuilt the full syntax cache on the next refresh. Basic and workflow audits passed, including Lua startup (3.72 vs 4.40 ms) and reopen (3.59 vs 6.08 ms). The 64 MiB startup and reopen results were near ties, so **the large-file audit did not pass**. All reopened undo checks passed. The auditor flagged one decreasing Rust 8 MiB sample sequence. Local reports: `.blood/{comparison,workflows,files}-first.json`, seven measured pairs each.
+
+Large startup files now build the text index, hash the saved bytes and validate a candidate undo tree concurrently. Only a matching digest and stable file can publish restored history. This reduced median 64 MiB reopen to 49.65 ms versus Rust's 82.52 ms (`0a5bcb6764ff`, `.blood/files-replay.json`). That audit still missed 8 MiB peak RSS and 64 MiB startup.
+
+Streaming the editor's pieces directly to the atomic save file removed the extra contiguous snapshot. On Linux, Blood `863d97f8259c` passed the basic, workflow and large-file audits against Rust `44b308244468` (seven measured pairs each, `.blood/{comparison,workflows,files}-stream.json`). At 64 MiB, Blood vs Rust medians were 49.87 vs 53.24 ms startup, 49.93 vs 83.19 ms reopen and 102.9 vs 191.2 ms save. Peak RSS fell by 24.1% at 8 MiB and 39.5% at 64 MiB relative to Rust. Both startup wins met the margin in only four of seven pairs. All reopened undo checks passed including warmups. The auditor reported one decreasing Rust 8 MiB `VmHWM` sequence and used the maximum observed value.
+
 ## Historical reference
 
 Marrow builds and runs without Rust. To reproduce a paired comparison, supply a previously built Rust release or separately build the [archived source](https://github.com/crpier/marrow/blob/0ad1f57cc77a2e1f204c480d051a754589c9a0ff/README.md#run-the-prototype). Only that historical build requires Rust and Zig 0.15.2. With those tools installed and the original revision available locally, run from the root of this repository:

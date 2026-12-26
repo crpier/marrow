@@ -71,6 +71,10 @@ fn Session.remap_buffer_edit(mut s: Session, id: marrow.buffers.Id, generation: 
     for i in 0..edits.len {
         let patch = edits[i]
         if id == s.active.id { s.active.viewport.wrap_splice(patch.start) }
+        if s.explore.loaded && edits.len == 1 {
+            s.exploration_splice(id, generation, NavigationSplice { start: patch.start, removed: patch.removed, inserted: patch.inserted,
+                removed_lines: patch.removed_lines, inserted_lines: patch.inserted_lines })
+        }
         s.navigation_splice(id, NavigationSplice { start: patch.start, removed: patch.removed, inserted: patch.inserted,
             removed_lines: patch.removed_lines, inserted_lines: patch.inserted_lines }, continuing || i != 0)
     }
@@ -78,11 +82,13 @@ fn Session.remap_buffer_edit(mut s: Session, id: marrow.buffers.Id, generation: 
 }
 
 fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
-    display: Option<marrow.editing.DisplayInput> = .None)
+    display: Option<marrow.editing.DisplayInput> = .None, screen_line: Option<u64> = .None,
+    coaching: Option<CoachingInput> = .None, audit: bool = true)
 {
     let id = s.active.id
     let .Some(buffer) = s.buffers.get(id) else { return }
-    if s.explorer.index(id) is .Some(i) { s.edit_explorer(i, key, now, display); return }
+    if s.explorer.index(id) is .Some(i) { s.edit_explorer(i, key, now, display, audit); return }
+    let audit_key = !(buffer.editor().mode() == .Insert && key is .Text(_))
     if buffer.pi_private() {
         if buffer.pi_prompt && s.pi.identity.is_none() {
             s.notify("Wait for a verified Pi recipient before composing", now)
@@ -90,6 +96,7 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
         }
         let cursor = buffer.editor().cursor()
         let handled = s.buffers.handle(id, key, display)
+        if audit && audit_key { s.hit_editor(id) }
         if s.buffers.get(id) is .Some(after) {
             if !handled && after.read_only() { s.notify(after.read_only_message(), now) }
             if after.pi_transcript() {
@@ -97,13 +104,16 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
                 else if cursor != after.editor().cursor() { s.pi.follow_tail = false }
             }
         }
+        s.capture_yank(now)
         s.search.view_state.forget_landing()
         s.park_document()
         return
     }
     if buffer.read_only() {
-        let handled = s.buffers.handle(id, key, display)
+        let handled = s.buffers.handle(id, key, display, screen_line)
+        if audit && audit_key { s.hit_editor(id) }
         if !handled && s.buffers.get(id) is .Some(snapshot) { s.notify(snapshot.read_only_message(), now) }
+        s.capture_yank(now)
         s.search.view_state.forget_landing()
         s.park_document()
         return
@@ -115,20 +125,43 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
     let cursor = editor.cursor()
     let generation = editor.text_revision()
     let code = movement_key(key)
+    let function_jump = editor.awaiting_bracket_suffix() && command is "[" | "]" && code is 'm' | 'M'
+    let observe = coaching.is_some() && mode == .Normal && editor.recording_macro().is_none()
     let visual: Option<marrow.editing.SelectedSpan> = if mode is .Visual(_) { editor.visual_endpoints() } else { .None }
-    let _ = s.buffers.handle(id, key, display)
+    let handled = s.buffers.handle(id, key, display, screen_line)
+    if audit && audit_key { s.hit_editor(id) }
     let .Some(after) = s.buffers.get(id) else { return }
     let landed = after.editor().cursor()
     let next = after.editor().mode()
+    let yank = after.editor().key_yank()
+    if after.editor().function_miss() is .Some(reason) {
+        s.recall_notice(match reason {
+            .Unsupported => "Function motions require Blood, Rust, Python, JS, JSX, TS or TSX",
+            .Size => "Function motions are limited to 512 KiB",
+            .Syntax => "Cannot verify function boundaries",
+            .Missing => "No matching function boundary",
+        }, now)
+    }
+    if after.editor().swap_miss() is .Some(reason) {
+        s.recall_notice(match reason {
+            .Count => "Swap takes no count",
+            .Unsafe => "No adjacent item to swap safely",
+        }, now)
+    }
     // An Insert boundary can commit a revision without changing live bytes.
     // Refused commands and stale undo/redo requests must not remap anything.
     let edited = after.editor().text_revision() != generation
+    if observe && handled && next == .Normal && coaching is .Some(input) {
+        let before = EditPosition { pane: s.active.pane, item: id, revision: generation, cursor }
+        s.coaching.observe(input, key, pending, before, landed, edited, now)
+    }
     let continuing = mode == .Insert && s.navigation.insert_changed
     if mode is .Visual(_) && !(next is .Visual(_)) && visual is .Some(span) {
         s.navigation.marks.visual(id, span.start, span.end)
-        if code == 'y' || code == 'Y' { s.navigation.marks.yanked(id, span.start, span.end) }
     }
     let changed = edited && s.remap_navigation_edit(generation, continuing)
+    if yank is .Some(endpoints) { s.navigation.marks.yanked(id, endpoints.first, endpoints.last) }
+    if yank.is_some() { s.capture_yank(now) }
     if !edited && mode == .Insert && next != .Insert { s.track_diagnostics(generation) }
     if next == .Insert {
         if mode != .Insert {
@@ -143,7 +176,9 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
         s.navigation.marks.insert_exit(id, if changed { landed } else { cursor }, continuing || changed)
         s.navigation.insert_changed = false
     }
-    if mode == .Normal && next == .Normal && cursor != landed && !changed {
+    if function_jump && mode == next && cursor != landed && !edited {
+        s.record_jump(.Loaded { buffer: id, offset: cursor })
+    } else if mode == .Normal && next == .Normal && cursor != landed && !changed {
         if (command.is_empty() && code == 'G') || (command == "g" && code == 'g') {
             s.record_jump(.Loaded { buffer: id, offset: cursor })
         } else if routine_key(key, command) is .Some(motion) {
@@ -154,5 +189,11 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
         s.navigation.jumps.end_run(s.active.pane)
     }
     s.search.view_state.forget_landing()
+    if move s.buffers.take_macro_search(id) is .Some(result) {
+        let marrow.search.PlaybackSearch { state, repeat } = move result
+        s.search.view_state = move state
+        s.search.repeat_state = move repeat
+        s.search.last_visit = .Some(id)
+    }
     s.queue_search_refresh(now)
 }

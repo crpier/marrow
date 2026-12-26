@@ -5,6 +5,7 @@ namespace marrow.git
 struct ReviewPatch {
     old: Text,
     blocks: Vec<ReviewBlock>,
+    renamed_from: str = "",
 }
 
 @derive(Copy)
@@ -19,19 +20,36 @@ struct ReviewRow {
 }
 
 fn Comparison.review_patch(diff: Comparison) -> ReviewPatch {
+    build_review_patch(diff.old.clone(), diff.changes.view_of())
+}
+
+priv fn build_review_patch(move old: Text, changes: [Hunk]) -> ReviewPatch {
     let blocks: Vec<ReviewBlock> = []
     let unified = 0u64
     let split = 0u64
-    for hunk in diff.changes {
+    for hunk in changes {
         blocks.push(ReviewBlock { hunk, unified: hunk.new_rows.start + unified, split: hunk.new_rows.start + split })
         let removed = span_len(hunk.old_rows)
         unified += removed
         split += removed.saturating_sub(span_len(hunk.new_rows))
     }
-    ReviewPatch { old: diff.old.clone(), blocks }
+    ReviewPatch { old: move old, blocks }
 }
 
 fn ReviewBlock.start(b: ReviewBlock, split: bool) -> u64 { if split { b.split } else { b.unified } }
+
+fn ReviewPatch.removed_display(p: ReviewPatch, old: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = p.blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let b = p.blocks[mid]
+        if old < b.hunk.old_rows.start { hi = mid }
+        else if old >= b.hunk.old_rows.end { lo = mid + 1 }
+        else { return .Some(b.unified + old - b.hunk.old_rows.start) }
+    }
+    .None
+}
 
 enum ReviewAnchor { Working, Hunk }
 
@@ -101,18 +119,142 @@ struct ReviewFile {
     stamp: LiveStamp,
 }
 
-// Both open paths (existing buffer and as-yet-unopened file) use the same
-// canonical checkout, regular-file, bounded snapshot and stage-0 checks as signs.
-fn review_file(path: str, root: str, live: Option<str>) -> ReviewFile
+// Additions are display-only patches. They never become a tracked Comparison
+// that could authorize hunk staging, reset or blame.
+fn LiveFile.addition(live: LiveFile, source: str, renamed_from: str = "") -> ReviewPatch
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
-    let .Some(file) = LiveFile.open(path)? else { fail Error { message: "No safe Git worktree file" } }
-    if !root.is_empty() && file.file.repo.directory != root { fail Error { message: "Git worktree changed" } }
+    let stamp = live.observe()?
+    let name = utf8(live.file.name.view_of(), "Git file path")?
+    let out = run(live.file.repo.directory, ["--literal-pathspecs", "ls-files", "--others",
+        "--exclude-standard", "-z", "--", name.clone()], PATH_LIMIT + 1, std.sys.Clock.now())?
+    let bytes = out.stdout.view_of()
+    if !exited(out, 0) || bytes.len != name.len() + 1 || bytes[name.len()] != 0 ||
+        !std.bytes.eq(bytes[0..name.len()], name) || live.observe()? != stamp {
+        fail Error { message: "Git diff requires a tracked or non-ignored working file" }
+    }
+    let added = text(source.clone(), true)?
+    if !renamed_from.is_empty() {
+        let now = std.sys.Clock.now()
+        let prior = staged_file(live.file.repo.directory, renamed_from)?
+        check_ancestors(prior)?
+        if stat_optional(prior.full_path)?.is_some() { fail Error { message: "Rename source restored; refresh Changes" } }
+        let index = index_entry(prior, .None, now)?
+        check_index_flags(index)?
+        if index.is_none() { fail Error { message: "Rename source changed; refresh Changes" } }
+        let old = text(blob(prior.repo, index, now)?, true)?
+        let changes = compare(old, added, now)?
+        if live.observe()? != stamp { fail Error { message: "Git target changed during rename comparison" } }
+        let patch = build_review_patch(move old, changes.view_of())
+        patch.renamed_from = renamed_from.clone()
+        return move patch
+    }
+    let blocks: Vec<ReviewBlock> = []
+    if rows(added) > 0 {
+        let hunk = Hunk { old_rows: Span { start: 0, end: 0 }, new_rows: Span { start: 0, end: rows(added) }, landing: 0 }
+        blocks.push(ReviewBlock { hunk, unified: 0, split: 0 })
+    }
+    ReviewPatch { old: text("", false)?, blocks }
+}
+
+fn ReviewPatch.addition(p: ReviewPatch) -> bool { !p.old.present }
+
+enum ReviewOpen { Working(ReviewFile), Snapshot(Inspection, StagedPatch) }
+
+struct Inspection {
+    root: str, marker: std.sys.Stat, index: std.path.OsPath, before: std.sys.Stat,
+    disk: Option<std.sys.Stat>, stage: u8, absent: bool,
+}
+
+fn Inspection.validate(i: Inspection, path: str) needs { std.sys.Fs } fails { Error } {
+    let file = staged_file(i.root, path)?
+    check_ancestors(file)?
+    if checkout_marker(i.root)? != i.marker || stat_optional(i.index)? != .Some(i.before) ||
+        stat_optional(file.full_path)? != i.disk { fail Error { message: "Git inspection target changed" } }
+}
+
+priv fn conflict_entry(file: File, stage: u8, now: u64) -> (bool, Option<Entry>)
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let name = utf8(file.name.view_of(), "Git path")?
+    let out = run(file.repo.directory, ["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", name], RECORD_LIMIT, now)?
+    if !exited(out, 0) { fail git_error("Git conflict stages", out) }
+    let raw = out.stdout.view_of()
+    let at = 0u64
+    let found = false
+    let selected: Option<Entry> = .None
+    while at < raw.len {
+        let end = std.bytes.find_byte(raw, at, raw.len, 0)
+        let tab = std.bytes.find_byte(raw, at, end, 9)
+        if end == raw.len || tab == end { fail malformed("Git conflict") }
+        if file.name.eq_bytes(raw[tab + 1..end]) {
+            let first = std.bytes.find_byte(raw, at, tab, 32)
+            let second = std.bytes.find_byte(raw, std.num.min(first + 1, tab), tab, 32)
+            if second + 2 != tab || !(raw[second + 1] is '1' | '2' | '3') { fail malformed("Git conflict stage") }
+            found = true
+            if raw[second + 1] == stage + 48 {
+                if selected.is_some() { fail malformed("duplicate Git stage") }
+                selected = .Some(entry(raw[at..first], raw[first + 1..second], 0)?)
+            }
+        }
+        at = end + 1
+    }
+    (found, move selected)
+}
+
+fn review_file(path: str, root: str, live: Option<str>, requested: u8, renamed_from: str) -> ReviewOpen
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let now = std.sys.Clock.now()
+    let file = if root.is_empty() {
+        let .Some(open) = LiveFile.open(path)? else { fail Error { message: "No safe Git worktree file" } }
+        move open
+    } else {
+        let target = staged_file(root, path)?
+        check_worktree(target.repo, now)?
+        let index = index_path(target.repo, now)?
+        LiveFile { file: move target, index }
+    }
+    let marker = checkout_marker(file.file.repo.directory)?
+    let .Some(before) = stat_optional(file.index)? else { fail Error { message: "No Git index" } }
+    if before.kind != .File || before.len > INDEX_LIMIT { fail Error { message: "Unsupported Git index" } }
+    check_ancestors(file.file)?
+    let disk = stat_optional(file.file.full_path)?
+    let replaced_by_directory = disk is .Some(st) && st.kind == .Dir
+    if !replaced_by_directory && disk is .Some(st) && (st.kind != .File || st.len > TEXT_LIMIT) { fail unsupported_disk() }
+    let stage = if requested == 0 { 2u8 } else { requested }
+    let (conflict, selected) = conflict_entry(file.file, stage, now)?
+    if requested != 0 && !conflict { fail Error { message: "Git conflict is no longer present" } }
+    if conflict || disk.is_none() || replaced_by_directory {
+        let item = if conflict { move selected } else {
+            let index = index_entry(file.file, .None, now)?
+            check_index_flags(index)?
+            if index.is_none() || live.is_some() { fail Error { message: "Working file changed during review" } }
+            move index
+        }
+        let old = text(blob(file.file.repo, item, now)?, item.is_some())?
+        let source = if live is .Some(value) { value.clone() } else if replaced_by_directory { "" }
+            else { saved_text(read_disk(file.file)?)? }
+        let new = text(move source, (disk.is_some() && !replaced_by_directory) || live.is_some())?
+        let changes = compare(old, new, now)?
+        let inspection = Inspection { root: file.file.repo.directory.clone(), marker, index: move file.index, before,
+            disk, stage: if conflict { stage } else { 0 }, absent: item.is_none() }
+        inspection.validate(path)?
+        return .Snapshot(move inspection, snapshot_patch(old, new, changes.view_of()))
+    }
+    // Keep nested checkouts out of a parent checkout's working comparisons.
+    if !root.is_empty() {
+        let .Some(open) = LiveFile.open(path)? else { fail unsupported_disk() }
+        if open.file.repo.directory != root { fail Error { message: "Git worktree changed" } }
+    }
     let stamp = file.observe()?
     let source = if live is .Some(text) { text } else { saved_text(read_disk(file.file)?)? }
-    let .Some(diff) = file.compare(source, .None)? else { fail Error { message: "Git diff requires a tracked text file" } }
+    let patch = if move file.compare(source, .None)? is .Some(diff) {
+        if !renamed_from.is_empty() { fail Error { message: "Rename destination staged; refresh Changes" } }
+        diff.review_patch()
+    } else { file.addition(source, renamed_from)? }
     if file.observe()? != stamp { fail Error { message: "Git target changed during open" } }
-    ReviewFile { root: file.file.repo.directory.clone(), patch: diff.review_patch(), index: file.index.clone(), stamp }
+    .Working(ReviewFile { root: file.file.repo.directory.clone(), patch: move patch, index: file.index.clone(), stamp })
 }
 
 fn ReviewFile.validate(r: ReviewFile, path: str) needs { std.sys.Fs } fails { Error } {

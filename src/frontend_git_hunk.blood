@@ -1,0 +1,143 @@
+namespace marrow.frontend
+
+// Pin just the two row ranges of the displayed hunk. The preview and
+// focused reader share those bytes and never consult a newer hunk map.
+struct HunkReader {
+    display: u64 = 0,
+    origin: marrow.picker_ui.Origin,
+    title: str,
+    editor: marrow.editing.Editor,
+    removed: u64,
+    count: u64,
+    focused: bool = false,
+    prefix: bool = false,
+    top: u64 = 0,
+    height: u64 = 1,
+    stale: bool = false,
+}
+
+fn Session.open_hunk(mut s: Session, i: u64, now: u64) {
+    let _ = s.buffers.handle(s.active.id, .Escape)
+    let .Some(b) = s.buffers.get(s.active.id) else { return }
+    let editor = b.editor()
+    let source = editor.source()
+    let row = source.line_of(editor.cursor())
+    let origin = s.picker_origin()
+    let view = s.diff.views[i]
+    if view.staged_rows is .Some(rows) {
+        if !(rows.inspection is .Some(info) && info.stage == 0) || rows.kinds.is_empty() {
+            s.recall_notice("No deleted file hunk", now)
+            return
+        }
+        s.diff.hunk = .Some(HunkReader { origin, title: "Hunk 1/1", editor: marrow.editing.Editor.snapshot(editor.text()),
+            removed: rows.kinds.len(), count: rows.kinds.len() })
+        return
+    }
+    let .Some(paint) = s.diff.paint(s.active.id, b.revision(), false, view.rename_source()) else {
+        s.recall_notice("Git hunks are updating; try again", now)
+        return
+    }
+    let patch = paint.patch
+    for index in 0..patch.blocks.len() {
+        let h = patch.blocks[index].hunk
+        if row < h.landing { break }
+        if row != h.landing && row >= h.new_rows.end { continue }
+        let removed = h.old_rows.end - h.old_rows.start
+        let count = removed + h.new_rows.end - h.new_rows.start
+        let start = patch.old.offsets[h.old_rows.start]
+        let end = patch.old.offsets[h.old_rows.end]
+        let before: view str = patch.old.source[start..end]
+        let content = before.to_owned()
+        if h.new_rows.start < h.new_rows.end {
+            if !content.is_empty() && !content.ends_with("\n") { content.push("\n") }
+            let first = source.line_start(h.new_rows.start) ?? source.len()
+            let last = source.line_start(h.new_rows.end) ?? source.len()
+            content.push(source.slice(first, last))
+        }
+        let title = "Hunk ${index + 1}/${patch.blocks.len()}"
+        s.diff.hunk = .Some(HunkReader { origin, title, editor: marrow.editing.Editor.snapshot(move content), removed, count,
+            display: patch.blocks[index].unified })
+        return
+    }
+    s.recall_notice("No Git hunk on this line", now)
+}
+
+fn Session.hunk_input(mut s: Session, event: terminal.Event) -> bool {
+    let .Some(reader) = s.diff.hunk.take() else { return false }
+    if reader.origin.pane != s.active.pane || reader.origin.item != .Some(s.active.id) { return false }
+    let .Key { code, mods, kind, .. } = event else {
+        let keep = reader.focused
+        if keep { s.diff.hunk = .Some(move reader) }
+        return keep
+    }
+    if kind == terminal.KEY_RELEASE { s.diff.hunk = .Some(move reader); return true }
+    if cancel_key(code, mods) || (reader.focused && no_modifier(mods) && code == 'q') {
+        if reader.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
+        return true
+    }
+    if !reader.focused {
+        if reader.prefix && no_modifier(mods) && code == '/' {
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            reader.focused = true
+            reader.prefix = false
+            s.diff.hunk = .Some(move reader)
+            return true
+        }
+        if !reader.prefix && no_modifier(mods) && code == 'g' {
+            reader.prefix = true
+            s.diff.hunk = .Some(move reader)
+        }
+        return false
+    }
+    let row = reader.editor.source().line_of(reader.editor.cursor())
+    let last = reader.count - 1
+    let page = std.num.max(1, reader.height / 2)
+    let next = if mods == terminal.MOD_CTRL && code == 'd' { std.num.min(last, row + page) }
+        else if mods == terminal.MOD_CTRL && code == 'u' { row.saturating_sub(page) }
+        else if no_modifier(mods) && code == 'G' { last }
+        else if no_modifier(mods) && code == 'g' { 0u64 }
+        else { row }
+    if next != row {
+        let at = reader.editor.source().line_start(next) ?? 0
+        reader.editor.jump_to(at)
+    } else if no_modifier(mods) && (code is 'h' | 'j' | 'k' | 'l' | '0' | '$' ||
+        code == terminal.KEY_DOWN || code == terminal.KEY_UP || code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) {
+        if !(row == last && (code == 'j' || code == terminal.KEY_DOWN)) &&
+            move document_key(code, mods, .Normal) is .Some(key) { let _ = reader.editor.handle(key) }
+    }
+    s.diff.hunk = .Some(move reader)
+    true
+}
+
+fn HunkReader.paint(mut reader: HunkReader, mut grid: terminal.Grid, pane: marrow.layout.Area,
+    cell: Option<marrow.view.ScreenCaret>, theme: marrow.theme.Theme) -> Option<marrow.view.ScreenCaret>
+{
+    let area = if reader.focused { pane } else {
+        git_box(pane, cell?, std.num.min(84, pane.width), std.num.min(reader.count + 1, 10), false)?
+    }
+    if area.height < 2 || area.width < 5 { return .None }
+    let height = area.height - 1
+    reader.height = height
+    let row = reader.editor.source().line_of(reader.editor.cursor())
+    reader.top = std.num.min(reader.top, row)
+    if row >= reader.top + height { reader.top = row + 1 - height }
+    reader.top = std.num.min(reader.top, reader.count.saturating_sub(height))
+    let title = if reader.stale { "${reader.title} · read-only snapshot" }
+        else if reader.focused { "${reader.title} · read-only · ${row + 1}/${reader.count}" }
+        else { "${reader.title} · read-only" }
+    let ink = marrow.view.style(theme.overlay_foreground, theme.overlay_background)
+    terminal.clear_rect(mut grid, terminal.rect(area.x, area.y, area.width, area.height), ink)
+    let _ = terminal.put_str_clipped(mut grid, area.x, area.y, area.width, " $title", ink)
+    let caret: Option<marrow.view.ScreenCaret> = .None
+    let empty: [marrow.search.Span; 0] = []
+    for i in reader.top..std.num.min(reader.count, reader.top + height) {
+        let y = area.y + 1 + i - reader.top
+        let removed = i < reader.removed
+        let tint = marrow.view.style(theme.foreground, if removed { theme.git.deleted_background } else { theme.git.added_background })
+        terminal.clear_rect(mut grid, terminal.rect(area.x, y, area.width, 1), tint)
+        let _ = terminal.put_str(mut grid, area.x, y, if removed { "- " } else { "+ " }, tint)
+        let cursor = marrow.view.draw_change_path(mut grid, reader.editor, i, area.x + 2, y, area.width - 3, tint, empty[..], theme)
+        if reader.focused && row == i { caret = cursor }
+    }
+    caret
+}

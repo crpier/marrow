@@ -1,0 +1,76 @@
+namespace marrow.frontend
+
+test "live grep marks keep the draft, options and result generation until cleared" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-live-marks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("hits.txt")?
+        let s = navigation_edit_fixture(path, "hit\nhitt\n")?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let scope = marrow.project.Facts { launch: move root }.resolve()?
+        let body = marrow.layout.Area { width: 132, height: 32 }
+        s.start_live_grep(move scope, .Regex, s.picker_origin(), 0)
+        s.picker_input(.Paste("hi"), body, 1)
+        let .Some(.Discover(older)) = move s.picker.work.take() else { assert false; return }
+        s.picker_input(.Edit(.Escape), body, 2)
+        s.picker_input(.Edit(.Text("2")), body, 3)
+        s.picker_input(.Edit(.Text("A")), body, 4)
+        s.picker_input(.Edit(.Text("t")), body, 5)
+        let .Some(.Discover(current)) = move s.picker.work.take() else { assert false; return }
+        assert current.source is .Grep(req) && req.query == "hit"
+        let target = std.path.OsPath.from_str(path)
+        let first = marrow.picker.Candidate { label: "hits.txt",
+            target: .Location(marrow.picker.Location { path: target.clone(), line: 0, column: 0, expected: "hit" }) }
+        let second = marrow.picker.Candidate { label: "hits.txt",
+            target: .Location(marrow.picker.Location { path: move target, line: 1, column: 0, expected: "hitt" }) }
+        assert !s.picker.control.install(older.ticket, [])
+        assert s.picker.control.install(current.ticket, [first.clone(), move second])
+        s.picker_input(.Edit(.Tab), body, 6)
+        assert s.picker.control.picker().mark_count() == 1 && s.picker.control.picker().is_marked(0)
+        let .Some(live) = s.picker.live else { assert false; return }
+        let revision = live.draft.editor().text_revision()
+        let history = live.draft.editor().history().len()
+        let cursor = live.draft.editor().cursor()
+        let deadline = s.picker.not_before
+        let edits: Vec<marrow.picker_ui.Input> = [.Edit(.Text("Q")), .Paste("s"), .Edit(.Backspace),
+            .Edit(.Delete), .Control('w'), .Control('u'), .Control('y'), .Control('d'), .Edit(.Escape)]
+        // Escape would finish the counted Insert by writing a second "t".
+        for input in edits {
+            s.picker_input(input.clone(), body, 7)
+            assert s.picker.feedback.contains("Ctrl-q") && s.picker.feedback.contains("Ctrl-z")
+            assert s.picker.work.is_none() && s.picker.not_before == deadline
+            assert s.picker.control.picker().is_marked(0) && s.picker.control.picker().selection() == .Some(1u64)
+            let .Some(after) = s.picker.live else { assert false; return }
+            assert after.draft.editor().text_revision() == revision && after.draft.editor().cursor() == cursor
+            assert after.draft.editor().mode() is .Insert && after.draft.editor().history().len() == history
+            assert after.draft.draft_grep() is .Some(req) && req.query == "hit" && req.casing is .Smart && !req.disk_only
+        }
+        s.picker_input(.Control('g'), body, 8)
+        assert s.picker.control.picker().reviewing() && s.picker.control.picker().count() == 1
+        s.picker_input(.Control('z'), body, 9)
+        assert !s.picker.control.picker().reviewing() && s.picker.control.picker().mark_count() == 0
+        s.picker_input(.Edit(.Escape), body, 10)
+        let .Some(.Discover(expanded)) = move s.picker.work.take() else { assert false; return }
+        assert expanded.source is .Grep(req) && req.query == "hitt"
+        s.picker_input(.Edit(.Text("u")), body, 11)
+        let .Some(.Discover(undo)) = move s.picker.work.take() else { assert false; return }
+        assert undo.source is .Grep(req) && req.query == "hi"
+        assert !s.picker.control.install(current.ticket, []) && !s.picker.control.install(expanded.ticket, [])
+        assert s.picker.control.install(undo.ticket, [])
+
+        // A counted Insert whose expansion would exceed the draft limit must
+        // not leave the live editor swallowing pin/clear along with typing.
+        s.picker_input(.Edit(.Text("2")), body, 12)
+        s.picker_input(.Edit(.Text("A")), body, 13)
+        s.picker_input(.Paste("t".repeat(marrow.picker.MAX_FILTER_BYTES / 2)), body, 14)
+        let .Some(.Discover(long)) = move s.picker.work.take() else { assert false; return }
+        assert s.picker.control.install(long.ticket, [move first])
+        s.picker_input(.Edit(.Tab), body, 15)
+        s.picker_input(.Edit(.Escape), body, 16)
+        assert s.picker.feedback.contains("Ctrl-z") && s.picker.work.is_none()
+        assert s.picker.live is .Some(held) && !held.draft.draft_blocked()
+        assert s.picker.control.picker().mark_count() == 1
+        s.picker_input(.Control('z'), body, 17)
+        assert s.picker.control.picker().mark_count() == 0
+    }
+}

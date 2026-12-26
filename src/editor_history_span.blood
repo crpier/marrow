@@ -1,0 +1,32 @@
+namespace marrow.history
+
+@derive(Copy)
+struct CurrentChangeSpan { start: u64, end: u64, leading_break: bool }
+
+/// The enclosing span of the applied undo node, in the current text's
+/// coordinates. Do not copy its preimages or the unchanged gaps between edits.
+fn History.current_change_span(h: History) -> Option<CurrentChangeSpan> {
+    let changes = h.nodes[h.current].changes
+    if changes.is_empty() { return .None }
+    let first = changes[0]
+    let start = first.start
+    let end = first.start + first.inserted.len()
+    let leading_break = inserted_break(first)
+    for i in 1..changes.len() {
+        let change = changes[i]
+        let removed_end = change.start + change.removed.len()
+        let inserted_end = change.start + change.inserted.len()
+        if end >= removed_end { end = end - change.removed.len() + change.inserted.len() }
+        else if end > change.start { end = inserted_end }
+        if change.start <= start {
+            start = change.start
+            leading_break = inserted_break(change)
+        }
+        end = std.num.max(end, inserted_end)
+    }
+    .Some(CurrentChangeSpan { start, end, leading_break })
+}
+
+priv fn inserted_break(change: Change) -> bool {
+    change.removed.is_empty() && (change.inserted.starts_with("\n") || change.inserted.starts_with("\r\n"))
+}

@@ -25,7 +25,12 @@ pub struct Buffer {
 /// Cursor/mode/pending input are not text revisions. A reload is a new snapshot.
 pub fn Buffer.revision(b: Buffer) -> u64 { b.revision_base + b.edit.text_revision() }
 pub fn Buffer.path(b: Buffer) -> view str { b.file.path() }
+fn Buffer.raw_name(b: Buffer) -> bool { b.file.raw.is_some() }
+fn Buffer.matches_raw(b: Buffer, path: std.path.OsPath) -> bool { b.file.raw is .Some(raw) && raw == path }
+fn Buffer.workspace_file(b: Buffer) -> bool { !b.read_only() && !b.pi_private() && !b.raw_name() && b.file.has_baseline() }
 fn Buffer.backing_identity(b: Buffer) -> Option<std.sys.FileId> { b.file.identity }
+fn Buffer.disk_target(b: Buffer) -> marrow.files.DiskTarget { b.file.disk_target() }
+fn Buffer.disk_metadata(b: Buffer) -> Option<std.sys.Stat> { b.file.observed }
 pub fn Buffer.editor(b: Buffer) -> view marrow.editing.Editor { b.edit }
 fn Buffer.snapshot_label(b: Buffer) -> view str { b.snapshot_label }
 fn Buffer.read_only(b: Buffer) -> bool { b.snapshot_kind.is_some() }
@@ -46,7 +51,7 @@ fn Buffer.read_only_message(b: Buffer) -> str {
     else if b.pi_transcript() { "Pi transcript is read-only" }
     else if b.snapshot_kind is .Some(.PiQueue) { "Pi queue is read-only" }
     else if b.web.is_some() { "Web documents are read-only" }
-    else { "HEAD → Index is read-only" }
+    else { "Git snapshot is read-only" }
 }
 
 fn Buffer.wrap_by_default(b: Buffer) -> bool {
@@ -130,7 +135,7 @@ pub fn Store.take_history_warning(mut s: Store) -> Option<HistoryWarning> {
     std.mem.replace(mut s.history_warning, .None)
 }
 
-priv fn Store.index(s: Store, id: Id) -> Option<u64> {
+fn Store.index(s: Store, id: Id) -> Option<u64> {
     for i in 0..s.entries.len() {
         if s.entries[i].id == id { return .Some(i) }
     }
@@ -210,16 +215,22 @@ priv fn load_file(path: str) -> marrow.files.File needs { std.sys.Fs } fails { E
     try { marrow.files.open(path)? } catch { e => fail .File(move e) }
 }
 
-priv fn restore_history(state: view str, document: view str, text: str, digest: [u8; 32],
-    mut warning: Option<HistoryWarning>) -> Option<marrow.history.History> needs { std.sys.Fs } {
+priv fn restore_history_budgeted(state: view str, document: view str, text: str, digest: [u8; 32],
+    mut warning: Option<HistoryWarning>, mut budget: u64) -> Option<marrow.history.History> needs { std.sys.Fs } {
     let issue = try {
-        return marrow.history.restore_with_digest(state, document, text, .Some(digest))?
+        return marrow.history.restore_budgeted(state, document, text, .Some(digest), mut budget)?
     } catch {
         std.sys.IoError { kind, path } => HistoryIssue.Io(std.sys.IoError { kind, path: path.clone() }),
         error => HistoryIssue.History(error),
     }
     warning = .Some(HistoryWarning { operation: .Restore, path: document.to_owned(), issue: move issue })
     .None
+}
+
+fn restore_history(state: view str, document: view str, text: str, digest: [u8; 32],
+    mut warning: Option<HistoryWarning>) -> Option<marrow.history.History> needs { std.sys.Fs } {
+    let budget = marrow.history.sidecar_read_limit()
+    restore_history_budgeted(state, document, text, digest, mut warning, mut budget)
 }
 
 priv enum OpenTarget {
@@ -238,18 +249,40 @@ priv fn Store.read_open(s: Store, path: str) -> OpenTarget needs { std.sys.Fs } 
 
 priv fn Store.insert_open(mut s: Store, move file: marrow.files.File, move storage: marrow.text_store.Text,
     digest: [u8; 32], observed: Option<std.sys.Stat>) -> Id needs { std.sys.Fs } {
+    let budget = marrow.history.sidecar_read_limit()
+    s.insert_open_budgeted(move file, move storage, digest, observed, mut budget)
+}
+
+fn Store.insert_open_budgeted(mut s: Store, move file: marrow.files.File, move storage: marrow.text_store.Text,
+    digest: [u8; 32], observed: Option<std.sys.Stat>, mut budget: u64) -> Id needs { std.sys.Fs } {
     let restored: Option<marrow.history.History> = if s.state_root is .Some(state) && observed is .Some(before) {
         // Missing files, including one removed while opening, must not inherit
         // a former empty file's undo history. This does not retry the open.
         let stable = try { std.sys.Fs.stat(file.path())? == before } catch { std.sys.IoError { .. } => false }
-        if stable { restore_history(state, file.path(), file.text(), digest, mut s.history_warning) } else { .None }
+        if stable { restore_history_budgeted(state, file.path(), file.text(), digest, mut s.history_warning, mut budget) } else { .None }
     } else { .None }
     let history = restored ?? marrow.history.History.from_root_digest(digest)
+    s.publish_open(move file, move storage, move history)
+}
+
+priv fn Store.publish_open(mut s: Store, move file: marrow.files.File, move storage: marrow.text_store.Text,
+    move history: marrow.history.History) -> Id {
     let edit = marrow.editing.Editor.from_disk_snapshot(file.text(), move storage, move history)
     edit.set_file_path(file.path())
     let id = Id { serial: s.next }
     s.next += 1
     s.entries.push(Buffer { id, file: move file, edit: move edit })
+    id
+}
+
+fn Store.open_raw(mut s: Store, path: std.path.OsPath) -> Id needs { std.sys.Fs } fails { Error } {
+    for b in s.entries { if b.matches_raw(path) { return b.id } }
+    let file = try { marrow.files.open_raw(path)? } catch { e => fail .File(move e) }
+    let label = marrow.project.path_label(path)
+    let edit = reload_editor("", file.text())
+    let id = Id { serial: s.next }
+    s.next += 1
+    s.entries.push(Buffer { id, file: move file, edit: move edit, snapshot_label: move label })
     id
 }
 
@@ -433,23 +466,43 @@ fn Store.open_startup(mut s: Store, path: str) -> Id needs { std.sys.Fs, std.tas
         .Existing(id) => id,
         .Read { file, observed } => {
             let source = file.text()
-            let (storage, digest) = if source.len() >= PARALLEL_OPEN_MIN {
-                // Hash the stable disk bytes concurrently with building the
-                // editor's pieces. Join before checking/restoring undo.
-                scope(max_concurrency = 1) {
+            if source.len() >= PARALLEL_OPEN_MIN {
+                let (storage, digest, candidate) = scope(max_concurrency = 2) {
                     let digest = fork { std.crypto.sha256(source) }
-                    let storage = marrow.text_store.Text.copy_open_text(source)
-                    (move storage, digest.join_ok())
+                    let storage = fork { marrow.text_store.Text.copy_open_text(source) }
+                    let candidate: Result<Option<marrow.history.StartupReplay>, HistoryIssue> = if s.state_root is .Some(state) && observed.is_some() {
+                        try { .Ok(marrow.history.startup_replay(state, file.path(), source)?) } catch {
+                            std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path: path.clone() })),
+                            e => .Err(.History(e)),
+                        }
+                    } else { .Ok(.None) }
+                    (storage.join_ok(), digest.join_ok(), move candidate)
                 }
-            } else {
-                (marrow.text_store.Text.copy_open_text(source), std.crypto.sha256(source))
+                let restored: Option<marrow.history.History> = .None
+                if observed is .Some(before) && (try std.sys.Fs.stat(file.path())) is .Ok(after) && before == after {
+                    let issue: Option<HistoryIssue> = match move candidate {
+                        .Ok(.None) => .None,
+                        .Err(error) => .Some(move error),
+                        .Ok(.Some(replay)) => try {
+                            restored = marrow.history.StartupReplay.accept(move replay, digest)?
+                            .None
+                        } catch { e => .Some(.History(e)) },
+                    }
+                    if move issue is .Some(error) {
+                        s.history_warning = .Some(HistoryWarning { operation: .Restore, path: file.path().to_owned(), issue: move error })
+                    }
+                }
+                let history = restored ?? marrow.history.History.from_root_digest(digest)
+                return s.publish_open(move file, move storage, move history)
             }
+            let storage = marrow.text_store.Text.copy_open_text(source)
+            let digest = std.crypto.sha256(source)
             s.insert_open(move file, move storage, digest, observed)
         },
     }
 }
 
-priv fn Store.park_bank(mut s: Store) {
+fn Store.park_bank(mut s: Store) {
     let .Some(owner) = s.bank_owner else { return }
     let .Some(old) = s.index(owner) else { assert false; return }
     s.parked_bank = s.entries[old].edit.swap_bank(marrow.editing.Bank.new())
@@ -477,6 +530,14 @@ priv fn Store.lend_registers(mut s: Store, index: u64) -> marrow.editing.Registe
 priv fn Store.reclaim_registers(mut s: Store, index: u64, move old: marrow.editing.Registers) {
     let shared = s.entries[index].edit.swap_registers(move old)
     let _ = s.swap_registers(move shared)
+}
+
+/// A read-only source can publish a local yank without editing, revising, or
+/// temporarily focusing a document. The shared bank preserves normal yank slots.
+fn Store.yank_external(mut s: Store, slot: u8, move value: marrow.editing.Register) {
+    let regs = s.swap_registers(marrow.editing.Registers.new())
+    regs.store(slot, move value, true)
+    let _ = s.swap_registers(move regs)
 }
 
 fn Store.clear_register(mut s: Store, slot: u8, stamp: u64) -> bool {
@@ -515,11 +576,13 @@ fn Store.stash_pi_draft(mut s: Store, id: Id, revision: u64) -> Stash {
 }
 
 /// Apply one editor key. A stale ID is a no-op, not an edit to another buffer.
-pub fn Store.handle(mut s: Store, id: Id, key: marrow.editing.Key, rows: Option<marrow.editing.DisplayInput> = .None) -> bool {
+pub fn Store.handle(mut s: Store, id: Id, key: marrow.editing.Key, rows: Option<marrow.editing.DisplayInput> = .None,
+    screen_line: Option<u64> = .None) -> bool
+{
     let .Some(i) = s.index(id) else { return false }
     if s.entries[i].pi_private() {
         let old = s.lend_registers(i)
-        let handled = s.handle_key(i, key, rows)
+        let handled = s.handle_key(i, key, rows, screen_line)
         s.reclaim_registers(i, move old)
         return handled
     }
@@ -529,11 +592,44 @@ pub fn Store.handle(mut s: Store, id: Id, key: marrow.editing.Key, rows: Option<
         let _ = s.entries[i].edit.swap_bank(move bank)
         s.bank_owner = .Some(id)
     }
-    s.handle_key(i, key, rows)
+    s.handle_key(i, key, rows, screen_line)
 }
 
-priv fn Store.handle_key(mut s: Store, i: u64, key: marrow.editing.Key, rows: Option<marrow.editing.DisplayInput>) -> bool {
-    if rows is .Some(input) { s.entries[i].edit.handle_in_display_rows(key, input) }
+fn Store.pause_recording(mut s: Store, id: Id) -> Option<marrow.editing.Recording> {
+    if s.bank_owner != .Some(id) { return .None }
+    let i = s.index(id)?
+    s.entries[i].edit.pause_recording()
+}
+
+fn Store.resume_recording(mut s: Store, id: Id, move recording: marrow.editing.Recording,
+    move search: Option<marrow.search.RecordedSearch>) {
+    let .Some(i) = s.index(id) else { return }
+    if s.bank_owner != .Some(id) {
+        s.park_bank()
+        let bank = std.mem.replace(mut s.parked_bank, marrow.editing.Bank.new())
+        let _ = s.entries[i].edit.swap_bank(move bank)
+        s.bank_owner = .Some(id)
+    }
+    s.entries[i].edit.resume_recording(move recording, move search)
+}
+
+fn Store.take_macro_search(mut s: Store, id: Id) -> Option<marrow.search.PlaybackSearch> {
+    let i = s.index(id)?
+    let result = s.entries[i].edit.take_macro_search()?
+    result.rebase(s.entries[i].revision_base)
+    .Some(move result)
+}
+
+fn Store.take_yank_feedback(mut s: Store, id: Id) -> Option<marrow.editing.YankFeedback> {
+    let i = s.index(id)?
+    s.entries[i].edit.take_yank_feedback()
+}
+
+priv fn Store.handle_key(mut s: Store, i: u64, key: marrow.editing.Key, rows: Option<marrow.editing.DisplayInput>,
+    screen_line: Option<u64>) -> bool
+{
+    if screen_line is .Some(row) { s.entries[i].edit.handle_screen_operator(row, key) }
+    else if rows is .Some(input) { s.entries[i].edit.handle_in_display_rows(key, input) }
     else { s.entries[i].edit.handle(key) }
 }
 
@@ -551,8 +647,20 @@ fn Store.cancel_pending(mut s: Store, id: Id) {
     if s.index(id) is .Some(i) { s.entries[i].edit.cancel_pending() }
 }
 
-fn Store.display_jump(mut s: Store, id: Id, at: u64) {
-    if s.index(id) is .Some(i) { s.entries[i].edit.display_jump(at) }
+fn Store.restore_visual(mut s: Store, id: Id) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.reselect() }
+}
+
+fn Store.display_jump(mut s: Store, id: Id, rows: marrow.editing.DisplayInput, target: marrow.display_rows.Row) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.display_jump(rows, target) }
+}
+
+fn Store.position_screen(mut s: Store, id: Id, line: Option<u64>, first_nonblank: bool, place: marrow.editing.ScreenPlacement) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.position_screen(line, first_nonblank, place) }
+}
+
+fn Store.viewport_move(mut s: Store, id: Id, row: u64, first_nonblank: bool) {
+    if s.index(id) is .Some(i) { s.entries[i].edit.viewport_move(row, first_nonblank) }
 }
 
 fn Store.display_page(mut s: Store, id: Id, rows: marrow.editing.DisplayInput, down: bool, count: u64) {
@@ -606,7 +714,7 @@ pub fn Store.complete_insert(mut s: Store, id: Id, revision: u64, move completio
 
 fn Store.visit_revision(mut s: Store, id: Id, revision: u64) -> bool {
     let .Some(i) = s.index(id) else { return false }
-    !s.entries[i].read_only() && s.entries[i].edit.visit_revision(revision)
+    !s.entries[i].read_only() && !s.entries[i].pi_private() && s.entries[i].edit.visit_revision(revision)
 }
 
 pub fn Store.cancel_call(mut s: Store, id: Id) {
@@ -620,6 +728,14 @@ pub fn Store.reload(mut s: Store, id: Id, discard: bool) needs { std.sys.Fs } fa
     let .Some(i) = s.index(id) else { fail .Gone }
     if s.entries[i].read_only() { fail .Path(s.entries[i].read_only_message()) }
     if s.entries[i].dirty() && !discard { fail .Dirty }
+    if s.entries[i].file.raw is .Some(raw) {
+        let file = try { marrow.files.open_raw(raw)? } catch { e => fail .File(move e) }
+        if s.bank_owner == .Some(id) { s.park_bank() }
+        s.entries[i].revision_base = s.entries[i].revision() + 1
+        s.entries[i].edit = reload_editor("", file.text())
+        s.entries[i].file = move file
+        return
+    }
     let path = s.entries[i].path()
     if path.is_empty() { fail .Unnamed }
     let file = try {
@@ -637,16 +753,20 @@ pub fn Store.reload(mut s: Store, id: Id, discard: bool) needs { std.sys.Fs } fa
     if s.bank_owner == .Some(id) { s.park_bank() }
     // Explicit reload is a reset even if disk bytes match the latest sidecar.
     s.entries[i].revision_base = s.entries[i].revision() + 1
-    let root = marrow.history.History.from_root_digest(std.crypto.sha256(file.text()))
-    let source = file.text()
-    let storage = marrow.text_store.Text.copy_open_text(source)
-    let edit = marrow.editing.Editor.from_disk_snapshot(source, move storage, move root)
-    edit.set_file_path(file.path())
-    s.entries[i].edit = move edit
+    s.entries[i].edit = reload_editor(file.path(), file.text())
     s.entries[i].file = move file
 }
 
+fn reload_editor(path: str, source: str) -> marrow.editing.Editor {
+    let root = marrow.history.History.from_root_digest(std.crypto.sha256(source))
+    let storage = marrow.text_store.Text.copy_open_text(source)
+    let edit = marrow.editing.Editor.from_disk_snapshot(source, move storage, move root)
+    edit.set_file_path(path)
+    move edit
+}
+
 priv fn persist_history(b: Buffer, state: str) -> Option<HistoryWarning> needs { std.sys.Fs } {
+    if b.raw_name() { return .None }
     let path = b.file.path()
     let issue = try {
         b.edit.history().persist(state, path, b.file.text())?
@@ -665,7 +785,8 @@ pub fn Store.save(mut s: Store, id: Id, path: str) -> Write needs { std.sys.Fs }
     let .Some(i) = s.index(id) else { fail .Gone }
     if s.entries[i].read_only() { fail .Path(s.entries[i].read_only_message()) }
     let source = s.entries[i].path()
-    let first_write = source.is_empty()
+    let raw = s.entries[i].raw_name()
+    let first_write = source.is_empty() && !raw
     if path.is_empty() && first_write { fail .Unnamed }
     let entry = if path.is_empty() { source.to_owned() } else { entry_path(path)? }
     let target = if path.is_empty() { entry.clone() } else { save_alias(entry)? ?? entry.clone() }
@@ -677,11 +798,17 @@ pub fn Store.save(mut s: Store, id: Id, path: str) -> Write needs { std.sys.Fs }
     // first write, publish only at the anchored entry, never at a symlink target.
     let destination: view str = if target == source { "" } else { entry }
     try {
-        s.entries[i].file.save(destination, s.entries[i].edit.text())?
+        if raw { s.entries[i].file.save(destination, s.entries[i].edit.text())? }
+        else { s.entries[i].file.save_named(destination, .Pieces(s.entries[i].edit.source()))? }
     } catch { e => fail .File(move e) }
     if is_export { return .Exported(move entry) }
-    let saved_path = s.entries[i].path().to_owned()
+    let saved_path = if raw { s.entries[i].snapshot_label.clone() } else { s.entries[i].path().to_owned() }
     if first_write { s.entries[i].edit.set_file_path(saved_path) }
+    s.record_backing_save(i)
+    .Saved(move saved_path)
+}
+
+fn Store.record_backing_save(mut s: Store, i: u64) needs { std.sys.Fs } {
     // The backing write has succeeded. Sealing the current Insert group does
     // not change its bytes, but gives subsequent keys their own undo step.
     let committed = s.entries[i].edit.commit_save_boundary()
@@ -690,7 +817,6 @@ pub fn Store.save(mut s: Store, id: Id, path: str) -> Write needs { std.sys.Fs }
     if s.state_root is .Some(state) && move persist_history(s.entries[i], state) is .Some(warning) {
         s.history_warning = .Some(move warning)
     }
-    .Saved(move saved_path)
 }
 
 pub fn Store.close(mut s: Store, id: Id, discard: bool) -> Close {
@@ -715,8 +841,8 @@ fn Store.explorer_mark_trash(mut store: Store, id: Id, row: u64) -> bool {
 fn Store.explorer_blockers(store: Store) -> Vec<marrow.explorer.Blocker> {
     let blockers: Vec<marrow.explorer.Blocker> = []
     for b in store.entries {
-        if !b.path().is_empty() && b.dirty() {
-            blockers.push(marrow.explorer.Blocker { path: b.path().to_owned(), identity: b.backing_identity() })
+        if (!b.path().is_empty() || b.raw_name()) && b.dirty() {
+            blockers.push(marrow.explorer.Blocker { path: b.path().to_owned(), identity: b.backing_identity(), raw: b.file.raw.clone() })
         }
     }
     move blockers

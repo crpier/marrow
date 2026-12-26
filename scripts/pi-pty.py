@@ -124,6 +124,11 @@ messages = [
        '# private-transcript-b019\n\n**Independent body**\n\nSafe \x1b]52;c;DANGEROUS_PAYLOAD\x07 text'}]},
 ]
 
+if (root / 'find-transcript').exists():
+    messages[1]['content'].append({'type': 'toolCall', 'id':'read-id', 'name':'read', 'arguments':{'path':'sample.txt'}})
+    messages[1]['content'].append({'type': 'thinking', 'thinking': 'fixture-thought'})
+    messages.append({'role': 'toolResult', 'toolName': 'read', 'toolCallId': 'read-id', 'content': 'sample tool line'})
+
 if (root / 'long-transcript').exists():
     messages.append({'role': 'assistant', 'content':
         '```text\n' + 400 * 'projected source for quote\n' + '```'})
@@ -267,6 +272,20 @@ for line in sys.stdin.buffer:
             emit(type='result', action='send', id=ident)
             messages.append({'role': 'assistant', 'content': 'Reply after receipt ' + str(ident)})
             view(True)
+    elif kind == 'templates':
+        emit(type='templates', id=action['id'] + 10, templates=[])
+        emit(type='templates', id=action['id'], templates=[
+            {'kind':'template','label':label,'detail':'Inspect changes'}
+            for label in ('/model','/login','/review','/review','/two words')])
+    elif kind in ('models', 'thinking', 'cycleModel', 'cycleThinking', 'setModel', 'setThinking', 'rename'):
+        models = [{'provider':'fixture','id':name} for name in ('one','two')]
+        model = models[1 if kind in ('thinking','setModel','setThinking') else 0]
+        level = action.get('level', 'low' if kind == 'cycleThinking' else 'medium')
+        emit(type='state', action=kind, id=action['id'] + 100, model=None)
+        emit(type='state', action=kind, id=action['id'], model=model, thinking=level,
+             models=models, levels=['low','medium','high'])
+    elif kind == 'compact':
+        emit(type='result', action=kind, id=action['id'])
     elif kind == 'abort':
         emit(type='result', action='abort', id=action['id'])
         view(False)
@@ -401,6 +420,200 @@ def availability(binary, parent):
                 marrow.finish()
 
 
+def shortcut_coaching(binary, parent):
+    with case(parent, "shortcut-coaching") as root:
+        (root / "work" / "notes.txt").write_text("ordinary editor\n")
+        with start(binary, root, "notes.txt", rows=29) as marrow:
+            marrow.status("NORMAL", dirty=False, buffer="notes.txt")
+            command(marrow, "pistash")
+            marrow.see("Focus the Pi draft before stashing")
+            marrow.absent_for("Tip:", seconds=0.15)
+            command(marrow, "pi " + TICKET)
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            assert actions(marrow, root, 1) == [op(root, TICKET)]
+            marrow.see("running @main")
+            marrow.absent_for("Tip:", seconds=0.15)  # explicit session isn't the key's action
+            command(marrow, "pi")
+            marrow.see("Tip: Space Space p opens Pi or focuses its draft")
+            command(marrow, "pistash")
+            marrow.see("Pi draft is empty")
+            marrow.absent_for("Tip:", seconds=0.15)
+
+            command(marrow, "piqueue")
+            marrow.status("NORMAL", dirty=False, buffer="Pi queue")
+            marrow.see("Tip: Space Space u focuses the Pi queue")
+            command(marrow, "piqueue")
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            marrow.see("Tip: Space Space u returns from the Pi queue")
+            marrow.send(b"  u")
+            marrow.status("NORMAL", dirty=False, buffer="Pi queue")
+            marrow.absent_for("Tip:", seconds=0.15)
+            marrow.send(b"  u")
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+
+            marrow.send(b"i" + STASH_BODY.encode() + ESC)
+            marrow.see(STASH_BODY)
+            command(marrow, "write")
+            marrow.see("Pi draft kept in memory (not sent)")
+            marrow.absent_for("Tip:", seconds=0.15)
+            command(marrow, "wq")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"  i")
+            retained(marrow, STASH_BODY)
+            command(marrow, "piclose")
+            marrow.see("Unsent Pi work")
+            marrow.absent_for("Tip:", seconds=0.15)
+            command(marrow, "pistash")
+            marrow.see("Stashed Pi draft in")
+            marrow.see("Tip: Space Space z stashes the Pi draft")
+            command(marrow, "piclose")
+            marrow.see("Pi detached (no Stop sent)")
+            marrow.see("Tip: Space Space c detaches Pi without stopping it")
+            assert wire(root) == [op(root, TICKET)]  # coaching never submits or stops Pi
+            command(marrow, "qa!")
+            marrow.finish()
+        reaped(marrow, root)
+
+
+def slash_actions(binary, parent):
+    with case(parent, "slash-actions") as root:
+        with start(binary, root) as marrow:
+            command(marrow, "pi")
+            marrow.see("Independent body")
+            marrow.send(b"i/rev")
+            marrow.see("/review")
+            marrow.send(b"\tcheck")
+            marrow.see("/review check")
+            marrow.send(b"\x1b[27u0C/mod")
+            marrow.see("/model")
+            marrow.send(b"\t")
+            marrow.see("Pi models")
+            marrow.see("fixture/two")
+            marrow.send(b"\x03")
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            marrow.send(b"i/login\x19")
+            marrow.see("native Pi terminal action")
+            marrow.send(b"0C/thinking\x19")
+            marrow.see("Pi thinking")
+            marrow.see("high")
+            marrow.send(b"\x03")
+            marrow.see("/thinking")
+            marrow.send(b"0C/compact keep notes\x19")
+            sent = actions(marrow, root, 5)
+            assert [r["type"] for r in sent[1:]] == ["templates", "models", "thinking", "compact"], sent
+            assert sent[-1]["instructions"] == "keep notes"
+            marrow.wait(lambda: not any("keep notes" in row for row in marrow.screen.display), "compact receipt")
+            command(marrow, "qa!")
+            marrow.finish()
+        reaped(marrow, root)
+
+
+def settings(binary, parent):
+    with case(parent, "settings") as root:
+        with start(binary, root) as marrow:
+            command(marrow, "pi")
+            marrow.see("Independent body")
+            marrow.send(b"iunchanged draft\x1b[27u  m")
+            marrow.see("Pi models")
+            marrow.see("fixture/two")
+            marrow.send(b"two\r")
+            marrow.see("Pi fixture/two · medium")
+            command(marrow, "pithinking")
+            marrow.see("Pi thinking")
+            marrow.see("high")
+            marrow.send(b"high\r")
+            marrow.see("Pi fixture/two · high")
+            marrow.send(b"  M")
+            marrow.see("Pi fixture/one · medium")
+            marrow.send(b"  H")
+            marrow.see("Pi fixture/one · low")
+            marrow.send(b"  Nprivate name\r")
+            marrow.see("Pi session renamed")
+            command(marrow, "picompact keep context")
+            marrow.see("Pi conversation compacted")
+            marrow.see("unchanged draft")
+            sent = actions(marrow, root, 9)
+            assert [r["type"] for r in sent[1:]] == ["models","setModel","thinking","setThinking",
+                                                     "cycleModel","cycleThinking","rename","compact"]
+            assert sent[2]["provider"] == "fixture" and sent[2]["model"] == "two"
+            assert sent[4]["level"] == "high" and sent[-2]["name"] == "private name"
+            assert sent[-1]["instructions"] == "keep context"
+            marrow.send(b"  /")
+            marrow.see("Pi commands")
+            marrow.see("/review")
+            assert not any("/login" in row or "/two words" in row for row in marrow.screen.display)
+            assert sum("/review" in row for row in marrow.screen.display) == 1
+            marrow.send(b"review\r")
+            marrow.see("/review unchanged draft")
+            marrow.send(b"\x1b[27uu")
+            marrow.wait(lambda: not any("/review" in row for row in marrow.screen.display), "undo template insertion")
+            command(marrow, "picommands")
+            marrow.see("/model")
+            marrow.send(b"model\r")
+            marrow.see("fixture/two")
+            marrow.send(b"\x03")
+            marrow.see("unchanged draft")
+            assert [r["type"] for r in actions(marrow, root, 12)[9:]] == ["templates", "templates", "models"]
+            command(marrow, "qa!")
+            marrow.finish()
+        reaped(marrow, root)
+
+
+def transcript_find(binary, parent):
+    with case(parent, "transcript-find") as root:
+        (root / "find-transcript").touch()
+        with start(binary, root, rows=34) as marrow:
+            command(marrow, "pi")
+            marrow.see("Enter to expand")
+            assert b"sample tool line" not in marrow.output
+            assert b"fixture-thought" not in marrow.output
+            marrow.send(b"iUnsent draft\x1b[27u  B")
+            marrow.see("Open older history in Pi Roam")
+            for arg in ("", " older", " newer"):
+                command(marrow, "pihistory" + arg)
+                marrow.see("Open older history in Pi Roam")
+                marrow.see("Unsent draft")
+            command(marrow, "pihistory live")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.see("Unsent draft")
+            command(marrow, "pifind")
+            marrow.see("Pi conversation")
+            marrow.see("Pi: private-transcript")
+            marrow.send(b"Independent\x06")
+            marrow.see("Prompts and replies")
+            marrow.send(b"\r")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.wait(lambda: "━━ Pi" in marrow.screen.display[marrow.screen.cursor.y], "chosen reply")
+            marrow.send(b"  t")
+            marrow.see("Pi tools")
+            marrow.send(b"sample.txt")
+            marrow.see('Arguments: {"path": "sample.txt"}')
+            marrow.send(b"\r")
+            marrow.wait(lambda: "Tool: read" in marrow.screen.display[marrow.screen.cursor.y], "chosen call")
+            marrow.send(b"\r")
+            marrow.see('Arguments: {"path": "sample.txt"}')
+            marrow.send(b"\r  t")
+            marrow.see("Pi tools")
+            marrow.send(b"sample tool line\r")
+            marrow.wait(lambda: "━━ Tool output" in marrow.screen.display[marrow.screen.cursor.y], "chosen output")
+            marrow.send(b"K")
+            marrow.see("Pi tool output")
+            marrow.see("sample tool line")
+            marrow.send(b"\x1b[27u\r")
+            marrow.wait(lambda: not any("▸ read" in row for row in marrow.screen.display), "expanded output")
+            marrow.see("sample tool line")
+            marrow.send(b"\r")
+            marrow.see("Enter to expand")
+            marrow.send(b"  T")
+            marrow.see("fixture-thought")
+            command(marrow, "pithinkingview")
+            marrow.wait(lambda: not any("fixture-thought" in row for row in marrow.screen.display), "hidden thinking")
+            assert actions(marrow, root, 1) == [op(root)]
+            command(marrow, "qa!")
+            marrow.finish()
+        reaped(marrow, root)
+
+
 def sends(binary, parent):
     with case(parent, "sends") as root:
         (root / "work" / "notes.txt").write_text("ordinary editor\n")
@@ -418,12 +631,32 @@ def sends(binary, parent):
             assert wire(root) == [op(root)]
             marrow.send(b"\x03")
             marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
-            marrow.send(b"ggi")
+            marrow.send(b"skEnter")
+            marrow.see("Keymaps: Pi transcript")
+            marrow.see("Start composing a draft")
+            marrow.send(b"\x03")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
+            marrow.send(b"gg]a")
+            marrow.wait(lambda: "━━ Pi" in marrow.screen.display[marrow.screen.cursor.y], "next assistant reply")
+            marrow.send(b"ll[a")
+            marrow.see("No previous Pi reply")
+            marrow.send(b"[p")
+            marrow.status("NORMAL", dirty=False, buffer="Pi transcript", position="1:1")
+            marrow.send(b"i")
             marrow.see("Pi transcript is read-only")
             marrow.send(b"Oops\x1b[27u")
             assert not any("Oops" in row for row in marrow.screen.display)
             marrow.send(b"  i")
             retained(marrow, FIRST.splitlines()[0])
+            marrow.send(b"skCtrl-y")
+            marrow.see("Keymaps: Pi draft")
+            marrow.see("Send the draft")
+            marrow.send(b"\r")
+            marrow.see("Example: Normal · Ctrl-y")
+            marrow.send(b"\x03\x19")
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            retained(marrow, FIRST.splitlines()[0])
+            assert wire(root) == [op(root)]
             marrow.send(b"\x19")
             first = actions(marrow, root, 2)[1]
             assert first == {"type": "send", "id": 1, "text": FIRST, "whenBusy": "followUp"}, first
@@ -455,7 +688,7 @@ def sends(binary, parent):
             marrow.see("Recovered; check Roam")
             retained(marrow, NEWER)
             assert actions(marrow, root, 3)[-1] == second
-            marrow.send(b"\x19")
+            marrow.send(b"\x1b[13;5u")
             assert actions(marrow, root, 4)[-1] == {**second, "id": 3, "whenBusy": "followUp"}
             marrow.send(b"\x03")
             marrow.status("NORMAL", dirty=False, buffer="Pi transcript")
@@ -966,6 +1199,15 @@ def queue_reader(binary, parent):
             marrow.status("NORMAL", dirty=False, buffer="Pi queue")
             marrow.see("Steer · Roam · " + QUEUE_STEER)
             marrow.see("Follow-up · Roam · server-follow-968a")
+            marrow.send(b"skq")
+            marrow.see("Keymaps: Pi queue")
+            marrow.see("Return to the Pi draft")
+            marrow.send(b"\x03")
+            marrow.status("NORMAL", dirty=False, buffer="Pi queue")
+            marrow.see("Independent body")
+            marrow.see(QUEUE_STEER)
+            marrow.see("server-follow-968a")
+            marrow.see(QUEUE_LOCAL)
             display = marrow.screen.display
             line = lambda text: next(i for i, row in enumerate(display) if text in row)
             assert line("Independent body") < line(QUEUE_STEER) < line("server-follow-968a") < line(QUEUE_LOCAL), display
@@ -1403,6 +1645,61 @@ def quote_stale_choices(binary, parent):
             marrow.finish()
         reaped(marrow, root)
 
+
+
+def draft_images(binary, parent):
+    import struct
+    import zlib
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(b"\0\xff\0\0\xff\0\0")) + chunk(b"IEND", b""))
+    decoder = shutil.which("ffmpeg")
+    with case(parent, "draft-images") as root:
+        image = root / "work" / "screen shot.png"
+        image.write_bytes(png)
+        (root / "work" / "bad.png").write_bytes(b"not an image")
+        helper = root / "bin" / "wl-paste"
+        helper.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({png!r})\n")
+        helper.chmod(0o700)
+        tool = root / "bin" / "ffmpeg"
+        if decoder:
+            tool.symlink_to(decoder)
+        else:
+            tool.write_text(f"#!{sys.executable}\nimport sys\nassert sys.stdin.buffer.read() == {png!r}\n"
+                            "sys.stdout.buffer.write(bytes([255,0,0])*8192)\n")
+            tool.chmod(0o700)
+        with start(binary, root) as marrow:
+            marrow.send(b"  p")
+            marrow.see("running @main")
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            command(marrow, "piattach bad.png")
+            marrow.see("Expected a PNG or JPEG image")
+            marrow.send(b"  v" + ESC + b"\x19")
+            marrow.see("Image attachment canceled")
+            marrow.send(b"  oscreen shot.png\r")
+            marrow.see("[Image: screen shot.png]")
+            marrow.see("▀")
+            image.unlink()
+            marrow.send(b"  v")
+            marrow.see("[Image: clipboard.png]")
+            marrow.send(b"[iK")
+            marrow.see("PI IMAGE")
+            marrow.see("screen shot.png")
+            marrow.wait(lambda: sum(row.count("▀") for row in marrow.screen.display) > 100, "enlarged preview")
+            marrow.send(b"x" + ESC)
+            marrow.status("NORMAL", dirty=False, buffer="Pi prompt")
+            marrow.send(b"]ix")
+            marrow.wait(lambda: all("clipboard.png" not in row for row in marrow.screen.display), "image removal")
+            marrow.send(b"u")
+            marrow.see("[Image: clipboard.png]")
+            marrow.send(b"\x19")
+            marrow.see("Roam cannot send images; draft kept")
+            assert wire(root) == [op(root)]
+            command(marrow, "qa!")
+            marrow.finish()
 
 
 def quote_overlay(binary, parent):
@@ -2014,8 +2311,12 @@ def review_inbox(binary, parent):
             assert actions(marrow, root, 3)[-1] == request
             receipt(root, 1)
             marrow.see("Review draft saved on Roam")
-            marrow.send(b"@:")
+            marrow.send(b"@:")  # Replays the last public close, never the private Roam reply.
+            marrow.see("Close tab: unsaved changes")
+            marrow.see("s Save · d Discard")
             assert actions(marrow, root, 3)[-1] == request
+            marrow.send(b"\x03")
+            marrow.status("NORMAL", dirty=True, buffer=source.name)
             command(marrow, "piresolve")
             assert actions(marrow, root, 4)[-1] == dict(type="reviewResolve", id=2, comment=INBOX_ID, resolved=True)
             receipt(root, 2)
@@ -2176,9 +2477,9 @@ if __name__ == "__main__":
     assert os.environ.get("TMPDIR"), "run with a private TMPDIR"
     with tempfile.TemporaryDirectory(prefix="marrow-pi-offline.") as directory:
         parent = Path(directory).resolve()
-        tests = (availability, sends, switching, shutdown, limits, resize, session_choices,
+        tests = (availability, shortcut_coaching, sends, settings, slash_actions, transcript_find, switching, shutdown, limits, resize, session_choices,
                      staged_session_switch, agent_choices, queue_reader, queue_recovery,
-                     quote_selection, quote_choices, quote_stale_choices, quote_overlay,
+                     quote_selection, quote_choices, quote_stale_choices, quote_overlay, draft_images,
                      plain_register_picker, stashed_draft_register, full_draft_registers, review_inbox, review_guards)
         selected = sys.argv[2] if len(sys.argv) > 2 else None
         if selected is not None:

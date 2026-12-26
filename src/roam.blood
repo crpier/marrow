@@ -14,6 +14,8 @@ pub struct Loss {
 /// Snapshot, roster, settings, and receipt events point at the matching state
 /// on Client when poll returns. Handle them before processing the next poll.
 pub enum Update {
+    Templates { epoch: u64, id: u64, rows: Vec<Template>, problem: str },
+    Configured { epoch: u64, action: str, options: Vec<Choice>, error: Option<str> },
     Waiting,
     Attached { epoch: u64 },
     Snapshot { epoch: u64 },
@@ -41,6 +43,8 @@ priv enum Handoff {
 /// Poll on the owning frontend/worker, passing 0 for a nonblocking iteration.
 /// Do not abandon this linear handle; use detach to keep local drafts, or close.
 pub struct Client {
+    priv templates: Option<u64> = .None,
+    priv control: Option<ControlRequest> = .None,
     priv transport: Option<Transport> = .None,
     priv candidate: Option<Transport> = .None,
     priv candidate_attachment: Option<Attachment> = .None,
@@ -186,7 +190,7 @@ priv fn Client.check_revision(c: Client, revision: u64) fails { Error } {
     if revision != c.drafts.current.revision { fail Error { message: "Roam draft changed; refresh it first" } }
 }
 
-priv fn Client.check_target(c: Client, epoch: u64) fails { Error } {
+fn Client.check_target(c: Client, epoch: u64) fails { Error } {
     let phase = c.phase()
     if !(phase is .Idle || phase is .Running) || epoch != c.epoch {
         fail Error { message: "Roam conversation changed or is not ready" }
@@ -195,7 +199,7 @@ priv fn Client.check_target(c: Client, epoch: u64) fails { Error } {
 
 fn Client.check_switch(c: Client, epoch: u64) fails { Error } {
     c.check_target(epoch)?
-    if c.pending.is_some() || c.stop.is_some() || c.review.action.is_some() {
+    if c.pending.is_some() || c.stop.is_some() || c.review.action.is_some() || c.control.is_some() {
         fail Error { message: "Wait for the pending Roam request before switching" }
     }
 }
@@ -281,7 +285,10 @@ priv fn Client.begin_handoff(mut c: Client, move target: Handoff, move line: std
 pub fn Client.send(mut c: Client, epoch: u64, revision: u64, intent: Intent) -> u64 needs { std.sys.Clock } fails { Error } {
     c.check_target(epoch)?
     c.check_revision(revision)?
-    if c.pending.is_some() || c.review.action.is_some() { fail Error { message: "Wait for the previous Roam request receipt" } }
+    if c.drafts.current.notes.any(|n| n.image.is_some()) {
+        fail Error { message: "Roam cannot send images; draft kept" }
+    }
+    if c.pending.is_some() || c.review.action.is_some() || c.control.is_some() { fail Error { message: "Wait for the previous Roam request receipt" } }
     if c.stop.is_some() { fail Error { message: "Wait for the Roam Stop receipt" } }
     if uncertain_count(c.drafts) >= MAX_RECOVERY { fail Error { message: "Recover earlier Roam submissions first" } }
     if c.drafts.current.text.trim().is_empty() { fail Error { message: "Roam draft is empty" } }
@@ -291,11 +298,17 @@ pub fn Client.send(mut c: Client, epoch: u64, revision: u64, intent: Intent) -> 
     }
     let id = c.next_id()?
     let now = std.sys.Clock.now()
-    c.enqueue(send_line(id, c.drafts.current.text, intent), now)?
+    let text = c.drafts.current.text
+    let compact = text.starts_with("/compact") && (text.len() == 8 || text.byte(8) <= ' ')
+    if compact {
+        if intent is .Steer { fail Error { message: "Compaction cannot steer a turn" } }
+        c.enqueue(compact_line(id, text[8..text.len()].trim()), now)?
+    } else { c.enqueue(send_line(id, text, intent), now)? }
     c.sequence = id
     let sent = Draft { revision, text: c.drafts.current.text.clone(), home: c.drafts.current.home.clone(),
         notes: c.drafts.current.notes.clone() }
-    c.pending = .Some(Submission { id, intent, draft: move sent, deadline: now.saturating_add(RECEIPT_NS) })
+    c.pending = .Some(Submission { id, intent, compact, draft: move sent,
+        deadline: now.saturating_add(if compact { COMPACT_NS } else { RECEIPT_NS }) })
     id
 }
 
@@ -337,6 +350,8 @@ fn Client.enqueue(mut c: Client, move line: std.bytes.Bytes, now: u64) fails { E
 }
 
 priv fn Client.clear_attachment(mut c: Client) {
+    c.templates = .None
+    c.control = .None
     c.attached = .None
     c.snapshot = .None
     c.queue_version += 1
@@ -420,6 +435,10 @@ priv fn poll_client(mut c: Client, wait_ns: u64, draft: Option<marrow.annotation
         if now >= sent.deadline { fail Error { message: "Roam send receipt timed out; check the conversation before resending" } }
         wait = std.num.min(wait, sent.deadline - now)
     }
+    if c.control is .Some(request) {
+        if now >= request.deadline { fail Error { message: "Roam control timed out; check Roam before retrying" } }
+        wait = std.num.min(wait, request.deadline - now)
+    }
     if c.stop is .Some(stop) {
         if now >= stop.deadline { fail Error { message: "Roam Stop receipt timed out" } }
         wait = std.num.min(wait, stop.deadline - now)
@@ -462,9 +481,11 @@ priv fn Client.receive(mut c: Client, record: std.bytes.Bytes, draft: Option<mar
         return .Agents { epoch: c.epoch }
     }
     if kind == "state" {
+        if root.get("action").is_some() { return c.configured(root, token(root, "action")?, .None)? }
         c.settings = .Some(decode_settings(root)?)
         return .Settings { epoch: c.epoch }
     }
+    if kind == "templates" { return c.receive_templates(root, "")? }
     if kind == "reviews" { return c.receive_reviews(root) }
     if kind == "result" { return c.receive_result(root, draft)? }
     fail invalid("bridge response")
@@ -507,6 +528,7 @@ priv fn Client.install_attachment(mut c: Client, move a: Attachment, same_sessio
     move_draft_home(mut c.drafts, a.identity)?
     c.handoff = .None
     c.epoch = a.epoch
+    c.templates = .None
     c.attached = .Some(move a)
     c.snapshot = .None
     c.queue_version += 1
@@ -520,9 +542,14 @@ priv fn Client.receive_result(mut c: Client, root: std.json.DocNode, draft: Opti
     let action = token(root, "action")?
     if action is "review" | "reviewReply" | "reviewResolve" { return c.receive_review_result(root, action)? }
     let reason: Option<str> = if root.get("error") is .Some(_) { .Some(brief(string(root, "error", MAX_RECORD)?)) } else { .None }
-    if action == "send" {
+    if action == "templates" { return c.receive_templates(root, reason ?? "Template discovery failed")? }
+    if c.control is .Some(request) && request.action == action {
+        if reason.is_none() && action != "compact" { fail invalid("settings response") }
+        return c.configured(root, action, move reason)?
+    }
+    if action == "send" || action == "compact" {
         let id = receipt_id(root)?
-        if !(c.pending is .Some(sent) && sent.id == id) { return .Ignored }
+        if !(c.pending is .Some(sent) && sent.id == id && sent.compact == (action == "compact")) { return .Ignored }
         c.sync_live_draft(draft)
         let .Some(sent) = std.mem.replace(mut c.pending, .None) else { fail invalid("send receipt state") }
         let outcome = if move reason is .Some(text) { DeliveryOutcome.Unconfirmed { reason: move text } } else { DeliveryOutcome.Accepted }

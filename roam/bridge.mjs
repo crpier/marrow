@@ -134,7 +134,7 @@ async function run() {
           case 'new': await start(null, current.directory); continue;
           default: {
             const state = await configure(action);
-            emit({...state, type:'state', action:type});
+            emit({...state, type:'state', action:type, id});
             continue;
           }
         }

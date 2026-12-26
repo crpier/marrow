@@ -64,6 +64,74 @@ test "macros record Visual and named-register actions, append, and play counts a
     assert counted.text() == "de"
 }
 
+test "macro search refuses a missing target before editing and respects its document limit" {
+    let e = Editor.new("cat")
+    e.visual_keys("qa")
+    let step = marrow.search.RecordedSearch { query: marrow.search.Query.typed(.Exact, "dog", .Default),
+        direction: .Forward, count: 1, reverse: false, reuse: false }
+    e.capture_macro(.Normal, .Search(move step), 3)
+    e.visual_keys("rXqu@a")
+    assert e.text() == "cat" && e.macro_error() == .Some(.Refused)
+    let large = Editor.new(" ".repeat(16 * 1024 * 1024 + 1))
+    let _ = large.swap_bank(e.swap_bank(Bank.new()))
+    large.visual_keys("@a")
+    assert large.macro_error() == .Some(.Limit) && large.cursor() == 0
+}
+
+test "macro repeated exact searches reuse the indexed matches above one MiB until the revision changes" {
+    let e = Editor.new("dog dog dog${" ".repeat(2 * 1024 * 1024)}")
+    e.visual_keys("qa")
+    let step = marrow.search.RecordedSearch { query: marrow.search.Query.typed(.Exact, "dog", .Default),
+        direction: .Forward, count: 1, reverse: false, reuse: false }
+    e.capture_macro(.Normal, .Search(step.clone()), 3)
+    e.visual_keys("q10@a")
+    assert e.macro_error().is_none() && e.cursor() == 4
+    e.visual_keys("qb")
+    e.capture_macro(.Normal, .Search(step.clone()), 3)
+    e.visual_keys("rX0")
+    e.capture_macro(.Normal, .Search(move step), 3)
+    e.visual_keys("qu0@b")
+    assert e.macro_error().is_none() && e.cursor() == 8
+}
+
+test "macro regex and fuzzy replay reuse large document matches and stop before an over-budget edit" {
+    for mode in [marrow.search.Mode.Regex, marrow.search.Mode.Fuzzy] {
+        let e = Editor.new("start\ndog\ndog\n${" ".repeat(2 * 1024 * 1024)}")
+        let pattern = if mode == .Regex { "d.g" } else { "dg" }
+        e.visual_keys("qa")
+        let step = marrow.search.RecordedSearch { query: marrow.search.Query.typed(mode, pattern, .Default),
+            direction: .Forward, count: 1, reverse: false, reuse: true }
+        e.capture_macro(.Normal, .Search(step.clone()), 3)
+        e.visual_keys("q10@a")
+        assert e.macro_error().is_none() && e.cursor() == 10
+        e.visual_keys("qb")
+        for i in 0..8 {
+            let query = if i % 2 == 0 { pattern } else { "dog" }
+            e.capture_macro(.Normal, .Search(marrow.search.RecordedSearch {
+                query: marrow.search.Query.typed(mode, query, .Default), ..step.clone() }), 3)
+        }
+        e.visual_keys("rXqu@b")
+        assert e.macro_error() == .Some(.Limit) && e.source().slice(0, 14) == "start\ndog\ndog\n"
+    }
+}
+
+test "macro find repeats keep the recorded needle and leave the caller's last find intact" {
+    let e = Editor.new("a:b,c:d,e:f")
+    e.visual_keys("f:qa;qr,0f,0@a")
+    assert e.cursor() == 1
+    e.visual_keys(";")
+    assert e.cursor() == 3
+    let reverse = Editor.new("a:b,c:d,e:f")
+    reverse.visual_keys("f:$$qa,q0f,$$@a")
+    assert reverse.cursor() == 9
+    let op = Editor.new("a:b,c:d,e:f")
+    op.visual_keys("f:qad;qu0f,0@a")
+    assert op.text() == "b,c:d,e:f"
+    let literal = Editor.new("abc;def")
+    literal.visual_keys("qaf;r,q0u0@a")
+    assert literal.text() == "abc,def"
+}
+
 test "nested playback shares limits and recursion stops without rolling back earlier undo groups" {
     let e = Editor.new("abcde")
     e.visual_keys("qbxqqa@b@aq")

@@ -1,0 +1,56 @@
+namespace marrow.view
+
+@derive(Copy)
+struct YankRow { span: Option<marrow.editing.SelectedSpan> = .None, empty: bool = false }
+
+fn yank_row(shape: Option<view marrow.editing.YankRegion>, line: marrow.text_store.Line) -> YankRow {
+    let .Some(selection) = shape else { return YankRow {} }
+    match selection {
+        .Linear { span, linewise } => {
+            let empty = line.start == line.end && (visual_hit(.Some(span), line.start, line.next)
+                || (linewise && line.start == span.start && span.start == span.end))
+            YankRow { span: if span.start < line.end && line.start < span.end { .Some(span) } else { .None }, empty }
+        },
+        .Block(spans) => {
+            let lo = 0u64
+            let hi = spans.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if spans[mid].end <= line.start { lo = mid + 1 } else { hi = mid }
+            }
+            YankRow { span: if lo < spans.len() && spans[lo].start < line.end { .Some(spans[lo]) } else { .None } }
+        },
+    }
+}
+
+@derive(Copy)
+struct BracketCell { x: u64, y: u64, covered: bool }
+
+struct BracketPaint {
+    pair: Option<(u64, u64)> = .None,
+    first: Option<BracketCell> = .None,
+    second: Option<BracketCell> = .None,
+}
+
+// Track the glyphs as the usual compositor places them. Neither a wrapped
+// continuation nor a horizontally clipped cell is assumed to be visible.
+fn BracketPaint.observe(mut b: BracketPaint, at: u64, next: u64, x: u64, y: u64, covered: bool) {
+    let .Some((first, second)) = b.pair else { return }
+    if at <= first && first < next { b.first = .Some(BracketCell { x: x + first - at, y, covered }) }
+    if at <= second && second < next { b.second = .Some(BracketCell { x: x + second - at, y, covered }) }
+}
+
+fn BracketPaint.finish(b: BracketPaint, mut g: terminal.Grid, text: marrow.text_store.Text, bg: terminal.Color) {
+    let .Some((first, second)) = b.pair else { return }
+    let .Some(a) = b.first else { return }
+    let .Some(z) = b.second else { return }
+    paint_bracket(mut g, text, first, a, bg)
+    paint_bracket(mut g, text, second, z, bg)
+}
+
+priv fn paint_bracket(mut g: terminal.Grid, text: marrow.text_store.Text, byte: u64, cell: BracketCell, bg: terminal.Color) {
+    if cell.covered { return }
+    let old = terminal.cell_style(g, cell.x, cell.y)
+    let ink = terminal.Style { bg, attr: terminal.attr_with(old.attr, terminal.ATTR_BOLD), ..old }
+    terminal.put_char(mut g, cell.x, cell.y, std.text.Char(text.byte(byte).to_u32()), ink)
+}

@@ -1,0 +1,144 @@
+namespace marrow.editing
+
+priv fn rust_object_editor(source: str) -> Editor {
+    let e = Editor.new(source.clone())
+    e.set_file_path("sample.rs")
+    e
+}
+
+test "Rust objects select inner function bodies and linewise outer methods with metadata" {
+    let method = "    /// Café 🦀\r\n\r\n    /** outer /* nested */ doc */\r\n    #[inline]\r\n    // explanation\r\n    fn nested() { let s = r##\"} fn fake() {}\"##; }\r\n"
+    let source = "fn outer() {\r\n${method}    nested();\r\n}\r\n"
+    let e = rust_object_editor(source)
+    e.visual_keys("2G^yif")
+    assert_register(e, "\"", "let s = r##\"} fn fake() {}\"##;", .Characterwise)
+    assert e.cursor() == 18
+    e.visual_keys("6G^vaf")
+    assert e.mode() == .Visual(.Linewise)
+    assert_span(e, method)
+    e.visual_keys("du6G^cifreturn;\x1b")
+    assert e.text() == source.replace("let s = r##\"} fn fake() {}\"##;", "return;")
+    e.visual_keys("u")
+    assert e.text() == source
+}
+
+test "Rust function lookahead uses metadata rows and prefers an enclosing function to a nested sibling ahead" {
+    for distance in [10u64, 11] {
+        let gap = "// above${std.text.repeat("\n", distance)}"
+        let e = rust_object_editor("${gap}#[inline]\n\nfn found() {}\nfn later() {}\n")
+        e.visual_keys("daf")
+        if distance == 10 { assert e.text() == "${gap}fn later() {}\n" }
+        else { assert e.text() == "${gap}#[inline]\n\nfn found() {}\nfn later() {}\n" }
+    }
+    let e = rust_object_editor("fn outer() {\n    fn nested() {}\n    \n    fn later() {}\n}\n")
+    e.visual_keys("3Gdaf")
+    assert e.text() == ""
+    let inline = rust_object_editor("impl T { fn one() {} fn two() {} }")
+    inline.visual_keys("daf")
+    assert inline.text() == "impl T {  fn two() {} }"
+    let opaque = "m!(fn fake() {});\nconst RAW: &str = r#\"fn fake() {}\"#;\n"
+    let e = rust_object_editor("${opaque}fn real() {}\n")
+    e.visual_keys("f!daf")
+    assert e.text() == opaque
+}
+
+test "Rust empty function change inserts at the closing brace without losing whitespace" {
+    let source = "fn f() { \r\n    }\r\n"
+    let e = rust_object_editor(source)
+    e.visual_keys("yiwdifyif")
+    assert_register(e, "\"", "fn", .Characterwise)
+    assert e.text() == source
+    e.visual_keys("cif42\x1b")
+    assert e.text() == "fn f() { \r\n    42}\r\n"
+    e.visual_keys("u")
+    assert e.text() == source
+}
+
+test "Rust function metadata distinguishes outer docs from inner and ordinary comments" {
+    let head = "//! module\n/*! module */\n//// not docs\n/*** not docs */\n/**/\n"
+    let e = rust_object_editor("${head}/** outer */\n// interleaved\n#[inline]\nfn keep() {}\n")
+    e.visual_keys("9Gdaf")
+    assert e.text() == head
+    let e = rust_object_editor("trait T { #[cfg(test)] fn required(&self); fn defaulted(&self) {} }")
+    e.visual_keys("f#daf")
+    assert e.text() == "trait T { #[cfg(test)] fn required(&self); fn defaulted(&self) {} }"
+}
+
+test "Rust argument objects use the innermost real parentheses and exact parameter/argument bytes" {
+    let param = "#[allow(unused)] café: Result<(u8, u8), E>"
+    let source = "fn f(${param}, b: usize) {\r\n    outer(inner(r##\"a, fn fake() { 🦀 }\"##, 2), 3);\r\n}"
+    let e = rust_object_editor(source)
+    e.visual_keys("f#via")
+    assert_span(e, param)
+    e.visual_keys("y")
+    assert_register(e, "\"", param, .Characterwise)
+    e.visual_keys("2Gf🦀yaa")
+    assert_register(e, "\"", "r##\"a, fn fake() { 🦀 }\"##, ", .Characterwise)
+    e.visual_keys("2G0f🦀daa")
+    assert e.text() == source.replace("r##\"a, fn fake() { 🦀 }\"##, ", "")
+    e.visual_keys("u")
+    assert e.text() == source
+}
+
+test "Rust argument separators preserve trivia, take the following item at a comma and stay in the list" {
+    for (source, keys, expected) in [
+        ("fn f(a: u8, b: i32) {}", "f,daa", "fn f(a: u8) {}"),
+        ("fn f(a: u8, b: i32 , ) {}", "f,daa", "fn f(a: u8,  ) {}"),
+        ("fn f() { f(a, /* keep */ b, c); }", "f/daa", "fn f() { f(a, /* keep */ c); }"),
+        ("fn f() { f(a, /* keep */ b); }", "fadaa", "fn f() { f(a, /* keep */ b); }"),
+        ("fn f() { f(/* left */ only /* right, */); }", "fodaa", "fn f() { f(/* left */  /* right, */); }"),
+        ("fn f() { f(only, /* trailing */); }", "fodaa", "fn f() { f(only, /* trailing */); }"),
+        ("fn f(#[cfg(test)] /* ambiguous */ a: u8, b: u8) {}", "f#daa", "fn f(#[cfg(test)] /* ambiguous */ a: u8, b: u8) {}"),
+        ("fn f() { outer(inner(), later); }", "f(f(f(daa", "fn f() { outer(inner(), later); }"),
+        ("fn f() { f(a, b); }", "f(f(f)daa", "fn f() { f(a, b); }"),
+        ("fn f(a: u8, b: i32) {}", "daa", "fn f(a: u8, b: i32) {}"),
+        ("trait T { fn f(_: u8); }", "f_dia", "trait T { fn f(); }"),
+        ("type T = fn(_, u8);", "f_daa", "type T = fn(u8);"),
+        ("fn f() { m!(call(1, 2)); }", "f1dia", "fn f() { m!(call(1, 2)); }"),
+        ("fn f() { call(m!(inner(1, 2)), 3); }", "f1daa", "fn f() { call(3); }"),
+        ("fn f() { let _ = (1, 2); let _ = |x, y| x + y; }", "f1daafydia", "fn f() { let _ = (1, 2); let _ = |x, y| x + y; }"),
+    ] {
+        let e = rust_object_editor(source)
+        e.visual_keys(keys)
+        assert e.text() == expected
+    }
+}
+
+test "Rust structural replay reparses unsaved text for change and surround dot with undo" {
+    let source = "fn f() { call(α, 2); }\nfn g() { call(longer, 3); }\n"
+    let keys = "2G0f(f(liX<Esc>cia7<Esc>gg0fα."
+    let changed = "fn f() { call(7, 2); }\nfn g() { call(7, 3); }\n"
+    assert marrow.replay.apply_with_path(source.clone(), keys, "/logical/sample.rs")? == changed
+    for path in ["sample.txt", "sample.ts", ""] {
+        assert marrow.replay.apply_with_path(source.clone(), "daf", path)? == source
+    }
+    let e = rust_object_editor(changed)
+    e.visual_keys("f7ysia")
+    assert e.surround_preview() == .Some(SelectedSpan { start: 14, end: 15 })
+    e.visual_keys("]2Gf7.")
+    assert e.text() == "fn f() { call([7], 2); }\nfn g() { call([7], 3); }\n"
+    e.visual_keys("uu")
+    assert e.text() == changed
+}
+
+test "Rust objects fail closed on recovery, scanner failure, counts and oversized snapshots" {
+    for (source, keys) in [
+        ("fn broken() { let x = ; }\nfn valid() {}\n", "2Gdaf"),
+        ("fn broken() { call(1, 2)\nfn valid() {}\n", "f1daa"),
+        ("fn f() { call(r##\"not closed\", 2); }", "f2daa"),
+        ("fn f() { call(a, b); }", "2daafad2ia"),
+    ] {
+        let e = rust_object_editor(source)
+        e.visual_keys("yiw")
+        e.visual_keys(keys)
+        assert e.text() == source
+        assert_register(e, "\"", "fn", .Characterwise)
+        assert e.mode() == .Normal
+    }
+    let large = "fn f() {}\n// ${std.text.repeat("x", STRUCTURAL_MAX_BYTES)}"
+    let e = rust_object_editor(large)
+    e.visual_keys("daf")
+    assert e.text() == large
+    e.visual_keys("diw")
+    assert e.text().starts_with(" f() {}")
+}

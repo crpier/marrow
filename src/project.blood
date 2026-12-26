@@ -17,6 +17,7 @@ pub struct Scope {
     priv directory: str,
     priv checkout: Option<std.path.OsPath>,
     priv explicit: bool,
+    priv visit: Option<Checkout> = .None,
 }
 
 pub fn Scope.directory(s: Scope) -> view str { s.directory }
@@ -25,10 +26,12 @@ pub fn Scope.checkout(s: Scope) -> Option<view std.path.OsPath> {
 }
 pub fn Scope.explicit(s: Scope) -> bool { s.explicit }
 
-/// Pin > Explorer > focused source's parent > launch. In automatic mode Git's
-/// root becomes the search directory; a pin to a subdirectory stays scoped.
-pub fn Facts.resolve(f: Facts, require_marker: bool = false) -> Scope needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
-    let explicit = !f.pin.is_empty() || !f.explorer.is_empty()
+priv fn Facts.explicit(f: Facts) -> bool { !f.pin.is_empty() || !f.explorer.is_empty() }
+
+/// Pin > Explorer > focused source's parent > launch, shared by Git pickers
+/// and tools that only need a working directory.
+priv fn Facts.start_directory(f: Facts) -> str fails { Error } {
+    let explicit = f.explicit()
     let start = if !f.pin.is_empty() { f.pin.clone() }
         else if !f.explorer.is_empty() { f.explorer.clone() }
         else if !f.source.is_empty() {
@@ -40,6 +43,14 @@ pub fn Facts.resolve(f: Facts, require_marker: bool = false) -> Scope needs { st
         || directory.is_empty() || std.path.OsPath.from_str(directory).has_nul() {
         fail Error { message: "Project resolution needs an absolute launch directory and a valid scope" }
     }
+    move directory
+}
+
+/// In automatic mode Git's root becomes the search directory; a pin to a
+/// subdirectory stays scoped.
+pub fn Facts.resolve(f: Facts, require_marker: bool = false) -> Scope needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let explicit = f.explicit()
+    let directory = f.start_directory()?
     let resolved = try {
         let resolved = std.sys.Fs.resolve(directory)?
         if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))?.kind != .Dir {
@@ -47,7 +58,7 @@ pub fn Facts.resolve(f: Facts, require_marker: bool = false) -> Scope needs { st
         }
         move resolved
     } catch { std.sys.IoError { kind, .. } => fail Error { message: "Project directory: ${kind.message()}" }, _ => ? }
-    let checkout: Option<std.path.OsPath> = if require_marker && !checkout_marker(resolved)? { .None } else { discover_checkout(resolved)? }
+    let checkout: Option<std.path.OsPath> = if require_marker && nearest_marker(resolved)?.is_none() { .None } else { discover_checkout(resolved)? }
     let effective = if !explicit && checkout is .Some(root) {
         try { root.to_str()? } catch {
             std.Malformed { .. } => fail Error { message: "The checkout root is not UTF-8" },
@@ -60,21 +71,33 @@ fn from_launch(launch: str, path: str) -> str {
     if std.path.OsPath.from_str(path).is_absolute() { path.clone() } else { std.path.join(launch, path) }
 }
 
-// Explorer also browses plain directories without invoking Git. A checkout
-// can have a .git directory or a .git worktree pointer file.
-priv fn checkout_marker(directory: str) -> bool needs { std.sys.Fs } fails { Error } {
+// A directory tool needs a local working directory, not Git's process or
+// environment. Accept the nearest checkout marker in automatic mode only.
+fn Facts.local_directory(f: Facts) -> str needs { std.sys.Fs } fails { Error } {
+    let directory = f.start_directory()?
+    let absolute = std.path.OsPath.from_str(directory).normalize()
+    let path = try { absolute.to_str()? } catch { std.Malformed { .. } => fail Error { message: "Invalid project directory" } }
+    let resolved = try { std.sys.Fs.resolve(directory)? }
+        catch { e => fail Error { message: "Project directory: ${e.kind.message()}" } }
+    if resolved != path { fail Error { message: "Project directory was redirected" } }
+    if f.explicit() { return move resolved }
+    nearest_marker(resolved)? ?? move resolved
+}
+
+// A checkout can have a .git directory or a .git worktree pointer file.
+priv fn nearest_marker(directory: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
     let path = directory.clone()
     for _ in 0..128 {
         let marker = try {
-            let _ = std.sys.Fs.stat(std.path.join(path, ".git"))?
-            true
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(path, ".git")))?
+            st.kind is .Dir | .File
         } catch {
             std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
             std.sys.IoError { kind, .. } => fail Error { message: "Project marker: ${kind.message()}" },
         }
-        if marker { return true }
-        let parent = std.path.parent(path) ?? { return false }
-        if parent == path { return false }
+        if marker { return .Some(move path) }
+        let parent = std.path.parent(path) ?? { return .None }
+        if parent == path { return .None }
         path = move parent
     }
     fail Error { message: "Project directory exceeds the ancestor limit" }

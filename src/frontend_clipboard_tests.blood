@@ -1,0 +1,46 @@
+namespace marrow.frontend
+
+test "copypath captures the backing path without touching an unsaved edit or caret" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-copy-path")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("résumé file.txt")?
+        std.sys.Fs.write(path, b"original\n")?
+        let resolved = std.sys.Fs.resolve(path)?
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open(path)?
+        let s = Session.new(move buffers, id)
+        s.document_input(.Text("x"), 1)
+        s.document_input(.Text("l"), 2)
+        let .Some(before) = s.buffers.get(id) else { assert false; return }
+        let revision = before.revision()
+        assert before.dirty() && s.document_cursor() == 1
+
+        s.copy_file_path(3)
+        assert s.direct_copy_packet == .Some(marrow.clipboard.osc5522_text(resolved)?)
+        assert s.notice.is_empty() && s.document_cursor() == 1
+        assert s.buffers.get(id) is .Some(after) && after.dirty() && after.revision() == revision
+        assert std.sys.Fs.read_text(path)? == "original\n"
+        s.document_input(.Text("u"), 4)
+        assert s.buffers.get(id) is .Some(after) && !after.dirty()
+    }
+}
+
+test "copypath refuses scratch, generated views and control characters without a transaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-copy-path-refused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("control\x1b.txt")?
+        std.sys.Fs.write(path, b"text")?
+        for (candidate, message) in [(Option<str>.Some(""), "Buffer has no file path"),
+            (.None, "Path copy needs a focused local file document"), (.Some(path), "Unsafe file path; clipboard unchanged")] {
+            let buffers = marrow.buffers.Store.new()
+            let id = if candidate is .Some(file) { buffers.open(file)? } else {
+                buffers.open_snapshot("/private/looks like a file.md", marrow.editing.Editor.new("rendered"), .Markdown)?
+            }
+            let s = Session.new(move buffers, id)
+            s.copy_file_path(1)
+            assert s.direct_copy_packet.is_none() && s.notice == message
+        }
+    }
+}

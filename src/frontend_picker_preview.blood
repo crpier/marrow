@@ -7,26 +7,47 @@ struct PickerPreview {
     quickfix_path: str = "",
 }
 
-struct QuickfixPreviewWork { serial: u64, location: marrow.picker.Location, height: u64 }
-struct QuickfixPreviewReply { serial: u64, path: str = "", preview: Option<marrow.picker.Preview> = .None }
+enum DiskPreviewTarget { Quickfix(marrow.picker.Location, bool), Bookmark(std.path.OsPath), Project(marrow.project.Checkout) }
+struct DiskPickerPreviewWork { serial: u64, target: DiskPreviewTarget, height: u64 }
+struct DiskPickerPreviewReply { serial: u64, path: str = "", preview: Option<marrow.picker.Preview> = .None }
 
-fn QuickfixPreviewWork.run(move work: QuickfixPreviewWork) -> QuickfixPreviewReply needs { std.sys.Fs, std.os.Libc } {
-    let resolved: Option<marrow.files.FollowTarget> = try { marrow.files.local_target(work.location.path.to_str()?)? }
-    let .Some(target) = move resolved else { return QuickfixPreviewReply { serial: work.serial } }
+fn DiskPickerPreviewWork.run(move work: DiskPickerPreviewWork) -> DiskPickerPreviewReply needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if work.target is .Project(root) {
+        let lines = root.preview_entries(std.num.min(work.height, marrow.picker.MAX_PREVIEW_ROWS))
+        let preview = marrow.picker.Preview { lines: move lines, first: 0, focus: .None, modified: false }
+        return DiskPickerPreviewReply { serial: work.serial, preview: .Some(move preview) }
+    }
+    if work.target is .Bookmark(path) {
+        let preview: Option<marrow.picker.Preview> = try {
+            let disk = marrow.files.bookmark_target(path.to_str()?)?
+            let text = if std.os.linux() { disk.read(marrow.picker.MAX_PREVIEW_BYTES)? }
+                else { marrow.picker.bookmark_text(disk, marrow.picker.MAX_PREVIEW_BYTES)? }
+            marrow.picker.bookmark_preview(move text, work.height)
+        }
+        return DiskPickerPreviewReply { serial: work.serial, preview: move preview }
+    }
+    let .Quickfix(loc, bookmark) = work.target else { return DiskPickerPreviewReply { serial: work.serial } }
+    let resolved: Option<marrow.files.FollowTarget> = try { marrow.files.local_target(loc.path.to_str()?)? }
+    let .Some(target) = move resolved else { return DiskPickerPreviewReply { serial: work.serial } }
+    if bookmark && (try target.check_bookmark_path()).is_err() { return DiskPickerPreviewReply { serial: work.serial } }
     // Failed or superseded previews fall back to the captured excerpt. They
     // never grant permission to visit a path or supply line evidence.
     let preview: Option<marrow.picker.Preview> = try {
         let text = target.read(marrow.picker.MAX_PREVIEW_BYTES)?
         let source = marrow.text_store.Text.new(move text)
-        work.location.preview_source(source, work.height, false)?
+        loc.preview_source(source, work.height, false)?
     }
-    QuickfixPreviewReply { serial: work.serial, path: target.canonical.clone(), preview: move preview }
+    DiskPickerPreviewReply { serial: work.serial, path: target.canonical.clone(), preview: move preview }
 }
 
-fn Session.install_quickfix_preview(mut s: Session, move reply: QuickfixPreviewReply) -> bool {
+fn Session.install_disk_picker_preview(mut s: Session, move reply: DiskPickerPreviewReply) -> bool {
     if reply.serial != s.picker.preview_serial { return false }
     let .Some(selected) = s.picker.control.picker().selected() else { return false }
     if !(s.picker.preview is .Some(preview) && preview.target == selected.target) { return false }
+    if selected.target is .Bookmark(_) | .Project(_) {
+        s.lsp.preview = move reply.preview
+        return true
+    }
     let .Pinned(hit) = selected.target else { return false }
     if hit.review { return false }
     let live = s.follow_loaded(reply.path)
@@ -59,8 +80,8 @@ fn Session.refresh_quickfix_preview(mut s: Session, rows: u64, target: marrow.pi
     if live is .Some(stamp) && s.buffers.get(stamp.id) is .Some(buffer) {
         s.lsp.preview = (try hit.location.preview_source(buffer.editor().source(), rows, buffer.dirty())).ok()
     } else {
-        s.picker.quickfix_preview = .Some(QuickfixPreviewWork { serial: s.picker.preview_serial,
-            location: hit.location.clone(), height: rows })
+        s.picker.disk_preview = .Some(DiskPickerPreviewWork { serial: s.picker.preview_serial,
+            target: .Quickfix(hit.location.clone(), hit.bookmark), height: rows })
     }
 }
 
@@ -68,7 +89,7 @@ fn Session.clear_picker_preview(mut s: Session) {
     s.picker.preview = .None
     s.picker.preview_reply = .None
     s.picker.preview_serial += 1
-    s.picker.quickfix_preview = .None
+    s.picker.disk_preview = .None
     s.lsp.preview = .None
 }
 
@@ -77,6 +98,37 @@ fn Session.refresh_picker_preview(mut s: Session, layout: marrow.picker_view.Geo
     if rows == 0 || s.picker.control.picker().source() is .Some(.Registers) { return }
     if !s.picker.control.has_visible_selection(layout.list.height) { s.clear_picker_preview(); return }
     let .Some(row) = s.picker.control.picker().selected() else { return }
+    if row.target is .PiChoice { key, .. } && s.picker.control.picker().source() is .Some(.PiFind { projection, .. }) {
+        if projection != s.pi.projection { s.clear_picker_preview(); return }
+        if s.picker.preview is .Some(old) && old.height == rows && old.target == row.target { return }
+        let lines = pi_exchange(s.pi.entries.view_of(), key, rows)
+        let target = row.target.clone()
+        s.clear_picker_preview()
+        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
+        s.lsp.preview = .Some(marrow.picker.Preview { lines: move lines, first: 0, focus: .None, modified: false })
+        return
+    }
+    if row.target is .Terminal(_) {
+        if s.picker.preview is .Some(old) && old.height == rows && old.target == row.target { return }
+        let target = row.target.clone()
+        let lines: Vec<str> = [row.label.clone(), "Enter shows this job in the current pane", "Ctrl-o focuses an existing view"]
+        s.clear_picker_preview()
+        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
+        s.lsp.preview = .Some(marrow.picker.Preview { lines: move lines, first: 0, focus: .None, modified: false })
+        return
+    }
+    if row.target is .Bookmark(_) | .Project(_) {
+        if s.picker.preview is .Some(old) && old.height == rows && old.target == row.target { return }
+        let target = row.target.clone()
+        let disk: DiskPreviewTarget = match row.target {
+            .Bookmark(path) => .Bookmark(path.clone()), .Project(root) => .Project(root.clone()), _ => return,
+        }
+        s.clear_picker_preview()
+        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
+        s.picker.disk_preview = .Some(DiskPickerPreviewWork { serial: s.picker.preview_serial,
+            target: move disk, height: rows })
+        return
+    }
     if row.target is .Pinned(hit) {
         if hit.review {
             if s.picker.preview.is_some() { s.clear_picker_preview() }

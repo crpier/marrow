@@ -1,0 +1,122 @@
+namespace marrow.editing
+
+// Keep Python literals opaque. Insert logical line endings and indentation
+// tokens at the last code byte of the preceding line, before trailing trivia.
+// Each insertion records the original byte boundary for both directions.
+priv struct PythonInput {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    inserted: Vec<u64> = [],
+    levels: [u64; 65] = [0; 65],
+    depth: u64 = 0,
+    copied: u64 = 0,
+}
+
+priv fn PythonInput.mark(mut p: PythonInput, code: u8) {
+    p.inserted.push(p.copied)
+    p.bytes.push_byte(code)
+}
+
+priv fn PythonInput.finish_line(mut p: PythonInput, input: [u8], end: u64, indent: u64) -> bool {
+    if end == 0 { return indent == 0 }
+    p.bytes.push_bytes(input[p.copied..end])
+    p.copied = end
+    if indent > p.levels[p.depth] {
+        if p.depth >= 64 { return false }
+        p.depth += 1
+        p.levels[p.depth] = indent
+        p.mark(2)
+    } else {
+        p.mark(1)
+        while p.depth > 0 && indent < p.levels[p.depth] {
+            p.mark(3)
+            p.depth -= 1
+        }
+    }
+    indent == p.levels[p.depth]
+}
+
+priv fn python_input(source: str, mut inserted: Vec<u64>) -> Option<std.bytes.Bytes> {
+    let text: [u8] = source
+    let end = text.len
+    for i in 0..end {
+        if text[i] < 7 || text[i] == 12 || text[i] == '\r' && (i + 1 == end || text[i + 1] != '\n') { return .None }
+    }
+    let p = PythonInput {}
+    let at = 0u64
+    let last = 0u64
+    let newline = true
+    let indent = 0u64
+    let style = 0u8
+    let depth = 0u64
+    while at < end {
+        let ch = text[at]
+        if ch == '#' {
+            while at < end && text[at] != '\n' { at += 1 }
+            continue
+        }
+        if ch == '\n' || ch == '\r' {
+            newline = depth == 0
+            indent = 0
+            at += 1
+            continue
+        }
+        if python_space(ch) {
+            if newline {
+                if style != 0 && style != ch { return .None }
+                style = ch
+                indent += 1
+            }
+            at += 1
+            continue
+        }
+        if newline {
+            if !p.finish_line(text, last, indent) { return .None }
+            newline = false
+        }
+        if ch == '\\' {
+            at += 1
+            if at < end && text[at] == '\r' { at += 1 }
+            if at >= end || text[at] != '\n' || at + 1 == end { return .None }
+            at += 1
+            continue
+        }
+        let quote = at
+        while quote < end && python_word_byte(text[quote]) { quote += 1 }
+        if quote < end && python_quote(text[quote]) {
+            let formatted = python_string_prefix(source, at, quote)?
+            let after = python_after_string(source, quote, end, formatted)?
+            p.bytes.push_bytes(text[p.copied..at])
+            p.bytes.push_byte(4)
+            for _ in at + 1..after - 1 { p.bytes.push_byte(5) }
+            p.bytes.push_byte(6)
+            p.copied = after
+            at = after
+        } else if quote > at { at = quote }
+        else {
+            if ch is '(' | '[' | '{' {
+                if depth == 64 { return .None }
+                depth += 1
+            } else if ch is ')' | ']' | '}' {
+                if depth == 0 { return .None }
+                depth -= 1
+            }
+            at += 1
+        }
+        last = at
+    }
+    if depth != 0 || !p.finish_line(text, last, 0) { return .None }
+    p.bytes.push_bytes(text[last..end])
+    inserted = move p.inserted
+    .Some(move p.bytes)
+}
+
+priv fn insertion_count(offsets: [u64], at: u64, parsed: bool) -> u64 {
+    let lo = 0u64
+    let hi = offsets.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pos = offsets[mid] + (if parsed { mid } else { 0u64 })
+        if pos < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

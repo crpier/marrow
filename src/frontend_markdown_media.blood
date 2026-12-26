@@ -1,0 +1,208 @@
+namespace marrow.frontend
+
+// Keep media out of the reader's text. A split can wrap and scroll its own
+// copy without changing byte positions, selections or search results.
+struct ReaderPicture {
+    placements: Vec<marrow.layout.Area> = [],
+    index: u64,
+    rgb: Vec<u8>,
+    png: Vec<u8>,
+    visible: bool = false,
+    paused: bool = false,
+    frame: u64 = 0,
+    due: u64 = 0,
+}
+
+struct ReaderPictures {
+    items: Vec<ReaderPicture> = [],
+    next: u64 = 0,
+    videos: u64 = 0,
+    images: u64 = 0,
+    bytes: u64 = 0,
+}
+
+priv const PICTURE_LIMIT: u64 = 8 * 1024 * 1024
+
+fn ReaderPictures.add(mut p: ReaderPictures, move item: ReaderPicture) {
+    if p.bytes + item.rgb.len() > PICTURE_LIMIT {
+        let frames = (PICTURE_LIMIT - p.bytes) / RGB_FRAME
+        if frames == 0 { return }
+        item.rgb.truncate(frames * RGB_FRAME)
+    }
+    p.bytes += item.rgb.len()
+    if p.bytes + item.png.len() > PICTURE_LIMIT { item.png = [] }
+    p.bytes += item.png.len()
+    p.items.push(move item)
+}
+
+fn picture_path(document: str, target: str, video: bool) -> Option<str> {
+    if !document.starts_with("/") || target.contains("#") || target.contains(":") { return .None }
+    let ref = try { marrow.follow.link_reference(target, false)? } catch { marrow.follow.Error { .. } => return .None }
+    let path = ref.path
+    let suffix = std.path.extension(path) ?? ""
+    if video {
+        if !(suffix is "mp4" | "m4v" | "mov" | "MP4" | "M4V" | "MOV") { return .None }
+    } else if !(suffix is "gif" | "png" | "jpeg" | "jpg" | "GIF" | "PNG" | "JPEG" | "JPG") { return .None }
+    if std.path.is_abs(path) { return .Some(path.clone()) }
+    let parent = std.path.parent_in(std.path.host_flavor(), document) ?? { return .None }
+    .Some(std.path.join(parent, path))
+}
+
+fn Session.next_picture(mut s: Session) -> Option<MarkdownJob> {
+    for i in 0..s.markdown.readers.len() {
+        let reader = s.markdown.readers[i]
+        if reader.pictures.next >= reader.metadata.media.len() || !s.workspace.is_displayed(reader.reader) { continue }
+        let .Some(source) = s.buffers.get(reader.source) else { continue }
+        if source.web_info().is_some() || source.revision() != reader.revision || source.path() != reader.path { continue }
+        let next = reader.pictures.next
+        let videos = reader.pictures.videos
+        let images = reader.pictures.images
+        let job: Option<MarkdownJob> = .None
+        while next < reader.metadata.media.len() {
+            let index = next
+            next += 1
+            let media = reader.metadata.media[index]
+            if !media.standalone { continue }
+            let .Some(target) = media.destination else { continue }
+            let video = media.kind is .Video
+            if (video && videos >= 2) || (!video && images >= 16) { continue }
+            let .Some(path) = move picture_path(reader.path, target, video) else { continue }
+            if video { videos += 1 } else { images += 1 }
+            let version = MarkdownVersion { source: reader.source, revision: reader.revision,
+                purpose: .Media(reader.reader, index, video) }
+            job = .Some(MarkdownJob { version, text: move path, previous: .None })
+            break
+        }
+        s.markdown.readers[i].pictures.next = next
+        s.markdown.readers[i].pictures.images = images
+        s.markdown.readers[i].pictures.videos = videos
+        if job.is_some() { return move job }
+    }
+    .None
+}
+
+fn read_picture(path: str, index: u64, video: bool) -> ReaderPicture
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { ImageError, std.sys.IoError }
+{
+    let .Some(tool) = move trusted_path_tool("ffmpeg") else { fail ImageError { message: "FFmpeg unavailable" } }
+    let bytes = media_bytes(path, if video { 32 * 1024 * 1024 } else { PICTURE_LIMIT })?
+    let input = bytes.view_of()
+    let gif = input.len >= 6 && (std.bytes.eq(input[0..6], "GIF87a") || std.bytes.eq(input[0..6], "GIF89a"))
+    let codec = if video { "mov" } else if gif { "gif" } else { still_codec(input)? }
+    let frames = if video { 200u64 } else if gif { 160u64 } else { 1u64 }
+    let rgb = decode_image(tool, codec, input, frames, false)?
+    let png: Vec<u8> = if video { [] } else {
+        try { decode_image(tool, codec, input, 1, true)? } catch { ImageError { .. } => [] }
+    }
+    ReaderPicture { index, rgb: move rgb, png: move png }
+}
+
+fn Session.picture_width(s: Session, id: marrow.buffers.Id, area: marrow.layout.Area) -> u64 {
+    if area.width < 42 || area.height < 4 { return 0 }
+    let .Some(i) = s.markdown.by_reader(id) else { return 0 }
+    if s.markdown.readers[i].pictures.items.is_empty() { 0 } else { std.num.min(64, area.width / 3) }
+}
+
+fn MarkdownReader.paint_pictures(mut r: MarkdownReader, mut grid: terminal.Grid, area: marrow.layout.Area,
+    viewport: marrow.view.Viewport, text: marrow.text_store.Text, wrapped: bool, blocks: marrow.display_rows.Blocks) {
+    let bottom = 0u64
+    for i in 0..r.pictures.items.len() {
+        let p = r.pictures.items[i]
+        let at = r.metadata.media[p.index].range.start
+        let .Some(row) = viewport.mark_row(text, text.line_of(at), area.height, wrapped, .Some(blocks)) else { continue }
+        let y = std.num.max(bottom, std.num.min(row, area.height.saturating_sub(4)))
+        if area.width < 4 || y >= area.height { continue }
+        let height = std.num.min(area.height - y, area.width / 4)
+        let start = p.frame * RGB_FRAME
+        paint_rgb(p.rgb.view_of()[start..start + RGB_FRAME], mut grid,
+            marrow.layout.Area { y: area.y + y, height, ..area })
+        r.pictures.items[i].visible = true
+        let width = std.num.min(area.width, height * 4)
+        r.pictures.items[i].placements.push(marrow.layout.Area {
+            x: area.x + (area.width - width) / 2, y: area.y + y, width, height })
+        bottom = y + height
+    }
+}
+
+fn Session.play_pictures(mut s: Session, now: u64) -> (u64, bool) {
+    let due = 0u64
+    let redraw = false
+    for i in 0..s.markdown.readers.len() {
+        let shown = s.workspace.is_displayed(s.markdown.readers[i].reader)
+        for j in 0..s.markdown.readers[i].pictures.items.len() {
+            let item = s.markdown.readers[i].pictures.items[j]
+            let frames = item.rgb.len() / RGB_FRAME
+            if !shown || !item.visible || item.paused || frames < 2 {
+                s.markdown.readers[i].pictures.items[j].due = 0
+                continue
+            }
+            let next = item.due
+            if next != 0 && next <= now {
+                let frame = (item.frame + 1) % frames
+                s.markdown.readers[i].pictures.items[j].frame = frame
+                redraw = true
+            }
+            if next <= now { next = now + 100_000_000 }
+            s.markdown.readers[i].pictures.items[j].due = next
+            due = next_deadline(due, next)
+        }
+    }
+    (due, redraw)
+}
+
+fn Session.toggle_video(mut s: Session, kind: u8, now: u64) -> bool {
+    let .Some(i) = s.markdown.by_reader(s.active.id) else { return false }
+    let at = s.document_cursor()
+    let r = s.markdown.readers[i]
+    for j in 0..r.pictures.items.len() {
+        let item = r.pictures.items[j]
+        let m = r.metadata.media[item.index]
+        if !(m.kind is .Video) || at < m.range.start || at >= m.range.end { continue }
+        if kind == terminal.KEY_PRESS {
+            let paused = !item.paused
+            s.markdown.readers[i].pictures.items[j].paused = paused
+            s.notify(if paused { "Video paused" } else { "Video playing" }, now)
+        }
+        return true
+    }
+    false
+}
+
+fn Session.yank_picture(mut s: Session, kind: u8, now: u64) -> bool {
+    let .Some(i) = s.markdown.by_reader(s.active.id) else { return false }
+    let .Some(b) = s.buffers.get(s.active.id) else { return false }
+    let .Some(sel) = b.editor().selection() else { return false }
+    if b.editor().block_selection().is_some() { return false }
+    let text = b.editor().source()
+    let row = text.line_of(sel.head)
+    let anchor = text.line_of(sel.anchor)
+    let r = s.markdown.readers[i]
+    if row != anchor {
+        for m in r.metadata.media {
+            let line = text.line_of(m.range.start)
+            if m.kind is .Image && line >= std.num.min(row, anchor) && line <= std.num.max(row, anchor) {
+                if kind == terminal.KEY_PRESS {
+                    s.document_input(.Text("y"), now)
+                    s.notify("Yanked text only · skipped images", now)
+                }
+                return true
+            }
+        }
+        return false
+    }
+    for p in r.pictures.items {
+        let m = r.metadata.media[p.index]
+        if !(m.kind is .Image) || text.line_of(m.range.start) != row { continue }
+        if kind != terminal.KEY_PRESS { return true }
+        if p.png.is_empty() { s.notify("Full-resolution PNG unavailable", now); return true }
+        let wire = try { marrow.clipboard.osc5522_png(p.png.view_of())? } catch {
+            marrow.clipboard.EncodeError.TooLarge => { s.notify("PNG exceeds the clipboard limit", now); return true },
+        }
+        s.direct_copy_packet = .Some(move wire)
+        s.document_input(.Escape, now, .None, .None, .None, false)
+        s.notify("PNG sent to terminal clipboard", now)
+        return true
+    }
+    false
+}

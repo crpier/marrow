@@ -1,0 +1,118 @@
+namespace marrow.frontend
+
+struct RuffUi {
+    target: Option<LspRevision> = .None,
+    due: u64 = 0,
+    running: Option<LspRevision> = .None,
+}
+
+struct RuffWork { origin: FormatOrigin, text: str }
+
+fn Session.ruff_target(s: Session) -> Option<LspRevision> {
+    if !s.lsp.enabled || !s.completion.focused || !s.ordinary_document() || s.format.origin.is_some() { return .None }
+    let b = s.buffers.get(s.active.id)?
+    if b.editor().mode() is .Insert || b.editor().source().len() > marrow.format.MAX_BYTES ||
+        marrow.lsp.Language.for_path(b.path()) != .Some(.Python) { return .None }
+    .Some(LspRevision { id: s.active.id, revision: b.revision() })
+}
+
+fn Session.ruff_deadline(mut s: Session, now: u64, cancel: std.sync.Atomic<bool>) -> u64 {
+    let target = s.ruff_target()
+    if target != s.ruff.target {
+        s.ruff.target = target
+        s.ruff.due = if target.is_some() { now + 350_000_000 } else { 0 }
+        if s.ruff.running.is_some() { cancel.store(true, .Release) }
+    }
+    if s.ruff.running.is_some() { now + 10_000_000 } else { s.ruff.due }
+}
+
+fn Session.take_ruff(mut s: Session, now: u64) -> Option<RuffWork> {
+    if s.ruff.due == 0 || now < s.ruff.due || s.ruff.running.is_some() { return .None }
+    let target = s.ruff.target?
+    if s.ruff_target() != .Some(target) { return .None }
+    let b = s.buffers.get(target.id)?
+    s.ruff.running = .Some(target)
+    s.ruff.due = 0
+    let origin = FormatOrigin { caret: s.picker_origin(), tab: s.workspace.active_tab(), target: b.disk_target(),
+        tool: .Ruff, budget: marrow.format.Budget { deadline: std.perf.now_ns() + 3_000_000_000 } }
+    .Some(RuffWork { origin: move origin, text: b.editor().text() })
+}
+
+fn ruff_worker(work: std.sync.Channel<RuffWork>, replies: std.sync.Channel<Vec<Finding>>, cancel: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock }
+{
+    let .Ok(job) = move work.try_recv() else { return }
+    // Missing tools, cancellation and malformed output publish no lint.
+    // The language server's independently owned entries remain visible.
+    let findings: Vec<Finding> = try { job.lint(cancel)? } catch {
+        marrow.format.Error { .. } | std.json.Bad { .. } => [],
+    }
+    let _ = replies.try_send(move findings)
+}
+
+priv fn RuffWork.lint(job: RuffWork, cancel: std.sync.Atomic<bool>) -> Vec<Finding>
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { marrow.format.Error, std.json.Bad }
+{
+    let origin = job.origin
+    let path = origin.target.path
+    let program = require_format_tool("ruff")?
+    let directory = std.path.parent_in(std.path.host_flavor(), path) ?? return []
+    let dir = origin.pin_directory(directory)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cwd = if std.os.linux() { "/proc/self/fd/${dir.borrow().raw_fd()}" } else { directory.clone() }
+    let cmd = format_command(program, cwd, ["check", "--no-fix", "--no-fix-only", "--no-cache",
+        "--force-exclude", "--output-format=json", "--stdin-filename", path.clone(), "-"], .Ruff)
+    origin.check_directory()?
+    let output = origin.budget.exchange(cancel, move cmd, "Ruff lint", job.text, true)?
+    origin.check_directory()?
+    ruff_findings(job.text, output)?
+}
+
+// Ruff columns count Unicode scalars, starting at one. Expand a split
+// grapheme outwards and reject impossible positions instead of clamping.
+priv fn ruff_offset(text: str, starts: [u64], point: std.json.Cursor, end: bool) -> Option<u64> fails { std.json.Bad } {
+    let row = point.field("row")?.as_u64()?
+    let column = point.field("column")?.as_u64()?
+    if row == 0 || row > starts.len || column == 0 { return .None }
+    let begin = starts[row - 1]
+    let limit = if row < starts.len { starts[row] - 1 } else { text.len() }
+    if limit > begin && text.byte(limit - 1) == '\r' { limit -= 1 }
+    if limit - begin > 16384 || column - 1 > limit - begin { return .None }
+    let at = begin
+    for _ in 1..column {
+        if at >= limit { return .None }
+        at += std.text.decode_char(text, at).len
+    }
+    let edge = begin
+    while edge < at {
+        let next = text.next_grapheme(edge)
+        if next > at { return .Some(if end { next } else { edge }) }
+        edge = next
+    }
+    .Some(at)
+}
+
+fn ruff_findings(text: str, output: str) -> Vec<Finding> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(output)
+    let entries: Vec<Finding> = []
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == '\n' { starts.push(i + 1) } }
+    for _ in 0..256 {
+        let .Some(item) = list.next_elem()? else { break }
+        let .Some(start) = ruff_offset(text, starts.view_of(), item.field("location")?, false)? else { continue }
+        let .Some(end) = ruff_offset(text, starts.view_of(), item.field("end_location")?, true)? else { continue }
+        if end < start { continue }
+        let code = if item.opt_field("code")? is .Some(value) { value.as_str()? } else { "" }
+        let error = code is "E902" | "E999" | "F821" | "invalid-syntax" ||
+            (code.is_empty() && item.str_or("severity", "")? == "error")
+        let raw = item.field("message")?.as_str()?
+        if code.len() > 128 || raw.is_empty() { continue }
+        let label = if code.is_empty() { raw.clone() } else { "$code: $raw" }
+        let size = std.num.min(label.len(), 512)
+        while size < label.len() && label.byte(size) >= 128 && label.byte(size) < 192 { size -= 1 }
+        entries.push(Finding { span: marrow.lsp.ByteSpan { start, end }, level: if error { .Error } else { .Warning },
+            source: "ruff", ruff: true, message: safe_inspection_text(label[0..size], true) })
+    }
+    move entries
+}

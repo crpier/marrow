@@ -1,0 +1,185 @@
+namespace marrow.navigation
+
+priv const BOOKMARK_MAGIC: str = "MRWBOOK1"
+priv const BOOKMARK_HEADER: u64 = 12
+priv const BOOKMARK_BYTES: u64 = 4 * 1024 * 1024
+priv const BOOKMARK_PROJECTS: u64 = 1024
+priv const BOOKMARK_SLOTS: u64 = 64
+
+@derive(Copy)
+pub enum BookmarkEdit { Remove, Down, Up }
+
+pub enum BookmarkAdd { Added(u64), Already(u64), Outside, Full }
+
+/// The saved base and the session's ordered lists are distinct. An exit can
+/// change a project only if nobody has changed that list since we read it.
+pub struct Bookmarks {
+    priv before: Map<str, Vec<str>> = Map.new(),
+    priv lists: Map<str, Vec<str>> = Map.new(),
+    priv bytes: u64 = BOOKMARK_HEADER,
+}
+
+pub fn Bookmarks.new() -> Bookmarks { Bookmarks {} }
+
+pub fn Bookmarks.files(b: Bookmarks, root: str) -> Option<view Vec<str>> { b.lists.get_view(root) }
+
+priv fn bookmark_path(path: str) -> bool {
+    if !valid_path(path) || !path.starts_with("/") { return false }
+    if path == "/" { return true }
+    let parts = std.text.split_views(path, "/")
+    for i in 1..parts.len() {
+        let component = parts[i]
+        if component.is_empty() || component == "." || component == ".." { return false }
+    }
+    !path.ends_with("/")
+}
+
+pub fn bookmark_contains(root: str, file: str) -> bool {
+    bookmark_path(root) && bookmark_path(file) && file.len() > root.len() && file.starts_with(root) &&
+        (root == "/" || file.byte(root.len()) == '/')
+}
+
+pub fn Bookmarks.add(mut b: Bookmarks, root: str, path: str) -> BookmarkAdd {
+    if !bookmark_contains(root, path) { return .Outside }
+    let files = if b.files(root) is .Some(list) { list.to_owned() } else { Vec.new<str>() }
+    let count = files.len()
+    for i in 0..count { if files[i] == path { return .Already(i + 1) } }
+    let extra = 4 + path.len() + (if count == 0 { 8 + root.len() } else { 0 })
+    if count == BOOKMARK_SLOTS || count == 0 && b.lists.len() == BOOKMARK_PROJECTS || b.bytes + extra > BOOKMARK_BYTES {
+        return .Full
+    }
+    files.push(path.clone())
+    b.lists.insert(root.clone(), move files)
+    b.bytes += extra
+    .Added(count + 1)
+}
+
+pub fn Bookmarks.edit(mut b: Bookmarks, root: str, path: str, edit: BookmarkEdit) -> bool {
+    let .Some(list) = b.files(root) else { return false }
+    let row = for i in 0..list.len() { if list[i] == path { break i } } else { return false }
+    let files = list.to_owned()
+    match edit {
+        .Remove => {
+            let _ = files.try_remove(row)
+            b.bytes -= 4 + path.len()
+            if files.is_empty() {
+                b.bytes -= 8 + root.len()
+                let _ = b.lists.remove(root.clone())
+                return true
+            }
+        },
+        .Down => { if row + 1 >= files.len() { return false }; files.swap(row, row + 1) },
+        .Up => { if row == 0 { return false }; files.swap(row, row - 1) },
+    }
+    b.lists.insert(root.clone(), move files)
+    true
+}
+
+priv fn bookmark_dirs(root: str) -> (str, str) fails { StoreError } {
+    if !absolute_path(root) { fail StoreError.InvalidRoot }
+    let parent = std.path.join(root, "marrow")
+    let dir = std.path.join(parent, "bookmarks-blood-v1")
+    (move parent, move dir)
+}
+
+pub fn Bookmarks.load(root: str) -> Bookmarks needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let (parent, dir) = bookmark_dirs(root)?
+    if !require_dir(parent, false)? || !require_dir(dir, true)? { return Bookmarks.new() }
+    let lists = read_bookmarks(std.path.join(dir, "state.bin"))?
+    let bytes = bookmark_bytes(lists)
+    Bookmarks { before: lists.clone(), lists: move lists, bytes }
+}
+
+/// Return the number of conflicting projects kept as saved. Changes in
+/// independent projects still merge. Bad or oversized state is never repaired
+/// by overwriting it with this session's partial view.
+pub fn Bookmarks.save(b: Bookmarks, root: str) -> u64 needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let changed = Vec.new<str>()
+    for project in b.before.keys() {
+        if !same_bookmarks(b.before.get_view(project), b.files(project)) { changed.push(project.clone()) }
+    }
+    for project in b.lists.keys() {
+        if !b.before.contains_str(project) { changed.push(project.clone()) }
+    }
+    if changed.is_empty() { return 0 }
+    let (parent, dir) = bookmark_dirs(root)?
+    let lock = lock_private_snapshot(root, parent, dir)?
+    defer std.sys.close_quiet(move lock)
+    let path = std.path.join(dir, "state.bin")
+    let stored = read_bookmarks(path)?
+    let conflicts = 0u64
+    let updated = false
+    for project in changed {
+        let saved = stored.get_view(project)
+        let ours = b.files(project)
+        if same_bookmarks(saved, ours) { continue }
+        if !same_bookmarks(saved, b.before.get_view(project)) { conflicts += 1; continue }
+        if ours is .Some(list) { stored.insert(project.clone(), list.to_owned()) }
+        else { let _ = stored.remove(project.clone()) }
+        updated = true
+    }
+    if updated {
+        let bytes = encode_bookmarks(stored)?
+        write_private_snapshot(path, bytes.view_of())?
+    }
+    conflicts
+}
+
+priv fn same_bookmarks(a: Option<view Vec<str>>, b: Option<view Vec<str>>) -> bool {
+    let .Some(first) = a else { return b.is_none() }
+    let .Some(second) = b else { return false }
+    first == second
+}
+
+priv fn bookmark_bytes(lists: Map<str, Vec<str>>) -> u64 {
+    let bytes = BOOKMARK_HEADER
+    for root in lists.keys() {
+        let .Some(files) = lists.get_view(root) else { continue }
+        bytes += 8 + root.len()
+        for path in files.view_of() { bytes += 4 + path.len() }
+    }
+    bytes
+}
+
+priv fn encode_bookmarks(lists: Map<str, Vec<str>>) -> std.bytes.Bytes fails { StoreError } {
+    let size = bookmark_bytes(lists)
+    if size > BOOKMARK_BYTES || lists.len() > BOOKMARK_PROJECTS { fail StoreError.Limit }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    bytes.push_str(BOOKMARK_MAGIC)
+    bytes.push_u32_le(lists.len().to_u32())
+    for project in lists.keys() {
+        let .Some(files) = lists.get_view(project) else { continue }
+        encode_path(mut bytes, project)
+        bytes.push_u32_le(files.len().to_u32())
+        for path in files.view_of() { encode_path(mut bytes, path) }
+    }
+    move bytes
+}
+
+priv fn read_bookmarks(path: str) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let .Some(bytes) = move read_private_snapshot(path, BOOKMARK_BYTES)? else { return Map.new() }
+    decode_bookmarks(bytes.view_of())?
+}
+
+priv fn decode_bookmarks(bytes: [u8]) -> Map<str, Vec<str>> fails { StoreError } {
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(magic) = reader.take(BOOKMARK_MAGIC.len()) else { fail StoreError.InvalidState }
+    if !std.bytes.eq(magic, BOOKMARK_MAGIC) { fail StoreError.InvalidState }
+    let projects = count(mut reader, BOOKMARK_PROJECTS, 8)?
+    let lists = Map.new<str, Vec<str>>()
+    for _ in 0..projects {
+        let project = decode_path(mut reader)?
+        if lists.contains_str(project) { fail StoreError.InvalidState }
+        let slots = count(mut reader, BOOKMARK_SLOTS, 4)?
+        if slots == 0 { fail StoreError.InvalidState }
+        let files = Vec.with_capacity<str>(slots)
+        for _ in 0..slots {
+            let file = decode_path(mut reader)?
+            if !bookmark_contains(project, file) || files.contains(file) { fail StoreError.InvalidState }
+            files.push(move file)
+        }
+        lists.insert(move project, move files)
+    }
+    if !reader.is_empty() { fail StoreError.InvalidState }
+    move lists
+}

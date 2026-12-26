@@ -19,6 +19,9 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("marrow_windows", Path(__file__).with_name("windows-pty.py"))
 windows = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(windows)
+clipboard_spec = importlib.util.spec_from_file_location("marrow_clipboard", Path(__file__).with_name("clipboard-pty.py"))
+clipboard = importlib.util.module_from_spec(clipboard_spec)
+clipboard_spec.loader.exec_module(clipboard)
 
 ESC = b"\x1b[27u"
 W = b"\x17"
@@ -58,6 +61,18 @@ class Repo:
         gate = shlex.quote(str(self.gate))
         pause = shlex.quote(shutil.which("sleep", path=os.defpath) or "/bin/sleep")
         wrapper.write_text(f"""#!/bin/sh
+if [ -f {gate}/link ]; then
+    for word do
+        if [ "$word" = --full-tree ]; then
+            [ "$GIT_ALLOW_PROTOCOL" = '' ] && [ "${{GIT_ALLOW_PROTOCOL+x}}" = x ] &&
+                [ "$GIT_NO_LAZY_FETCH" = 1 ] || exit 74
+            echo "$$" > {gate}/link-pid
+            while [ -f {gate}/link ]; do {pause} 0.02; done
+            break
+        fi
+    done
+fi
+export GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1
 if [ -f {gate}/arm ]; then
     for word do
         if [ "$word" = --show-toplevel ]; then
@@ -106,6 +121,124 @@ def ready(marrow, marked=False):
              and (marrow.screen.buffer[4][2].data, marrow.screen.buffer[4][2].fg) == changed_cell
              and (marrow.screen.buffer[11][2].data, marrow.screen.buffer[11][2].fg) == ("┃", "28aa59"),
              "top deletion, replacement and configured addition color in the existing gutter")
+
+
+def branches(binary, r):
+    original = r.git("branch", "--show-current")
+    r.git("branch", "feature/read")
+    r.git("commit", "-qam", "Saved rows")
+    with r.editor(binary, NAME) as marrow:
+        windows.caret(marrow, position="1:1")
+        marrow.send(b"Iunsaved " + ESC + b"sgbfeature")
+        marrow.see("feature/read")
+        marrow.send(b"\r")
+        marrow.see("Save or discard unsaved edits")
+        marrow.send(b"\x03")
+        marrow.see("unsaved row 02")
+        extra = r.repo / "untracked"
+        extra.write_bytes(b"keep")
+        marrow.send(b"usgbfeature")
+        marrow.see("feature/read")
+        marrow.send(b"\r")
+        marrow.see("Worktree has staged")
+        assert extra.read_bytes() == b"keep"
+        extra.unlink()
+        marrow.send(b"sgbfeature")
+        marrow.see("feature/read")
+        r.git("branch", "-f", "feature/read", "HEAD")
+        marrow.send(b"\r")
+        marrow.see("Branch changed")
+        assert r.git("branch", "--show-current") == original
+        r.git("branch", "-f", "feature/read", "HEAD^")
+        marrow.send(b"sgbfeature")
+        marrow.see("feature/read")
+        marrow.send(b"\r")
+        marrow.see("On branch feature/read")
+        marrow.see("row 01")
+        assert r.git("branch", "--show-current") == b"feature/read\n"
+        assert r.path.read_bytes() == bytes_of(BASE)
+        marrow.send(b":qa!\r")
+        marrow.finish()
+
+
+def project_stage(binary, r):
+    extra = r.repo / ":(exclude)*"
+    extra.write_bytes(b"literal\n")
+    before = r.index.read_bytes()
+    with r.editor(binary, NAME) as marrow:
+        windows.caret(marrow, position="1:1")
+        marrow.send(b"Iunsaved " + ESC + b"gA")
+        marrow.see("Unsaved edits NOT included")
+        marrow.see("Saved targets (2)")
+        marrow.send(b"q")
+        marrow.see("Staging canceled")
+        assert r.index.read_bytes() == before
+        marrow.send(b"gA")
+        marrow.see("Saved targets (2)")
+        later = r.repo / "added after review"
+        later.write_bytes(b"later\n")
+        marrow.send(b"s")
+        marrow.see("Worktree paths changed")
+        assert r.index.read_bytes() == before
+        marrow.send(b":project nested space\rgA")
+        marrow.see("[outside]")
+        marrow.see("Saved targets (3)")
+        marrow.send(b"s")
+        marrow.see("Staged saved project changes")
+        marrow.see("unsaved row 02")
+        assert r.staged() == r.path.read_bytes() == bytes_of(SAVED)
+        assert r.git("show", ":0::(exclude)*") == extra.read_bytes()
+        later.unlink()
+        marrow.send(b"u:project!\rgA")
+        marrow.see("Staged saved project changes")
+        marrow.wait(lambda: b"added after review" not in r.git("ls-files", "-z"), "staged deletion")
+        marrow.send(b"gA")
+        marrow.see("No saved changes to stage")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+
+
+def blame(binary, r):
+    renamed = "nested space/new name.txt"
+    r.path.write_bytes(bytes_of(BASE))
+    r.git("--literal-pathspecs", "mv", "--", NAME, renamed)
+    path = r.repo / renamed
+    path.write_bytes(bytes_of([*BASE[:1], "replaced row\n", *BASE[2:]]))
+    r.git("add", "--", renamed)
+    r.git("commit", "-qm", "Second subject", "-m", "Extended commit message")
+    index = r.index.read_bytes()
+    disk = path.read_bytes()
+    path.write_bytes(disk + b"extra\n")
+    with r.editor(binary, renamed) as marrow:
+        marrow.wait(lambda: marrow.screen.buffer[16][2].data == "┃", "ready for blame")
+        marrow.send(b"2GgL")
+        marrow.see("Extended commit message")
+        marrow.see("- row 02")
+        marrow.see("+ replaced row")
+        marrow.send(b"~")
+        marrow.see("Line 2: row 02")
+        marrow.see("Initial subject")
+        marrow.send(b"~")
+        marrow.see("No first parent available")
+        marrow.send(b"q")
+        windows.caret(marrow, position="2:1")
+        for alias in (b"blame", b"gitblame", b"Git blame"):
+            marrow.send(b":" + alias + b"\r")
+            marrow.see("File blame")
+            marrow.see("Marrow Git Fixture")
+            marrow.send(b"~")
+            marrow.see("Line 2: row 02")
+            marrow.send(b"q")
+            windows.caret(marrow, position="2:1")
+        marrow.send(b"A changed" + ESC)
+        marrow.wait(lambda: marrow.screen.buffer[1][2].data == "┃", "live edits ready")
+        marrow.send(b":blame\r")
+        marrow.see("Uncommitted │ replaced row changed")
+        marrow.send(b"~")
+        marrow.see("No committed line selected")
+        marrow.send(b"q:qa!\r")
+        marrow.finish()
+    assert r.index.read_bytes() == index and path.read_bytes() == disk + b"extra\n"
 
 
 def workflow(binary, r):
@@ -316,16 +449,145 @@ def first_frame_and_shutdown(binary, r):
     assert r.index.read_bytes() == before and r.path.read_bytes() == bytes_of(SAVED)
 
 
+LINK_TEXT = "one original\r\nα界 keep\r\nthird row\r\nfourth".encode()
+LINK_BRANCH = "review/topic"
+LINK_REF = f"refs/remotes/fork/{LINK_BRANCH}"
+LINK = b"https://github.com/team/marrow/blob/review/topic/nested%20space/%5Btracked%5D.txt"
+
+
+def link_setup(r):
+    r.path.write_bytes(LINK_TEXT)
+    r.git("--literal-pathspecs", "add", "--", NAME)
+    r.git("commit", "-qm", "Published fixture")
+    r.git("remote", "add", "fork", "git@github.com:team/marrow.git")
+    r.git("update-ref", LINK_REF, "HEAD")
+    r.git("branch", "--set-upstream-to=fork/" + LINK_BRANCH)
+
+
+def copylink(binary, r):
+    link_setup(r)
+    before = r.index.read_bytes()
+    with r.editor(binary, NAME) as marrow:
+        marrow.status("NORMAL", dirty=False, position="1:1")
+        marrow.send(b"yiw:copyli")
+        marrow.see("copylink")
+        clipboard.expect_copy(marrow, b"\t\r", LINK)
+        marrow.send(b"jV:copyli")
+        marrow.see("'<,'>copylink")
+        clipboard.expect_copy(marrow, b"\t\r", LINK + b"#L2")
+        marrow.status("VISUAL LINE", dirty=False, position="2:1")
+        clipboard.expect_copy(marrow, ESC + b"Gvkk:copylink\r", LINK + b"#L2-L4")
+        marrow.status("VISUAL", dirty=False)
+        clipboard.expect_copy(marrow, ESC + b"3G\x16kl:copylink\r", LINK + b"#L2-L3")
+        marrow.status("VISUAL BLOCK", dirty=False, position="2:2")
+        clipboard.expect_copy(marrow, ESC + b"@:", LINK)  # Recall has no Visual addresses.
+        marrow.send(b"ggIUNSAVED " + ESC + b"V:copylink\r")
+        marrow.see("Selected lines do not match upstream")
+        marrow.status("VISUAL LINE", dirty=True)
+        clipboard.expect_copy(marrow, ESC + b"jV:copylink\r", LINK + b"#L2")
+        marrow.status("VISUAL LINE", dirty=True)
+        marrow.send(ESC + b":copylink PRIVATE_OPERAND\r")
+        marrow.see(":copylink takes no arguments")
+        marrow.send(b"\x03")
+        clipboard.expect_copy(marrow, b":copy\r", b"one")  # The register never became a URL.
+        r.git("remote", "set-url", "fork", "https://SECRET_AUTH@github.com/team/marrow")
+        marrow.send(b":copylink\r")
+        marrow.see("Upstream remote is not a trusted github.com URL")
+        marrow.send(b":messages\r")
+        marrow.see("Selected lines do not match upstream")
+        assert all("SECRET_AUTH" not in row and "PRIVATE_OPERAND" not in row and "https://" not in row
+                   for row in marrow.screen.display), marrow.screen.display
+        marrow.send(b"q")
+        marrow.status("NORMAL", dirty=True)
+        marrow.send(b":qa\r")
+        marrow.see("Esc Cancel")  # No implicit save or surrender of the dirty close guard.
+        marrow.send(ESC)
+        marrow.status("NORMAL", dirty=True)
+        clipboard.finish(marrow)
+        clipboard.copies(marrow, [LINK, LINK + b"#L2", LINK + b"#L2-L4", LINK + b"#L2-L3", LINK, LINK + b"#L2", b"one"])
+    assert r.path.read_bytes() == LINK_TEXT and r.index.read_bytes() == before
+    history = (Path(r.env["XDG_STATE_HOME"]) / "marrow/prompt-blood-v1/commands").read_bytes()
+    assert b"copylink" in history
+    assert all(value not in history for value in (b"PRIVATE_OPERAND", b"SECRET_AUTH", LINK, b"'<,'>copylink")), history
+    counts_path = Path(r.env["XDG_STATE_HOME"]) / "marrow/usage-blood-v1/counts"
+    counts = windows.pty.usage_counts(counts_path)
+    assert counts[":copylink"] == 7 and all("OPERAND" not in label and "https://" not in label for label in counts), counts
+
+
+def copylink_stale_and_canceled(binary, r):
+    link_setup(r)
+    pinned = r.git("rev-parse", "HEAD").strip().decode()
+    before = r.index.read_bytes()
+    gate = r.gate / "link"
+    marker = r.gate / "link-pid"
+
+    def start(marrow, keys):
+        marker.unlink(missing_ok=True)
+        gate.touch()
+        marrow.send(keys)
+        marrow.wait(lambda: marker.is_file() and marker.stat().st_size != 0, "cancellable Git link worker")
+        return int(marker.read_text())
+
+    def dead(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    with r.editor(binary, NAME) as marrow:
+        try:
+            marrow.status("NORMAL", dirty=False, position="1:1")
+            child = start(marrow, b"jV:copylink\r")
+            marrow.send(ESC + b"j")
+            marrow.status("NORMAL", dirty=False, position="3:1")
+            marrow.wait(lambda: dead(child), "canceled link subprocess reaped without opening its gate")
+            gate.unlink()
+            assert clipboard.OSC not in marrow.output
+
+            start(marrow, b"V:copylink\r")
+            r.git("update-ref", LINK_REF, "HEAD^")
+            gate.unlink()
+            marrow.see("GitHub link target changed; try again")
+            marrow.status("VISUAL LINE", dirty=False, position="3:1")
+            assert clipboard.OSC not in marrow.output
+            marrow.send(ESC + b":copylink\rj")  # Input queued with Enter cancels the link.
+            marrow.status("NORMAL", dirty=False, position="4:1")
+            r.git("update-ref", LINK_REF, pinned)
+            clipboard.expect_copy(marrow, b":copylink\r", LINK)
+            # The prior cancellation moved the caret and dismissed the upstream
+            # error. Only a new refusal can satisfy this check.
+            assert all("GitHub link target changed" not in row for row in marrow.screen.display)
+            start(marrow, b":copylink\r")
+            replacement = r.root / "replacement"
+            replacement.write_bytes(LINK_TEXT)
+            replacement.replace(r.path)  # Same bytes, different backing file.
+            gate.unlink()
+            marrow.see("GitHub link target changed; try again")
+            child = start(marrow, b":copylink\r")
+            marrow.send(b":qa!\r")
+            marrow.finish()
+            assert dead(child)
+        finally:
+            gate.unlink(missing_ok=True)
+        clipboard.copies(marrow, [LINK])
+    assert r.path.read_bytes() == LINK_TEXT and r.index.read_bytes() == before
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda p: str(Path(p).resolve(strict=True)))
+    cases = (workflow, blame, project_stage, branches, refusals, hunk_objects, control_safe_preview, first_frame_and_shutdown, copylink, copylink_stale_and_canceled)
+    parser.add_argument("--case", action="append", choices=[case.__name__ for case in cases])
     args = parser.parse_args()
     git = shutil.which("git")
     if not git:
         parser.error("real Git is required on the isolated PATH")
     git = str(Path(git).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="marrow-git-pty-") as temp:
-        for case in (workflow, refusals, hunk_objects, control_safe_preview, first_frame_and_shutdown):
+        for case in cases:
+            if args.case and case.__name__ not in args.case:
+                continue
             root = Path(temp) / case.__name__
             root.mkdir(mode=0o700)
             case(args.binary, Repo(root, git))

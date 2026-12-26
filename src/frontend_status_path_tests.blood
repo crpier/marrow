@@ -1,0 +1,44 @@
+namespace marrow.frontend
+
+test "status local paths prefer project components over home and never rewrite similar prefixes" {
+    assert status_file_label("/home/me/app/src/f.md", "/home/me/app", "/home/me") == "src/f.md"
+    assert status_file_label("/home/me/app-old/f.md", "/home/me/app", "/home/me/") == "~/app-old/f.md"
+    assert status_file_label("/home/me-too/f.md", "/home/me/app", "/home/me") == "/home/me-too/f.md"
+    assert status_file_label("/etc/hosts", "", "") == "/etc/hosts"
+    assert status_file_label("/etc/hosts", "/", "/home/me") == "etc/hosts"
+    assert status_file_label("/etc/hosts", "/elsewhere", "etc") == "/etc/hosts"
+}
+
+test "status checkout uses the nearest marker and rejects results for a switched or pinned buffer" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("status-checkout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let outer = std.sys.Fs.resolve(tmp.path())?
+        let inner = std.path.join(outer, "nested")
+        std.sys.Fs.create_dir(inner)?
+        std.sys.Fs.create_dir(std.path.join(outer, ".git"))?
+        // A worktree marker is a file. The label probe must not read it as config.
+        std.sys.Fs.write(std.path.join(inner, ".git"), std.bytes.of_str("not used for Git commands"))?
+        let path = std.path.join(inner, "main.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("text"))?
+        assert status_checkout_root(path) == .Some(inner.clone())
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open(path)?
+        let s = Session.new(move buffers, id)
+        let t = TerminalUi { launch_dir: move outer, config: marrow.config.Config.load()? }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let probe = StatusProbe { id, path: move path }
+        assert s.status_probe_needed(t)
+        assert !s.install_status_checkout(t, StatusProbe { id, path: "/old/path" }, .Some(inner.clone()))
+        s.picker.pin = t.launch_dir.clone()
+        assert !s.install_status_checkout(t, probe.clone(), .Some(inner.clone()))
+        s.picker.pin = ""
+        s.new_tab("", 1)
+        assert !s.install_status_checkout(t, probe.clone(), .Some(inner.clone()))
+        s.window_command(.CycleTab { backward: true, number: .None }, marrow.layout.Area { width: 80, height: 23 }, 2)
+        assert s.install_status_checkout(t, move probe, .Some(inner.clone()))
+        assert !s.status_probe_needed(t)
+        let (shown, pin) = s.local_status_path(t)
+        assert shown == "main.txt" && pin.is_empty()
+    }
+}

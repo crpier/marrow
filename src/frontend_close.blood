@@ -1,0 +1,302 @@
+namespace marrow.frontend
+
+@derive(Copy, Eq)
+enum CloseScope { Buffer(marrow.buffers.Id), Tab, Session }
+
+fn CloseScope.command(scope: CloseScope) -> str {
+    match scope { .Buffer(_) => ":bd", .Tab => ":tabclose", .Session => ":qa" }
+}
+
+@derive(Copy, Eq)
+enum CloseChoice { Visit, Save, SaveAll, Discard }
+
+enum ClosePhase {
+    Drain, Paint, Shown, Approved(CloseChoice), SaveRemaining, Finish,
+    NameDrain, NamePaint, NameShown, Named(str),
+}
+
+struct CloseRow {
+    id: marrow.buffers.Id,
+    revision: u64,
+    title: str,
+    tab: Option<u64>,
+    named: bool,
+}
+
+@derive(Copy)
+struct CloseResolved { id: marrow.buffers.Id, revision: u64, discard: bool }
+
+struct CloseReview {
+    scope: CloseScope,
+    origin: marrow.windows.CloseTopology,
+    rows: Vec<CloseRow>,
+    resolved: Vec<CloseResolved> = [],
+    selected: u64 = 0,
+    phase: ClosePhase = .Drain,
+    save_all: bool = false,
+}
+
+struct CloseUi {
+    review: Option<CloseReview> = .None,
+    draining: bool = false,
+    guard_repeats: bool = false,
+    fresh: Option<(u32, u8)> = .None,
+}
+
+fn CloseUi.waits(ui: CloseUi) -> bool {
+    ui.draining || (ui.review is .Some(r) && r.phase is .Drain | .Approved(_) | .SaveRemaining | .Finish | .NameDrain | .Named(_))
+}
+
+fn CloseUi.naming(ui: CloseUi) -> bool {
+    ui.review is .Some(r) && r.phase is .NameDrain | .NamePaint | .NameShown | .Named(_)
+}
+
+fn Session.close_candidates(s: Session, scope: CloseScope) -> Vec<marrow.buffers.Id> {
+    match scope {
+        .Buffer(id) => if s.workspace.open_elsewhere(id) { [] } else { [id] },
+        .Tab => s.workspace.exclusive_items(),
+        .Session => s.buffers.dirty_ids(),
+    }
+}
+
+fn close_label(b: marrow.buffers.Buffer) -> str {
+    if b.read_only() || b.raw_name() { return safe_inspection_text(b.snapshot_label(), false) }
+    if !b.path().is_empty() { return safe_inspection_text(b.path(), false) }
+    let source = b.editor().source()
+    if source.line(0) is .Some(line) {
+        let end = std.num.min(line.end, line.start + 160)
+        while !source.is_boundary(end) { end -= 1 }
+        let prefix = source.slice(line.start, end)
+        return "[Scratch] ${safe_inspection_text(prefix, false)}"
+    }
+    "[Scratch]"
+}
+
+fn Session.request_close(mut s: Session, scope: CloseScope, force: bool, now: u64) needs { std.sys.Fs } {
+    if force { s.commit_close(scope, true, [], now); return }
+    if scope == .Session && s.pi_quit_guard(now) { return }
+    let rows: Vec<CloseRow> = []
+    for id in s.close_candidates(scope) {
+        if s.buffers.get(id) is .Some(b) && b.dirty() {
+            // Pi drafts are not editor files, even if they are hidden.
+            if b.pi_private() { s.notify("Unsent Pi work; resolve it in the Pi tab", now); return }
+            rows.push(CloseRow { id, revision: b.revision(), title: close_label(b),
+                tab: s.workspace.close_tab_number(id), named: b.raw_name() || !b.path().is_empty() })
+        }
+    }
+    if rows.is_empty() { s.commit_close(scope, false, [], now); return }
+    let selected = for i in 0..rows.len() { if rows[i].id == s.active.id { break i } } else { 0 }
+    s.prefix_help = .None
+    s.cancel_path_queue()
+    s.completion.menu = .None
+    s.cancel_explorer(now)
+    s.close_ui = CloseUi { review: .Some(CloseReview { scope, origin: s.workspace.close_topology(), rows: move rows, selected }),
+        guard_repeats: true }
+}
+
+fn Session.commit_close(mut s: Session, scope: CloseScope, force: bool, approved: Vec<marrow.buffers.Id>, now: u64)
+    needs { std.sys.Fs }
+{
+    match scope {
+        .Buffer(id) => s.commit_buffer_close(id, force || approved.contains(id), now),
+        .Tab => s.commit_tab_close(force, approved, now),
+        .Session => s.quit = true,
+    }
+}
+
+fn Session.stop_close(mut s: Session) {
+    if s.close_ui.naming() { s.close_command() }
+    s.close_ui.review = .None
+    s.close_ui.draining = true
+    s.close_ui.fresh = .None
+}
+
+fn Session.cancel_close(mut s: Session, now: u64) {
+    if s.close_ui.review.is_none() { return }
+    s.stop_close()
+    s.recall_notice("Close canceled; unsaved changes kept", now)
+}
+
+fn Session.resize_close(mut s: Session, now: u64) {
+    if s.close_ui.review is .Some(r) && r.phase is .SaveRemaining | .Finish {
+        s.cancel_close(now)
+    } else if move s.close_ui.review.take() is .Some(r) {
+        r.phase = if r.phase is .NameDrain | .NamePaint | .NameShown | .Named(_) { .NameDrain } else { .Drain }
+        s.close_ui.review = .Some(move r)
+    }
+}
+
+fn Session.close_input(mut s: Session, t: TerminalUi, event: terminal.Event, input: [u8], now: u64) -> bool {
+    if s.close_ui.draining { return true }
+    if s.close_ui.review.is_none() {
+        if s.close_ui.guard_repeats && event is .Key { code, mods, kind, .. } {
+            if kind == terminal.KEY_REPEAT && s.close_ui.fresh != .Some((code, mods)) { return true }
+            if kind == terminal.KEY_PRESS { s.close_ui.fresh = .Some((code, mods)) }
+        }
+        return false
+    }
+    if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
+        s.cancel_close(now)
+        return true
+    }
+    if s.close_ui.review is .Some(r) && r.phase is .NameShown {
+        if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS { s.close_name_key(t, code, mods, now) }
+        if event is .Paste { span } {
+            let end = span.off.to_u64() + span.len.to_u64()
+            if end <= input.len() { s.prompt_paste(input[span.off.to_u64()..end], now) }
+        }
+        return true
+    }
+    let .Some(r) = move s.close_ui.review.take() else { return true }
+    if r.phase is .Shown {
+        r.phase = .Drain
+        if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && no_modifier(mods) {
+            match code {
+                n if n == 'j' || n == terminal.KEY_DOWN => r.selected = std.num.min(r.selected + 1, r.rows.len() - 1),
+                n if n == 'k' || n == terminal.KEY_UP => r.selected = r.selected.saturating_sub(1),
+                n if n == terminal.KEY_ENTER => r.phase = .Approved(.Visit),
+                's' => r.phase = .Approved(.Save),
+                'a' if r.scope is .Tab | .Session => r.phase = .Approved(.SaveAll),
+                'd' => r.phase = .Approved(.Discard),
+                _ => {},
+            }
+        }
+    }
+    s.close_ui.review = .Some(move r)
+    true
+}
+
+// The destination prompt lends the regular command editor and completion,
+// not Ex dispatch. It can name only the exact scratch selected for saving.
+fn Session.close_name_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, now: u64) {
+    let .Some(p) = move s.command.take() else { return }
+    let before = p.mode()
+    if document_key(code, mods, before) is .Some(key) {
+        let body = marrow.view.body_area(t.frame)
+        p.set_suggestions_visible(marrow.view.prompt_suggestion_capacity(body, close_name_avoid(body)) > 0)
+        match move p.handle(key) {
+            .Submit(draft) => {
+                let text = draft.trim_start_view()
+                let at = marrow.prompt.command_name_end(text)
+                let arg = text[at..text.len()].trim_start()
+                if text[0..at] is "w" | "write" && !arg.is_empty() {
+                    if move s.close_ui.review.take() is .Some(r) {
+                        r.phase = .Named(move arg)
+                        s.close_ui.review = .Some(move r)
+                    }
+                } else { s.notify("Use :w PATH to name this scratch, or Esc to cancel", now) }
+            },
+            .Changed => p.refresh_suggestions([], []),
+            .Refused(message) => s.notify(move message, now),
+            _ => {},
+        }
+    }
+    s.command = .Some(move p)
+}
+
+fn CloseReview.resolve(mut r: CloseReview, discard: bool, revision: u64) {
+    let .Some(row) = move r.rows.try_remove(r.selected) else { return }
+    r.resolved.push(CloseResolved { id: row.id, revision, discard })
+    r.selected = std.num.min(r.selected, r.rows.len().saturating_sub(1))
+    r.phase = if r.rows.is_empty() { .Finish } else if r.save_all { .SaveRemaining } else { .Paint }
+}
+
+fn Session.visit_close_row(mut s: Session, mut t: TerminalUi, id: marrow.buffers.Id) {
+    t.show_document()
+    if s.workspace.quickfix().focused { s.leave_quickfix(false) }
+    if !s.focus_existing_window(id, t.projects) {
+        if s.workspace.close_owner(id) is .Some(tab) && tab != s.workspace.active_tab() {
+            s.prepare_workspace()
+            let _ = s.workspace.focus_tab(tab)
+            s.activate_document()
+        }
+        if !s.pi_tab() { s.select(id) }
+    }
+    // The chosen dirty document can be parked under a different project
+    // shell view. Reveal that exact window without stopping its job.
+    t.projects.hide(s.active.pane)
+    t.sync_project(mut s)
+}
+
+fn Session.close_checked(s: Session, r: CloseReview) -> bool {
+    for entry in r.resolved {
+        if !(s.buffers.get(entry.id) is .Some(b) && b.revision() == entry.revision && b.dirty() == entry.discard) { return false }
+    }
+    for id in s.close_candidates(r.scope) {
+        if s.buffers.get(id) is .Some(b) && b.dirty() && !r.resolved.any(|entry| entry.id == id && entry.discard) { return false }
+    }
+    true
+}
+
+// Run after queued input and worker publications. Validation and the final
+// workspace/Store mutation run in one turn; nothing releases a staged buffer
+// while a later save, a destination prompt, or cancellation is outstanding.
+fn Session.close_idle(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { std.sys.Fs } {
+    let drained = std.mem.replace(mut s.close_ui.draining, false)
+    let .Some(r) = move s.close_ui.review.take() else { return drained }
+    match r.phase {
+        .Drain => r.phase = .Paint,
+        .NameDrain => r.phase = .NamePaint,
+        .Approved(_) | .SaveRemaining | .Finish | .Named(_) => {
+            let naming = r.phase is .Named(_)
+            if naming { s.close_command() }
+            if s.workspace.close_topology() != r.origin || (r.scope == .Session && s.pi_quit_guard(now)) {
+                if s.notice.is_empty() { s.notify("Close target changed; retry ${r.scope.command()}", now) }
+                return true
+            }
+            if r.phase is .Finish {
+                if s.close_checked(r) {
+                    let discard = [entry.id for entry in r.resolved if entry.discard]
+                    s.commit_close(r.scope, false, discard, now)
+                } else { s.notify("Unsaved changes changed during review; retry ${r.scope.command()}", now) }
+                return true
+            }
+            let row = r.rows[r.selected]
+            let id = row.id
+            if !(s.buffers.get(id) is .Some(b) && b.revision() == row.revision && b.dirty() && !b.pi_private()) {
+                s.notify("Close buffer changed; retry ${r.scope.command()}", now)
+                return true
+            }
+            if r.phase is .Approved(.Visit) {
+                s.visit_close_row(mut t, id)
+                return true
+            }
+            if r.phase is .Approved(.Discard) { r.resolve(true, row.revision) }
+            else {
+                if r.phase is .Approved(.SaveAll) { r.save_all = true }
+                let path = if r.phase is .Named(path) { path.clone() } else { "" }
+                if s.explorer.index(id).is_some() {
+                    s.visit_close_row(mut t, id)
+                    if s.active.id == id {
+                        s.review_explorer(t, now)
+                        s.notify("Review the Explorer plan explicitly, then retry ${r.scope.command()}", now)
+                    }
+                    return true
+                }
+                if !row.named && path.is_empty() {
+                    s.begin_command("w ")
+                    r.phase = .NameDrain
+                    s.close_ui.review = .Some(move r)
+                    return true
+                }
+                let result = try { s.buffers.save(id, path)? } catch {
+                    e => {
+                        s.visit_close_row(mut t, id)
+                        s.report_notice("Save failed: ${e.message()}", "Save failed during close review", now)
+                        return true
+                    },
+                }
+                if !(result is .Saved(_) && s.buffers.get(id) is .Some(b) && b.revision() == row.revision && !b.dirty()) {
+                    s.visit_close_row(mut t, id)
+                    s.notify("Save did not resolve this buffer; retry ${r.scope.command()}", now)
+                    return true
+                }
+                s.navigation_written(id)
+                r.resolve(false, row.revision)
+            }
+        },
+        _ => { s.close_ui.review = .Some(move r); return false },
+    }
+    s.close_ui.review = .Some(move r)
+    true
+}

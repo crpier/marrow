@@ -5,9 +5,9 @@ namespace marrow.frontend
 const SAFE_COMMANDS: [str; 28] = ["e", "edit", "e!", "edit!", "enew", "w", "write", "wq", "wa", "wall",
     "q", "quit", "q!", "quit!", "qa", "qall", "qa!", "qall!", "term", "terminal",
     "bn", "bnext", "bp", "bprevious", "bd", "bdelete", "bd!", "bdelete!"]
-const DOCUMENT_COMMANDS: [str; 36] = ["qolder", "qnewer", "qswap", "files", "buffers", "noh", "nohlsearch", "jumps", "nearback", "project", "project!",
+const DOCUMENT_COMMANDS: [str; 41] = ["coverage", "blame", "gitblame", "Git blame", "qolder", "qnewer", "qswap", "files", "buffers", "noh", "nohlsearch", "jumps", "nearback", "project", "project!",
     "sp", "split", "vs", "vsplit", "new", "vnew", "close", "only", "tabnew", "tabedit", "tabclose",
-    "copy", "paste", "copyfile", "retrycut", "putcut", "renamereview", "gitdiff", "gitdiffall", "gitdiffrefresh", "render", "registers", "reg", "explore", "exploreleft"]
+    "copy", "copypath", "paste", "copyfile", "retrycut", "putcut", "renamereview", "gitdiff", "gitdiffall", "gitdiffrefresh", "render", "registers", "reg", "explore", "exploreleft"]
 const TERMINAL_COMMANDS: [str; 2] = ["hide", "stop"]
 
 @derive(Copy, Eq)
@@ -20,8 +20,10 @@ fn remember_command(mut commands: marrow.prompt.Commands, draft: str) {
     } else { commands.record(draft, .Sensitive) }
 }
 
+fn save_quit_alias(name: str) -> bool { name is "x" | "xit" }
+
 fn safe_command(name: str) -> bool {
-    has_command(SAFE_COMMANDS, name) || has_command(DOCUMENT_COMMANDS, name) || has_command(TERMINAL_COMMANDS, name)
+    name is "history" | "compare" | "copylink" || save_quit_alias(name) || has_command(SAFE_COMMANDS, name) || has_command(DOCUMENT_COMMANDS, name) || has_command(TERMINAL_COMMANDS, name)
 }
 
 fn has_command(commands: [str], name: str) -> bool {
@@ -50,12 +52,10 @@ fn Session.install_commands(mut s: Session, move result: Result<marrow.prompt.Co
     }
 }
 
-fn Session.persist_commands(s: Session) needs { std.sys.Fs, std.sys.Stdio } {
-    if s.navigation.root is .Some(root) {
-        try { s.commands.save(root)? } catch {
-            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("marrow: command history: ${kind.message()}"),
-            e => std.sys.Stdio.eprintln("marrow: command history: ${e.message()}"),
-        }
+fn persist_commands(commands: marrow.prompt.Commands, root: str) -> Option<str> needs { std.sys.Fs } {
+    try { commands.save(root)?; .None } catch {
+        std.sys.IoError { kind, .. } => .Some(kind.message()),
+        e => .Some(e.message()),
     }
 }
 
@@ -82,11 +82,17 @@ fn Session.begin_command(mut s: Session, seed: str) {
     let p = marrow.prompt.Prompt.new(.Command, seed)
     s.attach_prompt(mut p)
     if s.workspace.quickfix().focused { s.refresh_commands(mut p, false) }
-    else { p.refresh_suggestions(s.commands.entries(), []) }
+    else { p.refresh_suggestions(s.commands.entries(), ["messages", "health", "usage"]) }
     s.command = .Some(move p)
 }
 
+fn Session.begin_document_command(mut s: Session, seed: str) {
+    s.begin_command(seed)
+    s.set_substitute_target()
+}
+
 fn Session.close_command(mut s: Session) {
+    s.substitute.close()
     if move s.command.take() is .Some(p) { s.detach_prompt(mut p) }
 }
 
@@ -95,39 +101,86 @@ fn Session.command_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
 {
     let .Some(p) = move s.command.take() else { return }
     let before = p.mode()
-    let .Some(key) = document_key(code, mods, before) else { s.command = .Some(move p); return }
+    let input_mode = if p.searching_draft() { marrow.editing.Mode.Insert } else { before }
+    let .Some(key) = document_key(code, mods, input_mode) else { s.command = .Some(move p); return }
     p.set_suggestions_visible(marrow.view.prompt_suggestion_capacity(marrow.view.body_area(t.frame)) > 0)
     let action = p.handle(key)
+    s.hit_prompt(p, .Prompt)
     match move action {
-        .Dismiss => { s.detach_prompt(mut p); return },
+        .Dismiss => {
+            s.detach_prompt(mut p)
+            if s.substitute.target is .Some(target) && target.visual.is_some() { s.navigation.fence = true }
+            s.substitute.close()
+            return
+        },
         .Submit(draft) => {
+            let visual = s.substitute.target is .Some(source) && source.visual.is_some()
+            let submission: view str = link_command_draft(draft, visual)
+            if s.substitute.target is .Some(target) {
+                if marrow.search.is_substitute(draft) {
+                    s.command = .Some(move p)
+                    s.request_substitute(draft, now)
+                    return
+                }
+                let text = submission.trim_start_view()
+                let name: view str = text[0..marrow.prompt.command_name_end(text)]
+                if target.visual.is_some() && name != "copylink" && !report_command(name) {
+                    s.notify("Use :copylink or :'<,'>s/pattern/replacement/[gc] for selected lines", now)
+                    s.command = .Some(move p)
+                    return
+                }
+            }
+            s.substitute.clear_draft()
             // Ex may mutate the document/store, launch a picker, or open a
             // destination prompt. Return the bank before dispatching it.
             s.detach_prompt(mut p)
-            let recall = !s.markdown_active() || t.jobs.focused().is_some() || reader_recall(draft)
-            if s.submit(mut t, mut roam, draft, now) {
-                if recall && !private_pi_command(draft) { remember_command(mut s.commands, draft) }
+            let command: view str = draft.trim_start_view()
+            let alias = save_quit_alias(command[0..marrow.prompt.command_name_end(command)])
+            let recall = (!s.markdown_active() || t.jobs.focused().is_some() || reader_recall(draft)) &&
+                (!alias || s.save_quit_aliases(t.jobs.focused().is_some()))
+            if s.submit(mut t, mut roam, submission, now, true) {
+                if recall && !private_pi_command(submission) { remember_command(mut s.commands, submission) }
+                if s.command.is_none() { s.substitute.close() }
                 return
             }
             s.attach_prompt(mut p)
             s.refresh_commands(mut p, t.jobs.focused().is_some())
         },
-        .Changed => s.refresh_commands(mut p, t.jobs.focused().is_some()),
-        .Refused(message) => s.notify(move message, now),
+        .Changed => { s.refresh_commands(mut p, t.jobs.focused().is_some()); s.queue_substitute(p, now) },
+        .Refused(message) => { s.substitute.clear_draft(); s.notify(move message, now) },
         _ => if before != p.mode() { s.refresh_commands(mut p, t.jobs.focused().is_some()) },
     }
     s.command = .Some(move p)
 }
 
+fn Session.save_quit_aliases(s: Session, terminal_focused: bool) -> bool {
+    !terminal_focused && !s.pi_tab() && !s.workspace.quickfix().focused && !s.diff_list_focused() &&
+        (s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && !buffer.pi_private())
+}
+
 fn Session.refresh_commands(s: Session, mut p: marrow.prompt.Prompt, terminal_focused: bool) {
     if s.workspace.quickfix().focused {
         p.refresh_suggestions([], ["q", "close", "qa", "qa!", "qolder", "qnewer", "qswap", "noh",
-            "pireview", "pithread", "piask", "pireply", "piresolve", "pireopen"])
+            "pireview", "pithread", "piask", "pireply", "piresolve", "pireopen", "messages", "health", "usage"])
         return
     }
     let names = SAFE_COMMANDS[0..28].to_vec()
     let extra = if terminal_focused { TERMINAL_COMMANDS[0..2] } else { DOCUMENT_COMMANDS[..] }
     for name in extra { names.push(name.clone()) }
+    names.push("messages")
+    names.push("health")
+    names.push("usage")
+    if terminal_focused { names.push("restart"); names.push("buffers") }
+    if !terminal_focused && s.ordinary_document() { names.push("history") }
+    if !terminal_focused && s.link_document() {
+        names.push("copylink")
+        if s.substitute.target is .Some(target) && target.visual.is_some() { names.push("'<,'>copylink") }
+    }
+    if !terminal_focused && s.backed_document() {
+        names.push("compare")
+        if s.buffers.get(s.active.id) is .Some(buffer) && buffer.saved_baseline().is_some() { names.push("recreate") }
+    }
+    if s.save_quit_aliases(terminal_focused) { names.push("x"); names.push("xit") }
     for name in PI_COMMAND_NAMES { names.push(name.clone()) }
     if !terminal_focused && !s.pi_tab() {
         for name in ["pireview", "pithread", "piask", "pireply", "piresolve", "pireopen"] { names.push(name.clone()) }
@@ -138,9 +191,17 @@ fn Session.refresh_commands(s: Session, mut p: marrow.prompt.Prompt, terminal_fo
 fn Session.prompt_paste(mut s: Session, bytes: [u8], now: u64) {
     if move s.command.take() is .Some(p) {
         match move p.paste(bytes) {
-            .Refused(message) => s.notify(move message, now),
+            .Refused(message) => { s.substitute.clear_draft(); s.notify(move message, now) },
             // Recall can still filter the submitted history; no I/O here.
-            .Changed => p.refresh_suggestions(s.commands.entries(), []),
+            .Changed => {
+                let names: Vec<str> = ["messages", "health", "usage"]
+                if s.link_document() && s.substitute.target is .Some(target) {
+                    names.push("copylink")
+                    if target.visual.is_some() { names.push("'<,'>copylink") }
+                }
+                p.refresh_suggestions(s.commands.entries(), names.view_of())
+                s.queue_substitute(p, now)
+            },
             _ => {},
         }
         s.command = .Some(move p)

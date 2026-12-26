@@ -74,21 +74,20 @@ priv fn require_private_file(st: std.sys.Stat) fails { Error } {
     if st.kind != .File || (st.mode & 0o077u16) != 0 { fail Error.UnsafeStorage }
 }
 
-priv fn read_sidecar(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+fn sidecar_read_limit() -> u64 { MAX_FILE_BYTES }
+
+priv fn read_sidecar(path: str, mut budget: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let .Some(entry) = stat_maybe(path)? else { return .None }
     require_private_file(entry)?
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move fd)
-    let opened = std.sys.Fs.stat_fd(fd)?
-    require_private_file(opened)?
-    if opened.len > MAX_FILE_BYTES { fail Error.Limit }
-    let bytes = std.bytes.Bytes.new()
-    while bytes.len() < MAX_FILE_BYTES {
-        if std.sys.Fs.read_some_max(fd, mut bytes, MAX_FILE_BYTES - bytes.len())? == 0 { return .Some(move bytes) }
-    }
-    // Probe separately so accepting a full sidecar doesn't double its buffer.
-    let probe = std.bytes.Bytes.new()
-    if std.sys.Fs.read_some_max(fd, mut probe, 1)? != 0 { fail Error.Limit }
+    if std.sys.Fs.stat_fd(fd)? != entry { fail Error.UnsafeStorage }
+    let cap = std.num.min(budget, MAX_FILE_BYTES)
+    let left = cap
+    let result = try marrow.files.read_budget(fd, entry.len, mut left)
+    budget -= cap - left
+    let .Some(bytes) = move result? else { fail Error.Limit }
+    if std.sys.Fs.stat_fd(fd)? != entry || bytes.len() != entry.len { fail Error.UnsafeStorage }
     .Some(move bytes)
 }
 
@@ -97,28 +96,58 @@ priv fn read_sidecar(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } 
 /// the caller can warn and start History.new with the unchanged document text.
 pub fn restore(state: str, resolved_path: str, text: str) -> Option<History>
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    restore_with_digest(state, resolved_path, text, .None)?
+    let budget = MAX_FILE_BYTES
+    restore_budgeted(state, resolved_path, text, .None, mut budget)?
 }
 
-// Open may already have hashed these same bytes for the initial revision.
-// Public snapshot callers never get to supply a digest in lieu of their text.
-fn restore_with_digest(state: str, resolved_path: str, text: str, known: Option<[u8; 32]>) -> Option<History>
+// Opens may already have hashed these same bytes for the initial revision.
+// The workspace loader shares an actual-read budget across all of its opens.
+fn restore_budgeted(state: str, resolved_path: str, text: str, known: Option<[u8; 32]>, mut budget: u64) -> Option<History>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(bytes) = move history_bytes(state, resolved_path, text, mut budget)? else { return .None }
+    let data = bytes.view_of()
+    let digest = known ?? std.crypto.sha256(text)
+    if !std.bytes.eq(data[8..40], digest) { return .None }
+    .Some(decode_history(data, text, digest)?)
+}
+
+priv fn history_bytes(state: str, resolved_path: str, text: str, mut budget: u64) -> Option<std.bytes.Bytes>
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if !absolute_path(state) || !absolute_path(resolved_path) { fail Error.InvalidPath }
     let (parent, dir) = state_dirs(state)
     if !require_dir(parent, false)? || !require_dir(dir, true)? { return .None }
     let path = sidecar_path(dir, resolved_path)
-    let .Some(bytes) = read_sidecar(path)? else { return .None }
+    let .Some(bytes) = read_sidecar(path, mut budget)? else { return .None }
     let data = bytes.view_of()
     if data.len < HEADER_BYTES || !std.bytes.starts_with(data, MAGIC) { fail Error.Invalid }
     if text.len() > MAX_DOCUMENT_BYTES { fail Error.Limit }
-    let digest = known ?? std.crypto.sha256(text)
-    if !std.bytes.eq(data[8..40], digest) { return .None }
+    .Some(move bytes)
+}
+
+// For large startup files the file digest runs in parallel. Keep the replay
+// and even its errors private until the actual saved bytes match the header.
+struct StartupReplay { priv expected: [u8; 32], priv result: Result<History, Error> }
+
+fn startup_replay(state: str, path: str, text: str) -> Option<StartupReplay>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let budget = MAX_FILE_BYTES
+    let .Some(bytes) = move history_bytes(state, path, text, mut budget)? else { return .None }
+    let expected = [0u8; 32]
+    for i in 0..32 { expected[i] = bytes.byte(8 + i) }
+    .Some(StartupReplay { expected, result: try decode_history(bytes.view_of(), text, expected) })
+}
+
+fn StartupReplay.accept(move candidate: StartupReplay, digest: [u8; 32]) -> Option<History> fails { Error } {
+    if candidate.expected != digest { return .None }
+    match move candidate.result { .Ok(history) => .Some(move history), .Err(e) => fail e }
+}
+
+priv fn decode_history(data: [u8], text: str, digest: [u8; 32]) -> History fails { Error } {
     let current = std.bytes.load_u32_le(data, 40).to_u64()
     let nodes = decode_nodes(data)?
     let _ = encoded_size(nodes, current)?
     let root_digest = validate_replay(ReplayInput { nodes, text }, current, digest, .None)?
-    .Some(History { nodes: move nodes, current, saved: current, root_digest, digest: .Some(digest) })
+    History { nodes: move nodes, current, saved: current, root_digest, digest: .Some(digest) }
 }
 
 /// Persist only after the backing file has been saved and mark_saved called.

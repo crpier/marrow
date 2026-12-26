@@ -1,0 +1,421 @@
+namespace marrow.terminal_inspection
+
+@derive(Copy)
+struct Command {
+    outer: u64 = 0,
+    inner: u64 = 0,
+    g: bool = false,
+    yank: bool = false,
+    edit: u32 = 0,
+    object: u32 = 0,
+    find: u32 = 0,
+    leader: u8 = 0,
+    register_pending: bool = false,
+    register: u8 = marrow.editing.UNNAMED,
+    yank_row: Option<vt.RowKey> = .None,
+}
+
+fn Command.pending(c: Command) -> bool {
+    c.outer != 0 || c.inner != 0 || c.g || c.yank || c.edit != 0 || c.object != 0 || c.find != 0 ||
+        c.leader != 0 || c.register_pending || c.register != marrow.editing.UNNAMED
+}
+
+fn Command.label(c: Command) -> str {
+    if c.leader != 0 { return if c.leader == 'l' { "Space l" } else { "Space" } }
+    let outer = if c.outer > 0 { "${c.outer}" } else { "" }
+    let inner = if c.inner > 0 { "${c.inner}" } else { "" }
+    let op = if c.yank { "y" } else if c.edit != 0 { std.text.from_scalar(c.edit) } else { "" }
+    let object = if c.object != 0 { std.text.from_scalar(c.object) }
+        else if c.find != 0 { std.text.from_scalar(c.find) } else { "" }
+    let register = if c.register_pending { "\"" } else if c.register != marrow.editing.UNNAMED { "\"${std.text.from_scalar(c.register.to_u32())}" } else { "" }
+    "$register$outer$op$inner${if c.g { "g" } else { "" }}$object"
+}
+
+// Derive the binding only from the recognized command. Counts, register
+// operands and find targets never enter the usage token stream.
+fn Command.binding(c: Command, code: u32, mods: u8, visual: bool) -> Option<marrow.usage.Binding> {
+    let keys = 0u64
+    if code == terminal.KEY_ESCAPE || mods == terminal.MOD_CTRL && code == 'c' {
+        keys = marrow.usage.event_token(code, mods).to_u64()
+    } else {
+        if c.yank { keys = 'y' }
+        if c.find != 0 {
+            keys = marrow.usage.append(marrow.usage.append(keys, c.find.to_u8()), marrow.usage.CHAR)
+        } else {
+            if c.g { keys = marrow.usage.append(keys, 'g') }
+            if c.object != 0 { keys = marrow.usage.append(keys, c.object.to_u8()) }
+            let token = marrow.usage.event_token(code, mods)
+            if token == 0 { return .None }
+            keys = marrow.usage.append(keys, token)
+        }
+    }
+    .Some(marrow.usage.Binding { context: .Terminal, mode: if visual { 'v' } else { 'n' }, keys })
+}
+
+priv fn Command.count(c: Command) -> u64 {
+    std.num.min(std.num.max(1, c.outer) * std.num.max(1, c.inner), 10_000)
+}
+
+@derive(Copy)
+enum Action {
+    Handled, Draw(i64), Yank, Reject(Issue), Input, CommandPrompt, CycleTab(bool),
+    SearchPrompt(bool, u64), SearchAgain(bool, u64), LazyGit,
+}
+
+fn Inspection.can_route_global(i: Inspection) -> bool {
+    !i.refused && i.visual.is_none() && !i.command.pending() && !i.search.running()
+}
+
+/// The owner's safety fence precedes global shortcuts. A rejected Change or
+/// block Insert can't turn any of its queued body into child input (or Ex).
+fn Inspection.key(mut i: Inspection, t: vt.Terminal, code: u32, mods: u8, repeat: bool) -> Action {
+    let ctrl = mods == terminal.MOD_CTRL
+    if (mods == 0 && code == terminal.KEY_ESCAPE) || (ctrl && code == 'c') {
+        if i.search.running() { i.search.cancel(); return .Draw(0) }
+        i.cancel()
+        i.search.clear_hit()
+        return .Draw(i.go(t, i.point(t)))
+    }
+    if i.refused || i.search.running() { return .Handled }
+    let command = i.command
+    i.command = Command {}
+    if i.lost && command.yank { return .Reject(.Lost) }
+    let plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+    let visual = i.visual.is_some()
+    let s = active(t)
+    let p = i.point(t)
+    let caret = i.viewport_caret(t)
+    let at = vt.AbsPoint.new(p.abs_row, caret.col)
+    let count = command.count()
+    if command.leader != 0 {
+        if !plain || repeat { return .Handled }
+        if command.leader == ' ' && code == 'y' {
+            // Own the motion even though clipboard export isn't supported.
+            // Otherwise the i in Space yiw could resume Terminal Input.
+            if !visual {
+                i.command = Command { register: '+', yank: true, yank_row: .Some(s.row_meta(at.abs_row).key()) }
+            }
+            return .Reject(.Clipboard)
+        }
+        if !visual && command.leader == ' ' && code == 'l' { i.command.leader = 'l' }
+        else if !visual && command.leader == 'l' && code == 'g' { return .LazyGit }
+        return .Handled
+    }
+    if command.register_pending {
+        if plain && marrow.editing.register_name(std.text.from_scalar(code)) is .Some(slot) {
+            i.command = Command { register: slot }
+        } else if plain && (code == '+' || code == '*') {
+            // Consume the rest of the operator without falling back to an
+            // unnamed yank or issuing an outer clipboard request.
+            i.command = Command { register: '+' }
+            return .Reject(.Clipboard)
+        }
+        return .Handled
+    }
+    if command.edit == 'r' { return .Reject(.ReadOnly) }
+    if command.find != 0 {
+        if command.edit != 0 {
+            i.refused = command.edit == 'c'
+            return .Reject(.ReadOnly)
+        }
+        if !plain || code < 32 || code > 0x10ffff { return .Handled }
+        let find = Find { code, kind: command.find }
+        i.last_find = .Some(find)
+        return i.find(t, at, find, command, false)
+    }
+    if plain && command.object == 0 && !command.g && code >= '0' && code <= '9' {
+        let inner = command.yank || command.edit != 0
+        let prior = if inner { command.inner } else { command.outer }
+        if code != '0' || prior != 0 {
+            i.command = command
+            let next = std.num.min(prior * 10 + (code - '0').to_u64(), 10_000)
+            if inner { i.command.inner = next } else { i.command.outer = next }
+            return .Handled
+        }
+    }
+    if plain && code is 'f' | 'F' | 't' | 'T' && !command.g && command.object == 0 {
+        i.command = command
+        i.command.find = code
+        return .Handled
+    }
+    if plain && code == 'g' && !command.g && command.object == 0 {
+        i.command = command
+        i.command.g = true
+        return .Handled
+    }
+    if plain && code is 'i' | 'a' && command.object == 0 && !command.g && (visual || command.yank || command.edit != 0) {
+        i.command = command
+        i.command.object = code
+        return .Handled
+    }
+    if command.edit != 0 {
+        i.refused = command.edit == 'c'
+        return .Reject(.ReadOnly)
+    }
+    if command.object != 0 {
+        if command.register == '+' { return .Reject(.Clipboard) }
+        if !plain { return .Handled }
+        let .Some(selection) = row_object(s, at, code, command.object == 'a', count) else { return .Handled }
+        if command.yank { i.queue_yank(selection, command.register); return .Yank }
+        return .Draw(i.object(t, selection))
+    }
+    if plain && code == 'y' && visual && !command.g {
+        if command.register == '+' { return .Reject(.Clipboard) }
+        if repeat { return .Handled }
+        if i.yank_visual(t, command.register) is .Some(issue) { return .Reject(issue) }
+        return .Yank
+    }
+    if plain && code is 'y' | 'Y' && !visual && !command.g {
+        if command.yank && code == 'Y' { return .Handled }
+        if i.lost { return .Reject(.Lost) }
+        if repeat { return .Handled }
+        if command.yank || code == 'Y' {
+            if command.register == '+' { return .Reject(.Clipboard) }
+            let end = std.num.min(at.abs_row + count - 1, t.total_rows() - 1)
+            i.queue_yank(vt.Selection { anchor: at, focus: vt.AbsPoint.new(end, at.col), kind: .Line }, command.register)
+            return .Yank
+        }
+        i.command = command
+        i.command.yank = true
+        i.command.yank_row = .Some(s.row_meta(at.abs_row).key())
+        return .Handled
+    }
+    if plain && code == ' ' && !command.pending() {
+        if !repeat { i.command.leader = ' ' }
+        return .Handled
+    }
+    if plain && code == '"' && !command.pending() {
+        i.command = Command { register_pending: true }
+        return .Handled
+    }
+    if plain && code is ';' | ',' && !command.g {
+        let .Some(find) = i.last_find else { return .Handled }
+        return i.find(t, at, find, command, true, code == ',')
+    }
+    let motion = motion_key(code, plain, ctrl, command.g, count, s.rows)
+    if motion is .Some(m) {
+        let dest = m.target(t, if m is .Vertical(_) | .Page(_) && !command.yank { p } else { at }, command.outer, count)
+        if command.yank {
+            if command.register == '+' { return .Reject(.Clipboard) }
+            if yank_motion(t, at, dest, m, count) is .Some(sel) {
+                i.queue_yank(sel, command.register)
+                return .Yank
+            }
+            return .Reject(.Empty)
+        }
+        let page = if m is .Page(delta) { delta } else { 0i64 }
+        return .Draw(i.go(t, dest, page))
+    }
+    if command.yank || command.g {
+        if !command.yank && !visual && plain && !repeat && code is 't' | 'T' { return .CycleTab(code == 'T') }
+        if !command.yank && plain && code is 'u' | 'U' | '~' | 'c' | 'q' {
+            if !visual { i.command = Command { edit: 'd' } }
+            // This prefix still owns the motion suffix. In Visual, the edit
+            // was already complete and can discard any queued tail.
+            return if visual { .Reject(.ReadOnly) } else { .Handled }
+        }
+        return .Handled
+    }
+    if (plain && code is 'v' | 'V') || (ctrl && code == 'v') {
+        if repeat { return .Handled }
+        let kind: vt.SelectionKind = if ctrl { .Block } else if code == 'V' { .Line } else { .Char }
+        i.select(t, kind, at)
+        if count > 1 && i.visual.is_some() {
+            let dest = if kind is .Line { Motion.Vertical(true).target(t, at, 0, count - 1) }
+                else { Motion.Horizontal(true).target(t, at, 0, count - 1) }
+            return .Draw(i.go(t, dest))
+        }
+        return .Draw(0)
+    }
+    if !plain {
+        return if ctrl && code is 'a' | 'x' | 'r' | 's' { .Reject(.ReadOnly) } else { .Handled }
+    }
+    if code == ':' && !repeat { return .CommandPrompt }
+    if code is '/' | '?' && !repeat { return .SearchPrompt(code == '?', count) }
+    if code is 'n' | 'N' { return .SearchAgain(code == 'N', count) }
+    if visual && code is 'o' | 'O' { return .Draw(i.swap(t)) }
+    if !visual && code is 'i' | 'I' | 'a' | 'A' && command.register == marrow.editing.UNNAMED {
+        return if repeat { .Handled } else { .Input }
+    }
+    if !visual && code is 'c' | 'd' | 'r' | '>' | '<' | '=' {
+        i.command = command
+        i.command.edit = code
+        return .Handled
+    }
+    if code is 'c' | 'C' | 's' | 'S' | 'o' | 'O' || visual && code is 'I' | 'A' {
+        i.refused = true
+        i.clear_visual()
+        return .Reject(.ReadOnly)
+    }
+    if code is 'd' | 'D' | 'p' | 'P' | 'x' | 'X' | 'r' | 'R' | 'u' | '.' | 'J' | '>' | '<' | '=' | '~' || code == terminal.KEY_DELETE {
+        if code == 'R' { i.refused = true; i.clear_visual() }
+        return .Reject(.ReadOnly)
+    }
+    .Handled
+}
+
+@derive(Copy)
+struct Find { code: u32, kind: u32 }
+
+priv fn Inspection.find(mut i: Inspection, t: vt.Terminal, p: vt.AbsPoint, find: Find, command: Command,
+    again: bool, reverse: bool = false) -> Action {
+    let backward = (find.kind is 'F' | 'T') != reverse
+    let row = Row.read(active(t), p.abs_row)
+    let text = marrow.text_store.Text.new(row.text.clone())
+    let at = row.byte_at(p.col)
+    let motion = marrow.editing.Find { kind: marrow.editing.FindKind { backward, till: find.kind is 't' | 'T' },
+        needle: std.text.from_scalar(find.code), skip_adjacent: again }
+    let .Some(found) = marrow.editing.find_target(text, at, motion, command.count()) else { return .Handled }
+    let dest = vt.AbsPoint.new(p.abs_row, row.col_at(found))
+    if !command.yank { return .Draw(i.go(t, dest)) }
+    if command.register == '+' { return .Reject(.Clipboard) }
+    let end = if backward { row.col_at(text.prev(at)) } else { dest.col }
+    if backward && found >= at { return .Reject(.Empty) }
+    let sel = vt.Selection { anchor: if backward { dest } else { p },
+        focus: vt.AbsPoint.new(p.abs_row, end), kind: .Char }
+    i.queue_yank(sel, command.register)
+    .Yank
+}
+
+@derive(Copy)
+priv enum Motion {
+    Horizontal(bool), Vertical(bool), Start, Nonblank, End, First, Last, Page(i64), Word(marrow.editing.WordStep, bool),
+}
+
+priv fn motion_key(code: u32, plain: bool, ctrl: bool, g: bool, count: u64, rows: u64) -> Option<Motion> {
+    if g {
+        return if !plain { .None } else { match code {
+            'g' => .Some(.First), 'e' | 'E' => .Some(.Word(.PreviousEnd, code == 'E')), _ => .None,
+        } }
+    }
+    if ctrl {
+        let page = (count * rows).to_i64()
+        let half = (count * std.num.max(1, rows / 2)).to_i64()
+        return match code {
+            'u' => .Some(.Page(-half)), 'd' => .Some(.Page(half)),
+            'b' => .Some(.Page(-page)), 'f' => .Some(.Page(page)), _ => .None,
+        }
+    }
+    if !plain { return .None }
+    .Some(match code {
+        n if n == 'h' || n == terminal.KEY_LEFT => .Horizontal(false),
+        n if n == 'l' || n == terminal.KEY_RIGHT => .Horizontal(true),
+        n if n == 'k' || n == terminal.KEY_UP => .Vertical(false),
+        n if n == 'j' || n == terminal.KEY_DOWN => .Vertical(true),
+        n if n == '0' || n == terminal.KEY_HOME => .Start,
+        n if n == '$' || n == terminal.KEY_END => .End,
+        '^' => .Nonblank, 'G' => .Last,
+        'w' | 'W' => .Word(.Forward, code == 'W'), 'b' | 'B' => .Word(.Backward, code == 'B'),
+        'e' | 'E' => .Word(.End, code == 'E'),
+        n if n == terminal.KEY_PAGE_UP => .Page(-(count * rows).to_i64()),
+        n if n == terminal.KEY_PAGE_DOWN => .Page((count * rows).to_i64()),
+        _ => return .None,
+    })
+}
+
+priv fn Motion.target(m: Motion, t: vt.Terminal, p: vt.AbsPoint, outer: u64, count: u64) -> vt.AbsPoint {
+    let s = active(t)
+    let last = t.total_rows() - 1
+    let width = row_width(s, p.abs_row)
+    match m {
+        .Horizontal(right) => {
+            let row = p.abs_row - s.viewport_abs_row(0)
+            let col = p.col
+            for _ in 0..std.num.min(width, count) {
+                if right {
+                    let next = col + if t.cell(row, col).width() is .Wide { 2u64 } else { 1u64 }
+                    if next >= width { break }
+                    col = next
+                } else {
+                    if col == 0 { break }
+                    col -= 1
+                    if col > 0 && t.cell(row, col).width() is .WideTail { col -= 1 }
+                }
+            }
+            vt.AbsPoint.new(p.abs_row, col)
+        },
+        .Vertical(down) => vt.AbsPoint.new(shifted(p.abs_row, if down { count.to_i64() } else { -count.to_i64() }, last), p.col),
+        .Page(delta) => vt.AbsPoint.new(shifted(p.abs_row, delta, last), p.col),
+        .Start => vt.AbsPoint.new(p.abs_row, 0),
+        .Nonblank => {
+            let text = Row.read(s, p.abs_row)
+            let at = 0u64
+            while at < text.text.len() && text.text.byte(at) == ' ' { at += 1 }
+            vt.AbsPoint.new(p.abs_row, text.col_at(at))
+        },
+        .End => {
+            let row = std.num.min(p.abs_row + count - 1, last)
+            vt.AbsPoint.new(row, Row.read(s, row).last_col())
+        },
+        .First | .Last => vt.AbsPoint.new(if outer != 0 { std.num.min(outer - 1, last) } else if m is .Last { last } else { 0 }, 0),
+        .Word(step, big) => word_motion(s, p, step, big, count),
+    }
+}
+
+priv fn word_motion(s: vt.Screen, p: vt.AbsPoint, step: marrow.editing.WordStep, big: bool, count: u64) -> vt.AbsPoint {
+    let row = p.abs_row
+    let col = p.col
+    let left = count
+    let crossed = false
+    let backward = step is .Backward | .PreviousEnd
+    // Bound a pathological count/blank run without exporting a virtual document.
+    for _ in 0..64 {
+        let r = Row.read(s, row)
+        let text = marrow.text_store.Text.new(r.text.clone())
+        let at = if !crossed { r.byte_at(col) } else if backward { text.len() } else { 0 }
+        let to = at
+        if crossed && !backward && step is .Forward {
+            to = text.nonblank(0, text.len())
+            if to < text.len() { left -= 1 }
+        } else if crossed && !backward && step is .End && marrow.editing.word_class(text, at, big) != 0 {
+            to = marrow.editing.word_last(text, at, big)
+            left -= 1
+        }
+        while left > 0 && (if backward { to > 0 } else { to < text.len() }) {
+            let next = marrow.editing.word_target(text, to, step, big, 1)
+            if next == to || !backward && next == text.len() { break }
+            to = next
+            left -= 1
+        }
+        col = r.col_at(to)
+        if left == 0 || (if backward { row == 0 } else { row + 1 == s.pages.total_rows }) { break }
+        crossed = true
+        row = if backward { row - 1 } else { row + 1 }
+        col = 0
+    }
+    vt.AbsPoint.new(row, col)
+}
+
+priv fn row_object(s: vt.Screen, at: vt.AbsPoint, code: u32, around: bool, count: u64) -> Option<vt.Selection> {
+    let object = marrow.editing.TextObject.parse(std.text.from_scalar(code), around)?
+    if object.kind is .Paragraph | .Structural(_) { return .None }
+    let row = Row.read(s, at.abs_row)
+    let text = marrow.text_store.Text.new(row.text.clone())
+    let span = object.span(text, row.byte_at(at.col), count)?
+    if span.start >= span.end { return .None }
+    .Some(vt.Selection { anchor: vt.AbsPoint.new(at.abs_row, row.col_at(span.start)),
+        focus: vt.AbsPoint.new(at.abs_row, row.col_at(text.prev(span.end))), kind: if span.linewise { .Line } else { .Char } })
+}
+
+priv fn yank_motion(t: vt.Terminal, origin: vt.AbsPoint, dest: vt.AbsPoint, m: Motion, count: u64) -> Option<vt.Selection> {
+    if m is .Vertical(_) | .First | .Last {
+        return .Some(vt.Selection { anchor: origin, focus: dest, kind: .Line })
+    }
+    let s = active(t)
+    if m is .Word(.Forward, big) && count == 1 {
+        // Like document yw, the last word of a row doesn't consume the next one.
+        let row = Row.read(s, origin.abs_row)
+        let text = marrow.text_store.Text.new(row.text.clone())
+        let span = marrow.editing.operator_span(text, row.byte_at(origin.col), .Yank, .Word { step: .Forward, big }, 1)?
+        if span.end == span.start { return .None }
+        return .Some(vt.Selection { anchor: vt.AbsPoint.new(origin.abs_row, row.col_at(span.start)),
+            focus: vt.AbsPoint.new(origin.abs_row, row.col_at(text.prev(span.end))), kind: .Char })
+    }
+    let selection = vt.Selection { anchor: origin, focus: dest, kind: .Char }
+    if m is .End | .Word(.End | .PreviousEnd, _) { return .Some(selection) }
+    let (a, b) = selection.ordered()
+    if a == b || m is .Page(_) { return .None }
+    let end = if b.col == 0 && b.abs_row > a.abs_row { vt.AbsPoint.new(b.abs_row - 1, row_width(s, b.abs_row - 1) - 1) }
+        else { vt.AbsPoint.new(b.abs_row, b.col - 1) }
+    .Some(vt.Selection { anchor: a, focus: end, kind: .Char })
+}

@@ -1,0 +1,67 @@
+namespace marrow.frontend
+
+// Keep the cell preview underneath each placement. If an overlay covers any
+// part of it, deleting the placement reveals the already composed grid.
+struct Graphics { slots: Vec<str> = [] }
+
+priv fn unobscured(grid: terminal.Grid, a: marrow.layout.Area) -> bool {
+    if a.x + a.width > grid.cols || a.y + a.height > grid.rows { return false }
+    for y in a.y..a.y + a.height {
+        for x in a.x..a.x + a.width {
+            if terminal.cell_text(grid, x, y) != "▀" { return false }
+        }
+    }
+    true
+}
+
+priv fn placement(rgb: [u8], a: marrow.layout.Area, id: u64) -> str {
+    let wire = "\x1b7\x1b[${a.y + 1};${a.x + 1}H"
+    let offset = 0u64
+    while offset < rgb.len {
+        let end = std.num.min(offset + 3072, rgb.len)
+        let more = if end < rgb.len { "1" } else { "0" }
+        wire.push("\x1b_G")
+        if offset == 0 { wire.push("a=T,f=24,s=128,v=64,i=${id},c=${a.width},r=${a.height},C=1,") }
+        wire.push("q=2,m=${more};")
+        wire.push(std.enc.base64_str(rgb[offset..end], .Standard))
+        wire.push("\x1b\\")
+        offset = end
+    }
+    wire.push("\x1b8")
+    move wire
+}
+
+priv fn remove_graphic(slot: u64) -> str { "\x1b_Ga=d,d=I,i=${1297216000 + slot},q=2;\x1b\\" }
+
+fn Graphics.clear(mut g: Graphics) -> str {
+    let wire = ""
+    for i in 0..g.slots.len() { wire.push(remove_graphic(i)) }
+    g.slots.clear()
+    move wire
+}
+
+fn Graphics.update(mut g: Graphics, ui: MarkdownUi, grid: terminal.Grid) -> str {
+    let wire = ""
+    let slot = 0u64
+    for reader in ui.readers {
+        for picture in reader.pictures.items {
+            for a in picture.placements {
+                if slot >= 16 || !unobscured(grid, a) { continue }
+                let at = picture.frame * RGB_FRAME
+                let cmd = placement(picture.rgb.view_of()[at..at + RGB_FRAME], a, 1297216000 + slot)
+                if slot == g.slots.len() {
+                    wire.push(cmd)
+                    g.slots.push(move cmd)
+                } else if g.slots[slot] != cmd {
+                    wire.push(remove_graphic(slot))
+                    wire.push(cmd)
+                    g.slots[slot] = move cmd
+                }
+                slot += 1
+            }
+        }
+    }
+    for i in slot..g.slots.len() { wire.push(remove_graphic(i)) }
+    g.slots.truncate(slot)
+    move wire
+}

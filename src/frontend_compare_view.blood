@@ -1,0 +1,131 @@
+namespace marrow.frontend
+
+fn Session.compare_status(s: Session, width: u64) -> marrow.view.Status {
+    let path = if s.compare.phase is .Reviewing(v) && v.gate == .Ready && v.review.count() != 0 {
+        if v.review.unresolved() == 0 {
+            // An earlier refusal notice must not hide the now-available action.
+            if width >= 71 { "Esc Cancel · Enter Apply · [/] Blocks · hjkl/arrows scroll" }
+            else if width >= 48 { "Esc Cancel · Enter Apply · [/] hjkl" }
+            else { "Esc · Enter Apply" }
+        } else if !s.notice.is_empty() {
+            if width >= 64 { "Esc Cancel · ${s.notice}" } else { "Esc · ${s.notice}" }
+        } else if width >= 58 { "Esc Cancel · [/] Blocks · hjkl/arrows scroll" }
+        else if width >= 42 { "Esc Cancel · [/] hjkl" }
+        else { "Esc Cancel" }
+    } else { "Esc Cancel" }
+    marrow.view.Status { mode: "COMPARE", path: move path }
+}
+
+fn Session.paint_disk_compare(mut s: Session, mut g: terminal.Grid, area: marrow.layout.Area) {
+    let normal = marrow.view.style(s.theme.overlay_foreground, s.theme.overlay_background)
+    let muted = marrow.view.style(s.theme.overlay_muted, s.theme.overlay_background)
+    let highlight = marrow.view.style(s.theme.overlay_foreground, s.theme.picker_selection)
+    let old = marrow.view.style(s.theme.git.deleted, s.theme.overlay_background)
+    let new = marrow.view.style(s.theme.git.added, s.theme.overlay_background)
+    let rect = terminal.rect(area.x, area.y, area.width, area.height)
+    terminal.push_clip(mut g, rect)
+    defer { terminal.pop_clip(mut g) }
+    terminal.clear_rect(mut g, rect, normal)
+    if !(s.compare.phase is .Reviewing(_)) {
+        let label = if s.compare.phase is .Checking { "Checking reviewed disk…" } else { "Reading disk comparison…" }
+        let _ = terminal.put_str_fit(mut g, area.x, area.y, area.width, label, normal, .Right)
+        return
+    }
+    let .Reviewing(v) = move std.mem.replace(mut s.compare.phase, .Reading) else { return }
+    if area.width < 16 || area.height < 4 {
+        v.gate = .TooSmall
+        let _ = terminal.put_str_fit(mut g, area.x, area.y, area.width, "Esc · Resize", normal, .Right)
+        s.compare.phase = .Reviewing(move v)
+        return
+    }
+    if v.gate != .Ready {
+        v.gate = .Painted
+        let _ = terminal.put_str_fit(mut g, area.x, area.y, area.width, "Esc Cancel", normal, .Right)
+        s.compare.phase = .Reviewing(move v)
+        return
+    }
+    let count = v.review.count()
+    let folder = v.review.path()
+    let leaf = terminal.sanitize_visible(std.path.file_name_view(folder) ?? folder)
+    if count == 0 {
+        let _ = terminal.put_str_fit(mut g, area.x, area.y, area.width, "Disk: $leaf", highlight, .Right)
+        let _ = terminal.put_str_fit(mut g, area.x, area.y + 1, area.width, "Already identical to disk", normal, .Right)
+        let _ = terminal.put_str_fit(mut g, area.x, area.y + 2, area.width, "Enter to accept", muted, .Right)
+    } else {
+        let index = v.selected
+        let block = v.review.block(index)
+        let wide = area.width >= 42
+        let left = (area.width - 1) / 2
+        let right = area.width - 1 - left
+        let disk_x = area.x + left + 1
+        let detailed = area.height >= 6 && area.width >= 26
+        // Stack navigation when a narrow pane can spare a third footer row.
+        let navigation = !wide && detailed && area.height >= 7
+        let footer = area.y + area.height - 1
+        let choices_y = footer - if navigation { 1 } else { 0 }
+        let bottom = choices_y - if detailed { 1 } else { 0 }
+        v.page = bottom - (area.y + 2)
+        v.row = std.num.min(v.row, block.rows.saturating_sub(v.page))
+        let badge = if wide { "Block ${index + 1}/$count · $leaf" } else { "${index + 1}/$count $leaf" }
+        let _ = terminal.put_str_fit(mut g, area.x, area.y, area.width, badge, highlight, .Right)
+        let _ = terminal.put_str_fit(mut g, area.x, area.y + 1, left,
+            "Mine :${block.mine.start + v.row + 1}", if v.review.choice(index) == .Some(.Mine) { highlight } else { old }, .Right)
+        let _ = terminal.put_str_fit(mut g, disk_x, area.y + 1, right,
+            "Disk :${block.disk.start + v.row + 1}", if v.review.choice(index) == .Some(.Disk) { highlight } else { new }, .Right)
+        v.step = std.num.clamp((left - if wide { 8 } else { 5 }) / 4, 1, 10)
+        for i in 0..std.num.min(v.page, block.rows - v.row) {
+            let y = area.y + 2 + i
+            let _ = terminal.put_str_clipped(mut g, area.x + left, y, 1, "│", muted)
+            paint_compare_line(mut g, area.x, y, left, v.review.line(index, .Mine, v.row + i), v.column, wide, old, muted)
+            paint_compare_line(mut g, disk_x, y, right, v.review.line(index, .Disk, v.row + i), v.column, wide, new, muted)
+        }
+        let decision = match v.review.choice(index) { .None => "Choose", .Some(.Mine) => "Keep mine", .Some(.Disk) => "Take disk" }
+        if detailed {
+            let offset = if v.column != 0 { " · byte +${v.column}" } else { "" }
+            let status = "$decision · ${v.review.unresolved()} left$offset"
+            let _ = terminal.put_str_fit(mut g, area.x, bottom, area.width, status, highlight, .Right)
+            let _ = terminal.put_str_fit(mut g, area.x, choices_y, area.width, "m Keep mine · t Take disk", normal, .Right)
+            if navigation {
+                let hint = if area.width >= 32 { "[/] Blocks · hjkl/arrows scroll" } else { "[/] Blocks · hjkl scroll" }
+                let _ = terminal.put_str_fit(mut g, area.x, footer, area.width, hint, muted, .Right)
+            }
+        } else {
+            let choices = if wide { "$decision · m Keep mine · t Take disk" }
+                else if area.width >= 24 { "$decision · m Mine / t Disk" }
+                else if v.review.choice(index) == .Some(.Mine) { "[m Mine] t Disk" }
+                else if v.review.choice(index) == .Some(.Disk) { "m Mine [t Disk]" }
+                else { "m Mine · t Disk" }
+            let _ = terminal.put_str_fit(mut g, area.x, footer, area.width, choices, normal, .Right)
+        }
+    }
+    s.compare.phase = .Reviewing(move v)
+}
+
+priv fn paint_compare_line(mut g: terminal.Grid, x: u64, y: u64, width: u64, line: Option<view str>,
+    column: u64, wide: bool, ink: terminal.Style, muted: terminal.Style)
+{
+    let .Some(raw) = line else { let _ = terminal.put_str_clipped(mut g, x, y, width, "—", muted); return }
+    let ending = if raw.ends_with("\r\n") { 2u64 } else if raw.ends_with("\n") { 1u64 } else { 0u64 }
+    let label = match ending { 2 => "CRLF", 1 => "LF", _ => "EOF" }
+    let badge = if wide { "[$label]" } else { label }
+    let badge_cells = badge.len()
+    let limit = width - badge_cells - 1
+    let length = raw.len() - ending
+    let at = std.num.min(length, column)
+    let tail = length.saturating_sub(limit)
+    if at > tail {
+        let last: view str = raw[raw.floor_char_boundary(tail)..length]
+        // Keep the readable end in view instead of scrolling past it. Escaped
+        // control bytes need more cells than their original spelling.
+        let room = if terminal.has_term_hazard(last) || last.contains("\\") { std.num.max(1, limit / 4) } else { limit }
+        at = std.num.min(at, length.saturating_sub(room))
+    }
+    let start = raw.floor_char_boundary(at)
+    // Paint a bounded UTF-8 slice; horizontal scrolling never scans the prefix
+    // of a multi-MiB line. The line ending is visible even on clipped rows.
+    let stop = raw.floor_char_boundary(std.num.min(length, start + 4 * (limit + 1)))
+    let sample: view str = raw[start..stop]
+    let visible = terminal.sanitize_visible(sample)
+    let _ = terminal.put_str_fit(mut g, x, y, limit, if stop < length { "$visible…" } else { move visible }, ink, .Right)
+    let _ = terminal.put_str_fit(mut g, x + width - badge_cells, y, badge_cells, badge, muted, .Right)
+}

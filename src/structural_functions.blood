@@ -2,9 +2,91 @@ namespace marrow.editing
 
 @derive(Copy)
 priv struct Definition {
-    function: Span,
+    node: tree_sitter.QueryNode,
+    owner: tree_sitter.QueryNode,
     outer: Span,
     body: tree_sitter.QueryNode,
+}
+
+priv struct Definitions {
+    items: Vec<Definition> = [],
+    prototypes: Vec<Span> = [],
+}
+
+priv fn collect_definitions(syntax: StructuralSyntax, text: str, kind: FileKind) -> Option<Definitions> {
+    match kind {
+        .Blood => blood_definitions(syntax, text),
+        .JavaScript | .TypeScript | .Tsx => js_definitions(syntax, text),
+        .Rust => rust_definitions(syntax, text),
+        .Python => python_definitions(syntax, text, false),
+        _ => .None,
+    }
+}
+
+fn function_object_span(syntax: StructuralSyntax, text: str, kind: FileKind, at: u64,
+    limit: u64, around: bool, classes: bool = false) -> Option<Span> {
+    let result = if classes { python_definitions(syntax, text, true) } else { collect_definitions(syntax, text, kind) }
+    let .Some(definitions) = move result else { return .None }
+    // A prototype can own the caret without being an editable function.
+    for prototype in definitions.prototypes {
+        if structural_contains(prototype, at) { return .None }
+    }
+    let chosen: Option<Definition> = .None
+    for item in definitions.items {
+        if syntax.expired() { return .None }
+        if syntax.range(item.node).end <= at || item.outer.start >= limit { continue }
+        if !(chosen is .Some(old) && !prefer_definition(item, old, at)) { chosen = .Some(item) }
+    }
+    let .Some(found) = chosen else { return .None }
+    if around { return .Some(whole_definition(text, found.outer)) }
+    if kind is .Python { return syntax.checked(text, found.body) }
+    definition_body(syntax, text, found.body, if kind.js_family() { "statement_block" } else { "block" })
+}
+
+@derive(Copy)
+enum FunctionMiss { Unsupported, Size, Syntax, Missing }
+
+fn Editor.function_miss(e: Editor) -> Option<FunctionMiss> { e.function_miss }
+
+fn Editor.function_target(mut e: Editor, backward: bool, edge: FunctionEdge, count: u64) -> Option<u64> {
+    try { .Some(e.resolve_function(backward, edge, count)?) }
+    catch { reason => { e.function_miss = .Some(reason); .None } }
+}
+
+priv fn Editor.resolve_function(e: Editor, backward: bool, edge: FunctionEdge, count: u64) -> u64 fails { FunctionMiss } {
+    if !e.has_structural_objects() {
+        if e.storage.len() > STRUCTURAL_MAX_BYTES { fail .Size }
+        fail .Unsupported
+    }
+    if count == 0 || count > MAX_COUNT { fail .Missing }
+    let source = e.storage
+    let at = e.cursor()
+    let text = e.text()
+    let .Some(syntax) = move structural_parse(text, at, e.file_kind) else { fail .Syntax }
+    let .Some(definitions) = move collect_definitions(syntax, text, e.file_kind) else { fail .Syntax }
+    let stops: Vec<u64> = []
+    for item in definitions.items {
+        if syntax.expired() { fail .Syntax }
+        let offset = if edge is .End { item.outer.end } else { item.outer.start }
+        if !source.grapheme_boundary(offset) { fail .Syntax }
+        let target = if edge is .End { source.prev(offset) } else { offset }
+        if (backward && target < at) || (!backward && target > at) { stops.push(target) }
+    }
+    // Nested starts and ends have different orders. Coincident edges (e.g.
+    // nested expression-bodied arrows) are a single stop, not two steps.
+    stops.sort_by(|a, b| a.cmp(b))
+    let previous: Option<u64> = .None
+    let left = count
+    for i in 0..stops.len() {
+        let target = stops[if backward { stops.len() - 1 - i } else { i }]
+        if previous == .Some(target) { continue }
+        if syntax.expired() { fail .Syntax }
+        left -= 1
+        if left == 0 { return target }
+        previous = .Some(target)
+    }
+    if syntax.expired() { fail .Syntax }
+    fail .Missing
 }
 
 // Only a directly exported function or a function that is the value of the
@@ -17,26 +99,27 @@ priv fn definition_query(syntax: StructuralSyntax) -> Option<tree_sitter.Query> 
     syntax.query("${declaration}\n${expression}\n(method_definition body: (_) @body) @fn\n(export_statement declaration: ${declaration}) @outer\n(export_statement value: ${expression}) @outer\n${binding} @outer\n(export_statement declaration: ${binding}) @outer\n[(comment) (decorator)] @metadata")
 }
 
-fn js_function_span(syntax: StructuralSyntax, text: str, at: u64, limit: u64, around: bool) -> Option<Span> {
+priv fn js_definitions(syntax: StructuralSyntax, text: str) -> Option<Definitions> {
     let query = definition_query(syntax)
     let .Some(query) = move query else { return .None }
     let cursor = syntax.cursor(0, text.len())
-    let candidates: Vec<Definition> = []
+    let definitions = Definitions {}
+    let by_start: Map<u64, u64> = Map.new()
     let metadata: Map<u64, u64> = Map.new()
     while syntax.next(mut cursor, query) is .Some(hit) {
         if syntax.expired() { return .None }
-        let node: Option<Span> = .None
+        let node: Option<tree_sitter.QueryNode> = .None
         let body: Option<tree_sitter.QueryNode> = .None
-        let outer: Option<Span> = .None
+        let outer: Option<tree_sitter.QueryNode> = .None
         for capture in tree_sitter.query_cursor_captures(cursor, hit) {
             let .Some(range) = structural_checked_node(text, capture.node) else { return .None }
             let name = tree_sitter.query_capture_name(query, capture.capture)
             let function_label: [u8] = "fn"
             let body_label: [u8] = "body"
             let outer_label: [u8] = "outer"
-            if name == function_label { node = .Some(range) }
+            if name == function_label { node = .Some(capture.node) }
             else if name == body_label { body = .Some(capture.node) }
-            else if name == outer_label { outer = .Some(range) }
+            else if name == outer_label { outer = .Some(capture.node) }
             else if (structural_name(syntax, capture.node, "decorator") || text[range.start..range.end].starts_with("/**")) &&
                 structural_space(text[line_start(text, range.start)..range.start]) {
                 // Attach only verified metadata on its own row, not a trailing
@@ -44,22 +127,31 @@ fn js_function_span(syntax: StructuralSyntax, text: str, at: u64, limit: u64, ar
                 let _ = metadata.insert(range.end, range.start)
             }
         }
-        if node is .Some(function) && body is .Some(interior) && function.end > at {
-            candidates.push(Definition { function, outer: outer ?? function, body: interior })
+        if node is .Some(fn_node) && body is .Some(interior) {
+            let owner = outer ?? fn_node
+            let function = structural_range(fn_node)
+            let item = Definition { node: fn_node, owner, outer: structural_range(owner), body: interior }
+            // One function can match the bare, binding and export patterns.
+            // Retain its widest wrapper, not three separate motion stops.
+            if by_start.lookup(function.start) is .Some(i) {
+                let prior = definitions.items[i]
+                if fn_node.id != prior.node.id { return .None }
+                if item.outer.start <= prior.outer.start && item.outer.end >= prior.outer.end {
+                    definitions.items[i] = item
+                }
+            } else {
+                let _ = by_start.insert(function.start, definitions.items.len())
+                definitions.items.push(item)
+            }
         }
     }
     if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { return .None }
-    let chosen: Option<Definition> = .None
-    for candidate in candidates {
-        let item = candidate
-        item.outer.start = attached_start(text, metadata, item.outer.start)
-        if item.outer.start >= limit { continue }
-        if chosen is .Some(previous) && !prefer_definition(item, previous, at) { continue }
-        chosen = .Some(item)
+    for i in 0..definitions.items.len() {
+        if syntax.expired() { return .None }
+        let item = definitions.items[i]
+        definitions.items[i].outer.start = attached_start(text, metadata, item.outer.start)
     }
-    let .Some(definition) = chosen else { return .None }
-    if around { return .Some(whole_definition(text, definition.outer)) }
-    definition_body(syntax, text, definition.body, "statement_block")
+    .Some(move definitions)
 }
 
 priv fn definition_body(syntax: StructuralSyntax, text: str, node: tree_sitter.QueryNode, block: [u8]) -> Option<Span> {
@@ -71,11 +163,11 @@ priv fn definition_body(syntax: StructuralSyntax, text: str, node: tree_sitter.Q
     .Some(Span { start, end: start + std.bytes.trim_ascii(interior).len() })
 }
 
-fn blood_function_span(syntax: StructuralSyntax, text: str, at: u64, limit: u64, around: bool) -> Option<Span> {
+priv fn blood_definitions(syntax: StructuralSyntax, text: str) -> Option<Definitions> {
     let .Some(query) = move syntax.query("(fn_item body: (_) @body) @fn\n(fn_item !body) @prototype\n(doc_comment) @doc") else { return .None }
     let cursor = syntax.cursor(0, text.len())
     let docs: Map<u64, u64> = Map.new()
-    let functions: Vec<Definition> = []
+    let definitions = Definitions {}
     while syntax.next(mut cursor, query) is .Some(hit) {
         if syntax.expired() { return .None }
         let captures = tree_sitter.query_cursor_captures(cursor, hit)
@@ -83,8 +175,7 @@ fn blood_function_span(syntax: StructuralSyntax, text: str, at: u64, limit: u64,
             let capture = captures[0]
             let .Some(range) = structural_checked_node(text, capture.node) else { return .None }
             if structural_name(syntax, capture.node, "fn_item") {
-                // A service/trait declaration owns its caret, but has no editable body.
-                if structural_contains(range, at) { return .None }
+                definitions.prototypes.push(range)
             } else if structural_space(text[line_start(text, range.start)..range.start]) {
                 let _ = docs.insert(range.end, range.start)
             }
@@ -92,21 +183,17 @@ fn blood_function_span(syntax: StructuralSyntax, text: str, at: u64, limit: u64,
             let .Some(node) = structural_checked_node(text, captures[0].node) else { return .None }
             let .Some(body) = structural_checked_node(text, captures[1].node) else { return .None }
             if !structural_name(syntax, captures[0].node, "fn_item") || body.start <= node.start || body.end > node.end { return .None }
-            if node.end > at { functions.push(Definition { function: node, outer: node, body: captures[1].node }) }
+            let function = captures[0].node
+            definitions.items.push(Definition { node: function, owner: function, outer: node, body: captures[1].node })
         } else { return .None }
     }
     if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { return .None }
-    let chosen: Option<Definition> = .None
-    for candidate in functions {
-        let item = candidate
-        item.outer.start = adjacent_docs(text, docs, item.outer.start)
-        if item.outer.start < limit && !(chosen is .Some(old) && !prefer_definition(item, old, at)) {
-            chosen = .Some(item)
-        }
+    for i in 0..definitions.items.len() {
+        if syntax.expired() { return .None }
+        let item = definitions.items[i]
+        definitions.items[i].outer.start = adjacent_docs(text, docs, item.outer.start)
     }
-    let .Some(found) = chosen else { return .None }
-    if around { .Some(whole_definition(text, found.outer)) }
-    else { definition_body(syntax, text, found.body, "block") }
+    .Some(move definitions)
 }
 
 priv fn adjacent_docs(text: str, docs: Map<u64, u64>, start: u64) -> u64 {
@@ -139,13 +226,9 @@ priv fn attached_start(text: str, metadata: Map<u64, u64>, start: u64) -> u64 {
 }
 
 priv fn prefer_definition(next: Definition, old: Definition, at: u64) -> bool {
-    // The same function can appear in the query through multiple wrappers.
-    if next.function.start == old.function.start && next.function.end == old.function.end {
-        return next.outer.start <= old.outer.start && next.outer.end >= old.outer.end
-    }
     if structural_contains(next.outer, at) {
         return !structural_contains(old.outer, at) ||
-            (next.function.start >= old.function.start && next.function.end <= old.function.end)
+            (next.node.start_byte >= old.node.start_byte && next.node.end_byte <= old.node.end_byte)
     }
     !structural_contains(old.outer, at) && next.outer.start < old.outer.start
 }

@@ -16,6 +16,7 @@ struct CompletionUi {
 enum Suggestion { Word(u64), Server(u64), Path(u64) }
 
 struct InsertMenu {
+    slash: Option<u64> = .None,
     origin: marrow.picker_ui.Origin,
     prefix: WordPrefix,
     words: Vec<NearbyWord> = [],
@@ -69,25 +70,30 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
     let down = (mods == terminal.MOD_CTRL && code == 'n') || (no_modifier(mods) && code == terminal.KEY_DOWN)
     let up = (mods == terminal.MOD_CTRL && code == 'p') || (no_modifier(mods) && code == terminal.KEY_UP)
     let .Some(menu) = s.completion.menu.take() else {
-        if explicit && kind == terminal.KEY_PRESS { s.open_completion(.Invoked, true, now, launch) }
+        if explicit && kind == terminal.KEY_PRESS { s.invoke_completion(now, launch) }
         return explicit
     }
     if menu.origin != s.picker_origin() || (menu.paths is .Some(paths) &&
         (!s.path_menu_current(menu, paths) || !paths.destination.attached(roam))) {
-        if explicit && kind == terminal.KEY_PRESS { s.open_completion(.Invoked, true, now, launch) }
+        if explicit && kind == terminal.KEY_PRESS { s.invoke_completion(now, launch) }
         return explicit
     }
     if explicit {
         if menu.drawn {
-            if kind == terminal.KEY_PRESS && menu.paths.is_none() { menu.docs = !menu.docs; menu.docs_top = 0 }
+            if kind == terminal.KEY_PRESS && menu.paths.is_none() {
+                s.hit(.CompletionDocs, marrow.usage.CTRL_SPACE.to_u64())
+                menu.docs = !menu.docs
+                menu.docs_top = 0
+            }
             s.completion.menu = .Some(move menu)
         } else if kind == terminal.KEY_PRESS {
             s.completion.menu = .Some(move menu)
-            s.open_completion(.Invoked, true, now, launch)
+            s.invoke_completion(now, launch)
         } else { s.completion.menu = .Some(move menu) }
         return true
     }
     if mods == terminal.MOD_CTRL && code == 'e' && !menu.dismissed && (menu.drawn || !menu.ranked.is_empty() || menu.waiting) {
+        s.hit_key(.Completion, code, mods)
         menu.waiting = false
         menu.dismissed = true
         menu.drawn = false
@@ -98,6 +104,7 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
         return true
     }
     if menu.drawn && (up || down) {
+        s.hit_key(.Completion, code, mods)
         let count = menu.ranked.len()
         menu.selected = (menu.selected + (if down { 1 } else { count - 1 })) % count
         menu.navigated = true
@@ -106,6 +113,7 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
         return true
     }
     if menu.drawn && menu.docs && mods == terminal.MOD_CTRL && (code == 'u' || code == 'd') {
+        s.hit_key(.Completion, code, mods)
         menu.docs_top = if code == 'u' { menu.docs_top - std.num.min(3, menu.docs_top) } else { menu.docs_top + 3 }
         s.completion.menu = .Some(move menu)
         return true
@@ -118,8 +126,9 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
             if menu.paths is .Some(paths) && menu.ranked[menu.selected] is .Path(index) {
                 let item = paths.rows[index]
                 if s.path_origin(launch) is .Some(current) && current == paths.destination &&
-                    s.accept_word(menu, item.name, now) && item.folder {
-                    s.open_completion(.Invoked, false, now, launch, false)
+                    s.accept_word(menu, item.name, now) {
+                    s.hit(.Path, marrow.usage.TAB.to_u64())
+                    if item.folder { s.open_completion(.Invoked, false, now, launch, false) }
                 }
                 return true
             }
@@ -133,6 +142,11 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
     }
     s.completion.menu = .Some(move menu)
     false
+}
+
+priv fn Session.invoke_completion(mut s: Session, now: u64, launch: str) {
+    s.hit(.CompletionOpen, marrow.usage.CTRL_SPACE.to_u64())
+    s.open_completion(.Invoked, true, now, launch)
 }
 
 fn Session.completion_document_key(mut s: Session, key: marrow.editing.Key, mode: marrow.editing.Mode,
@@ -191,6 +205,7 @@ fn Session.open_completion(mut s: Session, reason: CompletionReason, explicit: b
     let editor = buffer.editor()
     let source = editor.source()
     let origin = s.picker_origin()
+    if buffer.pi_prompt && s.pi_complete(source, origin, previous, explicit) { return }
     if move path_prefix(source, origin.cursor) is .Some(path) {
         if source.grapheme_boundary(path.start) && s.path_origin(launch) is .Some(destination) {
             s.open_path_menu(destination, move path, previous, explicit, now)
@@ -292,14 +307,14 @@ fn match_prefix(word: str, prefix: str, fold: str) -> Option<u64> {
 
 fn Session.accept_suggestion(mut s: Session, menu: InsertMenu, now: u64) {
     match menu.ranked[menu.selected] {
-        .Word(i) => { let _ = s.accept_word(menu, menu.words[i].label, now) },
+        .Word(i) => if s.accept_word(menu, menu.words[i].label, now) { s.hit(.Completion, marrow.usage.TAB.to_u64()) },
         .Path(_) => {},
         .Server(i) => if menu.server is .Some(server) && server.epoch == s.lsp.epoch {
             let item = server.rows[i]
             if server.origin == menu.origin {
                 s.queue_completion(.Choose { batch: server.batch, item: item.item }, menu.origin, now)
             } else if menu.prefix.text.starts_with(server.prefix) && item.refilter is .Some(word) {
-                let _ = s.accept_word(menu, word, now)
+                if s.accept_word(menu, word, now) { s.hit(.Completion, marrow.usage.TAB.to_u64()) }
             }
         },
     }
@@ -318,7 +333,7 @@ fn Session.apply_completion(mut s: Session, origin: marrow.picker_ui.Origin, mov
     let .Some(buffer) = s.buffers.get(id) else { return false }
     let revision = buffer.editor().text_revision()
     if !s.buffers.complete_insert(id, origin.revision, move edit) {
-        s.notify("Completion edit is no longer usable", now)
+        s.recall_notice("Completion edit is no longer usable", now)
         return false
     }
     if !signature.is_empty() { s.completion.signature = move signature }
@@ -352,7 +367,8 @@ fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body
             for i in 0..current.ranked.len() {
                 match current.ranked[i] {
                     .Word(index) => {
-                        rows.push(marrow.view.CompletionRow { label: current.words[index].label.clone(), kind: "Word" })
+                        let kind = if current.slash.is_none() { "Word" } else if pi_action(current.words[index].label) { "Action" } else { "Template" }
+                        rows.push(marrow.view.CompletionRow { label: current.words[index].label.clone(), kind })
                         if current.docs && current.selected == i { docs = .Some("") }
                     },
                     .Path(index) => if current.paths is .Some(paths) {

@@ -1,29 +1,62 @@
 namespace marrow.editing
 
 @derive(Copy)
-enum StructuralObject { Function, Argument }
+enum StructuralObject { Function, Argument, Class, Docstring }
 
-// The pinned API cannot interrupt parse_fresh. Bound the work admitted to
-// the input thread, including recovery. Tables and current bytes are loaded
+// Bound work admitted to the input thread, including recovery.
+// Tables and current bytes are loaded
 // only on explicit structural commands, not on buffer open or ordinary edits.
-const STRUCTURAL_MAX_BYTES: u64 = 8 * 1024
+const STRUCTURAL_MAX_BYTES: u64 = 512 * 1024
 priv const STRUCTURAL_BUDGET_NS: u64 = 15 * 1000 * 1000
+priv const SMALL_SNAPSHOT: u64 = 8 * 1024
+
+// For larger inputs also bound the density of potential tokens and nesting
+// before entering the parser. Count punctuation even in
+// strings and comments; this is a conservative admission check, not a lexer.
+fn structural_admitted(text: str) -> bool {
+    if text.len() <= SMALL_SNAPSHOT { return true }
+    if text.len() > STRUCTURAL_MAX_BYTES { return false }
+    let units = 0u64
+    let limit = std.num.max(8192u64, text.len() / 3)
+    let run = 0u64
+    let depth = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            if run % 16 == 0 { units += 1 }
+            run += 1
+        } else {
+            run = 0
+            if b is ' ' | 9 | 13 { continue }
+            if b is '(' | '[' | '{' {
+                depth += 1
+                if depth > 128 { return false }
+            } else if b is ')' | ']' | '}' { depth = depth.saturating_sub(1) }
+            units += 1
+        }
+        if units > limit { return false }
+    }
+    true
+}
 
 struct StructuralSyntax {
     lang: tree_sitter.Language,
     tree: tree_sitter.Tree,
     started: u64,
     timed: bool,
+    budget: u64,
+    inserted: Vec<u64>,
 }
 
 fn structural_span(text: str, at: u64, kind: FileKind, object: StructuralObject, around: bool) -> Option<Span> {
     if at >= text.len() || text.len() > STRUCTURAL_MAX_BYTES { return .None }
     let .Some(syntax) = move structural_parse(text, at, kind) else { return .None }
     let limit = line_after(text, step_lines(text, line_start(text, at), true, OBJECT_LOOKAHEAD))
-    let span = match object {
-        .Function => if kind is .Blood { blood_function_span(syntax, text, at, limit, around) }
-            else { js_function_span(syntax, text, at, limit, around) },
+    let span: Option<Span> = match object {
+        .Function => function_object_span(syntax, text, kind, at, limit, around),
         .Argument => argument_span(syntax, text, at, limit, around, kind),
+        .Class => if kind is .Python { function_object_span(syntax, text, kind, at, limit, around, true) } else { .None },
+        .Docstring => if kind is .Python { python_docstring(syntax, text, at, around) } else { .None },
     }
     let .Some(found) = span else { return .None }
     if found.start > found.end || !grapheme_boundary(text, found.start) ||
@@ -32,31 +65,64 @@ fn structural_span(text: str, at: u64, kind: FileKind, object: StructuralObject,
 }
 
 priv fn structural_parse(text: str, at: u64, kind: FileKind) -> Option<StructuralSyntax> {
-    if text.len() > STRUCTURAL_MAX_BYTES { return .None }
+    if !structural_admitted(text) { return .None }
+    let budget = if text.len() > SMALL_SNAPSHOT { 3 * STRUCTURAL_BUDGET_NS } else { STRUCTURAL_BUDGET_NS }
     let timed = text.len() > 1024
     let started = std.perf.now_ns()
-    let parser = tree_sitter.parser_new()
-    let (lang, tree) = move match kind {
-        .Blood => {
-            let .Some(input) = move marrow.grammars.blood_input(text, at) else { return .None }
-            let .Some(lang) = move table_language(marrow.grammars.BLOOD_TABLE_ZLIB_BASE64, marrow.grammars.BLOOD_TABLE_BYTES) else { return .None }
-            if timed && elapsed_budget(started) { return .None }
-            let tree = tree_sitter.parse_fresh(mut parser, lang, input.view_of())
-            (move lang, move tree)
-        },
-        .JavaScript => {
-            let .Some(lang) = move table_language(marrow.grammars.JAVASCRIPT_TABLE_ZLIB_BASE64, marrow.grammars.JAVASCRIPT_TABLE_BYTES) else { return .None }
-            if (timed && elapsed_budget(started)) || !tree_sitter.parser_set_scanner(mut parser, lang) { return .None }
-            let bytes: [u8] = text
-            let tree = tree_sitter.parse_fresh(mut parser, lang, bytes)
-            (move lang, move tree)
-        },
-        _ => return .None,
+    let inserted: Vec<u64> = []
+    let .Some(input) = move structural_input(text, at, kind, mut inserted) else { return .None }
+    let language: Option<tree_sitter.Language> = move match kind {
+        .Blood => table_language(marrow.grammars.BLOOD_TABLE_ZLIB_BASE64, marrow.grammars.BLOOD_TABLE_BYTES),
+        .Rust => table_language(marrow.grammars.RUST_TABLE_ZLIB_BASE64, marrow.grammars.RUST_TABLE_BYTES),
+        .JavaScript => table_language(marrow.grammars.JAVASCRIPT_TABLE_ZLIB_BASE64, marrow.grammars.JAVASCRIPT_TABLE_BYTES),
+        .TypeScript => table_language(marrow.grammars.TYPESCRIPT_TABLE_ZLIB_BASE64, marrow.grammars.TYPESCRIPT_TABLE_BYTES),
+        .Tsx => table_language(marrow.grammars.TSX_TABLE_ZLIB_BASE64, marrow.grammars.TSX_TABLE_BYTES),
+        .Python => table_language(marrow.grammars.PYTHON_TABLE_ZLIB_BASE64, marrow.grammars.PYTHON_TABLE_BYTES),
+        _ => .None,
     }
-    let syntax = StructuralSyntax { lang: move lang, tree: move tree, started, timed }
-    let root = if kind is .Blood { "(source_file) @root" } else { "(program) @root" }
-    if syntax.expired() || !syntax.complete(text, root) { return .None }
+    let .Some(lang) = move language else { return .None }
+    if timed && std.perf.now_ns() - started >= budget { return .None }
+    let .Some(tree) = move parse_structural_tree(text, input, kind, lang, if timed { started + budget } else { 0 }) else { return .None }
+    let syntax = StructuralSyntax { lang: move lang, tree: move tree, started, timed, budget, inserted: move inserted }
+    if !syntax.valid(text, kind) { return .None }
     .Some(move syntax)
+}
+
+fn StructuralSyntax.reparse(mut syntax: StructuralSyntax, text: str, at: u64, kind: FileKind) -> bool {
+    if syntax.expired() || !structural_admitted(text) { return false }
+    syntax.inserted = []
+    let .Some(input) = move structural_input(text, at, kind, mut syntax.inserted) else { return false }
+    if syntax.expired() { return false }
+    let deadline = if syntax.timed { syntax.started + syntax.budget } else { 0 }
+    let .Some(tree) = move parse_structural_tree(text, input, kind, syntax.lang, deadline) else { return false }
+    syntax.tree = move tree
+    syntax.valid(text, kind)
+}
+
+priv fn StructuralSyntax.valid(syntax: StructuralSyntax, text: str, kind: FileKind) -> bool {
+    let root = if kind.js_family() { "(program) @root" } else if kind is .Python { "(module) @root" }
+        else { "(source_file) @root" }
+    !syntax.expired() && syntax.complete(text, root)
+}
+
+priv fn structural_input(text: str, at: u64, kind: FileKind, mut inserted: Vec<u64>) -> Option<std.bytes.Bytes> {
+    match kind {
+        .Blood => marrow.grammars.blood_input(text, at),
+        .Rust => marrow.grammars.rust_input(text),
+        .Python => python_input(text, mut inserted),
+        .JavaScript | .TypeScript | .Tsx => .Some(std.bytes.Bytes.new()),
+        _ => .None,
+    }
+}
+
+priv fn parse_structural_tree(text: str, input: std.bytes.Bytes, kind: FileKind, lang: tree_sitter.Language, deadline: u64) -> Option<tree_sitter.Tree> {
+    let parser = tree_sitter.parser_new()
+    parser.deadline_ns = deadline
+    if kind.js_family() {
+        if !tree_sitter.parser_set_scanner(mut parser, lang) { return .None }
+        let bytes: [u8] = text
+        .Some(tree_sitter.parse_fresh(mut parser, lang, bytes))
+    } else { .Some(tree_sitter.parse_fresh(mut parser, lang, input.view_of())) }
 }
 
 priv fn table_language(bytes: [u8], size: u64) -> Option<tree_sitter.Language> {
@@ -77,11 +143,7 @@ priv fn table_language(bytes: [u8], size: u64) -> Option<tree_sitter.Language> {
 fn StructuralSyntax.expired(syntax: StructuralSyntax) -> bool {
     // As with Den's small Rust objects, avoid a scheduling-sensitive miss for
     // tiny inputs. Larger requests also check the clock between bounded phases.
-    syntax.timed && elapsed_budget(syntax.started)
-}
-
-priv fn elapsed_budget(started: u64) -> bool {
-    std.perf.now_ns() - started >= STRUCTURAL_BUDGET_NS
+    syntax.timed && std.perf.now_ns() - syntax.started >= syntax.budget
 }
 
 priv fn StructuralSyntax.complete(syntax: StructuralSyntax, text: str, root: str) -> bool {
@@ -95,7 +157,7 @@ priv fn StructuralSyntax.complete(syntax: StructuralSyntax, text: str, root: str
     let .Some(hit) = syntax.next(mut cursor, query) else { return false }
     let caps = tree_sitter.query_cursor_captures(cursor, hit)
     if caps.len() != 1 { return false }
-    let .Some(range) = structural_checked_node(text, caps[0].node) else { return false }
+    let .Some(range) = syntax.checked(text, caps[0].node) else { return false }
     structural_space(text[0..range.start]) && structural_space(text[range.end..text.len()])
 }
 
@@ -109,7 +171,18 @@ fn StructuralSyntax.query(syntax: StructuralSyntax, pattern: str) -> Option<tree
 fn StructuralSyntax.cursor(syntax: StructuralSyntax, start: u64, end: u64) -> tree_sitter.QueryCursor {
     let cursor = tree_sitter.query_cursor_new()
     tree_sitter.query_cursor_exec_root(mut cursor, syntax.tree)
-    let _ = tree_sitter.query_cursor_set_byte_range(mut cursor, start.to_u32(), end.to_u32())
+    let offsets = syntax.inserted.view_of()
+    let a = start + insertion_count(offsets, start, false)
+    let b = end + insertion_count(offsets, end + 1, false)
+    let _ = tree_sitter.query_cursor_set_byte_range(mut cursor, a.to_u32(), b.to_u32())
+    tree_sitter.query_cursor_set_match_limit(mut cursor, 128)
+    cursor
+}
+
+priv fn structural_children(syntax: StructuralSyntax, node: tree_sitter.QueryNode) -> tree_sitter.QueryCursor {
+    let cursor = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_exec_at(mut cursor, syntax.tree, node)
+    tree_sitter.query_cursor_set_max_start_depth(mut cursor, .Some(1u32))
     tree_sitter.query_cursor_set_match_limit(mut cursor, 128)
     cursor
 }
@@ -124,7 +197,21 @@ fn structural_range(node: tree_sitter.QueryNode) -> Span {
 }
 
 fn structural_checked_node(text: str, node: tree_sitter.QueryNode) -> Option<Span> {
+    checked_range(text, node, structural_range(node))
+}
+
+fn StructuralSyntax.range(syntax: StructuralSyntax, node: tree_sitter.QueryNode) -> Span {
     let span = structural_range(node)
+    let offsets = syntax.inserted.view_of()
+    Span { start: span.start - insertion_count(offsets, span.start, true),
+        end: span.end - insertion_count(offsets, span.end, true) }
+}
+
+fn StructuralSyntax.checked(syntax: StructuralSyntax, text: str, node: tree_sitter.QueryNode) -> Option<Span> {
+    checked_range(text, node, syntax.range(node))
+}
+
+priv fn checked_range(text: str, node: tree_sitter.QueryNode, span: Span) -> Option<Span> {
     if span.start >= span.end || span.end > text.len() || !text.is_char_boundary(span.start) ||
         !text.is_char_boundary(span.end) || node.is_missing() || node.is_error() ||
         (node.flags & tree_sitter.FLAG_HAS_ERROR) != 0 { return .None }

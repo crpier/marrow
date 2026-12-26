@@ -1,0 +1,45 @@
+namespace marrow.view
+
+// True means the ordinary feedback was painted alongside progress.
+fn paint_progress(mut g: terminal.Grid, body: marrow.layout.Area, caret: Option<ScreenCaret>, server: str,
+    tasks: [marrow.lsp.Task], feedback: str, theme: marrow.theme.Theme) -> bool
+{
+    if tasks.len == 0 || body.width < 32 || body.height < 4 { return false }
+    let width = std.num.min(54, body.width - 4)
+    let height = 1 + std.num.min(tasks.len, std.num.min(5, body.height / 2))
+    let x = body.x + body.width - width
+    if caret is .Some(at) && at.y < body.y + height && at.x + at.span > x { return false }
+    if !feedback.is_empty() {
+        let safe = visible_label(feedback)
+        let size = ui.tokens.str_width_with(safe, g.width_method) + 2
+        let left = marrow.layout.Area { width: body.width - width - 1, ..body }
+        let .Some(box) = toast_slot(left, caret, size) else { return false }
+        if box.w.to_u64() < size || !paint_toast(mut g, box, safe, theme, true) { return false }
+    }
+    let muted = style(theme.overlay_muted, theme.overlay_background)
+    let title = style(theme.progress_task, theme.overlay_background)
+    let label = terminal.Style { attr: terminal.ATTR_BOLD, ..style(theme.overlay_border, theme.overlay_background) }
+    terminal.clear_rect(mut g, terminal.rect(x, body.y, width, height), muted)
+    let _ = terminal.put_str_fit(mut g, x + 1, body.y, width - 2, server, label, .Right)
+    let slots = height - 1
+    let limit = if tasks.len > slots && slots > 1 { slots - 1 } else { slots }
+    let row = 0u64
+    for done in [false, true] {
+        for task in tasks {
+            if row == limit { break }
+            if done != (task.until != 0) { continue }
+            row += 1
+            let y = body.y + row
+            let prefix = if done { "✓" } else if task.percent is .Some(n) { "$n%" } else { "…" }
+            let _ = terminal.put_str_clipped(mut g, x + 1, y, 4, prefix, muted)
+            let end = terminal.put_str_fit(mut g, x + 6, y, width - 7, visible_label(task.title), title, .Right)
+            if end + 2 < x + width && !task.message.is_empty() {
+                let _ = terminal.put_str_fit(mut g, end + 1, y, x + width - end - 2, visible_label(task.message), muted, .Right)
+            }
+        }
+    }
+    if limit < slots {
+        let _ = terminal.put_str_clipped(mut g, x + 1, body.y + slots, width - 2, "+ ${tasks.len - limit} more", muted)
+    }
+    !feedback.is_empty()
+}

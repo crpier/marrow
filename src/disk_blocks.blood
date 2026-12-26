@@ -1,0 +1,197 @@
+namespace marrow.buffers
+
+@derive(Copy)
+struct LineSpan { start: u64, end: u64 }
+
+@derive(Copy)
+struct DiskBlock { mine: LineSpan, disk: LineSpan, rows: u64, longest: u64 }
+
+struct CompareLines { offsets: Vec<u64> }
+
+fn compare_lines(text: str) -> CompareLines fails { Error } {
+    if text.len() > marrow.files.REVIEW_BYTES { fail .Path("Comparison limited to 4 MiB per side") }
+    let offsets: Vec<u64> = [0]
+    let raw: [u8] = text
+    let at = 0u64
+    while at < raw.len {
+        if offsets.len() > marrow.files.REVIEW_LINES { fail .Path("Comparison limited to 100,000 lines per side") }
+        at = std.num.min(raw.len, std.bytes.find_byte(raw, at, raw.len, '\n') + 1)
+        offsets.push(at)
+    }
+    CompareLines { offsets: move offsets }
+}
+
+priv fn CompareLines.count(l: CompareLines) -> u64 { l.offsets.len() - 1 }
+fn CompareLines.bytes(l: CompareLines, lines: LineSpan) -> marrow.editing.SelectedSpan {
+    marrow.editing.SelectedSpan { start: l.offsets[lines.start], end: l.offsets[lines.end] }
+}
+
+fn CompareLines.line(l: CompareLines, text: str, i: u64) -> view str from text {
+    text[l.offsets[i]..l.offsets[i + 1]]
+}
+
+@derive(Copy)
+priv struct LineRef { disk: bool, row: u64, start: u64, end: u64 }
+
+priv fn LineRef.of(disk: bool, l: CompareLines, row: u64) -> LineRef {
+    LineRef { disk, row, start: l.offsets[row], end: l.offsets[row + 1] }
+}
+
+priv fn LineRef.text(r: LineRef, a: str, b: str) -> view str from { a, b } {
+    if r.disk { b[r.start..r.end] } else { a[r.start..r.end] }
+}
+
+@derive(Copy)
+priv struct LinePair { mine: u64, disk: u64 }
+
+// Group exact byte strings once. Sorting by length first bounds the amount
+// of text compared in each sort pass, and the matcher only compares IDs.
+priv fn identify(a: str, b: str, left: CompareLines, right: CompareLines) -> (Vec<u64>, Vec<u64>, Vec<LinePair>) {
+    let references: Vec<LineRef> = Vec.with_capacity(left.count() + right.count())
+    let mine: Vec<u64> = Vec.with_capacity(left.count())
+    let disk: Vec<u64> = Vec.with_capacity(right.count())
+    for i in 0..left.count() { references.push(LineRef.of(false, left, i)); mine.push(0) }
+    for i in 0..right.count() { references.push(LineRef.of(true, right, i)); disk.push(0) }
+    references.sort_by(|x, y| {
+        let n = x.end - x.start
+        let m = y.end - y.start
+        if n != m { n.cmp(m) } else { std.text.cmp(x.text(a, b), y.text(a, b)) }
+    })
+    let anchors: Vec<LinePair> = []
+    let start = 0u64
+    while start < references.len() {
+        let text = references[start].text(a, b)
+        let end = start
+        while end < references.len() && references[end].text(a, b) == text {
+            let line = references[end]
+            if line.disk { disk[line.row] = start } else { mine[line.row] = start }
+            end += 1
+        }
+        if end == start + 2 && references[start].disk != references[start + 1].disk {
+            let x = references[start]
+            let y = references[start + 1]
+            anchors.push(if x.disk { LinePair { mine: y.row, disk: x.row } } else { LinePair { mine: x.row, disk: y.row } })
+        }
+        start = end
+    }
+    (move mine, move disk, move anchors)
+}
+
+// The longest increasing chain of unique anchors preserves in-order context
+// even across inserted/deleted rows. O(lines log lines), without recursion.
+priv fn ordered_anchors(move pairs: Vec<LinePair>) -> Vec<LinePair> {
+    pairs.sort_by_key(|pair| pair.mine)
+    let tails: Vec<u64> = []
+    let previous: Vec<u64> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        let lo = 0u64
+        let hi = tails.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if pairs[tails[mid]].disk < pairs[i].disk { lo = mid + 1 } else { hi = mid }
+        }
+        previous.push(if lo == 0 { pairs.len() } else { tails[lo - 1] })
+        if lo == tails.len() { tails.push(i) } else { tails[lo] = i }
+    }
+    let ordered: Vec<LinePair> = Vec.with_capacity(tails.len())
+    if !tails.is_empty() {
+        let at = tails[tails.len() - 1]
+        while at < pairs.len() { ordered.push(pairs[at]); at = previous[at] }
+    }
+    // Reverse by consuming from the end, not by inserting at the front.
+    move ordered
+}
+
+priv fn longest(l: CompareLines, span: LineSpan) -> u64 {
+    let width = 0u64
+    for row in span.start..span.end { width = std.num.max(width, l.offsets[row + 1] - l.offsets[row]) }
+    width
+}
+
+priv struct BlockBuilder { blocks: Vec<DiskBlock> = [], cells: u64 = 1_000_000 }
+
+priv fn BlockBuilder.add(mut out: BlockBuilder, a: CompareLines, b: CompareLines, mine: LineSpan, disk: LineSpan) {
+    let rows = std.num.max(mine.end - mine.start, disk.end - disk.start)
+    if rows == 0 { return }
+    out.blocks.push(DiskBlock { mine, disk, rows, longest: std.num.max(longest(a, mine), longest(b, disk)) })
+}
+
+priv fn BlockBuilder.gap(mut out: BlockBuilder, a: CompareLines, b: CompareLines, x: [u64], y: [u64],
+    left: LineSpan, right: LineSpan)
+{
+    let i = left.start
+    let j = right.start
+    let end_i = left.end
+    let end_j = right.end
+    while i < end_i && j < end_j && x[i] == y[j] { i += 1; j += 1 }
+    while i < end_i && j < end_j && x[end_i - 1] == y[end_j - 1] { end_i -= 1; end_j -= 1 }
+    let n = end_i - i
+    let m = end_j - j
+    if n == 0 || m == 0 {
+        out.add(a, b, LineSpan { start: i, end: end_i }, LineSpan { start: j, end: end_j })
+        return
+    }
+    let stride = m + 1
+    let cells = (n + 1) * stride
+    let base_i = i
+    let base_j = j
+    let from_i = i
+    let from_j = j
+    if cells <= std.num.min(65_536u64, out.cells) {
+        out.cells -= cells
+        // Small repeated-line gaps get an exact LCS. Never allocate a full
+        // document matrix or spend unbounded work on adversarial gaps.
+        let table: Vec<u32> = Vec.with_capacity(cells)
+        for _ in 0..cells { table.push(0) }
+        let row = n
+        while row > 0 {
+            row -= 1
+            let col = m
+            while col > 0 {
+                col -= 1
+                let at = row * stride + col
+                table[at] = if x[base_i + row] == y[base_j + col] { table[at + stride + 1] + 1 }
+                    else { std.num.max(table[at + stride], table[at + 1]) }
+            }
+        }
+        while i < end_i && j < end_j {
+            if x[i] == y[j] {
+                out.add(a, b, LineSpan { start: from_i, end: i }, LineSpan { start: from_j, end: j })
+                i += 1; j += 1; from_i = i; from_j = j
+            } else {
+                // The table is relative to the trimmed gap, not the last anchor.
+                let at = (i - base_i) * stride + j - base_j
+                if table[at + stride] >= table[at + 1] { i += 1 } else { j += 1 }
+            }
+        }
+    } else if n == m {
+        // In a large nonunique gap use exact aligned matches where available.
+        // Otherwise keep the unmatched interval as a single reviewable block.
+        while i < end_i {
+            if x[i] == y[j] {
+                out.add(a, b, LineSpan { start: from_i, end: i }, LineSpan { start: from_j, end: j })
+                from_i = i + 1; from_j = j + 1
+            }
+            i += 1; j += 1
+        }
+    }
+    out.add(a, b, LineSpan { start: from_i, end: end_i }, LineSpan { start: from_j, end: end_j })
+}
+
+fn disk_blocks(mine: str, disk: str, a: CompareLines, b: CompareLines) -> Vec<DiskBlock> {
+    if mine == disk { return [] }
+    let (left, right, pairs) = identify(mine, disk, a, b)
+    let anchors = ordered_anchors(move pairs)
+    let out = BlockBuilder {}
+    let x = 0u64
+    let y = 0u64
+    let at = anchors.len()
+    while at > 0 {
+        at -= 1
+        let pair = anchors[at]
+        out.gap(a, b, left, right, LineSpan { start: x, end: pair.mine }, LineSpan { start: y, end: pair.disk })
+        x = pair.mine + 1; y = pair.disk + 1
+    }
+    out.gap(a, b, left, right, LineSpan { start: x, end: a.count() }, LineSpan { start: y, end: b.count() })
+    move out.blocks
+}

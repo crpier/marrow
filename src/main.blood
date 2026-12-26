@@ -1,10 +1,11 @@
 namespace marrow
 
-const USAGE: str = "usage: marrow [--theme PATH] [--] [FILE|URL]\n       marrow [--theme PATH] --last-file\n       marrow [--theme PATH] --agent\n       marrow --replay SCRIPT < input.txt"
+const USAGE: str = "usage: marrow [--theme PATH] [--] [FILE|URL]\n       marrow [--theme PATH] --last-file\n       marrow [--theme PATH] --restore\n       marrow [--theme PATH] --agent\n       marrow --replay SCRIPT < input.txt"
 
 struct Launch {
     path: str = "",
     last_file: bool = false,
+    restore: bool = false,
     agent: bool = false,
     help: bool = false,
 }
@@ -18,13 +19,16 @@ fn launch_options(args: [str]) -> Option<Launch> {
         else if options && (arg == "--help" || arg == "-h") { launch.help = true }
         else if options && arg == "--agent" && !launch.agent { launch.agent = true }
         else if options && arg == "--last-file" && !launch.last_file { launch.last_file = true }
+        else if options && arg == "--restore" && !launch.restore { launch.restore = true }
         else {
             if has_file || (options && arg.starts_with("-")) { return .None }
             launch.path = arg.clone()
             has_file = true
         }
     }
-    if (launch.last_file || launch.agent) && has_file || launch.agent && launch.last_file { return .None }
+    let sources: u64 = (if has_file { 1 } else { 0 }) + (if launch.agent { 1 } else { 0 })
+        + (if launch.last_file { 1 } else { 0 }) + (if launch.restore { 1 } else { 0 })
+    if sources > 1 { return .None }
     .Some(move launch)
 }
 
@@ -51,16 +55,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     if !tty && args.len() == 1 && !args[0].starts_with("-") && !marrow.web.looks_like_url(args[0]) { return replay(args[0]) }
     let .Some(launch) = launch_options(parsed.remaining.view_of()) else { return error(USAGE) }
     if launch.help {
-        return try { std.sys.Stdio.write_out("${USAGE}\n")?; 0 } catch {
+        return try { std.sys.Stdio.write_out("${USAGE}\n\n--restore  Reopen this project's saved file layout and remember it on quit.\n")?; 0 } catch {
             std.sys.IoError { .. } => error("cannot write usage"),
         }
     }
     if !tty { return error(USAGE) }
     if !std.sys.Stdio.is_tty(1) { return error("interactive editing requires a terminal on stdout") }
-    provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, marrow.explorer.RenameSys } {
+    provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, marrow.explorer.RenameSys, marrow.usage.OwnerSys } {
         try {
-            let startup: marrow.frontend.Startup = if launch.agent { .Agent } else if launch.last_file { .LastFile } else { .Document }
-            marrow.frontend.run_startup(launch.path, parsed.path, startup)?
+            let startup: marrow.frontend.Startup = if launch.agent { .Agent } else if launch.last_file { .LastFile }
+                else if launch.restore { .Restore } else { .Document }
+            marrow.frontend.run_startup(launch.path, parsed.path, startup, .Some(marrow.usage.OwnerSys.effective_uid()))?
             0
         } catch {
             marrow.frontend.Error.Open(message) | marrow.frontend.Error.Config(message) => error(message),

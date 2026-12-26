@@ -1,0 +1,176 @@
+namespace marrow.editing
+
+// Recognize a plausible suite header, not Python expressions or complete
+// statements. Only logical-line heads and top-level colons can open suites.
+@derive(Copy)
+priv enum PythonHead { Start, Other, Bare, Async, DefName, ClassName, Parameters, FunctionTail, ClassTail, ForTarget, Subject }
+
+priv fn python_head(word: str) -> PythonHead {
+    match word {
+        "else" | "finally" | "try" => .Bare,
+        "async" => .Async,
+        "def" => .DefName,
+        "class" => .ClassName,
+        "for" => .ForTarget,
+        "if" | "elif" | "while" | "with" | "except" | "match" | "case" => .Subject,
+        _ => .Other,
+    }
+}
+
+priv fn python_word_byte(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch >= 128
+}
+
+priv fn python_quote(ch: u8) -> bool { ch == '\'' || ch == '"' }
+priv fn python_space(ch: u8) -> bool { ch == ' ' || ch == '\t' || ch == '\x0c' }
+
+priv fn python_string_prefix(text: str, start: u64, quote: u64) -> Option<bool> {
+    if start == quote { return .Some(false) }
+    let first = std.text.ascii_lower(text.byte(start))
+    if quote - start == 1 {
+        if first is 'r' | 'u' | 'b' { return .Some(false) }
+        if first is 'f' | 't' { return .Some(true) }
+    } else if quote - start == 2 {
+        let second = std.text.ascii_lower(text.byte(start + 1))
+        if (first == 'r' && second == 'b') || (first == 'b' && second == 'r') { return .Some(false) }
+        if (first == 'r' && (second is 'f' | 't')) || ((first is 'f' | 't') && second == 'r') { return .Some(true) }
+    }
+    .None
+}
+
+// Strings are atoms; their colons, comments and brackets are not tokens here.
+// For interpolated strings, accept only fields whose extent is clear without
+// lexing replacement expressions (no nested quotes, escapes or comments).
+priv fn python_after_string(text: str, start: u64, end: u64, formatted: bool) -> Option<u64> {
+    let quote = text.byte(start)
+    let triple = start + 2 < end && text.byte(start + 1) == quote && text.byte(start + 2) == quote
+    let at = start + (if triple { 3u64 } else { 1u64 })
+    let fields = 0u64
+    while at < end {
+        let ch = text.byte(at)
+        let next = if at + 1 < end { text.byte(at + 1) } else { 0u8 }
+        if fields != 0 {
+            if python_quote(ch) || ch == '\\' || ch == '#' || (!triple && (ch == '\r' || ch == '\n')) { return .None }
+            if ch == '{' { fields += 1 }
+            if ch == '}' { fields -= 1 }
+        } else if ch == quote {
+            if !triple { return .Some(at + 1) }
+            if next == quote && at + 2 < end && text.byte(at + 2) == quote { return .Some(at + 3) }
+        } else if ch == '\\' {
+            if formatted && (next == '{' || next == '}' || next == 'N') { return .None }
+            if next == '\r' && at + 2 < end && text.byte(at + 2) == '\n' { at += 1 }
+            at += 1
+        } else if formatted && (ch == '{' || ch == '}') {
+            if next == ch { at += 1 }
+            else if ch == '{' { fields = 1 }
+            else { return .None }
+        } else if !triple && (ch == '\n' || ch == '\r') { return .None }
+        at += 1
+    }
+    .None
+}
+
+@derive(Copy)
+enum PythonSuite { None, Header, NeedsRowEnd }
+
+// Called only for a colon candidate in a bounded document. The slice starts
+// at byte zero to establish string and continuation state from live text.
+fn python_suite(text: str, row: u64) -> PythonSuite {
+    let end = text.len()
+    let brackets: [u8; 64] = [0; 64]
+    let depth = 0u64
+    let head: PythonHead = .Start
+    let ready = false
+    let soft = false
+    let suite: PythonSuite = .None
+    let at = 0u64
+    while at < end {
+        let ch = text.byte(at)
+        let next = if at + 1 < end { text.byte(at + 1) } else { 0u8 }
+        if ch == '#' {
+            while at < end && text.byte(at) != '\n' { at += 1 }
+            if !(suite is .None) && at == end { return .Header }
+            continue
+        }
+        if ch == '\\' {
+            if next == '\n' { at += 2 }
+            else if next == '\r' && at + 2 < end && text.byte(at + 2) == '\n' { at += 3 }
+            else { return .None }
+            suite = .None
+            continue
+        }
+        if ch == '\n' && depth == 0 { head = .Start; ready = false; soft = false; suite = .None }
+        if python_space(ch) || ch == '\n' || (ch == '\r' && next == '\n') { at += 1; continue }
+        suite = .None
+        let word_end = at
+        while word_end < end && python_word_byte(text.byte(word_end)) { word_end += 1 }
+        if word_end < end && python_quote(text.byte(word_end)) {
+            let .Some(formatted) = python_string_prefix(text, at, word_end) else { return .None }
+            let .Some(after) = python_after_string(text, word_end, end, formatted) else { return .None }
+            if depth == 0 { if head is .Subject { ready = true } else { head = .Other } }
+            at = after
+            continue
+        }
+        if word_end != at {
+            if depth == 0 {
+                let word: view str = text[at..word_end]
+                let next_word = if word_end < end { text.byte(word_end) } else { 0u8 }
+                match head {
+                    .Start => {
+                        soft = word is "match" | "case"
+                        head = if !soft || python_space(next_word) || (next_word is '\\' | '(') { python_head(word) } else { .Other }
+                        ready = word == "except"
+                    },
+                    .Async => head = if word is "def" | "for" | "with" { python_head(word) } else { .Other },
+                    .DefName | .ClassName => {
+                        head = if ch >= '0' && ch <= '9' { .Other } else if head is .DefName { .Parameters } else { .ClassTail }
+                    },
+                    .ForTarget | .Subject => {
+                        // A top-level lambda has its own colon. Don't try to
+                        // decide which colon belongs to the enclosing header.
+                        if word == "lambda" { head = .Other }
+                        if head is .ForTarget && ready && word == "in" { head = .Subject }
+                        ready = !(word is "in" | "is" | "not" | "and" | "or" | "as" | "if" | "else")
+                    },
+                    _ => head = .Other,
+                }
+            }
+            at = word_end
+            continue
+        }
+        if ch is '(' | '[' | '{' {
+            if depth == brackets.len() { return .None }
+            if depth == 0 {
+                if head is .Parameters && ch == '(' { head = .FunctionTail }
+                else if !(head is .Subject | .ForTarget || (head is .Parameters && ch == '[')
+                    || (head is .ClassTail && ch != '{')) { head = .Other }
+            }
+            brackets[depth] = if ch == '(' { ')' } else if ch == '[' { ']' } else { '}' }
+            depth += 1
+        } else if ch is ')' | ']' | '}' {
+            if depth == 0 || ch != brackets[depth - 1] { return .None }
+            depth -= 1
+            if depth == 0 { ready = true }
+        } else if depth == 0 {
+            if ch == ':' && next != '=' {
+                if at >= row && (head is .Bare | .ClassTail | .FunctionTail || (head is .Subject && ready)) {
+                    suite = if soft { .NeedsRowEnd } else { .Header }
+                }
+                head = .Other
+            } else if head is .FunctionTail && ch == '-' && next == '>' {
+                head = .Subject
+                ready = false
+                at += 1
+            } else if head is .Subject | .ForTarget {
+                let member_or_decimal = ready || (next >= '0' && next <= '9')
+                ready = ch == '.' && next == '.' && at + 2 < end && text.byte(at + 2) == '.'
+                if ready { at += 2 }
+                else if (ch is ':' | '=' | '<' | '>' | '!') && next == '=' { at += 1 }
+                else if ch == '.' { if !member_or_decimal { head = .Other } }
+                else if !(ch is '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '~' | '@' | ',' | '<' | '>') { head = .Other }
+            } else { head = .Other }
+        }
+        at += 1
+    }
+    suite
+}

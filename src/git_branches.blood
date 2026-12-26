@@ -1,0 +1,50 @@
+namespace marrow.git
+
+@derive(Eq)
+struct Branch { root: str, marker: marrow.explorer.Identity, name: str, oid: str, current: bool }
+
+fn branches(scope: marrow.project.Scope) -> Vec<Branch>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let .Some(path) = scope.checkout() else { fail Error { message: "No Git checkout" } }
+    let root = utf8(path.view_of(), "Git checkout")?
+    let marker = checkout_marker(root)?
+    let now = std.sys.Clock.now()
+    check_worktree(Repository { directory: root.clone() }, now)?
+    let raw = checked("Git branches", run(root, ["for-each-ref", "--sort=refname", "--count=4097",
+        "--format=%(HEAD)%00%(objectname)%00%(refname:lstrip=2)", "refs/heads/"], 1024 * 1024, now)?)?
+    let rows: Vec<Branch> = []
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw.view_of(), at, raw.len(), 10)
+        if end == raw.len() || end <= at + 3 || raw[at + 1] != 0 { fail malformed("Git branch") }
+        let sep = std.bytes.find_byte(raw.view_of(), at + 2, end, 0)
+        if sep + 1 >= end || !valid_oid(raw.view_of()[at + 2..sep]) { fail malformed("Git branch ID") }
+        if rows.len() >= 4096 { fail Error { message: "More than 4096 local branches" } }
+        let name = utf8(raw.view_of()[sep + 1..end], "Git branch")?
+        rows.push(Branch { root: root.clone(), marker: marrow.explorer.Identity { device: marker.dev, inode: marker.inode },
+            name: move name, oid: utf8(raw.view_of()[at + 2..sep], "Git branch ID")?, current: raw[at] == '*' })
+        at = end + 1
+    }
+    move rows
+}
+
+fn switch_branch(branch: Branch) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let repo = Repository { directory: branch.root.clone() }
+    check_worktree(repo, now)?
+    let marker = checkout_marker(branch.root)?
+    if marker.dev != branch.marker.device || marker.inode != branch.marker.inode || branch.name.starts_with("-") {
+        fail Error { message: "Checkout or branch changed; reopen Branches" }
+    }
+    let status = checked("Git status", run(branch.root, ["status", "--porcelain=v1", "-z", "--untracked-files=normal",
+        "--ignore-submodules=none"], 1024 * 1024, now)?)?
+    if !status.is_empty() { fail Error { message: "Worktree has staged, unstaged, or untracked changes" } }
+    let target = run(branch.root, ["show-ref", "--verify", "--hash", "refs/heads/${branch.name}"], 128, now)?
+    if !exited(target, 0) || !std.bytes.eq(lf_record(target.stdout)?, branch.oid) {
+        fail Error { message: "Branch changed; reopen Branches" }
+    }
+    let out = run(branch.root, ["switch", "--no-guess", "--no-recurse-submodules", "--no-overwrite-ignore",
+        "--no-merge", "--", branch.name.clone()], 16384, now)?
+    if !exited(out, 0) { fail Error { message: "Git refused the branch switch" } }
+}

@@ -1,0 +1,87 @@
+namespace marrow.frontend
+
+@derive(Eq)
+struct StatusProbe { id: marrow.buffers.Id, path: str }
+struct StatusCheckout { probe: StatusProbe, root: Option<str> }
+
+// A display hint, not a validated Git scope. Match the historical nearest
+// .git marker, including worktrees, without launching a process or reading config.
+fn status_checkout_root(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let file = std.path.OsPath.from_str(path)
+    let .Some(parent) = file.parent() else { return .None }
+    let directory = std.path.OsPath.from_bytes(parent)
+    for _ in 0..128 {
+        if std.sys.Clock.now().saturating_sub(started) >= 50_000_000 { break }
+        if (try std.sys.Fs.stat_follow_os(directory.join(".git"))).ok() is .Some(marker) && marker.kind is .Dir | .File {
+            return (try directory.to_str()).ok()
+        }
+        let .Some(up) = directory.parent() else { break }
+        if up.len == directory.len() { break }
+        directory = std.path.OsPath.from_bytes(up)
+    }
+    .None
+}
+
+priv fn Session.cached_status_checkout(s: Session, id: marrow.buffers.Id, path: str) -> Option<view StatusCheckout> {
+    for entry in s.status_checkouts {
+        if entry.probe.id == id && entry.probe.path == path { return .Some(entry) }
+    }
+    .None
+}
+
+fn Session.status_probe_path(s: Session, t: TerminalUi) -> Option<view str> from { s } {
+    if t.jobs.focused().is_some() || !s.completion.focused || s.picker.active() || s.workspace.quickfix().focused ||
+        !s.picker.pin.is_empty() || s.project_explorer().is_some() { return .None }
+    let buffer = s.buffers.get(s.active.id)?
+    let path = buffer.path()
+    if buffer.read_only() || buffer.pi_private() || !path.starts_with("/") || path.len() > 4096 { return .None }
+    .Some(path)
+}
+
+fn Session.status_probe_needed(s: Session, t: TerminalUi) -> bool {
+    s.status_probe_path(t) is .Some(path) && s.cached_status_checkout(s.active.id, path).is_none()
+}
+
+fn Session.install_status_checkout(mut s: Session, t: TerminalUi, move probe: StatusProbe, move root: Option<str>) -> bool {
+    if probe.id != s.active.id || !(s.status_probe_path(t) is .Some(path) && path == probe.path) { return false }
+    // Bound the session cache, including misses. A renamed or closed buffer
+    // cannot reuse the entry for its old ID/path pair.
+    if s.status_checkouts.len() == 32 { let _ = s.status_checkouts.try_remove(0) }
+    let changed = root.is_some()
+    s.status_checkouts.push(StatusCheckout { probe: move probe, root: move root })
+    changed
+}
+
+priv fn home_path_label(path: view str, home: str) -> str {
+    if home.starts_with("/") {
+        let end = home.len()
+        while end > 1 && home.byte(end - 1) == '/' { end -= 1 }
+        let base = home[0..end]
+        if path == base { return "~" }
+        if marrow.explorer.relative(base, path) is .Some(relative) { return "~/$relative" }
+    }
+    path.to_owned()
+}
+
+fn status_file_label(path: view str, root: view str, home: str) -> str {
+    if !path.starts_with("/") { return path.to_owned() }
+    if root.starts_with("/") && marrow.explorer.relative(root, path) is .Some(relative) { return relative.to_owned() }
+    home_path_label(path, home)
+}
+
+fn Session.local_status_path(s: Session, t: TerminalUi) -> (str, str) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return ("", "") }
+    let path = buffer.path()
+    let pin = s.picker.pin
+    let root: view str = if !pin.is_empty() { pin }
+        else if s.project_explorer() is .Some(i) { s.explorer.trees[i].root.path() }
+        else if s.cached_status_checkout(s.active.id, path) is .Some(entry) && entry.root is .Some(checkout) { checkout }
+        else { t.launch_dir }
+    let label = status_file_label(path, root, t.home)
+    if !s.explore.paused && s.explore.current is .Some(i) {
+        label.push(" · Seen ${s.explore.book.sets[i].status()}")
+    }
+    let project = home_path_label(pin, t.home)
+    (move label, move project)
+}

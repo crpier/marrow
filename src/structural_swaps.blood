@@ -1,0 +1,163 @@
+namespace marrow.editing
+
+@derive(Copy)
+struct StructuralSwap { function: bool, backward: bool }
+
+@derive(Copy)
+enum SwapMiss { Count, Unsafe }
+
+fn Editor.swap_miss(e: Editor) -> Option<SwapMiss> { e.swap_miss }
+
+fn Editor.refuse_swap(mut e: Editor, reason: SwapMiss) {
+    e.swap_miss = .Some(reason)
+    e.fail_macro(.Refused)
+}
+
+@derive(Copy)
+priv struct SwapPair { left: Span, right: Span }
+
+priv fn SwapPair.transposed(pair: SwapPair) -> SwapPair {
+    let edge = pair.left.start + (pair.right.end - pair.right.start)
+    SwapPair { left: Span { start: pair.left.start, end: edge },
+        right: Span { start: edge + (pair.right.start - pair.left.end), end: pair.right.end } }
+}
+
+priv fn SwapPair.follow(pair: SwapPair, at: u64, backward: bool) -> u64 {
+    let after = pair.transposed()
+    if backward { after.left.start + (at - pair.right.start) }
+    else { after.right.start + (at - pair.left.start) }
+}
+
+fn Editor.swap_structure(mut e: Editor, swap: StructuralSwap) -> bool {
+    if !(e.mode is .Normal) || !e.has_structural_objects() { e.refuse_swap(.Unsafe); return false }
+    let at = e.cursor()
+    // Only explicit structural commands export text, after the size gate.
+    let text = e.text()
+    let .Some(pair) = structural_swap(text, at, e.file_kind, swap) else {
+        e.refuse_swap(.Unsafe)
+        return false
+    }
+    let left = pair.left
+    let right = pair.right
+    let caret = pair.follow(at, swap.backward)
+    // Keep the gap out of the transaction. Existing splice maps update the
+    // other windows and marks, and both replacements share one undo node.
+    let right_text: view str = text[right.start..right.end]
+    let left_text: view str = text[left.start..left.end]
+    e.rewrite_rows([
+        Rewrite { span: SelectedSpan { start: left.start, end: left.end }, text: right_text.to_owned() },
+        Rewrite { span: SelectedSpan { start: right.start, end: right.end }, text: left_text.to_owned() },
+    ], caret)
+}
+
+priv fn structural_swap(text: str, at: u64, kind: FileKind, swap: StructuralSwap) -> Option<SwapPair> {
+    if at >= text.len() { return .None }
+    let .Some(syntax) = move structural_parse(text, at, kind) else { return .None }
+    let .Some(pair) = swap_pair(syntax, text, at, kind, swap) else { return .None }
+    let left = pair.left
+    let right = pair.right
+    if text[left.start..left.end] == text[right.start..right.end] { return .None }
+    let transposed = pair.transposed()
+    let next_at = pair.follow(at, swap.backward)
+    let proposed = text[0..left.start]
+    proposed.push(text[right.start..right.end])
+    proposed.push(text[left.end..right.start])
+    proposed.push(text[left.start..left.end])
+    proposed.push(text[right.end..text.len()])
+    // The same grammar must still see these exact siblings in reverse.
+    // In particular, JS ASI or a change in tokenization must not consume a
+    // neighboring construct, even if the resulting document still parses.
+    if !grapheme_boundary(proposed, next_at) || !syntax.reparse(proposed, next_at, kind) { return .None }
+    let reverse = StructuralSwap { backward: !swap.backward, ..swap }
+    let .Some(after) = swap_pair(syntax, proposed, next_at, kind, reverse) else { return .None }
+    if after.left.start != transposed.left.start || after.left.end != transposed.left.end ||
+        after.right.start != transposed.right.start || after.right.end != transposed.right.end || syntax.expired() { return .None }
+    .Some(pair)
+}
+
+priv fn swap_pair(syntax: StructuralSyntax, text: str, at: u64, kind: FileKind, swap: StructuralSwap) -> Option<SwapPair> {
+    let candidate = if swap.function { function_swap_pair(syntax, text, at, kind, swap.backward) }
+        else { argument_swap_pair(syntax, text, at, kind, swap.backward) }
+    let .Some(pair) = candidate else { return .None }
+    let left = pair.left
+    let right = pair.right
+    if left.end > right.start || !structural_contains(if swap.backward { right } else { left }, at) ||
+        !grapheme_boundary(text, left.start) || !grapheme_boundary(text, left.end) ||
+        !grapheme_boundary(text, right.start) || !grapheme_boundary(text, right.end) || syntax.expired() { return .None }
+    .Some(pair)
+}
+
+// Query at depth one, never infer siblings from source ordering alone.
+priv fn swap_children(syntax: StructuralSyntax, parent: tree_sitter.QueryNode, rust_list: bool = false)
+    -> Option<Vec<tree_sitter.QueryNode>> {
+    let .Some(query) = move syntax.query(if rust_list { "[(_) \"_\" \",\"] @child" } else { "(_) @child" }) else { return .None }
+    let cursor = structural_children(syntax, parent)
+    let nodes: Vec<tree_sitter.QueryNode> = []
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return .None }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() != 1 { return .None }
+        let child = captures[0].node
+        if child.id != parent.id { nodes.push(child) }
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { .None } else { .Some(move nodes) }
+}
+
+priv fn swap_parent(syntax: StructuralSyntax, node: tree_sitter.QueryNode) -> Option<tree_sitter.QueryNode> {
+    let .Some(query) = move syntax.query("(_ (_) @child) @parent") else { return .None }
+    let start = syntax.range(node).start
+    let cursor = syntax.cursor(start, start + 1)
+    let parent: Option<tree_sitter.QueryNode> = .None
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return .None }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() != 2 { return .None }
+        if captures[1].node.id != node.id { continue }
+        if parent is .Some(old) {
+            if old.id != captures[0].node.id { return .None }
+        }
+        parent = .Some(captures[0].node)
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { .None } else { parent }
+}
+
+priv fn swap_comment(syntax: StructuralSyntax, node: tree_sitter.QueryNode) -> bool {
+    structural_name(syntax, node, "comment") || structural_name(syntax, node, "line_comment") ||
+        structural_name(syntax, node, "block_comment") || structural_name(syntax, node, "doc_comment")
+}
+
+priv fn swap_neighbor(i: u64, size: u64, backward: bool) -> Option<u64> {
+    if backward { if i > 0 { .Some(i - 1) } else { .None } }
+    else if i + 1 < size { .Some(i + 1) } else { .None }
+}
+
+priv fn trailing_swap_comment(text: str, end: u64, comma: bool) -> bool {
+    let stop = line_end(text, end)
+    if stop <= end { return false }
+    let tail: [u8] = text[end..stop]
+    let rest = std.bytes.trim_ascii_start(tail)
+    let rest = if comma && rest.len != 0 && rest[0] == ',' { std.bytes.trim_ascii_start(rest[1..rest.len]) } else { rest }
+    (rest.len > 0 && rest[0] == '#') || rest.len >= 2 && rest[0] == '/' && (rest[1] is '/' | '*')
+}
+
+priv fn swap_scope(syntax: StructuralSyntax, owner: Span, at: u64, kind: FileKind, function: bool) -> bool {
+    let pattern = match kind {
+        .Rust => "[(closure_expression) (mod_item) (impl_item) (trait_item)] @scope",
+        .Blood => "[(closure) (impl_item) (trait_item)] @scope",
+        .Python => "[(class_definition) (lambda)] @scope",
+        .JavaScript | .TypeScript | .Tsx if function => "(class_body) @scope",
+        .JavaScript | .TypeScript | .Tsx => "[(class_body) (arrow_function) (function_expression) (generator_function) (method_definition)] @scope",
+        _ => return false,
+    }
+    let .Some(query) = move syntax.query(pattern) else { return false }
+    let cursor = syntax.cursor(at, at + 1)
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return false }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() != 1 { return false }
+        let scope = syntax.range(captures[0].node)
+        if scope.start > owner.start && scope.end <= owner.end && structural_contains(scope, at) &&
+            (function || scope.start < at) { return false }
+    }
+    !tree_sitter.query_cursor_did_exceed_match_limit(cursor)
+}

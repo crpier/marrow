@@ -36,7 +36,7 @@ struct QuickfixPrepared { index: u64, file: marrow.buffers.LspFile }
 struct QuickfixWork { serial: u64, request: QuickfixRequest }
 
 enum QuickfixRequest {
-    Resolve(Vec<str>),
+    Resolve(Vec<(str, bool)>),
     Review(marrow.files.ReviewPath),
     Read { reads: Vec<QuickfixRead>, state: Option<str> },
 }
@@ -53,13 +53,15 @@ fn QuickfixWork.run(move work: QuickfixWork) -> QuickfixReply needs { std.sys.Fs
                 // Repeated entries for one spelling share the resolution, but
                 // each location is still checked before it can join the batch.
                 let seen = Map.new<str, u64>()
-                for path in move paths {
-                    if seen.get_view(path) is .Some(i) { targets.push(targets[i].clone()) }
-                    else {
-                        let target = marrow.files.local_target(path)?
-                        seen.insert(move path, targets.len())
-                        targets.push(move target)
-                    }
+                for (path, bookmark) in move paths {
+                    let target = if seen.get_view(path) is .Some(i) { targets[i].clone() }
+                        else {
+                            let disk = marrow.files.local_target(path)?
+                            seen.insert(move path, targets.len())
+                            move disk
+                        }
+                    if bookmark { target.check_bookmark_path()? }
+                    targets.push(move target)
                 }
                 .Resolved(move targets)
             },
@@ -70,12 +72,12 @@ fn QuickfixWork.run(move work: QuickfixWork) -> QuickfixReply needs { std.sys.Fs
                 let files = Vec.with_capacity<QuickfixPrepared>(reads.len())
                 for read in move reads {
                     let QuickfixRead { index, target } = move read
-                    let text = target.read(std.num.min(remaining, marrow.files.FOLLOW_READ_BYTES))?
-                    remaining -= text.len()
+                    let saved = target.open(std.num.min(remaining, marrow.files.FOLLOW_READ_BYTES))?
+                    remaining -= saved.text().len()
                     let undo = if target.review.is_some() { undo_remaining + 1 } else { marrow.history.lsp_undo_size(state, target.canonical) }
                     let use_history = undo <= undo_remaining
                     if use_history { undo_remaining -= undo }
-                    let file = marrow.buffers.prepare_lsp_file(target.canonical, move text, target.observed,
+                    let file = marrow.buffers.prepare_lsp_file(move saved, target.observed,
                         if use_history { state } else { .None })
                     files.push(QuickfixPrepared { index, file: move file })
                 }
@@ -88,7 +90,7 @@ fn QuickfixWork.run(move work: QuickfixWork) -> QuickfixReply needs { std.sys.Fs
 
 fn Session.quickfix_visit(mut s: Session, row: u64, reader: bool, body: marrow.layout.Area, now: u64) {
     try { s.start_quickfix_visit([row], reader, .Current, body)? }
-    catch { marrow.picker.Error { message } => s.notify("Quickfix: $message", now) }
+    catch { marrow.picker.Error { message } => s.report_notice("Quickfix: $message", "Quickfix visit failed", now) }
 }
 
 fn Session.open_quickfix_picker(mut s: Session, move h: marrow.picker_ui.Handoff, body: marrow.layout.Area, now: u64) {
@@ -106,7 +108,7 @@ fn Session.open_quickfix_picker(mut s: Session, move h: marrow.picker_ui.Handoff
     } catch { marrow.picker.Error { message } => {
         let _ = s.picker.control.finish(h, .Some(message.clone()))
         s.quickfix.offer = .None
-        s.notify("Quickfix: $message", now)
+        s.report_notice("Quickfix: $message", "Quickfix picker could not open the selection", now)
         return
     } }
     s.quickfix.handoff = .Some(move h)
@@ -128,7 +130,7 @@ fn Session.start_quickfix_visit(mut s: Session, rows: [u64], reader: bool, mode:
         fail picker_open_error("Not enough room for the pane layout")
     }
     let review: Option<marrow.files.ReviewPath> = .None
-    let paths = Vec.with_capacity<str>(rows.len)
+    let paths = Vec.with_capacity<(str, bool)>(rows.len)
     let selection = Vec.with_capacity<QuickfixSelection>(rows.len)
     for row in rows {
         let .Some(entry) = list.entries.get_view(row) else { fail picker_open_error("Quickfix entry changed") }
@@ -140,7 +142,7 @@ fn Session.start_quickfix_visit(mut s: Session, rows: [u64], reader: bool, mode:
             review = .Some(pin.path())
         }
         selection.push(QuickfixSelection { row, direct: s.follow_loaded(entry.path) })
-        paths.push(entry.path.clone())
+        paths.push((entry.path.clone(), entry.bookmark))
     }
     let visit = QuickfixVisit { tab: s.workspace.active_tab(), origin: s.picker_origin(), pane: target,
         item: window.current.item, pane_revision: buffer.revision(), epoch: q.epoch, mode,
@@ -171,14 +173,18 @@ fn Session.finish_quickfix_visit(mut s: Session, move problem: Option<str>, now:
             s.picker.ids.clear()
         }
     }
-    if problem is .Some(text) { s.notify(text.clone(), now) }
+    if problem is .Some(text) {
+        let summary = if text == "Quickfix visit canceled" { "Quickfix visit canceled" } else { "Quickfix visit failed" }
+        s.report_notice(text.clone(), summary, now)
+    }
 }
 
 fn Session.quickfix_visit_current(s: Session, visit: QuickfixVisit, t: TerminalUi) -> bool {
     if !s.completion.focused || t.jobs.focused().is_some() || t.confirm.is_some() || s.workspace.active_tab() != visit.tab ||
         s.picker_origin() != visit.origin || s.quickfix.search.is_some() || s.command.is_some() ||
         s.search.prompt.is_some() || s.review.is_some() || s.refactor.phase.is_some() ||
-        s.diff_list_focused() || s.lsp.inspection.is_some() || s.navigation.list.is_some() || s.document_mode() != .Normal {
+        s.diff_list_focused() || s.lsp.inspection.is_some() || s.navigation.list.is_some() || s.history.is_some() || s.compare.active() ||
+        s.document_mode() != .Normal {
         return false
     }
     let q = s.workspace.quickfix()

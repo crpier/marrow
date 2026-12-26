@@ -1,0 +1,176 @@
+namespace marrow.editing
+
+priv fn swap_editor(path: str, source: str, marker: str) -> Editor {
+    let e = Editor.new(source.clone())
+    e.set_file_path(path)
+    e.jump_to(source.find(marker) ?? source.len())
+    e
+}
+
+test "structural swap moves nested live arguments, retains CRLF and registers, and repeats atomically" {
+    let source = "fn run() {\r\n    outer(inner(111, 2, 33,), 4);\r\n}\r\n"
+    let e = swap_editor("swap.rs", source, "outer")
+    e.visual_keys("\"ayiwf1li9\x1bSp")
+    let once = source.replace("111, 2, 33,", "2, 1911, 33,")
+    assert e.text() == once && e.cursor() == (once.find("9") ?? 0)
+    assert_register(e, "a", "outer", .Characterwise)
+    assert_register(e, "\"", "outer", .Characterwise)
+    let revision = e.text_revision()
+    e.visual_keys("1SP2.10001.")
+    assert e.text() == once && e.text_revision() == revision && e.swap_miss() is .Some(.Count)
+    e.visual_keys(".")
+    let twice = source.replace("111, 2, 33,", "2, 33, 1911,")
+    assert e.text() == twice && e.cursor() == (twice.find("9") ?? 0)
+    e.visual_keys(".")
+    assert e.swap_miss() is .Some(.Unsafe) && e.text() == twice
+    e.visual_keys("uu")
+    assert e.text() == source.replace("111", "1911")
+    e.visual_keys("u")
+    assert e.text() == source
+    e.handle(.Redo)
+    e.handle(.Redo)
+    assert e.text() == once
+    e.jump_to(once.find("1911") ?? 0)
+    e.visual_keys("SP")
+    assert e.text() == source.replace("111", "1911")
+}
+
+test "structural swap keeps list owners, attributes, and byte-exact grapheme offsets" {
+    for (path, source, marker, before, after) in [
+        ("swap.rs", "impl T { fn f(self: Box<Self>, z: u8, two: usize) {} }", "z:", "z: u8, two: usize", "two: usize, z: u8"),
+        ("swap.rs", "fn pair(#[cfg(any(a, b))] éclair: u8, two: usize,) {}", "é", "#[cfg(any(a, b))] éclair: u8, two: usize", "two: usize, #[cfg(any(a, b))] éclair: u8"),
+        ("swap.jsx", "function F({a}, b = <T/>, c) { return <T x={inner('👩‍💻', 2,)} />; }", "👩‍💻", "'👩‍💻', 2", "2, '👩‍💻'"),
+        ("swap.js", "function f({a}, b = 2, c) {}", "{a}", "{a}, b = 2", "b = 2, {a}"),
+        ("swap.blood", "fn f(mut a: str, b: i64) {}", "mut", "mut a: str, b: i64", "b: i64, mut a: str"),
+        ("swap.blood", "fn Thing.f(mut this: Thing, a: str, b: i64) {}", "a:", "a: str, b: i64", "b: i64, a: str"),
+        ("swap.blood", "fn f() { call(a: 11, b: 2) }", "11", "a: 11, b: 2", "b: 2, a: 11"),
+        ("swap.blood", "fn f() { call(11\r\n  \"é\"\r\n) }", "11", "11\r\n  \"é\"", "\"é\"\r\n  11"),
+    ] {
+        let e = swap_editor(path, source, marker)
+        e.visual_keys("Sp")
+        let expected = source.replace(before, after)
+        assert e.text() == expected
+        assert e.cursor() == (expected.find(marker) ?? 0)
+        e.visual_keys("SP")
+        assert e.text() == source
+    }
+}
+
+test "Rust typed receivers are fixed but a self call argument can move" {
+    let source = "impl T { fn f(self: Box<Self>, n: i32) { send(self, n); } }"
+    let e = swap_editor("swap.rs", source, "self:")
+    e.visual_keys("Sp")
+    assert e.swap_miss() is .Some(.Unsafe) && e.text() == source
+    e.jump_to(source.find("self,") ?? 0)
+    e.visual_keys("Sp")
+    assert e.text() == source.replace("send(self, n)", "send(n, self)")
+    e.visual_keys("SP")
+    assert e.text() == source
+}
+
+test "structural swap moves only complete adjacent definitions and their attached metadata" {
+    for (path, head, first, gap, second, tail, marker) in [
+        ("swap.rs", "impl Thing {\r\n  ", "/// first\r\n  #[inline]\r\n  fn one(&self) {}", "\r\n\r\n  ", "fn two(&self) {}", "\r\n}", "one"),
+        ("swap.jsx", "", "/** first */\nexport const One = (x) => <T>{x}</T>;", "\n\n", "export function Two() { return <b/>; }", "\n", "{x}"),
+        ("swap.js", "class C {\n  ", "/** first */\n  @logged()\n  async first() { return 1; }", "\n  ", "/** second */\n  @other\n  second() { return 2; }", "\n}", "@logged"),
+        ("swap.blood", "namespace demo;\n", "/// first\n@inline\nfn Thing.one() {}", "\n\n", "fn Thing.two() -> i64 = 123;", "\n", "one"),
+        ("swap.rs", "fn outer() {\n  ", "fn one() {}", "\n  ", "fn two() {}", "\n}\nfn outside() {}", "one"),
+    ] {
+        let source = "$head$first$gap$second$tail"
+        let e = swap_editor(path, source, marker)
+        e.visual_keys("Sf")
+        let swapped = "$head$second$gap$first$tail"
+        assert e.text() == swapped
+        assert e.cursor() == (swapped.find(marker) ?? 0)
+        e.visual_keys("u")
+        assert e.text() == source && e.cursor() == (source.find(marker) ?? 0)
+        e.handle(.Redo)
+        assert e.text() == swapped && e.cursor() == (swapped.find(marker) ?? 0)
+        e.visual_keys("SF")
+        assert e.text() == source
+    }
+    let e = swap_editor("swap.js", "class C {\n  a() {}\n  b() {}\n}", "  a")
+    e.visual_keys("Sf")
+    assert e.text() == "class C {\n  b() {}\n  a() {}\n}" && e.cursor() == 19
+}
+
+test "structural swap refuses comments, malformed parses, unsafe roles, and non-siblings" {
+    let large = "fn a() {}\nfn b() {}\n// ${"x".repeat(STRUCTURAL_MAX_BYTES)}"
+    for (path, source, marker, keys) in [
+        ("swap.rs", "fn f() { a(1, /* after first */ 2); }", "1", "Sp"),
+        ("swap.rs", "fn f() { a(1, 2, // after last\n3); }", "1", "Sp"),
+        ("swap.rs", "fn f() { a(1, 2,\n// after last\n); }", "1", "Sp"),
+        ("swap.rs", "fn f(#[cfg(x)] /* interleaved */ a: i32, b: u32) {}", "cfg", "Sp"),
+        ("swap.rs", "impl S { fn f(&mut self, n: i32) {} }", "n:", "SP"),
+        ("swap.rs", "impl S { fn f(self: Box<Self>, n: i32) {} }", "self:", "Sp"),
+        ("swap.rs", "trait S { fn f(self: &Self, n: i32); }", "n:", "SP"),
+        ("swap.rs", "impl S { fn f(mut self: Box<Self>, n: i32) {} }", "n:", "SP"),
+        ("swap.rs", "extern \"C\" { fn f(n: i32, ...); }", "n:", "Sp"),
+        ("swap.rs", "fn a() {}\n/// doc\n// ordinary\n#[inline]\nfn b() {}", "a()", "Sf"),
+        ("swap.rs", "fn a() {}\nfn b() {} // tail", "a()", "Sf"),
+        ("swap.rs", "fn a() {}\nfn b() {}\n// tail", "a()", "Sf"),
+        ("swap.rs", "fn a() {}\nconst X: i32 = 1;\nfn b() {}", "a()", "Sf"),
+        ("swap.rs", "fn a() { let x = || 42; }\nfn b() {}", "42", "Sf"),
+        ("swap.rs", "fn a() { fn inner() {} }\nfn b() {}", "inner", "Sf"),
+        ("swap.rs", large, "a()", "Sf"),
+        ("swap.js", "f(a, b, /* trailing */ c)", "a,", "Sp"),
+        ("swap.js", "f( /* leading */ a, b)", "a,", "Sp"),
+        ("swap.js", "f(inner(a), b)", "a)", "Sp"),
+        ("swap.js", "f(a, ...b)", "a,", "Sp"),
+        ("swap.js", "function f(a, ...b) {}", "a,", "Sp"),
+        ("swap.js", "function f(a, b", "a,", "Sp"),
+        ("swap.js", "const a = () => 1, b = 2;\nfunction g() {}", "=>", "Sf"),
+        ("swap.js", "const a = function() {};\nfunction g() {}", "function()", "Sf"),
+        ("swap.js", "function a() { f(() => 1); }\nfunction b() {}", "=>", "Sf"),
+        ("swap.js", "function a() { class C { field = 1; } }\nfunction b() {}", "field", "Sf"),
+        ("swap.js", "class C { a() {} field = 1; b() {} }", "a()", "Sf"),
+        ("swap.js", "const o = { a() {}, b() {} };", "a()", "Sf"),
+        ("swap.js", "const a = () => 1\nfunction b() {}\n[1].map(a)", "=>", "Sf"),
+        ("swap.js", "function a() {}\nfunction b() {} // note", "a()", "Sf"),
+        ("swap.js", "class C { @logged()\n// interleaved\na() {}\nb() {} }", "a()", "Sf"),
+        ("swap.js", "class C { a() {} b() {}; // tail\n}", "a()", "Sf"),
+        ("swap.js", "f(x => x, b)", "x =>", "Sp"),
+        ("swap.js", "f(() => 11, b)", "11", "Sp"),
+        ("swap.rs", "fn f() { call(|x| x + 1, 2); }", "1,", "Sp"),
+        ("swap.blood", "fn f() { call(|x| x + 11, 2) }", "11", "Sp"),
+        ("swap.blood", "fn a() { use(|x| x + 11) }\nfn b() {}", "11", "Sf"),
+        ("swap.blood", "@inline\n// interleaved\nfn a() {}\nfn b() {}", "a()", "Sf"),
+        ("swap.blood", "fn Thing.f(mut this: Thing, a: str) {}", "this", "Sp"),
+        ("swap.blood", "fn f(a: i64, ...tail: str) {}", "a:", "Sp"),
+        ("swap.blood", "fn f(a: i64, b: i64 = 2) {}", "a:", "Sp"),
+        ("swap.blood", "fn f() { call(11, other: 2) }", "11", "Sp"),
+        ("swap.blood", "fn f() { call(11, ..xs) }", "11", "Sp"),
+        ("swap.blood", "fn f() { call(11 22) }", "11", "Sp"),
+        ("swap.blood", "fn f() { call(11, 22, // comment\n  33) }", "11", "Sp"),
+        ("swap.ts", "function f(a: number, ...b: number[]) {}", "a:", "Sp"),
+        ("swap.ts", "function f(this: C, a: string) {}", "this", "Sp"),
+        ("swap.ts", "function f(a: number, b?: number) {}", "a:", "Sp"),
+    ] {
+        let e = swap_editor(path, source, marker)
+        let at = e.cursor()
+        let revision = e.text_revision()
+        e.visual_keys(keys)
+        assert e.swap_miss() is .Some(.Unsafe)
+        assert e.text() == source && e.cursor() == at && e.text_revision() == revision && e.last_edit.is_none()
+    }
+}
+
+test "structural swap prefix owns one suffix, preserves prior repeat, and leaves Visual surrounds alone" {
+    let e = swap_editor("swap.rs", "fn f(a: i32, b: i32) {}", "a:")
+    e.visual_keys("rAS")
+    assert !e.handle(.Text("x")) && e.pending().is_empty()
+    e.visual_keys("S\x1bS")
+    assert e.pending() == "S"
+    assert !e.handle(.CtrlX) && e.pending().is_empty()
+    assert e.text() == "fn f(A: i32, b: i32) {}"
+    e.jump_to(e.text().find("b:") ?? 0)
+    e.visual_keys("Sp.")
+    assert e.text() == "fn f(A: i32, A: i32) {}"
+    let v = Editor.new("abcd")
+    v.visual_keys("vlS)")
+    assert v.text() == "(ab)cd"
+    v.visual_keys("u0vlgs")
+    assert v.awaiting_surround_delimiter()
+    v.visual_keys("]")
+    assert v.text() == "[ab]cd"
+}

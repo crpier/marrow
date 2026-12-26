@@ -1,6 +1,10 @@
 namespace marrow.frontend
 
 struct GitPreview {
+    stage: Option<marrow.git.StagePlan> = .None,
+    detail: Option<marrow.git.Attribution> = .None,
+    repeat_key: u32 = 0,
+    table: bool = false,
     origin: marrow.picker_ui.Origin,
     title: str,
     rows: Vec<GitPreviewRow>,
@@ -16,6 +20,7 @@ struct GitPreview {
 }
 
 struct GitPreviewRow {
+    target: Option<marrow.git.Attribution> = .None,
     text: str,
     kind: Option<marrow.git.LineKind> = .None,
     inline: Option<marrow.git.Span> = .None,
@@ -44,7 +49,53 @@ fn GitPreview.blame(origin: marrow.picker_ui.Origin, move blame: marrow.git.Blam
     GitPreview { origin, title: "Git blame", rows, bordered: true }
 }
 
-fn Session.git_preview_input(mut s: Session, event: terminal.Event) -> bool {
+fn GitPreview.file_blame(origin: marrow.picker_ui.Origin, move lines: Vec<marrow.git.BlameRow>, selected: u64) -> GitPreview {
+    let rows: Vec<GitPreviewRow> = []
+    for line in move lines {
+        let label = if line.origin is .Some(a) { "${a.commit[0..8]} · ${safe_inspection_text(a.author, false)}" }
+            else { "— Uncommitted" }
+        rows.push(GitPreviewRow { text: "$label │ ${safe_inspection_text(line.text, false)}", target: move line.origin })
+    }
+    if rows.is_empty() { rows.push(GitPreviewRow { text: "No source lines" }) }
+    let row = std.num.min(selected, rows.len() - 1)
+    GitPreview { origin, title: "File blame · ~ first parent", rows: move rows, row, bordered: true, focused: true, table: true }
+}
+
+fn GitPreview.detail(origin: marrow.picker_ui.Origin, move detail: marrow.git.BlameDetail) -> GitPreview {
+    let rows: Vec<GitPreviewRow> = []
+    for line in detail.message.split("\n") { rows.push(GitPreviewRow { text: safe_inspection_text(line, false) }) }
+    let focused = detail.label == "First parent"
+    GitPreview { origin, title: move detail.label, rows: move rows, bordered: true, detail: move detail.target,
+        focused, repeat_key: 'L' }
+}
+
+fn Session.inspect_blame(mut s: Session, move parent: Option<marrow.git.Attribution>, now: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if buffer.read_only() || s.git.id != .Some(s.active.id) || !(s.git.map is .Some(current) && current.revision == buffer.revision()) {
+        s.recall_notice("No current tracked Git text comparison", now)
+        return
+    }
+    let .Some(map) = s.git.map else { return }
+    let action: GitAction = if parent.is_some() { .Parent } else { .FileBlame(buffer.editor().source().line_of(buffer.editor().cursor())) }
+    s.git.intent = .Some(GitRequest { origin: s.picker_origin(), version: map.version, epoch: s.git.epoch, action, parent: move parent })
+}
+
+fn Session.stage_project(mut s: Session, launch: str, move approved: Option<marrow.git.StagePlan>) {
+    let dirty: Vec<str> = []
+    for id in s.buffers.open_ids() {
+        if s.buffers.get(id) is .Some(b) && b.dirty() {
+            if b.raw_name() { dirty.push(b.snapshot_label().to_owned()) }
+            else if !b.path().is_empty() { dirty.push(b.path().to_owned()) }
+        }
+    }
+    let comparison = if s.active_diff() is .Some(i) { s.diff.views[i].root.clone() } else { "" }
+    s.git.project = .Some(marrow.git.ProjectStage { facts: s.project_facts(launch), pin: s.picker.pin_identity,
+        comparison: move comparison, dirty: move dirty, approved: move approved })
+    s.git.writing = true
+    s.git.preview = .None
+}
+
+fn Session.git_preview_input(mut s: Session, event: terminal.Event, now: u64, launch: str) -> bool {
     let .Some(box) = s.git.preview.take() else { return false }
     if s.picker_origin() != box.origin { return false }
     let .Key { code, mods, kind, .. } = event else {
@@ -52,7 +103,21 @@ fn Session.git_preview_input(mut s: Session, event: terminal.Event) -> bool {
         return false
     }
     if cancel_key(code, mods) || (box.focused && no_modifier(mods) && code == 'q') {
+        if box.stage.is_some() { s.notify("Staging canceled", now) }
         if box.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
+        return true
+    }
+    if box.stage.is_some() && box.width >= 34 && box.height > 0 && no_modifier(mods) && code == 's' && kind == terminal.KEY_PRESS {
+        s.stage_project(launch, move box.stage)
+        return true
+    }
+    if no_modifier(mods) && code == '~' && (box.table || box.repeat_key == 'L') {
+        if kind == terminal.KEY_PRESS {
+            let target = if box.table { box.rows[box.row].target.clone() } else { box.detail.clone() }
+            if target.is_some() { s.inspect_blame(move target, now) }
+            else { s.notify("No committed line selected", now) }
+        }
+        s.git.preview = .Some(move box)
         return true
     }
     if box.focused {
@@ -76,7 +141,7 @@ fn Session.git_preview_input(mut s: Session, event: terminal.Event) -> bool {
         s.git.preview = .Some(move box)
         return true
     }
-    if box.prefix && no_modifier(mods) && code == (if box.bordered { 'l' } else { '/' }) {
+    if box.prefix && no_modifier(mods) && code == (if box.repeat_key != 0 { box.repeat_key } else if box.bordered { 'l' } else { '/' }) {
         if kind == terminal.KEY_PRESS {
             let _ = s.buffers.handle(s.active.id, .Escape)
             box.focused = box.height != 0
@@ -120,10 +185,11 @@ fn Session.paint_git_preview(mut s: Session, mut grid: terminal.Grid, body: marr
     let edge = if box.bordered { 2u64 } else { 1u64 }
     let title = if box.stale { "${box.title} · snapshot" } else { box.title.clone() }
     let width = ui.tokens.str_width_with(title, grid.width_method) + 4
-    for row in box.rows { width = std.num.max(width, ui.tokens.str_width_with(row.text, grid.width_method) + 4) }
+    if box.table || box.stage.is_some() { width = pane.width }
+    else { for row in box.rows { width = std.num.max(width, ui.tokens.str_width_with(row.text, grid.width_method) + 4) } }
     let .Some(area) = git_box(pane, at, std.num.min(width, 96), box.rows.len() + edge, box.bordered) else {
         box.height = 0
-        box.focused = false
+        box.focused = box.stage.is_some()
         s.git.preview = .Some(move box)
         return .None
     }

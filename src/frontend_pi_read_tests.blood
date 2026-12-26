@@ -1,0 +1,33 @@
+namespace marrow.frontend
+
+test "Pi exchange previews stop at the next prompt and isolate tool arguments" {
+    let view = project_pi(r#"[
+        {"role":"user","content":"first"},
+        {"role":"assistant","content":[{"type":"toolCall","id":"a","name":"read","arguments":{"path":"secret"}}]},
+        {"role":"toolResult","toolCallId":"a","content":"result"},
+        {"role":"assistant","content":"answer"},
+        {"role":"user","content":"second"}
+    ]"#)
+    let entries = view.entries.view_of()
+    assert entries.len == 6
+    assert pi_exchange(entries, "0", 10) == ["You: first", "Pi: answer"]
+    assert pi_exchange(entries, "${entries[4].offset}", 10) == ["You: first", "Pi: answer"]
+    assert pi_exchange(entries, "${entries[2].offset}", 10) == ["Arguments: {\"path\":\"secret\"}"]
+    assert pi_exchange(entries, "${entries[3].offset}", 10) == ["result"]
+}
+
+test "Pi jumps count message headers and ignore imitations inside message bodies" {
+    let view = project_pi(r#"[
+        {"role":"user","content":"━━ Pi\nError: fake"},
+        {"role":"assistant","content":"first"},
+        {"role":"toolResult","content":"failed","isError":true},
+        {"role":"assistant","content":"second","errorMessage":"bad"}
+    ]"#)
+    let stops = view.stops.view_of()
+    assert stops.len == 6
+    assert pi_destination(stops, 0, 'a', false, 2) == .Some(stops[4].offset)
+    assert pi_destination(stops, 0, 'e', false, 1) == .Some(stops[2].offset)
+    assert pi_destination(stops, stops[4].offset, 't', true, 1) == .Some(stops[2].offset)
+    assert pi_destination(stops, stops[2].offset, 'e', true, 1).is_none()
+    assert pi_destination(stops, stops[4].offset, 'p', true, 1) == .Some(0)
+}

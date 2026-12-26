@@ -62,6 +62,17 @@ def location(path, row, column):
 
 def peer(program, argv):
     root = Path.cwd()
+    if program == "ruff":
+        assert argv == ["check", "--no-fix", "--no-fix-only", "--no-cache", "--force-exclude",
+                        "--output-format=json", "--stdin-filename", str(root / "main.py"), "-"], argv
+        text = sys.stdin.buffer.read().decode()
+        note(root, "lint", text=text)
+        if "print(missing)" in text:
+            print(json.dumps([{"code": "F821", "message": "unknown name", "location": {"row": 2, "column": 7},
+                               "end_location": {"row": 2, "column": 14}}]))
+            raise SystemExit(1)
+        print("[]")
+        return
     if program == "cargo":
         assert argv == ["locate-project", "--workspace", "--message-format", "plain"], argv
         manifest = next((p / "Cargo.toml" for p in (root, *root.parents) if (p / "Cargo.toml").is_file()), None)
@@ -81,6 +92,39 @@ def peer(program, argv):
         blood_peer(root, opening)
         return
     mode = (root / "scenario").read_text()
+    if mode == "python-lint":
+        assert program == "ty"
+        assert opening["params"]["capabilities"]["window"]["workDoneProgress"]
+        caps = opening["params"]["capabilities"]["textDocument"]["semanticTokens"]
+        assert caps["requests"]["full"] and "selfParameter" in caps["tokenTypes"]
+        respond(opening, {"capabilities": {"textDocumentSync": 1, "semanticTokensProvider": {
+            "full": True, "legend": {"tokenTypes": ["parameter", "enumMember"], "tokenModifiers": []}}}})
+        edited = False
+        while request := read_message():
+            method = request["method"]
+            if method in ("textDocument/didOpen", "textDocument/didChange"):
+                doc = request["params"]["textDocument"]
+                edited = method.endswith("didChange") and "missing" in request["params"]["contentChanges"][0]["text"]
+                if method.endswith("didOpen"):
+                    send_message(method="$/progress", params={"token": 7, "value": {"kind": "begin", "title": "Collecting"}})
+                    send_message(method="$/progress", params={"token": "7", "value": {"kind": "begin", "title": "Indexing"}})
+                    send_message(method="$/progress", params={"token": 7, "value": {
+                        "kind": "report", "percentage": 47, "message": "sources"}})
+                elif edited:
+                    for token in (7, "7"):
+                        send_message(method="$/progress", params={"token": token, "value": {"kind": "end"}})
+                issue = {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                         "severity": 1, "source": "ty", "message": "type detail"}
+                send_message(method="textDocument/publishDiagnostics", params={
+                    "uri": doc["uri"], "version": doc["version"], "diagnostics": [issue]})
+            elif method == "textDocument/semanticTokens/full":
+                assert "position" not in request["params"]
+                respond(request, {"data": [0, 0, 1, int(edited), 0]})
+            elif method == "shutdown":
+                respond(request, None)
+            elif method == "exit":
+                return
+        return
     if mode == "quickfix":
         quickfix_peer(root, opening)
         return
@@ -89,6 +133,18 @@ def peer(program, argv):
         return
     if mode == "ts-inspection":
         ts_peer(root, opening)
+        return
+    if mode in {"occurrences", "rust-occurrences", "python-occurrences"}:
+        spec = importlib.util.spec_from_file_location("occurrence_fixture", Path(__file__).with_name("lsp-fixture.py"))
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        expected, run = {
+            "occurrences": ("typescript-language-server", fixture.occurrence_peer),
+            "rust-occurrences": ("rust-analyzer", fixture.rust_occurrence_peer),
+            "python-occurrences": ("ty", fixture.python_occurrence_peer),
+        }[mode]
+        assert program == expected
+        run(root, opening, note)
         return
     if mode == "malformed":
         sys.stdout.buffer.write(b"Content-Length: 4\r\n\r\n{bad")
@@ -134,6 +190,12 @@ def peer(program, argv):
                 documents[uri] = (info["version"], info["text"])
                 note(root, "open", tool=program, uri=uri, version=info["version"],
                      text=info["text"], language=info["languageId"])
+                if mode == "angular" and program == "ngserver" and info["languageId"] == "html" and len(documents) == 2:
+                    assert documents[(root / "component.ts").as_uri()][1] == "COMPONENT!\n"
+                    assert info["text"] == "TEMPLATE!\n"
+                    issue = {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}},
+                             "severity": 1, "source": "ng", "message": "isolated template check"}
+                    send_message(method="textDocument/publishDiagnostics", params={"uri": uri, "diagnostics": [issue]})
             elif method == "textDocument/didChange":
                 old_version, old = documents[uri]
                 assert info["version"] > old_version
@@ -191,6 +253,12 @@ def peer(program, argv):
                 held = None
         elif method in ("textDocument/references", "textDocument/implementation"):
             uri = params["textDocument"]["uri"]
+            if method.endswith("references") and params["context"] == {"includeDeclaration": True}:
+                # No occurrence stops in these fixtures. Keep the grr contract
+                # below unchanged, including the unsaved source assertion.
+                assert uri in documents
+                respond(request, [])
+                continue
             assert documents[uri][1] == ORIGIN.replace("call", "call!")
             if method.endswith("references"):
                 assert params["context"] == {"includeDeclaration": False}
@@ -296,8 +364,9 @@ def blood_peer(root, opening):
                 else:
                     respond(request, target)
         elif method == "textDocument/documentSymbol":
-            assert params["textDocument"]["uri"] == helper
-            assert sources[helper][1] == "// unsaved\r\n" + HELPER
+            if params["textDocument"]["uri"] != helper or sources[helper][1] != "// unsaved\r\n" + HELPER:
+                respond(request, [])
+                continue
             note(root, "symbols")
             selection = {"start": target["range"]["start"], "end": {"line": 2, "character": 15}}
             respond(request, [dict(name="unsaved_outline", kind=12, range=selection, selectionRange=selection)])
@@ -335,6 +404,10 @@ def quickfix_peer(root, opening):
             send_message(method="textDocument/publishDiagnostics", params={"uri": uri,
                          "version": info["version"], "diagnostics": issues})
         elif method == "textDocument/references":
+            if params["context"] == {"includeDeclaration": True}:
+                respond(request, [])
+                continue
+            assert params["context"] == {"includeDeclaration": False}
             dest = root / "destination.rs"
             unicode = location(dest, 0, 6)
             respond(request, [unicode, location(dest, 0, 3), unicode, location(dest, 1, 8200)])
@@ -560,6 +633,13 @@ def navigation(Pty, binary, root):
         status(marrow, "helper.rs", "3:7")
         marrow.send(CTRL_T)
         status(marrow, "main.rs", "1:7")
+        marrow.wait(lambda: "Outer" in marrow.screen.display[-1], "outer symbol breadcrumb")
+        requests = len(events(work, "symbols"))
+        marrow.send(b"3G0")
+        marrow.wait(lambda: "Outer > " in marrow.screen.display[-1] and "Inner" in marrow.screen.display[-1], "nested breadcrumb")
+        marrow.send(b"gg05l")
+        status(marrow, "main.rs", "1:7")
+        assert "Inner" not in marrow.screen.display[-1] and len(events(work, "symbols")) == requests
         marrow.send(b"gd")
         status(marrow, "helper.rs", "3:7")
         marrow.send(b":vsplit\r")
@@ -820,6 +900,456 @@ def inspection(Pty, binary, root):
     assert events(work, "exit")
 
 
+def occurrences(Pty, binary, root):
+    work = workspace(root, "occurrences", "occurrences")
+    (work / "package.json").write_text("{}")
+    main = work / "main.jsx"
+    typed = work / "typed.ts"
+    original = ("const found = 1;\r\nconst shape = {found};\r\nconst str = '😀'; found + found;\r\n"
+                "const shadow = () => { const found = 2; return found; };\r\nconst changed = 0;\r\n"
+                "' found values'; // found\r\nconst component = <b>{found}</b>;\r\n")
+    main.write_bytes(original.encode())
+    typed.write_text("value + value as number\n")
+    next_, previous = b"\x0e", b"\x10"
+    origin = "1:7"
+    positions = [origin, "3:19", "3:27", "5:17", "7:23"]
+
+    def reply(mode):
+        ready = work / "reply-next"
+        ready.write_text(mode)
+        ready.replace(work / "reply")
+
+    def requests():
+        return events(work, "occurrence-request")
+
+    reply("empty")
+    with Pty(binary, work, main.name, columns=100, rows=20) as marrow:
+        def at(position):
+            marrow.status("NORMAL", position=position, dirty=True, buffer=main.name)
+
+        def go():
+            marrow.send(b"gg0w")
+            at(origin)
+
+        def wait_request(count, mode):
+            await_event(marrow, work, "occurrence-request", count + 1)
+            request = requests()[count]
+            assert request["mode"] == mode, request
+            return request["id"]
+
+        def wait_late(request):
+            marrow.wait(lambda: any(entry["id"] == request for entry in events(work, "occurrence-late")),
+                        f"canceled occurrence request {request}")
+
+        def source_top():
+            return next(y for y, row in enumerate(marrow.screen.display)
+                        if any(label in row for label in ("const found =", "const Xfound =", "value + value")))
+
+        def tinted():
+            top = source_top()
+            return {(y - top, x) for y in range(top, top + 7) for x in range(marrow.screen.columns)
+                    if marrow.screen.buffer[y][x].bg == "494d64"}
+
+        def untinted(position=None, seconds=.21):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                marrow.read(.02)
+                assert not tinted(), tinted()
+                if position:
+                    assert marrow.screen.display[-1].endswith(f" {position}"), marrow.screen.display
+
+        status(marrow, main.name, "1:1")
+        marrow.send(b"5G0f0clfound\x1b[27u")
+        at("5:21")
+        await_event(marrow, work, "occurrence-sync")
+        reply("valid")
+        go()
+        gutter = marrow.screen.display[0].index("const")
+        expected = {(int(row) - 1, gutter + int(col) - 1 + i)
+                    for row, col in (p.split(":") for p in positions) for i in range(5)}
+        marrow.wait(lambda: tinted() == expected, "exact idle occurrence cells, including unsaved use and JSX")
+        count = len(requests())
+        assert requests()[-1]["text"] == original.replace("changed = 0", "changed = found")
+        assert requests()[-1]["position"] == {"line": 0, "character": 6}
+        assert marrow.screen.cursor.x == gutter + 6 and marrow.screen.cursor.y == 0
+        marrow.cursor_on("f")
+        for keys, position in [(b"2" + next_, positions[2]), (b"3" + previous, positions[4]),
+                               (next_, origin), (previous, positions[4]), (b"5" + next_, positions[4])]:
+            marrow.send(keys)
+            at(position)
+            assert tinted() == expected
+            marrow.cursor_on("f")
+        assert len(requests()) == count  # reuse the displayed ring, not an empty refresh
+
+        # History owns the pane even though its parked editor stays in Normal.
+        marrow.send(b":history\r")
+        marrow.status("HISTORY", dirty=False)
+        marrow.see("#1 from #0 current")
+        marrow.absent_for("Waiting for language server", seconds=.35)
+        assert len(requests()) == count, "idle lookup behind the undo browser"
+        marrow.send(b"q")
+        at(positions[4])
+        marrow.wait(lambda: tinted() == expected, "tint after closing undo history")
+        reply("empty")
+        marrow.send(CTRL_O)
+        at(origin)
+        untinted(origin)
+
+        # A failed passive lookup settles, emits no error, and does not poll
+        # again until unrelated input. A later explicit key may retry it.
+        for mode in ("foreign", "surrogate", "overlap", "unanchored", "error"):
+            reply(mode)
+            count = len(requests())
+            go()
+            wait_request(count, mode)
+            untinted(origin, seconds=.25)
+            assert len(requests()) == count + 1
+            marrow.send(next_)
+            wait_request(count + 1, mode)
+            untinted(origin)
+        assert b"PASSIVE_MUST_NOT_LEAK" not in marrow.output
+
+        reply("valid")
+        count = len(requests())
+        marrow.send(b"2G016l" + next_)  # caret inside object shorthand, not a stop
+        at("2:17")
+        wait_request(count, "valid")
+        untinted("2:17")
+        go()
+        marrow.wait(lambda: tinted() == expected, "ring from declaration restored")
+
+        # A held idle preview must not block an explicit definition or grr.
+        reply("hold")
+        count = len(requests())
+        go()
+        held = wait_request(count, "hold")
+        marrow.send(b"gd")
+        wait_late(held)
+        await_event(marrow, work, "occurrence-definition")
+        at("5:7")
+        reply("empty")
+        marrow.send(CTRL_T)
+        at(origin)
+        marrow.send(b"grr")
+        await_event(marrow, work, "grr")
+        marrow.see("References")
+        marrow.send(CTRL_C)
+        at(origin)
+
+        # Each of these changes ownership or revision while an explicit jump
+        # is pending. The server returns the old result even after cancellation.
+        for keys, mode, position, needle in (
+            (b"lh", "NORMAL", origin, "const found = 1;"),
+            (b"iX", "INSERT", None, "const Xfound = 1;"),
+            (b":", "PROMPT", None, None),
+            (b"\x1b[O", "NORMAL", origin, "const found = 1;"),
+            (b":e typed.ts\r", "SWITCH", "1:1", "value + value"),
+        ):
+            reply("hold")
+            count = len(requests())
+            marrow.send(b"gg0w" + next_)
+            held = wait_request(count, "hold")
+            assert requests()[count]["position"] == {"line": 0, "character": 6}
+            marrow.send(keys)
+            wait_late(held)
+            if needle:
+                marrow.see(needle)
+            if mode == "NORMAL":
+                at(position)
+            elif mode == "INSERT":
+                marrow.status("INSERT", dirty=True, buffer=main.name)
+            elif mode == "SWITCH":
+                status(marrow, typed.name, position)
+                await_event(marrow, work, "occurrence-other-sync")
+                before = len(requests())
+                marrow.send(b"3" + next_)
+                status(marrow, typed.name, "1:9")
+                marrow.send(previous)
+                status(marrow, typed.name, "1:1")
+                marrow.send(b"f+")
+                position = "1:7"
+                status(marrow, typed.name, position)
+                assert len(requests()) == before
+            else:
+                before = len(requests())
+                marrow.send(next_ + previous)
+                untinted()
+                assert len(requests()) == before
+            untinted(position)
+            reply("empty")
+            if mode == "INSERT":
+                marrow.send(b"\x1b[27uu")  # undo only X, not the earlier unsaved reference
+            elif mode == "PROMPT":
+                marrow.send(CTRL_C)
+            elif keys == b"\x1b[O":
+                marrow.send(b"\x1b[I")
+            elif mode == "SWITCH":
+                marrow.send(b":e main.jsx\r")
+            go()
+
+        reply("valid")
+        go()
+        marrow.wait(lambda: tinted() == expected, "validated ring after cancellation cases")
+        marrow.send(b"/found\r")
+        marrow.see("found")
+        marrow.wait(lambda: not tinted() and any(cell.bg == "455c6d" for cell in marrow.screen.buffer[source_top()].values()),
+                    "search takes priority over occurrence tint")
+        assert b"\x1b]52;" not in marrow.output and b"\x1b]5522;" not in marrow.output
+        finish(marrow)
+    assert main.read_bytes() == original.encode()
+    assert typed.read_text() == "value + value as number\n"
+    assert events(work, "exit")
+
+    started = len(events(work, "start"))
+    with patch.dict(os.environ, {"MARROW_LSP": "off"}):
+        with Pty(binary, work, main.name, columns=100, rows=20) as marrow:
+            marrow.send(b"gg0w" + next_ + previous)
+            status(marrow, main.name, origin)
+            marrow.see("Symbol jumps need language server references")
+            marrow.absent_for("Waiting for language server", seconds=.25)
+            finish(marrow)
+    assert len(events(work, "start")) == started
+
+
+def python_lint(Pty, binary, root):
+    work = workspace(root, "lint", "python-lint")
+    (work / "pyproject.toml").write_text("[project]\nname = 'fixture'\n")
+    path = work / "main.py"
+    source = b"x = 1\r\nprint(x)\r\n"
+    path.write_bytes(source)
+    tools = root / "lint-bin"
+    tools.mkdir()
+    shim(tools, "ruff")
+    with patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"}), \
+            Pty(binary, work, path.name, columns=112, rows=20) as marrow:
+        status(marrow, path.name, "1:1")
+        marrow.see("type detail")
+        def semantic_color(color):
+            marrow.wait(lambda: any(cell.data == "x" and cell.fg == color
+                                    for cell in marrow.screen.buffer[0].values()), "semantic foreground " + color)
+        semantic_color("ee99a0")
+        marrow.see("Collecting sources")
+        marrow.see("47%")
+        marrow.see("Indexing")
+        marrow.send(b"2G0fxclmissing\x1b[27u")
+        semantic_color("8bd5ca")
+        marrow.see("ruff: F821: unknown name")
+        marrow.see("ty: type detail")
+        marrow.wait(lambda: not any("Collecting" in row or "Indexing" in row for row in marrow.screen.display),
+                    "completed progress expires")
+        assert events(work, "lint")[-1]["text"] == "x = 1\r\nprint(missing)\r\n"
+        marrow.send(b"u")
+        marrow.wait(lambda: not any("F821" in row for row in marrow.screen.display)
+                    and events(work, "lint")[-1]["text"] == source.decode(), "clear lint after undo")
+        marrow.see("type detail")
+        semantic_color("ee99a0")
+        finish(marrow)
+    assert path.read_bytes() == source
+
+
+def python_occurrences(Pty, binary, root):
+    work = workspace(root, "python-occurrences", "python-occurrences")
+    (work / "pyproject.toml").write_text("[project]\nname = 'fixture'\n")
+    path = work / "main.py"
+    source = b"def f(value):\r\n    print('value')\r\n    return 0\r\n"
+    path.write_bytes(source)
+    with Pty(binary, work, path.name, columns=100, rows=20) as marrow:
+        status(marrow, path.name, "1:1")
+        marrow.send(b"3G0f0clvalue\x1b[27ugg0fv\x0e")
+        status(marrow, path.name, "3:12")
+        marrow.send(b"\x10")
+        status(marrow, path.name, "1:7")
+        finish(marrow)
+    assert path.read_bytes() == source
+    assert events(work, "exit")
+
+
+def rust_occurrences(Pty, binary, root):
+    work = workspace(root, "rust-occurrences", "rust-occurrences")
+    main = work / "main.rs"
+    helper = work / "helper.rs"
+    original = ('struct Item { value: i32 }\r\n'
+                "fn demo<'a>(value: &'a i32) {\r\n"
+                '    take("😀", value); // value\r\n'
+                '    let _ = Item { value };\r\n'
+                '    let Item { value } = item;\r\n'
+                '    trace!({ into!(value); });\r\n'
+                '    let _ = r###"value"# /* not comment */"###;\r\n'
+                '    let _ = /* value /* nested */ */ 0;\r\n'
+                '    let _ = 0;\r\n}\r\n'
+                'fn unrelated(value: i32) { take(value); }\r\n')
+    main.write_bytes(original.encode())
+    helper.write_text("fn destination() {}\n")
+    next_, previous = b"\x0e", b"\x10"
+    origin, first, last = "2:13", "3:16", "9:13"
+    goto = b"2G012l"
+
+    def reply(mode):
+        ready = work / "reply-next"
+        ready.write_text(mode)
+        ready.replace(work / "reply")
+
+    def requests():
+        return events(work, "rust-request")
+
+    reply("valid")
+    with Pty(binary, work, main.name, columns=100, rows=20) as marrow:
+        def at(position):
+            marrow.status("NORMAL", position=position, dirty=True, buffer=main.name)
+
+        def tinted():
+            return {(y, x) for y in range(11) for x in range(marrow.screen.columns)
+                    if marrow.screen.buffer[y][x].bg == "494d64"}
+
+        def wait_request(count, mode):
+            await_event(marrow, work, "rust-request", count + 1)
+            request = requests()[count]
+            assert request["mode"] == mode, request
+            return request["id"]
+
+        def wait_late(request):
+            marrow.wait(lambda: any(entry["id"] == request for entry in events(work, "rust-late")),
+                        f"late Rust occurrence reply {request}")
+
+        def untinted(position=None, seconds=.22):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                marrow.read(.02)
+                assert not tinted(), tinted()
+                if position:
+                    assert marrow.screen.display[-1].endswith(f" {position}"), marrow.screen.display
+
+        status(marrow, main.name, "1:1")
+        await_event(marrow, work, "rust-sync")
+        gutter = marrow.screen.display[0].index("struct")
+        expected = {(int(row) - 1, gutter + int(col) - 1 + i)
+                    for row, col in (p.split(":") for p in (origin, first, last)) for i in range(5)}
+        marrow.send(b"9G0f0clvalue\x1b[27u")
+        at("9:17")
+        marrow.send(goto)
+        at(origin)
+        untinted(origin)  # Waiting on the peer must not disable editing or sync.
+        assert not requests(), "passive lookup during indexing"
+        marrow.send(b"2" + next_)
+        at(origin)
+        untinted(origin)
+        assert not requests(), "explicit lookup during indexing"
+        (work / "index").touch()
+        await_event(marrow, work, "rust-indexed")
+        wait_request(0, "valid")
+        at(last)
+        assert requests()[0]["text"] == original.replace("    let _ = 0;", "    let _ = value;")
+        assert requests()[0]["position"] == {"line": 1, "character": 12}
+        assert tinted() == expected
+        marrow.send(CTRL_O)
+        at(origin)
+        marrow.wait(lambda: tinted() == expected, "Rust idle tint includes unsaved use and excludes false positives")
+        count = len(requests())
+        assert count == 2  # one explicit request, then one idle after Ctrl-O
+        assert len(events(work, "rust-sync")) == 2  # didOpen and the single dirty revision
+        for keys, position in [(previous, last), (b"3" + next_, last), (next_, origin),
+                               (b"2" + previous, first), (next_, last)]:
+            marrow.send(keys)
+            at(position)
+            marrow.cursor_on("v")
+            assert tinted() == expected
+        assert len(requests()) == count
+
+        # A project reload without editor input must invalidate even a settled
+        # ring. On readiness, request a fresh preview for the unchanged caret.
+        (work / "reindex").touch()
+        await_event(marrow, work, "rust-reindexing")
+        marrow.wait(lambda: not tinted(), "old Rust ring cleared during reindex")
+        untinted(last)
+        assert len(requests()) == count
+        (work / "resume").touch()
+        wait_request(count, "valid")
+        marrow.wait(lambda: tinted() == expected, "new Rust ring after reindex")
+
+        # A response from a superseded index must not move the caret. The
+        # pending command can only move after a fresh request while ready.
+        reply("restart")
+        count = len(requests())
+        marrow.send(goto + next_)
+        at(origin)
+        wait_request(count, "restart")
+        await_event(marrow, work, "rust-old-reply")
+        untinted(origin)
+        reply("valid")
+        (work / "ready-again").touch()
+        wait_request(count + 1, "valid")
+        at(first)
+        assert tinted() == expected
+
+        for keys, position in [(b"4G019l", "4:20"), (b"5G015l", "5:16"), (b"6G019l", "6:20")]:
+            count = len(requests())
+            marrow.send(keys + next_)
+            at(position)
+            wait_request(count, "valid")
+            untinted(position)
+
+        # Balanced local syntax error, with the original identifier ranges
+        # still present: recovery cannot make a partial tree good enough.
+        count = len(requests())
+        marrow.send(b"10G0r)" + goto + next_)
+        at(origin)
+        wait_request(count, "valid")
+        untinted(origin)
+        marrow.send(b"u" + goto)
+        marrow.wait(lambda: tinted() == expected, "undo restores valid Rust syntax")
+
+        reply("hold")
+        count = len(requests())
+        marrow.send(goto + next_)
+        held = wait_request(count, "hold")
+        marrow.send(b":")
+        wait_late(held)
+        marrow.send(next_ + previous)
+        untinted()
+        assert len(requests()) == count + 1
+        reply("empty")
+        marrow.send(CTRL_C)
+        at(origin)
+
+        # Deliver the canceled request after the newer reply. Its stale next
+        # movement cannot replace the later backward jump.
+        reply("hold-newer")
+        count = len(requests())
+        marrow.send(goto + next_)
+        held = wait_request(count, "hold-newer")
+        reply("valid")
+        marrow.send(previous)
+        wait_late(held)
+        at(last)
+        assert requests()[count + 1]["mode"] == "valid"
+        assert tinted() == expected
+
+        reply("hold-newer")
+        count = len(requests())
+        marrow.send(goto)  # no explicit jump: let the idle preview be held
+        held = wait_request(count, "hold-newer")
+        reply("empty")
+        marrow.send(b"gd")
+        wait_late(held)
+        await_event(marrow, work, "rust-definition")
+        status(marrow, helper.name, "1:4")
+        marrow.send(CTRL_T)
+        at(origin)
+        marrow.send(b"grr")
+        await_event(marrow, work, "rust-grr")
+        marrow.see("References")
+        marrow.see("helper.rs")
+        marrow.send(b"\r")
+        status(marrow, helper.name, "1:4")
+        marrow.send(CTRL_O)
+        at(origin)
+        assert events(work, "rust-grr")[0]["position"] == {"line": 1, "character": 12}
+        finish(marrow)
+    assert main.read_bytes() == original.encode()
+    assert helper.read_text() == "fn destination() {}\n"
+    assert events(work, "exit")
+
+
 def ts_diagnostics(Pty, binary, root):
     work = workspace(root, "ts-inspection", "ts-inspection")
     (work / "package.json").write_text("{}")
@@ -910,10 +1440,17 @@ def angular(Pty, binary, root):
         status(marrow, "component.ts", "1:4")
         marrow.send(CTRL_T)
         status(marrow, "template.html", "1:1")
+        marrow.send(b"A!" + ESC)
+        status(marrow, "template.html", "1:9")
+        marrow.see("isolated template check")
         finish(marrow)
     angular_docs = [item for item in events(work, "open") if item["tool"] == "ngserver"]
-    assert [item["language"] for item in angular_docs] == ["html", "typescript"]
-    assert len([item for item in events(work, "start") if item["tool"] == "ngserver"]) == 1
+    assert [item["language"] for item in angular_docs] == ["html", "typescript", "typescript", "html"]
+    servers = [item for item in events(work, "start") if item["tool"] == "ngserver"]
+    assert len(servers) == 2
+    for server in servers:
+        stopped(server["pid"], "Angular")
+    assert (work / "template.html").read_text() == "TEMPLATE\n"
     assert not events(root, "start") and not events(root, "cargo")
     assert (work / "component.ts").read_text() == "COMPONENT\n"
 
@@ -926,17 +1463,34 @@ def reuse(Pty, binary, root):
             (folder / "pyproject.toml").write_text("[project]\nname = 'fixture'\n")
         (folder / files[i]).write_text(f"ROOT_NUMBER_{i}\n")
         (folder / "target.rs").write_text(f"TARGET_NUMBER_{i}\n")
+
+    def active_pool(marrow, i):
+        def seen():
+            row, source, *_, status_line = marrow.screen.display
+            left, _, position = status_line.rpartition(" ")
+            left = left.rstrip()
+            if i == 0:
+                # The launch directory is pool0, but the buffer row still
+                # distinguishes its main.rs from the other open main.rs files.
+                at = row.find("pool0/main.rs +")
+                return (left == " NORMAL main.rs [+]" and position == "1:14"
+                        and source.rstrip() == "1 ROOT_NUMBER_0!"
+                        and at >= 0 and marrow.screen.buffer[0][at].bg == "494d64")
+            return (left.startswith(" NORMAL ") and left.endswith(f"/pool{i}/{files[i]}")
+                    and position == "1:1" and source.rstrip() == f"1 ROOT_NUMBER_{i}")
+        marrow.wait(seen, f"active pool{i}/{files[i]} with its document and caret")
+
     with Pty(binary, roots[0], files[0], columns=112, rows=24) as marrow:
         await_event(marrow, roots[0], "open")
         marrow.send(b"A!" + ESC)
         await_event(marrow, roots[0], "change")
         for i in (1, 2, 3, 0, 4):
             marrow.send(f":e {roots[i] / files[i]}\r".encode())
-            status(marrow, f"pool{i}/{files[i]}")
+            active_pool(marrow, i)
             await_event(marrow, roots[i], "open")
         await_event(marrow, roots[1], "exit")  # root 0's recent use saves it from eviction
         marrow.send(f":e {roots[0] / files[0]}\r".encode())
-        status(marrow, "pool0/main.rs")
+        active_pool(marrow, 0)
         marrow.send(b"gd")
         await_event(marrow, roots[0], "definition")
         assert events(roots[0], "definition")[0]["text"] == "ROOT_NUMBER_0!\n"
@@ -1128,6 +1682,7 @@ def shim(directory, program):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--occurrences-only", action="store_true", help="run just the same-symbol workflow")
     args = parser.parse_args()
     binary = str(args.binary.resolve(strict=True))
     spec = importlib.util.spec_from_file_location("marrow_pty", Path(__file__).with_name("windows-pty.py"))
@@ -1145,7 +1700,13 @@ def main():
         env = {"PATH": str(tools), "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CEILING_DIRECTORIES": str(root)}
         with patch.dict(os.environ, env, clear=True):
-            for run in (blood_navigation, blood_exclusion, navigation, inspection, ts_diagnostics, quickfix_pins,
+            for run in (occurrences, rust_occurrences, python_occurrences):
+                with harness.pty.isolated_case(root, run.__name__ + "-state"):
+                    run(harness.Pty, binary, root)
+            if args.occurrences_only:
+                print("Blood same-symbol occurrences PTY passed")
+                return
+            for run in (python_lint, blood_navigation, blood_exclusion, navigation, inspection, ts_diagnostics, quickfix_pins,
                         utf8_and_exclusion, angular, reuse, reopen, quit_during_initialize):
                 with harness.pty.isolated_case(root, run.__name__ + "-state"):
                     run(harness.Pty, binary, root)

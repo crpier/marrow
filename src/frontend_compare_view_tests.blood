@@ -1,0 +1,80 @@
+namespace marrow.frontend
+
+priv fn compare_row(g: terminal.Grid, y: u64) -> str {
+    let line = ""
+    for x in 0..g.cols { line.push(terminal.cell_text(g, x, y)) }
+    line
+}
+
+priv fn compare_fixture(path: str, original: str) -> Session
+    needs { std.sys.Fs } fails { std.sys.IoError, marrow.buffers.Error }
+{
+    std.sys.write_text(path, original)?
+    let buffers = marrow.buffers.Store.new()
+    let id = buffers.open(path)?
+    Session.new(move buffers, id)
+}
+
+test "disk comparison renderer keeps compact endings and controls without advertising unresolved apply" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-compare-view")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let s = compare_fixture(path, "mine\nshared\nold first\nold last\n")?
+        std.sys.write_text(path, "disk\nshared\nnew first\r\nnew last")?
+        let request = s.buffers.compare_request(s.active.id)?
+        let review = marrow.buffers.CompareRequest.read(move request)?
+        assert review.count() == 2
+        review.choose(0, .Mine)
+        s.compare.phase = .Reviewing(CompareView { review: move review, selected: 1, gate: .Ready })
+        let g = terminal.new_grid(37, 18)
+        s.paint_disk_compare(mut g, marrow.layout.Area { width: 37, height: 17 })
+        assert compare_row(g, 2).contains(" LF│") && compare_row(g, 2).ends_with(" CRLF")
+        assert compare_row(g, 3).ends_with(" EOF")
+        assert compare_row(g, 14).starts_with("Choose · 1 left")
+        assert compare_row(g, 15).starts_with("m Keep mine · t Take disk")
+        assert compare_row(g, 16).starts_with("[/] Blocks · hjkl/arrows scroll")
+        for width in [37u64, 112] {
+            let status = s.compare_status(width)
+            assert status.path.starts_with("Esc") && !status.path.contains("Enter")
+        }
+
+        let .Reviewing(v) = move std.mem.replace(mut s.compare.phase, .Reading) else { assert false; return }
+        v.review.choose(1, .Disk)
+        s.compare.phase = .Reviewing(move v)
+        s.notice = "Choose mine or disk for every change first"
+        s.paint_disk_compare(mut g, marrow.layout.Area { width: 37, height: 17 })
+        assert compare_row(g, 14).starts_with("Take disk · 0 left")
+        for width in [37u64, 112] {
+            let status = s.compare_status(width)
+            assert status.path.starts_with("Esc") && status.path.contains("Enter Apply")
+        }
+        s.paint_disk_compare(mut g, marrow.layout.Area { width: 15, height: 3 })
+        assert compare_row(g, 0).starts_with("Esc · Resize")
+        assert !s.compare_status(37).path.contains("Enter")
+        assert terminal.verify_invariants(g)
+    }
+}
+
+test "disk comparison renderer offers accept instead of apply for identical files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-compare-equal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = compare_fixture(dir.join("note.txt")?, "already saved\n")?
+        let request = s.buffers.compare_request(s.active.id)?
+        let review = marrow.buffers.CompareRequest.read(move request)?
+        s.compare.phase = .Reviewing(CompareView { review: move review })
+        let g = terminal.new_grid(37, 18)
+        let area = marrow.layout.Area { width: 37, height: 17 }
+        s.paint_disk_compare(mut g, area)
+        assert !compare_row(g, 2).contains("Enter")
+        let .Reviewing(v) = move std.mem.replace(mut s.compare.phase, .Reading) else { assert false; return }
+        assert v.gate == .Painted
+        v.gate = .Ready
+        s.compare.phase = .Reviewing(move v)
+        s.paint_disk_compare(mut g, area)
+        assert compare_row(g, 1).starts_with("Already identical to disk")
+        assert compare_row(g, 2).starts_with("Enter to accept")
+        assert !s.compare_status(37).path.contains("Apply")
+    }
+}

@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 
 
@@ -367,6 +368,240 @@ def features(language):
             return
         else:
             raise AssertionError(msg)
+
+
+def occurrence_peer(root, opening, note):
+    """References are scripted identities, not a grep result. Deliberately
+    report a few bogus identifier roles alongside the selected real stops."""
+    uri = (root / "main.jsx").as_uri()
+    foreign = (root / "outside.jsx").as_uri()
+    text = ""
+    held = {}
+    send(id=opening["id"], result={"capabilities": {
+        "textDocumentSync": {"openClose": True, "change": 1},
+        "referencesProvider": True, "definitionProvider": True,
+    }})  # default UTF-16
+
+    def ref(row, column, end, destination=uri):
+        return {"uri": destination, "range": span(row, column, end)}
+
+    def references():
+        lines = text.splitlines()
+        assert len(lines) == 7 and "\r\n" in text, text
+        real = [ref(0, 6, 11), ref(2, 18, 23), ref(2, 26, 31)]
+        if lines[4] == "const changed = found;":
+            real.append(ref(4, 16, 21))
+        real.append(ref(6, 22, 27))  # expression in JSX
+        ambiguous = [ref(1, 15, 20), ref(5, 2, 7), ref(5, 20, 25)]  # shorthand, comment, string
+        return [real[-1], ref(0, 6, 11, foreign), *reversed(real[:-1]), real[0], *ambiguous]
+
+    for message in messages():
+        params = message.get("params", {})
+        method = message["method"]
+        req = message.get("id")
+        if method == "initialized":
+            continue
+        if method in {"textDocument/didOpen", "textDocument/didChange"}:
+            if params["textDocument"]["uri"] != uri:
+                assert params["textDocument"]["uri"] == (root / "typed.ts").as_uri()
+                note(root, "occurrence-other-sync")
+                continue
+            text = (params["textDocument"]["text"] if method.endswith("Open")
+                    else params["contentChanges"][0]["text"])
+            note(root, "occurrence-sync", text=text)
+        elif method == "textDocument/references":
+            typed = (root / "typed.ts").as_uri()
+            if params["textDocument"]["uri"] == typed:
+                assert params["context"]["includeDeclaration"]
+                send(id=req, result=[ref(0, 0, 5, typed), ref(0, 8, 13, typed)])
+                continue
+            assert params["textDocument"] == {"uri": uri}
+            if not params["context"]["includeDeclaration"]:
+                note(root, "grr", position=params["position"])
+                send(id=req, result=[ref(2, 18, 23)])
+                continue
+            mode = (root / "reply").read_text()
+            note(root, "occurrence-request", id=req, mode=mode, text=text, position=params["position"])
+            result = references()
+            if mode == "hold":
+                held[req] = result
+                continue
+            if mode == "empty":
+                result = []
+            elif mode == "foreign":
+                result = [{"uri": foreign, "range": r["range"]} for r in result]
+            elif mode == "surrogate":
+                result.append(ref(2, 14, 15))  # starts inside the emoji
+            elif mode == "overlap":
+                result.append(ref(0, 7, 11))
+            elif mode == "unanchored":
+                result = [r for r in result if r["range"]["start"]["line"] != 0]
+            elif mode == "error":
+                send(id=req, error={"code": -32603, "message": "PASSIVE_MUST_NOT_LEAK"})
+                continue
+            else:
+                assert mode == "valid", mode
+            send(id=req, result=result)
+        elif method == "$/cancelRequest":
+            request_id = params["id"]
+            if request_id in held:
+                send(id=request_id, result=held.pop(request_id))
+                note(root, "occurrence-late", id=request_id)
+        elif method == "textDocument/definition":
+            note(root, "occurrence-definition", position=params["position"])
+            send(id=req, result=[ref(4, 6, 13)])
+        elif method == "textDocument/didClose":
+            assert params["textDocument"]["uri"] in {uri, (root / "typed.ts").as_uri()}
+        elif method == "shutdown":
+            send(id=req, result=None)
+        elif method == "exit":
+            note(root, "exit")
+            return
+        else:
+            raise AssertionError(message)
+
+
+def python_occurrence_peer(root, opening, note):
+    uri = (root / "main.py").as_uri()
+    send(id=opening["id"], result={"capabilities": {
+        "textDocumentSync": {"openClose": True, "change": 1}, "referencesProvider": True}})
+    text = ""
+    for msg in messages():
+        method = msg["method"]
+        params = msg.get("params", {})
+        if method == "textDocument/didOpen":
+            text = params["textDocument"]["text"]
+        elif method == "textDocument/didChange":
+            text = params["contentChanges"][0]["text"]
+        elif method == "textDocument/references":
+            assert params["textDocument"]["uri"] == uri and params["context"]["includeDeclaration"]
+            stops = [(0, 6), (1, 11)]  # Deliberately include the string.
+            if "return value" in text:
+                stops.append((2, 11))
+            send(id=msg["id"], result=[{"uri": uri, "range": span(row, col, col + 5)} for row, col in stops])
+        elif method == "shutdown":
+            send(id=msg["id"], result=None)
+        elif method == "exit":
+            note(root, "exit")
+            return
+        else:
+            assert method in {"initialized", "$/cancelRequest", "textDocument/didClose"}, msg
+
+
+def rust_occurrence_peer(root, opening, note):
+    uri = (root / "main.rs").as_uri()
+    helper = (root / "helper.rs").as_uri()
+    text = ""
+    held = {}
+    late = []
+    send(id=opening["id"], result={"capabilities": {
+        "textDocumentSync": {"openClose": True, "change": 1},
+        "referencesProvider": True, "definitionProvider": True,
+    }})
+    send(method="experimental/serverStatus", params={"quiescent": False})
+
+    def finish_index():
+        while not (root / "index").exists():
+            time.sleep(.005)
+        send(method="experimental/serverStatus", params={"quiescent": True})
+        note(root, "rust-indexed")
+        while not (root / "reindex").exists():
+            time.sleep(.005)
+        send(method="experimental/serverStatus", params={"quiescent": False})
+        note(root, "rust-reindexing")
+        while not (root / "resume").exists():
+            time.sleep(.005)
+        send(method="experimental/serverStatus", params={"quiescent": True})
+
+    # The PTY must be able to type while rust-analyzer is still indexing.
+    threading.Thread(target=finish_index, daemon=True).start()
+
+    def ref(row, col, width=5, document=uri):
+        return {"uri": document, "range": span(row, col, col + width)}
+
+    def references():
+        rows = text.splitlines()
+        assert len(rows) == 11 and text.count("\r\n") == 11, text
+        assert rows[1] == "fn demo<'a>(value: &'a i32) {"
+        assert rows[2] == '    take("😀", value); // value'
+        # Named binding only. The identical field and unrelated function are
+        # not reported. The intentionally false positives test the syntax veto.
+        real = [ref(1, 12), ref(2, 15)]
+        if rows[8] == "    let _ = value;":
+            real.append(ref(8, 12))
+        return [*reversed(real), real[0], ref(0, 3, 11, helper),
+                ref(2, 26), ref(3, 19), ref(4, 15), ref(5, 19), ref(6, 17), ref(7, 15)]
+
+    def flush_late():
+        for req, result in late:
+            send(id=req, result=result)
+            note(root, "rust-late", id=req)
+        late.clear()
+
+    for message in messages():
+        params = message.get("params", {})
+        method = message["method"]
+        req = message.get("id")
+        if method in {"textDocument/didOpen", "textDocument/didChange"}:
+            doc = params["textDocument"]
+            if doc["uri"] == uri:
+                if method.endswith("Open"):
+                    assert doc["languageId"] == "rust"
+                text = doc["text"] if method.endswith("Open") else params["contentChanges"][0]["text"]
+                note(root, "rust-sync", text=text)
+            else:
+                assert doc["uri"] == helper
+        elif method == "textDocument/references":
+            assert (root / "index").exists(), "references requested during Rust indexing"
+            if params["textDocument"] == {"uri": helper}:
+                assert params["context"] == {"includeDeclaration": True}
+                send(id=req, result=[])
+                continue
+            assert params["textDocument"] == {"uri": uri}
+            if params["context"] == {"includeDeclaration": False}:
+                note(root, "rust-grr", position=params["position"])
+                send(id=req, result=[ref(0, 3, 11, helper)])
+            else:
+                assert params["context"] == {"includeDeclaration": True}
+                mode = (root / "reply").read_text()
+                note(root, "rust-request", id=req, mode=mode, position=params["position"], text=text)
+                if mode == "restart":
+                    # The old response arrives after the index became stale.
+                    send(method="experimental/serverStatus", params={"quiescent": False})
+                    send(id=req, result=references())
+                    note(root, "rust-old-reply")
+                    while not (root / "ready-again").exists():
+                        time.sleep(.005)
+                    send(method="experimental/serverStatus", params={"quiescent": True})
+                    continue
+                assert mode in {"valid", "empty", "hold", "hold-newer"}, mode
+                result = [] if mode == "empty" else references()
+                if mode.startswith("hold"):
+                    held[req] = (result, mode == "hold-newer")
+                    continue
+                send(id=req, result=result)
+            flush_late()
+        elif method == "$/cancelRequest":
+            canceled = params["id"]
+            if canceled in held:
+                result, after_newer = held.pop(canceled)
+                late.append((canceled, result))
+                note(root, "rust-cancel", id=canceled)
+                if not after_newer:
+                    flush_late()
+        elif method == "textDocument/definition":
+            assert params["textDocument"] == {"uri": uri}
+            note(root, "rust-definition", position=params["position"])
+            send(id=req, result=[ref(0, 3, 11, helper)])
+            flush_late()
+        elif method == "shutdown":
+            assert not held and not late
+            send(id=req, result=None)
+        elif method == "exit":
+            note(root, "exit")
+            return
+        elif method not in {"initialized", "textDocument/didClose"}:
+            raise AssertionError(message)
 
 
 if __name__ == "__main__":

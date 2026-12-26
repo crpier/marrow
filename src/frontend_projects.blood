@@ -1,0 +1,115 @@
+namespace marrow.frontend
+
+struct ProjectDiscovery { ticket: marrow.picker.Ticket, launch: str, recent: Vec<str>, pin: str }
+
+fn ProjectDiscovery.run(job: ProjectDiscovery) -> Vec<marrow.picker.Candidate>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let bases: Vec<str> = if job.pin.is_empty() { [] } else { [job.pin.clone()] }
+    for path in move marrow.project.project_bases(home, std.sys.Env.var("MARROW_PROJECT_DIRS")) { bases.push(move path) }
+    let roots = marrow.project.find_projects(job.launch, job.recent.view_of(), bases.view_of())
+    let rows = Vec.with_capacity<marrow.picker.Candidate>(roots.len())
+    for root in move roots {
+        let label = marrow.project.path_label(std.path.OsPath.from_str(root.path))
+        rows.push(marrow.picker.Candidate { target: .Project(move root), label: move label })
+    }
+    move rows
+}
+
+fn Session.queue_projects(mut s: Session, ticket: marrow.picker.Ticket, launch: str) {
+    // The active saved buffer may not have been parked yet. Discover from its
+    // path without capturing its text or changing the recent-file ordering.
+    let paths: Vec<str> = []
+    if s.navigation.saved(s.active.id) && s.buffers.get(s.active.id) is .Some(buffer) {
+        paths.push(buffer.path().to_owned())
+    }
+    for path in move s.navigation.positions.recent_paths(marrow.project.PROJECT_VISITS) {
+        if paths.len() == marrow.project.PROJECT_VISITS { break }
+        if !paths.contains(path) { paths.push(move path) }
+    }
+    s.picker.work = .Some(.ProjectRows(ProjectDiscovery { ticket, launch: launch.clone(),
+        recent: move paths, pin: s.picker.pin.clone() }))
+}
+
+struct ProjectVisitWork { serial: u64, root: marrow.project.Checkout }
+struct ProjectFiles { source: marrow.picker.Source, rows: Vec<marrow.picker.Candidate> }
+struct ProjectVisitReply { serial: u64, result: Result<ProjectFiles, marrow.picker.Error> }
+struct ProjectVisit {
+    serial: u64,
+    handoff: marrow.picker_ui.Handoff,
+    ready: Option<ProjectVisitReply> = .None,
+}
+
+fn ProjectVisitWork.run(work: ProjectVisitWork) -> ProjectVisitReply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    ProjectVisitReply { serial: work.serial, result: try visit_project_files(work.root) }
+}
+
+priv fn visit_project_files(root: marrow.project.Checkout) -> ProjectFiles
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { marrow.picker.Error } {
+    let scope = try { root.visit_scope()? } catch { marrow.project.Error { message } => fail picker_open_error(message) }
+    let source = marrow.picker.Source.Files(move scope)
+    let rows = source.discover([])?
+    ProjectFiles { source: move source, rows: move rows }
+}
+
+fn Session.begin_project_visit(mut s: Session, move h: marrow.picker_ui.Handoff, t: TerminalUi) {
+    let .VisitProject(root) = h.intent else { return }
+    if !s.project_visit_current(h, t) {
+        let _ = s.picker.control.finish(h, .Some("Project selection changed or is no longer visible"))
+        return
+    }
+    let choice = root.clone()
+    s.picker.serial += 1
+    let serial = s.picker.serial
+    s.picker.project_visit = .Some(ProjectVisit { serial, handoff: move h })
+    s.picker.work = .Some(.VisitProject(ProjectVisitWork { serial, root: move choice }))
+}
+
+fn Session.cancel_project_visit(mut s: Session, reason: str) {
+    if move s.picker.project_visit.take() is .Some(visit) {
+        if s.picker.work is .Some(.VisitProject(_)) { s.picker.work = .None }
+        let _ = s.picker.control.finish(visit.handoff, .Some(reason.clone()))
+    } else if s.picker.handoff is .Some(h) && h.intent is .VisitProject(_) {
+        if move s.picker.handoff.take() is .Some(pending) {
+            let _ = s.picker.control.finish(pending, .Some(reason.clone()))
+        }
+    } else { return }
+    s.picker.draining = true
+}
+
+fn Session.project_visit_current(s: Session, h: marrow.picker_ui.Handoff, t: TerminalUi) -> bool {
+    s.completion.focused && t.jobs.focused().is_none() &&
+        s.picker.control.can_commit(h, s.picker_origin(), picker_rows(document_body(t), s.picker.control))
+}
+
+fn Session.project_visit_ready(s: Session) -> bool {
+    s.picker.project_visit is .Some(visit) && visit.ready.is_some()
+}
+
+fn Session.finish_project_visit(mut s: Session, t: TerminalUi) -> bool {
+    if !s.project_visit_ready() { return false }
+    let .Some(visit) = move s.picker.project_visit.take() else { return false }
+    let .Some(reply) = move visit.ready else { return false }
+    let h = visit.handoff
+    if !s.project_visit_current(h, t) {
+        let _ = s.picker.control.finish(h, .Some("Project selection changed or is no longer visible"))
+        return true
+    }
+    // The input burst is drained and the child already has its first rows.
+    // Until this point even a failed Git query leaves Projects as the owner.
+    match move reply.result {
+        .Err(error) => {
+            if s.picker.control.finish(h, .Some(move error.message)) {
+                s.reports.messages.remember("Project picker could not load Git files · :health git")
+            }
+        },
+        .Ok(files) => if s.picker.control.finish(h, .None) {
+            s.clear_picker_preview()
+            s.picker.path_from = s.picker_path_origin(t.launch_dir)
+            let work = s.picker.control.begin(move files.source, h.origin)
+            let _ = s.picker.control.install(work.ticket, move files.rows)
+        },
+    }
+    true
+}

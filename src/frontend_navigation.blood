@@ -262,7 +262,10 @@ fn Session.mark_project(mut s: Session, launch_dir: str) -> str needs { std.sys.
 
 fn Session.mark_key(mut s: Session, prefix: u8, name: u8, launch_dir: str, now: u64) needs { std.sys.Fs } {
     s.navigation.jumps.end_run(s.active.pane)
-    let project = if marrow.navigation.named_key(name) { s.mark_project(launch_dir) } else { "" }
+    let named = marrow.navigation.named_key(name)
+    let special = prefix == '`' && (name is '`' | '"' | '.' | '^' | '<' | '>' | '[' | ']' || name >= '0' && name <= '9')
+    if named || special { s.hit_document(marrow.usage.append(prefix.to_u64(), if named { marrow.usage.MARK } else { name })) }
+    let project = if named { s.mark_project(launch_dir) } else { "" }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let path = buffer.path()
     let editor = buffer.editor()
@@ -273,11 +276,11 @@ fn Session.mark_key(mut s: Session, prefix: u8, name: u8, launch_dir: str, now: 
             // A name can move to another buffer in the same project.
             for entry in mut s.navigation.loaded { entry.gutter = .None }
             let label = std.text.from_scalar(name.to_u32())
-            s.notify("Mark $label set", now)
+            s.report_notice("Mark $label set", "Mark set", now)
         } catch {
-            marrow.navigation.MarkError.Reserved => s.notify("Not a named mark key", now),
-            marrow.navigation.MarkError.Unnamed => s.notify("Named marks need a file", now),
-            marrow.navigation.MarkError.OutsideProject => s.notify("File is outside the mark's project", now),
+            marrow.navigation.MarkError.Reserved => s.recall_notice("Not a named mark key", now),
+            marrow.navigation.MarkError.Unnamed => s.recall_notice("Named marks need a file", now),
+            marrow.navigation.MarkError.OutsideProject => s.recall_notice("File is outside the mark's project", now),
         }
         return
     }
@@ -287,12 +290,12 @@ fn Session.mark_key(mut s: Session, prefix: u8, name: u8, launch_dir: str, now: 
         && s.navigation.positions.last_departure(path) is .Some(visit) { .Some(visit.location()) }
         else { s.navigation.marks.target(name, here, s.navigation.jumps, s.navigation.positions) }
     let .Some(target) = move target else {
-        s.notify("Mark is not set", now)
+        s.recall_notice("Mark is not set", now)
         return
     }
     let origin = s.here()
     let .Some(landing) = s.resolve_navigation(target) else {
-        s.notify("Cannot visit mark: file no longer available", now)
+        s.recall_notice("Cannot visit mark: file no longer available", now)
         return
     }
     s.land_navigation(landing)
@@ -337,12 +340,12 @@ fn Session.travel_jump(mut s: Session, direction: marrow.navigation.Direction, c
     let pane = s.active.pane
     s.navigation.jumps.end_run(pane)
     let .Some(plan) = s.navigation.jumps.plan(pane, .Some(origin.clone()), direction, count, s.navigation.stamp) else {
-        s.notify(if direction is .Back { "No older jump" } else { "No newer jump" }, now)
+        s.recall_notice(if direction is .Back { "No older jump" } else { "No newer jump" }, now)
         return
     }
     let .Some(landing) = s.resolve_navigation(plan.target) else {
         let _ = s.navigation.jumps.forget(plan)
-        s.notify("Cannot visit jump: file no longer available", now)
+        s.recall_notice("Cannot visit jump: file no longer available", now)
         return
     }
     if !s.explorer_jump(landing.item) { s.land_navigation(landing) }
@@ -356,5 +359,5 @@ fn Session.nearby_back(mut s: Session, now: u64) {
     if s.navigation.jumps.nearby_back(s.active.pane, s.active.id, s.document_cursor()) is .Some(at) {
         let _ = s.buffers.jump_to(s.active.id, at)
         s.search.view_state.forget_landing()
-    } else { s.notify("No earlier nearby movement", now) }
+    } else { s.recall_notice("No earlier nearby movement", now) }
 }

@@ -1,0 +1,270 @@
+namespace marrow.navigation
+
+// Per-line flags never contain document bytes. The digest identifies the
+// exact snapshot that earned them; an unloaded file must match on return.
+struct ExploredFile {
+    path: str,
+    digest: [u8; 32],
+    lines: Vec<u8>,
+    seen: u64 = 0,
+    live: Option<(marrow.buffers.Id, u64)> = .None,
+    changed: bool = false,
+    rows: Vec<ReviewVisit> = [],
+}
+
+@derive(Copy, Eq)
+struct ReviewVisit {
+    display: u64,
+    removed: bool,
+    digest: [u8; 32],
+}
+
+fn ExploredFile.review_index(f: ExploredFile, display: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = f.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.rows[mid].display < display { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < f.rows.len() && f.rows[lo].display == display { .Some(lo) } else { .None }
+}
+
+fn review_key(row: ReviewVisit) -> u64 {
+    let key = if row.removed { 1u64 } else { 0u64 }
+    for i in 0..7 { key = (key << 8) | row.digest[i].to_u64() }
+    key
+}
+
+priv fn unique_rows(file: ExploredFile) -> Map<u64, u64> {
+    let keys = Map.new<u64, u64>()
+    for i in 0..file.rows.len() {
+        let key = review_key(file.rows[i])
+        let index = if keys.contains(key) { u64.MAX } else { i }
+        keys.insert(key, index)
+    }
+    move keys
+}
+
+fn ExploredFile.inherit(mut file: ExploredFile, old: ExploredFile, transfer: bool = false) {
+    if old.seen == 0 { return }
+    if !transfer && file.rows == old.rows {
+        file.lines = old.lines.clone()
+        file.seen = old.seen
+        return
+    }
+    let before = unique_rows(old)
+    let after = unique_rows(file)
+    for i in 0..file.rows.len() {
+        let key = review_key(file.rows[i])
+        if (try after.get(key)) is .Ok(j) && j == i && (try before.get(key)) is .Ok(k) &&
+            k < old.rows.len() && old.lines[k] == 1 && old.rows[k].digest == file.rows[i].digest {
+            let _ = file.mark(i, i + 1, true)
+        }
+    }
+}
+
+// An edit intersects at least one row. Preserve only rows wholly outside
+// that splice. Multiple splices without intermediate coordinates are handled
+// by the normal snapshot check instead.
+fn ExploredFile.splice(mut f: ExploredFile, first: u64, removed: u64, inserted: u64, total: u64) {
+    let old = f.lines.len()
+    if removed == 0 && inserted == 0 && total == old {
+        let _ = f.mark(first, first + 1, false)
+    } else {
+        let next = [0u8 for _ in 0..total]
+        for i in 0..std.num.min(first, std.num.min(old, total)) { next[i] = f.lines[i] }
+        for i in first + removed + 1..old {
+            let j = i - removed + inserted
+            if j < total { next[j] = f.lines[i] }
+        }
+        f.lines = move next
+        f.seen = std.bytes.count_byte(f.lines.view_of(), 1)
+    }
+    f.changed = true
+}
+
+fn ExploredFile.mark(mut file: ExploredFile, first: u64, end: u64, visit: bool) -> bool {
+    let before = file.seen
+    for i in first..std.num.min(end, file.lines.len()) {
+        if visit && file.lines[i] == 0 { file.lines[i] = 1; file.seen += 1 }
+        else if !visit && file.lines[i] != 0 { file.lines[i] = 0; file.seen -= 1 }
+    }
+    file.seen != before
+}
+
+fn ExploredFile.next(file: ExploredFile, from: u64, backward: bool) -> Option<u64> {
+    for i in 0..file.lines.len() {
+        let line = if backward { file.lines.len() - 1 - i } else { i }
+        if file.lines[line] == 0 && (line == 0 || file.lines[line - 1] != 0 ||
+            !file.rows.is_empty() && (file.rows[line].display != file.rows[line - 1].display + 1 ||
+            file.rows[line].removed != file.rows[line - 1].removed)) &&
+            (if backward { line < from } else { line >= from }) { return .Some(line) }
+    }
+    .None
+}
+
+struct Exploration {
+    files: Vec<ExploredFile> = [],
+    pinned: bool = false,
+    project: bool = false,
+    root: str = "",
+    excluded: Vec<str> = [],
+    review: str = "",
+    index_stamp: Option<std.sys.Stat> = .None,
+}
+
+fn Exploration.excludes(set: Exploration, path: str) -> bool {
+    for rule in set.excluded {
+        if path == rule || rule.ends_with("/") && path.starts_with(rule) { return true }
+    }
+    false
+}
+
+fn Exploration.index(set: Exploration, path: str) -> Option<u64> {
+    for i in 0..set.files.len() { if set.files[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn Exploration.status(set: Exploration) -> str {
+    let touched = 0u64
+    let seen = 0u64
+    let total = 0u64
+    for file in set.files {
+        if file.seen != 0 { touched += 1 }
+        seen += file.seen
+        total += file.lines.len()
+    }
+    let unit = if set.review.is_empty() { "lines" } else { "changes" }
+    "$touched/${set.files.len()} files · $seen/$total $unit"
+}
+
+struct Explorations {
+    sets: Vec<Exploration> = [],
+    dirty: bool = false,
+    priv baseline: Option<[u8; 32]> = .None,
+}
+
+priv const EXPLORE_LIMIT: u64 = 64 * 1024 * 1024
+fn Explorations.new() -> Explorations { Explorations {} }
+priv const EXPLORE_MAGIC: str = "MRWEXP01"
+
+priv fn exploration_dirs(root: str) -> (str, str) fails { StoreError } {
+    if !absolute_path(root) { fail StoreError.InvalidRoot }
+    let parent = std.path.join(root, "marrow")
+    let dir = std.path.join(parent, "explorations-blood-v1")
+    (move parent, move dir)
+}
+
+fn Explorations.load(root: str) -> Explorations needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let (parent, dir) = exploration_dirs(root)?
+    if !require_dir(parent, false)? || !require_dir(dir, true)? { return Explorations {} }
+    let .Some(bytes) = move read_private_snapshot(std.path.join(dir, "state.bin"), EXPLORE_LIMIT)? else { return Explorations {} }
+    let reader = std.bytes.Reader.new(bytes.view_of())
+    let .Some(magic) = reader.take(EXPLORE_MAGIC.len()) else { fail StoreError.InvalidState }
+    if !std.bytes.eq(magic, EXPLORE_MAGIC) { fail StoreError.InvalidState }
+    let result = Explorations { baseline: .Some(std.crypto.sha256(bytes.view_of())) }
+    let n = count(mut reader, 64, 8)?
+    for _ in 0..n {
+        let .Some(kind) = reader.u32_le() else { fail StoreError.InvalidState }
+        let size = count(mut reader, if kind >= 2 { 8192 } else { 256 }, 40)?
+        if kind > 4 || (size == 0 && kind != 4) || (kind == 0 && size != 1) { fail StoreError.InvalidState }
+        let set = Exploration { pinned: kind == 1, project: kind is 2 | 3 }
+        if kind >= 3 {
+            set.root = decode_path(mut reader)?
+            if kind == 4 {
+                let len = count(mut reader, 4096, 1)?
+                let .Some(raw) = reader.take(len) else { fail StoreError.InvalidState }
+                let .Ok(name) = move (try std.bytes.to_str(raw)) else { fail StoreError.InvalidState }
+                if name.is_empty() { fail StoreError.InvalidState }
+                set.review = move name
+            }
+            let rules = count(mut reader, 8192, 4)?
+            for _ in 0..rules { set.excluded.push(decode_path(mut reader)?) }
+        }
+        let unique = Map.new<str, bool>()
+        for _ in 0..size {
+            let path = decode_path(mut reader)?
+            if unique.contains_str(path) { fail StoreError.InvalidState }
+            unique.insert(path.clone(), true)
+            let .Some(raw) = reader.take(32) else { fail StoreError.InvalidState }
+            let digest = [0u8; 32]
+            for i in 0..32 { digest[i] = raw[i] }
+            let length = count(mut reader, if kind == 4 { 300000 } else { 262144 }, if kind == 4 { 37 } else { 1 })?
+            let .Some(flags) = reader.take(length) else { fail StoreError.InvalidState }
+            let seen = 0u64
+            for flag in flags {
+                if flag > 1 { fail StoreError.InvalidState }
+                seen += flag.to_u64()
+            }
+            let file = ExploredFile { path: move path, digest, lines: flags.to_vec(), seen }
+            if kind == 4 {
+                for i in 0..length {
+                    let .Some(value) = reader.u32_le() else { fail StoreError.InvalidState }
+                    let display = value.to_u64() / 2
+                    if display >= 300000 || i > 0 && file.rows[i - 1].display >= display { fail StoreError.InvalidState }
+                    let .Some(hash) = reader.take(32) else { fail StoreError.InvalidState }
+                    let bytes32 = [0u8; 32]
+                    for j in 0..32 { bytes32[j] = hash[j] }
+                    file.rows.push(ReviewVisit { display, removed: value % 2 == 1, digest: bytes32 })
+                }
+            }
+            set.files.push(move file)
+        }
+        result.sets.push(move set)
+    }
+    if !reader.is_empty() { fail StoreError.InvalidState }
+    move result
+}
+
+fn Explorations.save(book: Explorations, root: str) -> bool needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    if !book.dirty { return true }
+    let (parent, dir) = exploration_dirs(root)?
+    let lock = lock_private_snapshot(root, parent, dir)?
+    defer std.sys.close_quiet(move lock)
+    let path = std.path.join(dir, "state.bin")
+    let latest = read_private_snapshot(path, EXPLORE_LIMIT)?
+    let stamp: Option<[u8; 32]> = if latest is .Some(data) { .Some(std.crypto.sha256(data.view_of())) } else { .None }
+    if stamp != book.baseline { return false }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(EXPLORE_MAGIC)
+    if book.sets.len() > 64 { fail StoreError.Limit }
+    bytes.push_u32_le(book.sets.len().to_u32())
+    for set in book.sets {
+        let review = !set.review.is_empty()
+        if (set.files.is_empty() && !review) || set.files.len() > (if set.project || review { 8192u64 } else { 256u64 }) { fail StoreError.Limit }
+        bytes.push_u32_le(if review { 4u32 } else if !set.root.is_empty() { 3u32 } else if set.project { 2u32 } else if set.pinned { 1u32 } else { 0u32 })
+        bytes.push_u32_le(set.files.len().to_u32())
+        if !set.root.is_empty() {
+            if !absolute_path(set.root) || set.root.len() > MAX_PATH_BYTES || set.excluded.len() > 8192 { fail StoreError.Limit }
+            encode_path(mut bytes, set.root)
+            if review {
+                if set.review.len() > 4096 { fail StoreError.Limit }
+                encode_path(mut bytes, set.review)
+            }
+            bytes.push_u32_le(set.excluded.len().to_u32())
+            for rule in set.excluded {
+                if !absolute_path(rule) || rule.len() > MAX_PATH_BYTES { fail StoreError.Limit }
+                encode_path(mut bytes, rule)
+            }
+        }
+        for file in set.files {
+            if file.changed { fail StoreError.InvalidState }
+            if !absolute_path(file.path) || file.path.len() > MAX_PATH_BYTES ||
+                file.lines.len() > (if review { 300000u64 } else { 262144u64 }) { fail StoreError.Limit }
+            encode_path(mut bytes, file.path)
+            bytes.push_bytes(file.digest)
+            bytes.push_u32_le(file.lines.len().to_u32())
+            bytes.push_bytes(file.lines.view_of())
+            if review {
+                if file.rows.len() != file.lines.len() { fail StoreError.InvalidState }
+                for row in file.rows {
+                    bytes.push_u32_le((row.display * 2 + (if row.removed { 1u64 } else { 0u64 })).to_u32())
+                    bytes.push_bytes(row.digest)
+                }
+            }
+            if bytes.len() > EXPLORE_LIMIT { fail StoreError.Limit }
+        }
+    }
+    write_private_snapshot(path, bytes.view_of())?
+    true
+}

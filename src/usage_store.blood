@@ -1,0 +1,187 @@
+namespace marrow.usage
+
+const DIRECTORY: str = "usage-blood-v1"
+const TOTALS: str = "counts"
+const LOCK: str = "counts.lock"
+const HEADER: str = "MARROW-USAGE-1"
+const MAX_BYTES: u64 = 512 * 1024
+
+@derive(Copy)
+enum StateError { Invalid, Unsafe, Changed, Busy, Io }
+
+shareable extern service OwnerSys {
+    fn effective_uid() -> u32 = "geteuid"
+}
+
+fn StateError.message(e: StateError) -> str {
+    match e {
+        .Invalid => "invalid or unsupported counts",
+        .Unsafe => "state is not private or crosses a symlink",
+        .Changed => "state changed during publication",
+        .Busy => "state lock remained busy",
+        .Io => "could not read or publish counts",
+    }
+}
+
+fn decode_counts(inv: Inventory, text: str) -> Counts fails { StateError } {
+    if text.len() > MAX_BYTES || !text.starts_with("${HEADER}\n") || !text.ends_with("\n") { fail .Invalid }
+    let counts = Counts {}
+    let previous: view str = ""
+    let at = HEADER.len() + 1
+    while at < text.len() {
+        let end = std.text.find_byte_in(text, at, text.len(), '\n')
+        let tab = std.text.find_byte_in(text, at, end, '\t')
+        if tab == at || tab - at > 20 || tab == end || text.byte(at) == '0' { fail .Invalid }
+        for i in at..tab { if text.byte(i) < '0' || text.byte(i) > '9' { fail .Invalid } }
+        let count = try { std.num.parse_u64(text[at..tab])? } catch { _ => fail StateError.Invalid }
+        let label: view str = text[tab + 1..end]
+        if std.text.cmp(previous, label) != .Less { fail .Invalid }
+        let id = inv.by_label.lookup_str(label) ?? fail StateError.Invalid
+        counts.add(id, count)
+        previous = label
+        at = end + 1
+    }
+    move counts
+}
+
+fn encode_counts(inv: Inventory, counts: Counts) -> std.bytes.Bytes fails { StateError } {
+    // Refuse to publish if an instrumentation/canonical inventory discrepancy
+    // would otherwise drop an increment silently.
+    let rows: Vec<str> = []
+    for id in counts.values.keys() {
+        let label = id.label()
+        if inv.by_label.lookup_str(label) != .Some(id) { fail .Invalid }
+        rows.push(move label)
+    }
+    rows.sort_by(|a, b| std.text.cmp(a, b))
+    let out = std.bytes.Bytes.new()
+    out.push_str("${HEADER}\n")
+    for label in rows {
+        let id = inv.by_label.lookup_str(label) ?? fail StateError.Invalid
+        out.push_str("${counts.get(id)}\t$label\n")
+        if out.len() > MAX_BYTES { fail .Invalid }
+    }
+    move out
+}
+
+priv fn open_private(state: str, create: bool, uid: u32) -> Option<std.os.DirFd> from {}
+    needs { std.os.Libc } fails { marrow.workspace.Error, std.os.Errno, StateError }
+{
+    let end = state.len()
+    while end > 1 && state.byte(end - 1) == '/' { end -= 1 }
+    let .Some(dir) = move marrow.workspace.open_state_child(state[0..end], DIRECTORY, create)? else { return .None }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if std.sys.stat_uid(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) != uid { fail StateError.Unsafe }
+    .Some(move dir)
+}
+
+priv fn private_file(raw: std.sys.CStat, uid: u32) -> std.sys.Stat fails { StateError } {
+    let st = std.sys.stat_meta(raw)
+    if st.kind != .File || st.mode & 0o077u16 != 0 || st.nlink != 1 || std.sys.stat_uid(raw) != uid {
+        fail .Unsafe
+    }
+    st
+}
+
+priv fn named_file(dir: std.os.DirFd, name: str, uid: u32) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno, StateError }
+{
+    try { .Some(private_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?, uid)?) } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => .None,
+        _ => ?,
+    }
+}
+
+priv fn read_counts(dir: std.os.DirFd, inv: Inventory, uid: u32) -> (Option<std.sys.Stat>, Counts)
+    needs { std.sys.Fs, std.os.Libc } fails { StateError, std.os.Errno, std.sys.IoError }
+{
+    let .Some(before) = named_file(dir, TOTALS, uid)? else { return (.None, Counts {}) }
+    let fd = dir.open_at_bytes(TOTALS, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+    defer std.os.close_quiet(move fd)
+    if private_file(fd.fstat()?, uid)? != before { fail .Changed }
+    let budget = MAX_BYTES
+    let .Some(bytes) = move marrow.files.read_budget(fd, before.len, mut budget)? else { fail .Invalid }
+    if bytes.len() != before.len || private_file(fd.fstat()?, uid)? != before || named_file(dir, TOTALS, uid)? != .Some(before) { fail .Changed }
+    let text = try { bytes.into_str()? } catch { std.Malformed { .. } => fail StateError.Invalid }
+    (.Some(before), decode_counts(inv, text)?)
+}
+
+fn load(state: str, inv: Inventory, uid: u32) -> Counts needs { std.sys.Fs, std.os.Libc } fails { StateError } {
+    try {
+        let .Some(dir) = move open_private(state, false, uid)? else { return Counts {} }
+        defer std.os.DirFd.close_quiet(move dir)
+        let (_, counts) = move read_counts(dir, inv, uid)?
+        move counts
+    } catch {
+        StateError.Invalid => fail StateError.Invalid,
+        StateError.Changed => fail StateError.Changed,
+        StateError.Unsafe | marrow.workspace.Error.Unsafe => fail StateError.Unsafe,
+        std.os.Errno { code } if code == std.os.ELOOP || code == std.os.ENOTDIR => fail StateError.Unsafe,
+        _ => fail StateError.Io,
+    }
+}
+
+priv fn acquire(dir: std.os.DirFd, uid: u32) -> std.os.Fd from {}
+    needs { std.os.Libc, std.sys.Clock } fails { StateError, std.os.Errno }
+{
+    let _ = named_file(dir, LOCK, uid)?
+    let fd = dir.open_at_bytes(LOCK, std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0o600u32)?
+    errdefer std.os.close_quiet(move fd)
+    let opened = private_file(fd.fstat()?, uid)?
+    // Bound a stalled or non-cooperating lock holder; do not make quit hang.
+    for _ in 0..100 {
+        let locked = try { std.os.flock(fd, .ExclusiveNonBlocking)?; true } catch {
+            std.os.Errno { code } if code == std.os.EAGAIN => false,
+            _ => ?,
+        }
+        if locked {
+            if named_file(dir, LOCK, uid)? != .Some(opened) { fail .Changed }
+            return move fd
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail .Busy
+}
+
+fn save(state: str, delta: Counts, uid: u32) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { StateError } {
+    if delta.empty() { return }
+    let inv = inventory()
+    try {
+        let .Some(dir) = move open_private(state, true, uid)? else { fail StateError.Unsafe }
+        defer std.os.DirFd.close_quiet(move dir)
+        let identity = marrow.files.dir_id(dir)? ?? fail StateError.Unsafe
+        let lock = acquire(dir, uid)?
+        defer std.os.close_quiet(move lock)
+        // Read after locking, not the snapshot observed when the report opened.
+        let (prior, counts) = move read_counts(dir, inv, uid)?
+        counts.merge(delta)
+        let bytes = encode_counts(inv, counts)?
+        let (name, fd) = move marrow.files.stage_in(dir, TOTALS, "usage")?
+        defer std.os.close_quiet(move fd)
+        defer marrow.workspace.clean_stage(dir, name, fd)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.os.sync(fd)?
+        let staged = private_file(fd.fstat()?, uid)?
+        let .Some(named) = move open_private(state, false, uid)? else { fail StateError.Changed }
+        defer std.os.DirFd.close_quiet(move named)
+        let live_lock = private_file(lock.fstat()?, uid)?
+        if marrow.files.dir_id(named)? != .Some(identity) || named_file(dir, LOCK, uid)? != .Some(live_lock) ||
+            named_file(dir, name, uid)? != .Some(staged) || named_file(dir, TOTALS, uid)? != prior { fail StateError.Changed }
+        if prior.is_none() {
+            dir.link_at_bytes(name, dir, TOTALS, 0)?
+            dir.unlink_at(name, 0)?
+        } else {
+            // A portable rename is not compare-and-swap. Cooperating
+            // sessions hold the lock; a hostile same-UID process does not.
+            dir.rename_at_bytes(name, dir, TOTALS)?
+        }
+        dir.sync()?
+    } catch {
+        StateError.Invalid => fail StateError.Invalid,
+        StateError.Changed => fail StateError.Changed,
+        StateError.Busy => fail StateError.Busy,
+        StateError.Unsafe | marrow.workspace.Error.Unsafe => fail StateError.Unsafe,
+        std.os.Errno { code } if code == std.os.ELOOP || code == std.os.ENOTDIR => fail StateError.Unsafe,
+        _ => fail StateError.Io,
+    }
+}

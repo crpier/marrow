@@ -1,0 +1,123 @@
+namespace marrow.picker_view
+
+const EXAMPLE_MIN_COLUMNS: u64 = 26
+
+struct KeymapLayout { picker: Geometry, detail: marrow.layout.Area }
+
+priv fn keymap_layout(body: marrow.layout.Area, c: marrow.picker_ui.Controller) -> KeymapLayout {
+    let picker = geometry(body, false, .FullList)
+    let detail = empty()
+    if c.picker().count() > 0 && picker.list.height >= 4 {
+        let rows = if c.keymap_example() {
+            if picker.list.width >= EXAMPLE_MIN_COLUMNS { std.num.min(5, picker.list.height - 1) } else { 0u64 }
+        } else if picker.list.width >= 24 && picker.list.width < 68 { 2u64 } else { 0u64 }
+        if rows != 0 {
+            picker.list.height -= rows
+            detail = marrow.layout.Area { y: picker.list.y + picker.list.height, height: rows, ..picker.list }
+        }
+    }
+    KeymapLayout { picker: move picker, detail }
+}
+
+pub fn keymap_input_rows(body: marrow.layout.Area, c: marrow.picker_ui.Controller, example: bool) -> u64 {
+    let layout = keymap_layout(body, c)
+    // Enter only toggles detail if there is room for a selection and detail,
+    // even after a resize received in the same terminal input burst.
+    if example && (layout.picker.list.height + layout.detail.height < 4 || layout.picker.list.width < EXAMPLE_MIN_COLUMNS) { 0 }
+    else { layout.picker.list.height }
+}
+
+pub fn draw_keymaps(mut g: terminal.Grid, body: marrow.layout.Area, mut c: marrow.picker_ui.Controller,
+    destination: str, theme: marrow.theme.Theme) -> Drawing {
+    let .Some(.Keymaps(scope, all)) = c.picker().source() else { return Drawing {} }
+    let clipped = terminal.rect_intersect(rect(body), terminal.clip_rect(g))
+    let actual = marrow.layout.Area { x: clipped.x.to_u64(), y: clipped.y.to_u64(),
+        width: clipped.w.to_u64(), height: clipped.h.to_u64() }
+    let layout = keymap_layout(actual, c)
+    let a = layout.picker
+    if a.input.width == 0 { return Drawing {} }
+    c.fit(a.list.height)
+    let p = c.picker()
+    terminal.push_clip(mut g, rect(a.body))
+    defer { terminal.pop_clip(mut g) }
+    if a.body.width >= 120 { backdrop(mut g, a.body) }
+    panel(mut g, a.main, a.bordered, theme)
+    let widths = columns(a.list.width, all)
+    if a.bordered {
+        let label = if all { "All contexts" } else { scope.context.label() }
+        title(mut g, edge(a.main), "Keymaps: $label", marrow.picker_ui.filter_name(p.mode()), theme)
+        keymap_columns(mut g, a.rule, widths, ["Mode", "Mapping", "Alias for", "Context", "Description"],
+            ink(theme.picker_title, theme.overlay_background), color(theme.picker_title), p, false)
+    }
+    if a.list.height > 0 && p.count() == 0 { paint_results(mut g, a.list, c, theme) }
+    for i in 0..a.list.height {
+        let index = p.first() + i
+        let .Some(row) = p.row(index) else { break }
+        let .Keymap(id) = row.target else { break }
+        let b = marrow.keymaps.binding(id)
+        let selected = p.selection() == .Some(index)
+        let bg = if selected { theme.picker_selection } else { theme.overlay_background }
+        let style = ink(theme.overlay_foreground, bg)
+        if selected { style.attr = terminal.ATTR_BOLD }
+        let line = marrow.layout.Area { y: a.list.y + i, height: 1, ..a.list }
+        keymap_columns(mut g, line, widths, [b.mode.clone(), b.mapping.clone(), b.alias.clone(), b.context.label(), b.description.clone()],
+            style, color(theme.picker_accent), p, true)
+    }
+    if layout.detail.height > 0 && p.selected() is .Some(row) && row.target is .Keymap(id) {
+        paint_keymap_detail(mut g, layout.detail, marrow.keymaps.binding(id), c.keymap_example(), destination, theme)
+    }
+    let e = c.editor()
+    let caret = paint_query(mut g, a.input, c, theme)
+    Drawing { caret, shape: marrow.view.cursor_shape(e.mode(), e.pending()) }
+}
+
+// Fixed columns keep aliases and contexts aligned. Shed description/context
+// before the key itself; tiny frames still leave room to edit/cancel.
+priv fn columns(w: u64, all: bool) -> [u64; 5] {
+    if w < 22 { return [0, w, 0, 0, 0] }
+    if w < 43 { return [5, 17, w - 22, 0, 0] }
+    let context = if all && w >= 59 { std.num.min(22, (w - 43) / 2) } else { 0u64 }
+    [5, 21, 17, context, w - 43 - context]
+}
+
+priv fn keymap_columns(mut g: terminal.Grid, row: marrow.layout.Area, cols: [u64; 5], fields: [str; 5],
+    style: terminal.Style, accent: terminal.Color, p: marrow.picker.Picker, hits: bool) {
+    terminal.clear_rect(mut g, rect(row), style)
+    let x = row.x
+    for i in 0..5 {
+        let cells = cols[i]
+        if cells == 0 { continue }
+        let capacity = if x + cells < row.x + row.width { cells - 1 } else { cells }
+        let fitted = ui.tokens.fit_with(fields[i], capacity, .Right, g.width_method)
+        if hits && i != 0 && !fitted.is_empty() {
+            let matches = filter_matches(p, fields[i])
+            let area = marrow.layout.Area { x, width: capacity, ..row }
+            let _ = paint_text(mut g, area, fitted, 0, TextStyle { ink: style, accent, roles: [], matches: matches.view_of() }, [])
+        } else {
+            let _ = terminal.put_str_clipped(mut g, x, row.y, capacity, fitted, style)
+        }
+        x += cells
+    }
+}
+
+priv fn paint_keymap_detail(mut g: terminal.Grid, area: marrow.layout.Area, binding: marrow.keymaps.Binding,
+    example: bool, destination: str, theme: marrow.theme.Theme) {
+    let style = ink(theme.overlay_muted, theme.overlay_background)
+    let y = area.y
+    if example {
+        let emphasized = ink(theme.picker_accent, theme.overlay_background)
+        let _ = terminal.put_str_fit(mut g, area.x, y, area.width, binding.example(), emphasized, .Right)
+        y += 1
+        let _ = terminal.put_str_fit(mut g, area.x, y, area.width, "Ctrl-c: return to $destination", emphasized, .Right)
+        y += 1
+    }
+    let at = 0u64
+    let text = binding.description
+    while at < text.len() && y < area.y + area.height {
+        let part = ui.tokens.wrap_break_with(text, at, text.len(), area.width, g.width_method)
+        if part.next <= at { break }
+        let _ = terminal.put_str_clipped(mut g, area.x, y, area.width, text[at..part.end], style)
+        at = part.next
+        y += 1
+    }
+}

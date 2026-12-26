@@ -1,0 +1,214 @@
+namespace marrow.frontend
+
+const CLOSE_TEST_FRAME: marrow.layout.Area = marrow.layout.Area { width: 84, height: 12 }
+
+fn close_test_scratch() -> Session needs { std.sys.Fs } fails { marrow.buffers.Error } {
+    let buffers = marrow.buffers.Store.new()
+    let first = buffers.open("")?
+    let s = Session.new(move buffers, first)
+    close_test_edit(mut s, "a")
+    move s
+}
+
+fn close_test_edit(mut s: Session, value: str) {
+    s.document_input(.Text("A"), 1)
+    s.document_input(.Text(value.clone()), 2)
+    s.document_input(.Escape, 3)
+}
+
+fn close_test_terminal() -> TerminalUi needs { std.sys.Env, std.sys.Fs } fails { marrow.config.Error } {
+    TerminalUi { launch_dir: "", config: marrow.config.Config.load()?, frame: CLOSE_TEST_FRAME }
+}
+
+fn close_test_key(mut s: Session, t: TerminalUi, code: u32, kind: u8 = terminal.KEY_PRESS, mods: u8 = 0) {
+    assert s.close_input(t, .Key { code, kind, mods }, [], 4)
+}
+
+fn close_test_paint(mut s: Session, body: marrow.layout.Area = CLOSE_TEST_FRAME) {
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor, undercurl: true }, 84, 12)
+    s.paint_close_review(mut screen.grid, body)
+}
+
+fn close_test_row(g: terminal.Grid, y: u64) -> str {
+    let line = ""
+    for x in 0..g.cols { line.push(terminal.cell_text(g, x, y)) }
+    move line
+}
+
+test "close review scratch naming replaces the whole title without moving the document or prompt caret" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
+        let s = close_test_scratch()?
+        let target = s.active.id
+        close_test_edit(mut s, "target scratch")
+        s.window_command(.Open { path: "", split: .None }, CLOSE_TEST_FRAME, 4)
+        close_test_edit(mut s, "other scratch")
+        let t = close_test_terminal()?
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.request_close(.Session, false, 5)
+        assert s.close_idle(mut t, 6)
+        close_test_paint(mut s)
+        close_test_key(mut s, t, 'k')
+        assert s.close_idle(mut t, 7)
+        close_test_paint(mut s)
+        close_test_key(mut s, t, 's')
+        assert s.close_idle(mut t, 8)
+        assert s.close_idle(mut t, 9)
+        for width in [111u64, 46] {
+            let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor, undercurl: true }, width.to_u16(), 11)
+            let _ = s.draw_frame(mut t, mut screen, 10)
+            let g = screen.grid
+            assert close_test_row(g, 0).trim_view() == "Tab 1 · 1/2 [Scratch] atarget scratch"
+            assert terminal.cell_style(g, 0, 0) == terminal.cell_style(g, width - 1, 0)
+            assert close_test_row(g, 1).contains("other scratch")
+            assert close_test_row(g, 10).contains("Enter Save · Esc Cancel")
+            assert g.cursor_visible && g.cursor_row > 1 && g.cursor_row < 10
+            assert close_test_row(g, g.cursor_row).contains(":w ")
+            assert terminal.cell_text(g, g.cursor_col - 2, g.cursor_row) == "w"
+        }
+        close_test_key(mut s, t, terminal.KEY_ESCAPE)
+        assert s.close_idle(mut t, 11)
+        assert s.close_ui.review.is_none() && s.buffers.get(target) is .Some(b) && b.dirty()
+    }
+}
+
+test "close review separates discards deferred until close from completed saves" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("close-progress")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("saved.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("on disk"))?
+        let s = close_test_scratch()?
+        let first = s.active.id
+        s.window_command(.Open { path: "", split: .None }, CLOSE_TEST_FRAME, 4)
+        let second = s.active.id
+        close_test_edit(mut s, "second discard")
+        s.window_command(.Open { path: path.clone(), split: .None }, CLOSE_TEST_FRAME, 5)
+        let saved = s.active.id
+        close_test_edit(mut s, "!")
+        s.window_command(.Open { path: "", split: .None }, CLOSE_TEST_FRAME, 6)
+        let remaining = s.active.id
+        close_test_edit(mut s, "last scratch")
+        s.select(first)
+        let t = close_test_terminal()?
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor, undercurl: true }, 84, 12)
+        s.request_close(.Session, false, 7)
+        assert s.close_idle(mut t, 8)
+        let choices: Vec<u32> = ['d', 'd', 's']
+        for choice in choices {
+            let _ = s.draw_frame(mut t, mut screen, 9)
+            close_test_key(mut s, t, choice)
+            assert s.close_idle(mut t, 10)
+        }
+        let _ = s.draw_frame(mut t, mut screen, 11)
+        let rows = [close_test_row(screen.grid, y) for y in 0..screen.grid.rows]
+        assert rows.any(|row| row.contains("Discard on close: 2 · Saved: 1"))
+        assert rows.any(|row| row.contains("Esc Cancel · s Save · d Discard"))
+        close_test_key(mut s, t, 's')
+        assert s.close_idle(mut t, 12)
+        assert s.close_idle(mut t, 13)
+        let _ = s.draw_frame(mut t, mut screen, 14)
+        assert close_test_row(screen.grid, 0).contains("Discard on close: 2 · Saved: 1")
+        close_test_key(mut s, t, terminal.KEY_ESCAPE)
+        assert s.close_idle(mut t, 15)
+        assert !s.quit && s.close_ui.review.is_none()
+        for (id, text) in [(first, "a"), (second, "second discard"), (remaining, "last scratch")] {
+            assert s.buffers.get(id) is .Some(b) && b.dirty() && b.editor().text() == text
+        }
+        assert s.buffers.get(saved) is .Some(b) && !b.dirty()
+        assert std.sys.Fs.read_text(path)? == "on disk!"
+        let _ = s.draw_frame(mut t, mut screen, 16)
+        for y in 0..screen.grid.rows { assert !close_test_row(screen.grid, y).contains("Discard on close:") }
+    }
+}
+
+test "close review owns input until choices paint, then drains each approval and cancellation" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
+        let s = close_test_scratch()?
+        let id = s.active.id
+        let t = close_test_terminal()?
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.window_command(.CloseItem(false), CLOSE_TEST_FRAME, 4)
+        assert s.close_ui.review is .Some(r) && r.phase is .Drain
+        close_test_key(mut s, t, 'd')
+        assert s.close_idle(mut t, 5)
+        close_test_paint(mut s, marrow.layout.Area { width: 9, height: 3 })
+        close_test_key(mut s, t, 'd')
+        assert !s.close_idle(mut t, 6)
+        assert s.active.id == id && s.buffers.get(id) is .Some(b) && b.dirty()
+        close_test_paint(mut s)
+        close_test_key(mut s, t, 'd', terminal.KEY_REPEAT)
+        assert s.close_idle(mut t, 7)
+        close_test_paint(mut s)
+        close_test_key(mut s, t, 'd')
+        assert s.close_ui.review is .Some(r) && r.phase is .Approved(.Discard)
+        close_test_key(mut s, t, 'c', terminal.KEY_PRESS, terminal.MOD_CTRL)
+        close_test_key(mut s, t, 'd')
+        assert s.close_idle(mut t, 8)
+        assert s.close_ui.review.is_none() && s.active.id == id && s.buffers.get(id) is .Some(b) && b.dirty()
+        assert s.close_input(t, .Key { code: 'd', kind: terminal.KEY_REPEAT, mods: 0 }, [], 9)
+    }
+}
+
+test "close review never releases a newer staged discard or a newly dirty hidden buffer" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
+        let s = close_test_scratch()?
+        let first = s.active.id
+        let t = close_test_terminal()?
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.window_command(.Open { path: "", split: .None }, CLOSE_TEST_FRAME, 4)
+        let hidden = s.active.id
+        s.select(first)
+        for id in [first, hidden] {
+            s.request_close(.Session, false, 5)
+            assert s.close_idle(mut t, 6)
+            close_test_paint(mut s)
+            close_test_key(mut s, t, 'd')
+            assert s.close_idle(mut t, 7)
+            assert s.close_ui.review is .Some(r) && r.phase is .Finish
+            let _ = s.buffers.handle(id, .Text("A"))
+            let _ = s.buffers.handle(id, .Text("newer"))
+            let _ = s.buffers.handle(id, .Escape)
+            assert s.close_idle(mut t, 8)
+            assert !s.quit && s.close_ui.review.is_none() && s.buffers.get(id) is .Some(b) && b.dirty()
+        }
+        assert s.buffers.get(first) is .Some(b) && b.editor().text() == "anewer"
+        assert s.buffers.get(hidden) is .Some(b) && b.editor().text() == "newer"
+    }
+}
+
+test "close review refuses a stale tab target and preserves its staged buffer" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
+        let s = close_test_scratch()?
+        let dirty = s.active.id
+        let tab = s.workspace.active_tab()
+        let t = close_test_terminal()?
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.window_command(.NewTab(""), CLOSE_TEST_FRAME, 4)
+        s.window_command(.CycleTab { backward: true, number: .None }, CLOSE_TEST_FRAME, 5)
+        assert s.workspace.active_tab() == tab
+        s.window_command(.CloseTab, CLOSE_TEST_FRAME, 6)
+        assert s.close_idle(mut t, 7)
+        close_test_paint(mut s)
+        close_test_key(mut s, t, 'd')
+        assert s.close_idle(mut t, 8)
+        assert s.close_ui.review is .Some(r) && r.phase is .Finish
+        s.window_command(.CycleTab { backward: false, number: .None }, CLOSE_TEST_FRAME, 9)
+        assert s.close_idle(mut t, 10)
+        assert s.close_ui.review.is_none() && !s.quit && s.workspace.tab_count() == 2
+        assert s.workspace.active_tab() != tab && s.buffers.get(dirty) is .Some(b) && b.dirty()
+    }
+}
+
+test "close review labels only a scalar-aligned prefix of a scratch and preserves Pi guard" {
+    provide { std.sys.Host } {
+        let s = close_test_scratch()?
+        close_test_edit(mut s, "${"a".repeat(158)}界tail")
+        let .Some(b) = s.buffers.get(s.active.id) else { assert false; return }
+        assert close_label(b) == "[Scratch] ${"a".repeat(159)}"
+        s.pi.pending = true
+        s.request_close(.Session, false, 20)
+        assert s.close_ui.review.is_none() && !s.quit && s.notice.starts_with("Waiting for Pi Roam receipt")
+        assert s.buffers.get(s.active.id) is .Some(draft) && draft.dirty()
+    }
+}

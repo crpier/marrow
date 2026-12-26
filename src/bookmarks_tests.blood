@@ -1,0 +1,89 @@
+namespace marrow.navigation
+
+priv fn bookmark_at(b: Bookmarks, root: str, i: u64) -> str {
+    if b.files(root) is .Some(files) && i < files.len() { files[i].clone() } else { "" }
+}
+
+test "bookmark lists are ordered, bounded, and scoped by a complete directory component" {
+    let b = Bookmarks.new()
+    assert b.add("/work", "/work/α.txt") is .Added(1)
+    assert b.add("/work", "/work/α.txt") is .Already(1)
+    assert b.add("/work", "/work/nested/file") is .Added(2)
+    assert b.add("/work/nested", "/work/nested/file") is .Added(1)
+    for path in ["/work", "/works/near", "/work/../escape", "/work/./dot", "/work//alias", "/work/dir/", "/work/a\0b", "relative"] {
+        assert b.add("/work", path) is .Outside
+    }
+    assert b.add("/work/", "/work/file") is .Outside
+    assert b.add("/", "/top-level") is .Added(1)
+    assert !b.edit("/work", "/work/α.txt", .Up)
+    assert b.edit("/work", "/work/α.txt", .Down)
+    assert bookmark_at(b, "/work", 0) == "/work/nested/file"
+    assert bookmark_at(b, "/work", 1) == "/work/α.txt"
+    assert b.edit("/work", "/work/α.txt", .Up)
+    assert b.edit("/work", "/work/nested/file", .Remove)
+    assert bookmark_at(b, "/work/nested", 0) == "/work/nested/file"
+    assert bookmark_at(b, "/work", 1).is_empty()
+    for i in 1..64 { assert b.add("/work", "/work/file-$i") is .Added(slot) && slot == i + 1 }
+    assert b.add("/work", "/work/overflow") is .Full
+}
+
+test "bookmark state merges independent projects but never overwrites a newer list" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-bookmark-store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("state")?
+        let a = Bookmarks.load(root)?
+        let b = Bookmarks.load(root)?
+        assert !std.sys.Fs.exists(root)?
+        assert a.add("/a", "/a/one") is .Added(1)
+        assert b.add("/a", "/a/two") is .Added(1)
+        assert b.add("/b", "/b/one") is .Added(1)
+        assert a.save(root)? == 0
+        assert b.save(root)? == 1
+        let c = Bookmarks.load(root)?
+        assert bookmark_at(c, "/a", 0) == "/a/one"
+        assert bookmark_at(c, "/b", 0) == "/b/one"
+        assert c.edit("/a", "/a/one", .Remove)
+        assert c.save(root)? == 0
+        let after = Bookmarks.load(root)?
+        assert after.files("/a").is_none()
+        assert bookmark_at(after, "/b", 0) == "/b/one"
+        let dir = temp.join("state/marrow/bookmarks-blood-v1")?
+        assert std.sys.Fs.stat(dir)?.mode & 0o777u16 == 0o700u16
+        assert std.sys.Fs.stat(std.path.join(dir, "state.bin"))?.mode & 0o777u16 == 0o600u16
+        assert std.sys.Fs.stat(std.path.join(dir, "state.lock"))?.mode & 0o777u16 == 0o600u16
+    }
+}
+
+test "bookmark state refuses malformed paths, duplicates, and unsupported or corrupted state" {
+    let bytes = std.bytes.Bytes.new()
+    for paths in [["/p/a", "/p/a"], ["/p/a", "/p/../a"], ["/p/a", "/pa/b"]] {
+        bytes.clear()
+        bytes.push_str("MRWBOOK1")
+        bytes.push_u32_le(1)
+        bytes.push_u32_le(2)
+        bytes.push_str("/p")
+        bytes.push_u32_le(2)
+        for path in paths { bytes.push_u32_le(path.len().to_u32()); bytes.push_str(path) }
+        assert (try decode_bookmarks(bytes.view_of())) is .Err(.InvalidState)
+    }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-bookmark-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let s = Bookmarks.load(root)?
+        assert s.add("/a", "/a/one") is .Added(1)
+        assert s.save(root)? == 0
+        let pending = Bookmarks.load(root)?
+        assert pending.add("/a", "/a/two") is .Added(2)
+        let path = temp.join("marrow/bookmarks-blood-v1/state.bin")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600u32)?
+        defer std.sys.close_quiet(move fd)
+        let corrupt: [u8] = "MRWBOOK2"
+        std.sys.Fs.write_all(fd, corrupt)?
+        let loaded: Option<Bookmarks> = try { Bookmarks.load(root)? }
+        let saved: Option<u64> = try { pending.save(root)? }
+        assert loaded.is_none() && saved.is_none()
+        assert std.sys.Fs.read_text(path)? == "MRWBOOK2"
+    }
+}

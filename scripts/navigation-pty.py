@@ -150,6 +150,52 @@ def marks_and_edits(binary, root):
     assert marked.read_text() == "one\n  +é👋target\nlast"
 
 
+def yank_operation_marks(binary, root):
+    name = "yank-marks.txt"
+    original = "zero\r\n  e\u0301👩‍💻\r\nabc\r\n\r\nlast".encode()
+    path = root / name
+    path.write_bytes(original)
+    with windows.Pty(binary, root, name, columns=150, rows=15) as marrow:
+        status(marrow, name, "1:1")
+        marrow.send(b"lrx3G0vl" + ESC + b"2G2lY")
+        status(marrow, name, "2:3", dirty=True)
+        marrow.send(b"`]")  # End at the start of the joined emoji, not on CRLF.
+        status(marrow, name, "2:4", dirty=True)
+        marrow.send(b"`[")
+        status(marrow, name, "2:1", dirty=True)
+        marrow.send(BACK)
+        status(marrow, name, "2:4", dirty=True)
+        for key, landing in [(b".", "1:2"), (b"<", "3:1"), (b">", "3:2")]:
+            marrow.send(b"`" + key)
+            status(marrow, name, landing, dirty=True)
+
+        marrow.send(b'3G$"ay00yf!')  # Backward yank; failed find leaves it set.
+        marrow.send(b"`]")
+        status(marrow, name, "3:2", dirty=True)
+        for keys, landing in [(b"3G0yH`[", "1:1"), (b"5G0yM`[", "3:1"),
+                              (b"2G0y2L`]", "4:1")]:
+            marrow.send(keys)
+            status(marrow, name, landing, dirty=True)
+
+        since = len(marrow.output)
+        marrow.send(b'5G0"+y$')
+        marrow.wait(lambda: b"\x1b]5522;type=wdata\x1b\\" in marrow.output[since:],
+                    "clipboard write on the PTY (not terminal acceptance)")
+        marrow.send(b"`]")
+        status(marrow, name, "5:4", dirty=True)
+        marrow.send(b">p")  # The edit's row, not the yank's, is shifted.
+        marrow.see("  zxro")
+        status(marrow, name, "1:1", dirty=True)
+        marrow.send(b"uu")
+        status(marrow, name, "1:2")
+        marrow.send(b"\x1b[114;5u")
+        status(marrow, name, "1:2", dirty=True)
+        marrow.send(b"u")
+        status(marrow, name, "1:2")
+        quit_clean(marrow)
+    assert path.read_bytes() == original
+
+
 def restore_and_missing(binary, root):
     a = root / "alpha.txt"
     b = root / "beta.txt"
@@ -257,7 +303,8 @@ def main():
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="marrow-navigation-") as temp:
-        for case in (trail_in_each_split, marks_and_edits, restore_and_missing, launch_options, malformed_state):
+        for case in (trail_in_each_split, marks_and_edits, yank_operation_marks,
+                     restore_and_missing, launch_options, malformed_state):
             root = Path(temp) / case.__name__
             root.mkdir()
             env = {f"XDG_{key}_HOME": str(root / key.lower()) for key in ("CONFIG", "STATE", "CACHE", "DATA")}

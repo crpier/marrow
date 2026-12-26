@@ -1,0 +1,96 @@
+namespace marrow.editing
+
+priv fn python_definitions(syntax: StructuralSyntax, text: str, classes: bool) -> Option<Definitions> {
+    let name = if classes { "class_definition" } else { "function_definition" }
+    let pattern = "($name body: (block) @body) @item"
+    let .Some(query) = move syntax.query("$pattern\n(decorated_definition definition: $pattern) @outer") else { return .None }
+    let cursor = syntax.cursor(0, text.len())
+    let defs = Definitions {}
+    let positions: Map<u32, u64> = Map.new()
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return .None }
+        let caps = tree_sitter.query_cursor_captures(cursor, hit)
+        if caps.len() != 2 && caps.len() != 3 { return .None }
+        let owner = caps[0].node
+        let node = caps[caps.len() - 2].node
+        let body = caps[caps.len() - 1].node
+        let outer = syntax.checked(text, owner)?
+        let inside = syntax.checked(text, body)?
+        if !structural_name(syntax, body, "block") || inside.start <= outer.start || inside.end > outer.end { return .None }
+        let item = Definition { node, body, owner, outer }
+        if positions.lookup(node.id) is .Some(i) {
+            if owner.id != node.id { defs.items[i] = item }
+        } else {
+            let _ = positions.insert(node.id, defs.items.len())
+            defs.items.push(item)
+        }
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { .None } else { .Some(move defs) }
+}
+
+priv fn python_doc_content(text: str, literal: Span) -> Option<Span> {
+    let start = literal.start
+    if std.text.ascii_lower(text.byte(start)) is 'r' | 'u' { start += 1 }
+    if start >= literal.end || !python_quote(text.byte(start)) { return .None }
+    let width = if literal.end - start >= 6 && text.byte(start + 1) == text.byte(start) &&
+        text.byte(start + 2) == text.byte(start) { 3u64 } else { 1u64 }
+    let end = literal.end - width
+    start += width
+    let row = line_start(text, end)
+    if row > start {
+        if structural_space(text[start..line_end(text, start)]) { start = line_after(text, start) }
+        if structural_space(text[row..end]) {
+            end = row - 1
+            if end > 0 && text.byte(end - 1) == '\r' { end -= 1 }
+        }
+    }
+    if start > end { .None } else { .Some(Span { start, end }) }
+}
+
+priv fn python_docstring(syntax: StructuralSyntax, text: str, at: u64, around: bool) -> Option<Span> {
+    let .Some(query) = move syntax.query("(string) @literal") else { return .None }
+    let cursor = syntax.cursor(at, at + 1)
+    let hit = syntax.next(mut cursor, query)?
+    let caps = tree_sitter.query_cursor_captures(cursor, hit)
+    if caps.len() != 1 { return .None }
+    let node = caps[0].node
+    let literal = syntax.checked(text, node)?
+    if !structural_contains(literal, at) { return .None }
+    let content = python_doc_content(text, literal)?
+    let selected = if around { literal } else { content }
+    let parent = swap_parent(syntax, node)?
+    if structural_name(syntax, parent, "concatenated_string") {
+        if !around { return .None }
+        let .Some(parts) = move swap_children(syntax, parent) else { return .None }
+        for part in parts {
+            if swap_comment(syntax, part) { continue }
+            if !structural_name(syntax, part, "string") || python_doc_content(text, syntax.checked(text, part)?).is_none() {
+                return .None
+            }
+        }
+        selected = syntax.checked(text, parent)?
+        node = parent
+        parent = swap_parent(syntax, node)?
+    }
+    loop {
+        let statement = structural_name(syntax, parent, "expression_statement")
+        if !statement && !structural_name(syntax, parent, "parenthesized_expression") { return .None }
+        let .Some(children) = move swap_children(syntax, parent) else { return .None }
+        for child in children {
+            if child.id != node.id && !swap_comment(syntax, child) { return .None }
+        }
+        node = parent
+        parent = swap_parent(syntax, node)?
+        if statement { break }
+    }
+    if structural_name(syntax, parent, "block") {
+        let owner = swap_parent(syntax, parent)?
+        if !structural_name(syntax, owner, "function_definition") && !structural_name(syntax, owner, "class_definition") { return .None }
+    } else if !structural_name(syntax, parent, "module") { return .None }
+    let .Some(children) = move swap_children(syntax, parent) else { return .None }
+    for child in children {
+        if swap_comment(syntax, child) { continue }
+        return if child.id == node.id { .Some(selected) } else { .None }
+    }
+    .None
+}

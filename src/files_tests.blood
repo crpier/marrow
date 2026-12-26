@@ -208,6 +208,72 @@ test "a prepared open refuses a newly aliased parent even for the same inode" {
     }
 }
 
+test "checked worker captures retain the same backing identity and bytes as a normal open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-worker-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note")?
+        let text = "before\r\nα"
+        fixture(path, text)?
+        let observed = std.sys.Fs.stat(path)?
+        let source = checked_source(path, observed)?
+        let saved = source.capture(text.clone())?
+        let (baseline, checked) = capture_baseline(path, text.clone())?
+        let opened = open(path)?
+        assert opened.parent.is_some()
+        for file in [move saved, move baseline] {
+            assert file.parent == opened.parent && file.identity == opened.identity
+            assert file.has_baseline() && file.path() == path && file.text() == text
+        }
+        assert checked == observed
+        let mismatch = try capture_baseline(path, "not the baseline")
+        assert mismatch is .Err(e) && e.message().contains("Disk changed")
+    }
+}
+
+test "checked worker capture rejects stale leaf metadata before and after the read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-worker-leaf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note")?
+        let moved = dir.join("moved")?
+        fixture(path, "original")?
+        let observed = std.sys.Fs.stat(path)?
+        let source = checked_source(path, observed)?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(moved))?
+        std.sys.Fs.symlink("moved", path)?
+        let stale = try checked_source(path, observed)
+        assert stale is .Err(e) && e.message().contains("File changed")
+        let changed = try source.capture("original")
+        assert changed is .Err(e) && e.message().contains("File changed")
+        assert std.sys.Fs.read_text(moved)? == "original"
+    }
+}
+
+test "checked worker capture refuses a swapped parent even with identical leaf metadata" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-worker-parent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let parent = dir.join("parent")?
+        let replacement = dir.join("replacement")?
+        let retired = dir.join("retired")?
+        let path = dir.join("parent/note")?
+        let alias = dir.join("replacement/note")?
+        std.sys.Fs.create_dir_mode(parent, 0o700u32)?
+        std.sys.Fs.create_dir_mode(replacement, 0o700u32)?
+        fixture(path, "original")?
+        // Both parents already contain the same inode when the read starts.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        let observed = std.sys.Fs.stat(path)?
+        let source = checked_source(path, observed)?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(parent), std.path.OsPath.from_str(retired))?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(replacement), std.path.OsPath.from_str(parent))?
+        assert std.sys.Fs.stat(path)? == observed
+        let changed = try source.capture("original")
+        assert changed is .Err(e) && e.message().contains("File directory changed")
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn remember_without_allocation(mut baseline: str, text: str) { remember_baseline(mut baseline, text) }
 
@@ -513,5 +579,93 @@ test "a destination created immediately before exclusive publish is never clobbe
         assert f.path().is_empty() && f.text().is_empty()
         assert std.sys.Fs.read_text(path)? == "another writer won"
         assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+priv fn recreate_message(mut f: File, text: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    try { f.recreate(text)?; "" } catch { e => e.message() }
+}
+
+priv layer MoveParentOnFlush(move parent: str, move moved: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(parent), std.path.OsPath.from_str(moved))?
+        std.sys.Fs.create_dir(parent)?
+    }
+    ..
+}
+
+test "recreate refuses unused and dangling names, and never clobbers a file created during flush" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-recreate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        let never = open(path)?
+        assert recreate_message(mut never, "draft").contains("previously existing")
+        fixture(path, "before")?
+        let file = open(path)?
+        assert recreate_message(mut file, "draft").contains("already exists")
+        std.sys.Fs.remove(path)?
+        std.os.symlink("missing", path)?
+        assert recreate_message(mut file, "draft").contains("already exists")
+        assert std.sys.Fs.stat(path)?.kind == .Symlink
+        std.sys.Fs.remove(path)?
+        let flush = provide { FailStageFlush } { recreate_message(mut file, "draft") }
+        assert flush.contains("Permission denied") && std.sys.Fs.list(dir.path())?.is_empty()
+        let won = provide { ExternalWriteAfterStaging(move path.clone()) } { recreate_message(mut file, "draft") }
+        assert won.contains("already exists") && file.text() == "before"
+        assert std.sys.Fs.read_text(path)? == "external edit while staging" && std.sys.Fs.list(dir.path())?.len() == 1
+        std.sys.Fs.remove(path)?
+        assert recreate_message(mut file, "draft\r\nα").is_empty()
+        assert file.text() == "draft\r\nα" && std.sys.Fs.read_text(path)? == "draft\r\nα"
+    }
+}
+
+test "recreate refuses a replaced parent during flush and removes its anchored staging file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-recreate-parent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let parent = dir.join("parent")?
+        let moved = dir.join("moved")?
+        std.sys.Fs.create_dir(parent)?
+        let path = std.path.join(parent, "file")
+        fixture(path, "before")?
+        let file = open(path)?
+        std.sys.Fs.remove(path)?
+        // Bypass the initial state by moving the directory after the stage
+        // has been written, just before publication's identity check.
+        let refused = provide { MoveParentOnFlush(move parent.clone(), move moved.clone()) } {
+            recreate_message(mut file, "draft")
+        }
+        assert refused.contains("directory changed") && file.text() == "before"
+        assert std.sys.Fs.list(parent)?.is_empty() && std.sys.Fs.list(moved)?.is_empty()
+        assert recreate_message(mut file, "draft").contains("directory changed")
+    }
+}
+
+test "disk comparison bounds both reported and read bytes and refuses malformed UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-compare-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original")?
+        fixture(path, "before")?
+        let file = open(path)?
+        fixture(path, [0xffu8])?
+        let invalid = try { let _ = DiskTarget.read(file.disk_target())?; "" } catch { e => e.message() }
+        assert invalid.contains("UTF-8")
+        let within = "x".repeat(REVIEW_BYTES)
+        fixture(path, within)?
+        let snapshot = DiskTarget.read(file.disk_target())?
+        assert snapshot.text.len() == REVIEW_BYTES
+        fixture(path, "$within!")?
+        let large = try { let _ = DiskTarget.read(file.disk_target())?; "" } catch { e => e.message() }
+        assert large.contains("4 MiB")
+        let .Some(changed) = DiskTarget.changed(file.disk_target(), file.observed)? else { assert false; return }
+        assert changed.text.len() == REVIEW_BYTES + 1
+        assert DiskTarget.changed(file.disk_target(), .Some(changed.observed()))?.is_none()
+        let underreported = provide { ReadSizeHint(0) } {
+            try { let _ = DiskTarget.read(file.disk_target())?; "" } catch { e => e.message() }
+        }
+        assert underreported.contains("4 MiB")
     }
 }

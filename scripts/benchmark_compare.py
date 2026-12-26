@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit a paired benchmark.py, benchmark_workflows.py, or benchmark_files.py v1 JSON report.
+"""Audit paired benchmark.py, benchmark_workflows.py, or benchmark_files.py JSON reports.
 
 Usage: python3 scripts/benchmark_compare.py RESULTS.json [--min-repeats 5] [--min-margin 5]
 Requires Python 3.10+ and no third-party dependencies.
@@ -88,15 +88,17 @@ def validate_run(run, saved_bytes, key_count, operations, batch):
     return validate_rss(run, RSS_CHECKPOINTS)
 
 
-def validate_rss(run, keys, *, through_save=False):
+def validate_rss(run, keys, *, file_schema=None):
     checkpoints = run["vmhwm_samples_kib"]
     require(isinstance(checkpoints, dict), "vmhwm_samples_kib must be an object")
     observed = [checkpoints[key] for key in keys if checkpoints[key] is not None]
     peak = run["peak_rss_kib"]
     require(all(map(positive_int, observed)), "peak_rss_kib requires positive integer VmHWM samples")
-    expected = checkpoints["after_save"] if through_save else max(observed, default=None)
+    expected = checkpoints["after_save"] if file_schema == 1 else max(observed, default=None)
+    if file_schema == 2 and len(observed) != len(keys):
+        expected = None
     require((peak is None or positive_int(peak)) and peak == expected, "peak_rss_kib disagrees with VmHWM samples")
-    if through_save:
+    if file_schema == 1:
         require(observed == sorted(observed), "VmHWM samples must not decrease within the same process")
     # An observed peak does not substitute for missing checkpoints.
     return run if len(observed) == len(keys) else (run | {"peak_rss_kib": None})
@@ -146,13 +148,13 @@ def validate_workflow_digest(undo, digests):
             "after_undo_save_sha256 must differ between restored and no-op results")
 
 
-def validate_file_run(run, size):
+def validate_file_run(run, size, schema):
     validate_saved_run(run, size, "key_latency_ms")
     if "cpu_user_ms" in run or "cpu_system_ms" in run:
         parts = (run["cpu_user_ms"], run["cpu_system_ms"])
         require(all(type(part) in (int, float) and isfinite(part) and part >= 0 for part in parts)
                 and isclose(run["cpu_total_ms"], sum(parts)), "cpu_total_ms disagrees with user/system CPU times")
-    checked = validate_rss(run, FILES_RSS_CHECKPOINTS, through_save=True)
+    checked = validate_rss(run, FILES_RSS_CHECKPOINTS, file_schema=schema)
     undo = run["reopened_undo"]
     # One same-size replacement: a no-op and a restore have identical lengths.
     # Rely on the producer's exact-byte verification, not the byte count alone.
@@ -169,7 +171,7 @@ def validate_file_run(run, size):
     return checked | {"reopen_startup_ms": undo["reopen_startup_ms"]}
 
 
-def paired_file_runs(case, repeats):
+def paired_file_runs(case, repeats, schema):
     require((WORKFLOW_CASE_FIELDS | EDIT_CASE_FIELDS).isdisjoint(case),
             "basic or workflow edit metadata conflicts with a large-file report")
     validate_basename(case, "file")
@@ -178,7 +180,7 @@ def paired_file_runs(case, repeats):
     initial, saved = case["initial_sha256"], case["saved_sha256"]
     require(sha256_string(initial), "invalid initial_sha256")
     require(sha256_string(saved) and saved != initial, "saved_sha256 must be valid and differ from initial_sha256")
-    return pair_runs(case, repeats, lambda run: validate_file_run(run, size))
+    return pair_runs(case, repeats, lambda run: validate_file_run(run, size, schema))
 
 
 def paired_edit_runs(case, repeats, workflow):
@@ -238,7 +240,7 @@ def pair_runs(case, repeats, check):
 
 def report_kind(report):
     require(isinstance(report, dict), "report must be an object")
-    # All three producers use version 1; only benchmark_files.py declares a workload object.
+    # Only benchmark_files.py declares a workload object.
     workflow = not WORKFLOW_REPORT_FIELDS.isdisjoint(report)
     if "workload" in report:
         require(not workflow, "workflow metadata conflicts with a large-file report")
@@ -258,7 +260,11 @@ def report_kind(report):
 
 def validated_cases(report, min_repeats, kind):
     schema, warmups, repeats = report["schema_version"], report["warmups_per_case_per_binary"], report["repeats"]
-    require(positive_int(schema) and schema == 1, "expected benchmark schema_version 1")
+    require(positive_int(schema) and (schema == 1 or (schema == 2 and kind == "files")),
+            "expected benchmark schema_version 1 or large-file schema_version 2")
+    if schema == 2:
+        require(report["workload"]["rss_scope"] == "maximum sampled Linux VmHWM through saved frame; null if incomplete",
+                "invalid workload.rss_scope for schema_version 2")
     require(positive_int(warmups) and warmups == 1, "expected one warmup per case and binary")
     require(positive_int(repeats) and repeats >= min_repeats, f"need at least {min_repeats} measured repeats")
     binaries = report["binaries"]
@@ -273,7 +279,7 @@ def validated_cases(report, min_repeats, kind):
         require(name.isprintable(), "invalid workload name")
         try:
             require(isinstance(case, dict), "workload must be an object")
-            pairs = (paired_file_runs(case, repeats) if kind == "files"
+            pairs = (paired_file_runs(case, repeats, schema) if kind == "files"
                      else paired_edit_runs(case, repeats, kind == "workflow"))
         except (ValueError, KeyError, OverflowError) as error:
             raise ValueError(f"{name}: {error}") from error
@@ -370,6 +376,13 @@ def audit(report, min_repeats, margin):
         if files:
             lines += ["", f"{heading}, {case['file']}",
                       f"  Verified size after initial and reopened saves: {case['size_bytes']} bytes per run."]
+            if report["schema_version"] == 2:
+                drops = dict.fromkeys(EDITORS, 0)
+                for run in case["runs"]:
+                    samples = [run["vmhwm_samples_kib"][key] for key in FILES_RSS_CHECKPOINTS]
+                    if None not in samples and samples != sorted(samples):
+                        drops[run["editor"]] += 1
+                lines.append(f"  Maximum sampled VmHWM; decreases including warmups: Rust {drops['rust']}, Blood {drops['blood']}.")
         else:
             lines += ["", f"{heading}, {case['initial_bytes']} initial bytes, "
                       f"{case['edit_operations']} edits, batch {case['batch_size']}"]

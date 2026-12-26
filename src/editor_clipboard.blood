@@ -97,12 +97,12 @@ pub fn Editor.clipboard_command(mut e: Editor, command: str) -> bool {
                 e.clipboard.notice = .Some("Unnamed register is empty")
                 return true
             }
-            e.send_clipboard_text(value.text, .Copy)
+            let _ = e.send_clipboard_text(value.text, .Copy)
         },
         "retrycut" => {
             if e.clipboard.last_cut is .Some(value) {
                 let text = value.text.clone()
-                e.send_clipboard_text(text, .Cut)
+                let _ = e.send_clipboard_text(text, .Cut)
             } else { e.clipboard.notice = .Some("No clipboard cut to retry") }
         },
         "putcut" => {
@@ -182,16 +182,24 @@ priv fn Editor.queue_clipboard(mut e: Editor, job: ClipboardJob, move action: ma
     e.clipboard.outgoing = .Some(marrow.clipboard.Request { id, action: move action })
 }
 
-priv fn Editor.send_clipboard_text(mut e: Editor, text: str, job: ClipboardJob) {
-    if move e.prepare_clipboard_copy(text) is .Some(wire) {
-        e.queue_clipboard(job, .WriteOsc5522(move wire))
-    }
+priv fn Editor.send_clipboard_text(mut e: Editor, text: str, job: ClipboardJob) -> bool {
+    let .Some(wire) = move e.prepare_clipboard_copy(text) else { return false }
+    e.queue_clipboard(job, .WriteOsc5522(move wire))
+    true
 }
 
-fn Editor.store_yank(mut e: Editor, slot: u8, move value: Register) {
+fn Editor.store_yank(mut e: Editor, slot: u8, move value: Register, endpoints: YankEndpoints, move shape: YankRegion) {
+    if value.text.is_empty() { return }
+    let request: Option<u64> = .None
     if slot == CLIPBOARD {
-        if !value.text.is_empty() { e.send_clipboard_text(value.text, .Copy) }
+        let id = e.clipboard.next
+        if !e.send_clipboard_text(value.text, .Copy) { return }
+        request = .Some(id)
     } else { e.store_register(slot, move value, true) }
+    let feedback: Option<YankFeedback> = if slot != BLACK_HOLE && e.macros.stack.is_empty() {
+        .Some(YankFeedback { shape: move shape, request })
+    } else { .None }
+    e.key_yank = .Some(KeyYank { endpoints, generation: e.text_revision, feedback: move feedback })
 }
 
 fn Editor.prepare_clipboard_cut(mut e: Editor, operator: Operator, value: Register) -> Option<str> {

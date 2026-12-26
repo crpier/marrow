@@ -1,7 +1,7 @@
 namespace marrow.editing
 
 enum SurroundInput {
-    Word, Delete, Old, New(Delimiter), Visual, Rejected,
+    Word, Delete, Old, New(Delimiter), Visual { allow_count: bool }, Rejected,
     Target { motion: Motion, preview: SelectedSpan },
 }
 
@@ -49,15 +49,19 @@ fn Editor.finish_surround(mut e: Editor, move pending: Pending, symbol: str) -> 
         .Old => return e.begin_surround(move pending, .New(delimiter), symbol),
         .New(old) => .Change { old, replacement: .Some(delimiter) },
         .Target { motion, .. } => .Target { motion: move motion, delimiter },
-        .Visual => return e.visual_edit(.Surround(delimiter), count, UNNAMED),
+        .Visual { allow_count } => {
+            // The gs spelling still rejects counts above one with a selection.
+            if !allow_count && count > 1 && count <= MAX_COUNT { e.fail_macro(.Refused); return true }
+            return e.visual_edit(.Surround(delimiter), count, UNNAMED)
+        },
         .Rejected => return true,
     }
     e.run_edit(.Surround(move surround), count)
 }
 
-fn Editor.surround_target_span(e: Editor, motion: Motion, count: u64) -> Option<SelectedSpan> {
-    let text = e.storage
+fn Editor.surround_target_span(mut e: Editor, motion: Motion, count: u64) -> Option<SelectedSpan> {
     let .Some(span) = e.operator_target(.Yank, motion, count) else { return .None }
+    let text = e.storage
     if span.linewise {
         let last = if span.end > span.start && text.at_line_start(span.end) { span.end - 1 } else { span.end }
         let start = text.nonblank(span.start, text.row_end(span.start))

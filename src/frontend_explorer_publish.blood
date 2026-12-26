@@ -21,8 +21,11 @@ fn Session.pump_explorer(mut s: Session, t: TerminalUi, work: std.sync.Channel<E
                     let result = reply.outcome?
                     let again = s.publish_explorer(intent, move result, now)?
                     if again { s.explorer.pending = .Some(intent) }
-                } catch { e => if !intent.passive() { s.notify(e.message, now) } }
-            } else if !intent.passive() { s.notify("Explorer request no longer matches the focused window", now) }
+                    else if intent.action is .Show { left } && s.explorer.index(s.active.id).is_some() {
+                        s.coaching.finish(if left { .ExploreLeft } else { .ExploreHere }, now)
+                    }
+                } catch { e => if !intent.passive() { s.report_notice(e.message, "Explorer operation failed", now) } }
+            } else if !intent.passive() { s.recall_notice("Explorer request no longer matches the focused window", now) }
             changed = true
         }
     }
@@ -265,8 +268,8 @@ fn Session.finish_explorer_apply(mut s: Session, intent: ExplorerIntent, move re
         let list = explorer_listing(move entries, mut expanded, "", tree.git)
         list.carry_draft(tree.list, edits)
         s.install_explorer_projection(i, move list, edits)
-        if result.failure.is_empty() && missing { s.notify("Applied $count Explorer operation(s); :e to refresh", now); return }
+        if result.failure.is_empty() && missing { s.recall_notice("Applied $count Explorer operation(s); :e to refresh", now); return }
     }
-    if result.failure.is_empty() { s.notify("Applied $count Explorer operation(s)", now) }
-    else { s.notify("Applied $count; remaining plan kept · ${result.failure}", now) }
+    if result.failure.is_empty() { s.recall_notice("Applied $count Explorer operation(s)", now) }
+    else { s.report_notice("Applied $count; remaining plan kept · ${result.failure}", "Applied $count; remaining Explorer plan kept", now) }
 }

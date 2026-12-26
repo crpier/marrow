@@ -1,0 +1,68 @@
+namespace marrow.navigation
+
+test "explorations retain only unique matching changes with the same side" {
+    let a = ReviewVisit { display: 0, removed: true, digest: std.crypto.sha256("removed") }
+    let b = ReviewVisit { display: 1, removed: false, digest: std.crypto.sha256("added") }
+    let old = ExploredFile { path: "/checkout/a", digest: [0; 32], rows: [a, b], lines: [1, 1], seen: 2 }
+    let next = ExploredFile { path: "/checkout/a", digest: [1; 32],
+        rows: [ReviewVisit { display: 4, ..a }, ReviewVisit { display: 5, ..b }, ReviewVisit { display: 6, ..b },
+            ReviewVisit { display: 7, removed: false, digest: a.digest }], lines: [0, 0, 0, 0] }
+    next.inherit(old)
+    assert next.lines == [1u8, 0, 0, 0] && next.seen == 1
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-review-visits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let book = Explorations.load(state)?
+        book.sets.push(Exploration { root: "/checkout", review: "Staged", files: [next.clone()] })
+        book.dirty = true
+        assert book.save(state)?
+        let saved = Explorations.load(state)?
+        assert saved.sets[0].review == "Staged" && saved.sets[0].files[0].rows == next.rows
+        assert saved.sets[0].status() == "1/1 files · 1/4 changes"
+    }
+}
+
+test "explorations preserve unaffected lines around a changed source row" {
+    let file = ExploredFile { path: "/work/a.txt", digest: [0; 32], lines: [1, 1, 1, 1], seen: 4 }
+    file.splice(1, 0, 1, 5)
+    assert file.seen == 3 && file.lines == [1u8, 0, 0, 1, 1]
+    file.splice(1, 1, 0, 4)
+    assert file.seen == 3 && file.lines == [1u8, 0, 1, 1]
+    file.splice(3, 0, 0, 4)
+    assert file.seen == 2 && file.lines == [1u8, 0, 1, 0]
+    file.splice(0, 4, 0, 0)
+    assert file.seen == 0 && file.lines.is_empty()
+}
+
+test "explorations save only visit flags and reject conflicting writers and invalid snapshots" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-explorations")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("state")?
+        let a = Explorations.load(state)?
+        let b = Explorations.load(state)?
+        let file = ExploredFile { path: "/work/a.txt", digest: std.crypto.sha256("private example"), lines: [0, 0, 0, 0, 0] }
+        assert file.mark(1, 4, true)
+        assert !file.mark(1, 3, true)
+        assert file.seen == 3 && file.next(1, false) == .Some(4) && file.next(4, true) == .Some(0)
+        a.sets.push(Exploration { files: [move file] })
+        a.dirty = true
+        assert a.save(state)?
+        b.dirty = true
+        assert !b.save(state)?
+        let saved = Explorations.load(state)?
+        assert saved.sets[0].status() == "1/1 files · 3/5 lines"
+        assert saved.sets[0].files[0].mark(0, 5, false)
+        assert saved.sets[0].status() == "0/1 files · 0/5 lines"
+        let (_, dir) = exploration_dirs(state)?
+        let path = std.path.join(dir, "state.bin")
+        assert std.sys.Fs.stat(path)?.mode & 0o777u16 == 0o600u16
+        std.sys.write_text(path, "bad")?
+        let invalid: Option<Explorations> = try Explorations.load(state)
+        assert invalid.is_none()
+        saved.dirty = true
+        assert !saved.save(state)?
+        assert std.sys.Fs.read_text(path)? == "bad"
+    }
+}

@@ -74,10 +74,18 @@ fn Editor.rewrite_rows(mut e: Editor, rows: Vec<Rewrite>, caret: u64) -> bool {
 }
 
 fn BlockSelection.capture(block: BlockSelection, text: marrow.text_store.Text) -> Register {
+    let spans: Vec<SelectedSpan> = []
+    block.capture_rows(text, false, mut spans)
+}
+
+priv fn BlockSelection.capture_rows(block: BlockSelection, text: marrow.text_store.Text,
+    record_spans: bool, mut spans: Vec<SelectedSpan>) -> Register
+{
     let value = ""
     let row = block.top
     loop {
         let selected = block.row(text, row)
+        if record_spans && selected.span.start < selected.span.end { spans.push(selected.span) }
         let column = selected.column
         let at = selected.span.start
         while at < selected.span.end {
@@ -110,10 +118,13 @@ fn Editor.run_block(mut e: Editor, action: VisualAction, block: BlockSelection, 
         }
     }
     if action is .Operate(.Yank) {
-        let value = block.capture(text)
+        let spans: Vec<SelectedSpan> = []
+        let value = block.capture_rows(text, slot != BLACK_HOLE && e.macros.stack.is_empty(), mut spans)
+        let bottom = block.row(text, block.bottom).span
+        let last = yank_endpoints(text, bottom.start, bottom.end).last
         e.end_visual()
         e.move_to(first)
-        e.store_yank(slot, move value)
+        e.store_yank(slot, move value, YankEndpoints { first, last }, .Block(move spans))
         return false
     }
     if action is .Put(preserve) { return e.replace_block(block, preserve, slot, count) }

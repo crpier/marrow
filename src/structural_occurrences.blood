@@ -1,0 +1,104 @@
+namespace marrow.editing
+
+@derive(Copy, Eq, Hash)
+struct OccurrenceIdentifier { start: u64, end: u64 }
+
+// Capture exact identifiers and veto ambiguous roles. A specifier's local
+// side is only safe with an explicit alias, and a re-export has no local side.
+// This query does not resolve bindings: only the server can supply a reference.
+priv const JS_OCCURRENCE_ROLES: str = "[(identifier) (property_identifier) (private_property_identifier)] @identifier
+[(shorthand_property_identifier) (shorthand_property_identifier_pattern)] @blocked
+(import_specifier [(identifier) (string)] @specifier)
+(import_specifier alias: (identifier) @local)
+(export_specifier [(identifier) (string)] @specifier)
+(export_specifier name: (identifier) @local alias: (_))
+(export_statement (export_clause (export_specifier [(identifier) (string)] @blocked)) source: (_))
+(namespace_export (identifier) @blocked)"
+
+// Keep exact names, but never names in macro/attribute token trees, Rust
+// shorthand initializers or partial names inside quoted lifetimes/labels.
+// A shorthand pattern has its own node kind and isn't in the allowlist.
+priv const RUST_OCCURRENCE_ROLES: str = "[(identifier) (field_identifier) (type_identifier) (self)] @identifier
+[(token_tree) (token_tree_pattern) (shorthand_field_initializer) (lifetime) (label)] @blocked"
+
+fn occurrence_identifiers(text: str, kind: FileKind) -> Option<Set<OccurrenceIdentifier>> {
+    match kind {
+        .JavaScript | .TypeScript | .Tsx => javascript_occurrence_identifiers(text, kind),
+        .Rust => filtered_identifiers(text, kind, RUST_OCCURRENCE_ROLES),
+        .Python => filtered_identifiers(text, kind, "(identifier) @identifier\n(aliased_import name: (_) @blocked)"),
+        _ => .None,
+    }
+}
+
+priv fn filtered_identifiers(text: str, kind: FileKind, pattern: str) -> Option<Set<OccurrenceIdentifier>> {
+    let .Some(syntax) = move structural_parse(text, 0, kind) else { return .None }
+    let .Some(query) = move syntax.query(pattern) else { return .None }
+    let cursor = syntax.cursor(0, text.len())
+    let identifiers: Vec<OccurrenceIdentifier> = []
+    let blocked: Vec<OccurrenceIdentifier> = []
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return .None }
+        for capture in tree_sitter.query_cursor_captures(cursor, hit) {
+            let .Some(span) = syntax.checked(text, capture.node) else { return .None }
+            let ident = OccurrenceIdentifier { start: span.start, end: span.end }
+            let plain: [u8] = "identifier"
+            if tree_sitter.query_capture_name(query, capture.capture) == plain { identifiers.push(ident) }
+            else { blocked.push(ident) }
+        }
+    }
+    if syntax.expired() || tree_sitter.query_cursor_did_exceed_match_limit(cursor) { return .None }
+    // Merge the ordered starts, keeping the maximum blocked end across
+    // nested trees. A node starting anywhere inside an opaque range is unsafe.
+    identifiers.sort_by(|a, b| a.start.cmp(b.start))
+    blocked.sort_by(|a, b| a.start.cmp(b.start))
+    let accepted: Set<OccurrenceIdentifier> = Set.new()
+    let i = 0u64
+    let blocked_end = 0u64
+    for ident in identifiers {
+        while i < blocked.len() && blocked[i].start <= ident.start {
+            blocked_end = std.num.max(blocked_end, blocked[i].end)
+            i += 1
+        }
+        if ident.start >= blocked_end { let _ = accepted.insert(ident) }
+    }
+    if syntax.expired() { return .None }
+    .Some(move accepted)
+}
+
+priv const IDENTIFIER: u8 = 1
+priv const SPECIFIER: u8 = 2
+priv const LOCAL_SIDE: u8 = 4
+priv const BLOCKED: u8 = 8
+
+priv fn javascript_occurrence_identifiers(text: str, kind: FileKind) -> Option<Set<OccurrenceIdentifier>> {
+    let .Some(syntax) = move structural_parse(text, 0, kind) else { return .None }
+    let pattern = if kind is .JavaScript { JS_OCCURRENCE_ROLES }
+        else { "${JS_OCCURRENCE_ROLES}\n(type_identifier) @identifier" }
+    let .Some(query) = move syntax.query(pattern) else { return .None }
+    let cursor = syntax.cursor(0, text.len())
+    let roles: Map<OccurrenceIdentifier, u8> = Map.new()
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return .None }
+        for capture in tree_sitter.query_cursor_captures(cursor, hit) {
+            let .Some(span) = structural_checked_node(text, capture.node) else { return .None }
+            let ident = OccurrenceIdentifier { start: span.start, end: span.end }
+            let name = tree_sitter.query_capture_name(query, capture.capture)
+            let plain: [u8] = "identifier"
+            let specifier: [u8] = "specifier"
+            let local: [u8] = "local"
+            let flag = if name == plain { IDENTIFIER } else if name == specifier { SPECIFIER }
+                else if name == local { LOCAL_SIDE } else { BLOCKED }
+            roles.insert(ident, (roles.get_cloned(ident) ?? 0u8) | flag)
+        }
+    }
+    if syntax.expired() || tree_sitter.query_cursor_did_exceed_match_limit(cursor) { return .None }
+    let accepted: Set<OccurrenceIdentifier> = Set.new()
+    for ident in roles.keys() {
+        let flags = roles.get_cloned(ident) ?? 0u8
+        if (flags & (IDENTIFIER | BLOCKED)) == IDENTIFIER &&
+            ((flags & SPECIFIER) == 0u8 || (flags & LOCAL_SIDE) != 0u8) {
+            let _ = accepted.insert(ident)
+        }
+    }
+    .Some(move accepted)
+}

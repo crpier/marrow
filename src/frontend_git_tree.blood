@@ -1,0 +1,83 @@
+namespace marrow.frontend
+
+// Keep file jumps and rename baselines independent of what is expanded.
+// Directory keys include their trailing slash, so a deleted file and its
+// replacement directory can be selected independently.
+struct ChangesTree {
+    prefix: str,
+    files: Vec<marrow.git.ReviewPath>,
+    expanded: Map<str, bool> = Map.new(),
+}
+
+fn changes_tree(move root: str, move files: Vec<marrow.git.ReviewPath>, current: str) -> DiffList {
+    let tree = ChangesTree { prefix: repo_prefix(root), files: move files }
+    let list = DiffList { paths: [], visible: true, tree: .Some(move tree) }
+    list.reveal(current)
+    list.select_path(current)
+    move list
+}
+
+fn DiffList.files(list: DiffList) -> [marrow.git.ReviewPath] from { list } {
+    if list.tree is .Some(tree) { tree.files.view_of() } else { list.paths.view_of() }
+}
+
+fn DiffList.file_index(list: DiffList, path: str) -> Option<u64> {
+    let files = list.files()
+    let at = path_lower_bound(files, path)
+    if at < files.len && files[at].path == path { .Some(at) } else { .None }
+}
+
+fn DiffList.reveal(mut list: DiffList, path: str) {
+    let .Some(tree) = list.tree.take() else { return }
+    let at = tree.prefix.len()
+    while at < path.len() {
+        let slash = std.bytes.find_byte(path, at, path.len(), '/')
+        if slash == path.len() { break }
+        let directory: view str = path[0..slash + 1]
+        let _ = tree.expanded.insert(directory.to_owned(), true)
+        at = slash + 1
+    }
+    list.tree = .Some(move tree)
+    list.rebuild_tree()
+}
+
+fn DiffList.toggle_directory(mut list: DiffList, path: str) {
+    let .Some(tree) = list.tree.take() else { return }
+    if tree.expanded.remove(path).is_none() { let _ = tree.expanded.insert(path.clone(), true) }
+    list.tree = .Some(move tree)
+    list.rebuild_tree()
+    list.select_path(path)
+}
+
+fn DiffList.rebuild_tree(mut list: DiffList) {
+    let .Some(tree) = list.tree else { return }
+    let visible: Vec<marrow.git.ReviewPath> = []
+    let previous = ""
+    for file in tree.files {
+        let path = file.path
+        let at = tree.prefix.len()
+        let depth = 0u64
+        loop {
+            let slash = std.bytes.find_byte(path, at, path.len(), '/')
+            let label = marrow.project.path_label(std.path.OsPath.from_str(path[at..slash]))
+            if slash == path.len() {
+                let row = file.clone()
+                row.depth = depth
+                row.label = move label
+                visible.push(move row)
+                break
+            }
+            let dir = path[0..slash + 1]
+            if !previous.starts_with(dir) {
+                visible.push(marrow.git.ReviewPath { path: dir.clone(), label, depth, directory: true })
+            }
+            if !tree.expanded.contains_str(dir) { break }
+            at = slash + 1
+            depth += 1
+        }
+        previous = path.clone()
+    }
+    list.paths = move visible
+    list.reader = .None
+    list.search = marrow.search.SearchView.new()
+}

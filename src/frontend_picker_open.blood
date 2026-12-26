@@ -5,12 +5,25 @@ fn picker_open_error(message: str) -> marrow.picker.Error { marrow.picker.Error 
 fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) needs { std.sys.Fs } {
     let .Some(handoff) = move s.picker.handoff.take() else { return }
     let body = document_body(t)
+    if handoff.intent is .VisitProject(_) {
+        s.begin_project_visit(move handoff, t)
+        return
+    }
+    if handoff.intent is .Open(plan) && s.picker.control.picker().source() is .Some(.Bookmarks(_)) {
+        s.open_bookmark_picker(move handoff, body)
+        return
+    }
     if handoff.intent is .Open(plan) && s.picker.control.picker().source() is .Some(.Quickfix) {
         s.open_quickfix_picker(move handoff, body, now)
         return
     }
+    let terminal_target: Option<marrow.terminals.TerminalId> = if handoff.intent is .Open(plan) { plan.terminal_target() } else { .None }
     let problem = try {
-        if handoff.intent is .Pin(_) | .RemoveQuickfix(_) && (t.jobs.focused().is_some() || !s.completion.focused) {
+        if s.picker.control.picker().source() is .Some(.Buffers) && s.picker.buffers_view is .Some(snapshot) &&
+            (snapshot.owner != t.owner() || !s.completion.focused) {
+            fail picker_open_error("Picker input owner changed; reopen Open Buffers")
+        }
+        if handoff.intent is .Pin(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) && (t.jobs.focused().is_some() || !s.completion.focused) {
             fail picker_open_error("Picker input owner changed")
         }
         let rows = picker_rows(body, s.picker.control, s.picker.path_only())
@@ -18,15 +31,31 @@ fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Cl
             fail picker_open_error("Selection no longer visible or current")
         }
         match handoff.intent {
+            .SwitchBranch(branch) => {
+                if s.git.writing || t.jobs.focused().is_some() || !s.completion.focused { fail picker_open_error("Git or input owner changed") }
+                for id in s.buffers.open_ids() {
+                    if s.buffers.get(id) is .Some(b) && b.dirty() { fail picker_open_error("Save or discard unsaved edits before switching") }
+                }
+                s.git.branch = .Some(branch.clone())
+                s.git.switching = true
+                s.git.writing = true
+            },
+            .VisitProject(_) => fail picker_open_error("Project visits use the input worker"),
             .Open(_) if s.picker.path_only() => fail picker_open_error("Use Ctrl-y to insert a path into the Pi draft"),
-            .Open(plan) => if s.picker.control.picker().source() is .Some(.LanguageLocations(kind)) {
+            .Open(plan) => if terminal_target is .Some(id) {
+                s.open_picked_terminal(mut t, id, plan.mode, now)?
+            } else if s.picker.control.picker().source() is .Some(.LanguageLocations(kind)) {
                 s.open_lsp_pick(kind, plan, body)?
             } else if s.picker.control.picker().source() is .Some(.Diagnostics) {
                 s.open_diagnostic_pick(plan, body)?
             } else if s.picker.control.picker().source() is .Some(.MarkdownHeadings(_)) {
                 s.open_picked_heading(plan, now)?
-            } else { s.open_picked(handoff, plan, body, rows)? },
+            } else { s.open_picked(handoff, plan, body, rows, t.projects)? },
             .InsertPath(path) => s.insert_picked_path(path, t, roam, now)?,
+            .EditBookmark(path, edit) => {
+                s.edit_bookmark(path, edit, rows)?
+                let _ = s.picker.control.keep_open(handoff)
+            },
             .RemoveQuickfix(key) => {
                 s.remove_picked_quickfix(key, rows)?
                 // Removal is an in-place list edit, not picker dismissal.
@@ -39,7 +68,25 @@ fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Cl
         }
         Option<str>.None
     } catch { marrow.picker.Error { message } => .Some(message.clone()) }
-    let _ = s.picker.control.finish(handoff, move problem)
+    let failed = problem.is_some()
+    // Document opens must reveal the document, even when it is already
+    // parked in the destination pane. A split leaves its source terminal alone.
+    if !failed && terminal_target.is_none() && handoff.intent is .Open(plan) {
+        if plan.mode == .Existing { t.projects.hide(s.active.pane) }
+        if plan.mode == .Current && s.picker.buffers_view is .Some(snapshot) && snapshot.owner.id.is_some() &&
+            s.active.pane == handoff.origin.pane {
+            // A bottom-shell origin doesn't own the top pane's overlay.
+            if snapshot.owner.pane.is_none() { t.projects.hide(s.active.pane, .Some(s.active.id)) }
+            t.show_document(.Some(s.active.id))
+        } else if t.jobs.focused().is_some() && t.owner().pane.is_none() {
+            // Moving focus to a document (including a new split) doesn't hide the bottom job.
+            t.show_document()
+        }
+        t.sync_project(mut s)
+    }
+    if s.picker.control.finish(handoff, move problem) && failed {
+        s.reports.messages.remember("Picker could not use the selected results")
+    }
     if !s.picker.active() {
         s.lsp.choices.clear()
         s.lsp.files.clear()
@@ -47,11 +94,23 @@ fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Cl
         s.picker.live = .None
         s.picker.path_from = .None
         s.picker.ids.clear()
+        s.picker.buffers_view = .None
+    }
+}
+
+fn Session.invalidate_terminal_pick(mut s: Session, reason: str) {
+    if s.picker.buffers_view.is_none() { return }
+    s.picker.set_buffer_results_visible(false)
+    if s.picker.handoff is .Some(h) && h.intent is .Open(plan) && plan.terminal_target().is_some() {
+        if move s.picker.handoff.take() is .Some(handoff) {
+            let _ = s.picker.control.finish(handoff, .Some(reason.clone()))
+            s.picker.draining = true
+        }
     }
 }
 
 fn Session.cancel_location_picker_handoff(mut s: Session) {
-    if s.picker.handoff is .Some(h) && (h.intent is .Pin(_) | .RemoveQuickfix(_) ||
+    if s.picker.handoff is .Some(h) && (h.intent is .Pin(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) ||
         s.picker.control.picker().source() is .Some(.Quickfix | .Diagnostics | .LanguageLocations(_))) {
         if move s.picker.handoff.take() is .Some(handoff) {
             let _ = s.picker.control.finish(handoff, .Some("Picker input owner changed"))
@@ -65,13 +124,13 @@ fn picker_open_axis(mode: marrow.picker.OpenMode) -> Option<marrow.layout.Axis> 
 }
 
 fn Session.open_picked(mut s: Session, handoff: marrow.picker_ui.Handoff, plan: marrow.picker.OpenPlan,
-    body: marrow.layout.Area, rows: u64) needs { std.sys.Fs } fails { marrow.picker.Error }
+    body: marrow.layout.Area, rows: u64, terminals: ProjectShells) needs { std.sys.Fs } fails { marrow.picker.Error }
 {
     if plan.mode == .Existing {
         // Focusing an existing view must not read or size-limit its document.
         let targets = plan.targets()
         if targets.len == 1 && targets[0] is .Buffer(id) && s.buffers.get(id).is_some() {
-            s.focus_picked_window(id)?
+            s.focus_picked_window(id, terminals)?
             return
         }
         fail picker_open_error("Buffer is no longer open")
@@ -79,7 +138,7 @@ fn Session.open_picked(mut s: Session, handoff: marrow.picker_ui.Handoff, plan: 
     for target in plan.targets() {
         if target is .Buffer(id) && s.buffers.get(id) is .Some(b) && b.staged_comparison() {
             if plan.mode == .Current && plan.targets().len == 1 && s.picker.control.picker().mark_count() == 0 {
-                s.focus_picked_window(id)?
+                s.focus_picked_window(id, terminals)?
                 return
             }
             fail picker_open_error("Git diff requires its own window")
@@ -140,14 +199,15 @@ fn Session.stage_picker_landing(mut s: Session, landing: marrow.picker.Landing) 
     needs { std.sys.Fs } fails { marrow.picker.Error } {
     if landing.buffer is .Some(id) { return id }
     let path = match landing.target {
-        .File(path) => path,
+        .File(path) | .Bookmark(path) => path,
         .Location(loc) => loc.path,
         .Buffer(_) => fail picker_open_error("Buffer is no longer open"),
+        .Terminal(_) => fail picker_open_error("Terminal jobs are not files"),
         .Heading(_) => fail picker_open_error("Markdown headings are local to their window"),
-        .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) => fail picker_open_error("This choice does not open a file"),
+        .Exploration(_) | .Branch(_) | .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) | .Project(_) | .Keymap(_) => fail picker_open_error("This choice does not open a file"),
     }
     let text = try { path.to_str()? } catch {
-        std.Malformed { .. } => fail picker_open_error("File names must be UTF-8 to open in Marrow"),
+        std.Malformed { .. } => return try { s.buffers.open_raw(path)? } catch { e => fail picker_open_error(e.message()) },
     }
     try { s.buffers.open(text)? } catch { e => fail picker_open_error(e.message()) }
 }
@@ -202,24 +262,36 @@ fn Session.navigation_pick_visit(s: Session, id: marrow.buffers.Id) -> marrow.wi
     marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor } }
 }
 
-fn Session.focus_picked_window(mut s: Session, id: marrow.buffers.Id) fails { marrow.picker.Error } {
+fn Session.focus_picked_window(mut s: Session, id: marrow.buffers.Id, terminals: ProjectShells) fails { marrow.picker.Error } {
+    if !s.focus_existing_window(id, terminals) { fail picker_open_error("Buffer is hidden; Enter opens it here") }
+}
+
+fn Session.focus_existing_window(mut s: Session, id: marrow.buffers.Id, terminals: ProjectShells) -> bool {
     let current = s.workspace.active_tab()
     let tab = current
-    let pane = s.workspace.picker_window(current, id)
+    let pane = terminals.document_window(s.workspace, current, id)
     if pane.is_none() {
+        // Only reveal a parked document when no tab already displays it.
+        pane = s.workspace.picker_window(current, id)
         for candidate in s.workspace.tab_ids() {
-            if s.workspace.picker_window(candidate, id) is .Some(window) {
+            if candidate == current { continue }
+            if terminals.document_window(s.workspace, candidate, id) is .Some(window) {
                 tab = candidate
                 pane = .Some(window)
                 break
             }
+            if pane.is_none() && s.workspace.picker_window(candidate, id) is .Some(parked) {
+                tab = candidate
+                pane = .Some(parked)
+            }
         }
     }
-    let .Some(target) = pane else { fail picker_open_error("Buffer is hidden; Enter opens it here") }
+    let .Some(target) = pane else { return false }
     s.prepare_workspace()
     assert s.workspace.focus_tab(tab)
     assert s.workspace.focus(target)
     s.activate_document()
+    true
 }
 
 fn Session.insert_picked_path(mut s: Session, path: std.path.OsPath, t: TerminalUi,

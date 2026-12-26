@@ -1,0 +1,38 @@
+namespace marrow.roam
+
+struct Template { label: str, detail: str }
+
+// Discovery is optional. It never holds the send, stop or switch receipt.
+fn Client.discover(mut c: Client, epoch: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    c.check_target(epoch)?
+    let id = c.next_id()?
+    let out = command_line("templates")
+    out.push_str(",\"id\":")
+    out.push_u64(id)
+    out.push_str("}\n")
+    c.enqueue(move out, std.sys.Clock.now())?
+    c.sequence = id
+    c.templates = .Some(id)
+    id
+}
+
+fn Client.receive_templates(mut c: Client, root: std.json.DocNode, problem: str) -> Update fails { Error } {
+    let id = receipt_id(root)?
+    if c.templates != .Some(id) { return .Ignored }
+    c.templates = .None
+    let rows: Vec<Template> = []
+    if problem.is_empty() && root.get("templates") is .Some(items) && items.is_array() {
+        let seen = Set.new<str>()
+        let iter = items.elems()
+        while iter.next(items) is .Some(row) {
+            if rows.len() == 4096 { break }
+            if !((try token(row, "kind")) is .Ok("template")) { continue }
+            let .Ok(label) = try token(row, "label") else { continue }
+            if label.len() < 2 || !label.starts_with("/") || label.contains(" ") || seen.contains(label) { continue }
+            let _ = seen.insert(label.clone())
+            let detail = (try string(row, "detail", MAX_LABEL)).ok() ?? ""
+            rows.push(Template { label, detail })
+        }
+    }
+    .Templates { epoch: c.epoch, id, rows: move rows, problem: problem.clone() }
+}

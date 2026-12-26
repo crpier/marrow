@@ -10,23 +10,32 @@ priv const IDLE_NS: u64 = 20_000_000
 pub struct TerminalId { priv serial: u64 }
 
 @derive(Copy, Eq, Show)
-pub enum Placement { Full, Bottom }
+pub enum Kind { Shell, ProjectShell, LazyGit, BottomShell }
+
+fn TerminalId.label(id: TerminalId, kind: Kind) -> str { "${kind.label()} #${id.serial}" }
+
+fn Kind.label(kind: Kind) -> str {
+    match kind { .Shell => "shell", .ProjectShell => "project shell", .LazyGit => "LazyGit", .BottomShell => "bottom shell" }
+}
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Input, Normal }
+pub enum Mode { Input, Normal, Visual(vt.SelectionKind) }
 
 @derive(Copy, Eq, Show)
-pub enum Route { Pass, Handled, Redraw, ToggleBottom, GuardedQuit }
+pub enum Route {
+    Pass, Handled, Redraw, ToggleBottom, GuardedQuit, Focus(marrow.layout.Direction), CycleTab(bool),
+    Yank, LazyGit, Rejected(marrow.terminal_inspection.Issue), SearchPrompt(bool, u64), SearchStarted, Cancelled,
+}
 
 @derive(Copy, Eq, Show)
-pub enum State { Running, Draining, Failed(pty.ExitStatus) }
+pub enum State { Running, Draining, Exited, Failed(pty.ExitStatus) }
 
 pub enum Error {
     Limit,
     IdsExhausted,
     BottomExists,
     Missing,
-    Config(marrow.config.Error),
+    NotRestartable,
     Io(std.sys.IoError),
 }
 
@@ -36,13 +45,14 @@ pub fn Error.message(e: Error) -> str {
         .IdsExhausted => "Terminal buffer IDs exhausted",
         .BottomExists => "The bottom terminal buffer already exists",
         .Missing => "Terminal buffer no longer exists",
-        .Config(error) => error.message(),
+        .NotRestartable => "Terminal has not failed",
         .Io(error) => io_message(error),
     }
 }
 
 pub enum Notice {
     ClosedCleanly(TerminalId),
+    Exited(TerminalId),
     Failed(TerminalId, pty.ExitStatus),
     TransportFailed(TerminalId, std.sys.IoError),
 }
@@ -50,6 +60,7 @@ pub enum Notice {
 pub fn Notice.message(n: Notice) -> str {
     match n {
         .ClosedCleanly(_) => "Terminal exited",
+        .Exited(_) => "LazyGit exited · :bd to close",
         .Failed(_, .Exited(code)) => "Terminal exited with status $code",
         .Failed(_, .Signaled(signum)) => "Terminal terminated by signal $signum",
         .Failed(_, .Unknown) => "Terminal exit status unknown",
@@ -70,23 +81,23 @@ pub struct Turn {
 
 priv struct Job {
     id: TerminalId,
-    placement: Placement,
+    kind: Kind,
     session: marrow.shell.Session,
     in_input: bool = true,
     escape_prefix: bool = false,
-    g_prefix: bool = false,
-    row: u64 = 0,
-    col: u64 = 0,
+    usage_prefix: u8 = 0,
+    inspection: marrow.terminal_inspection.Inspection = marrow.terminal_inspection.Inspection.new(),
 }
 
 pub struct Terminals {
     priv jobs: Vec<Job>,
-    priv next: Option<u64> = .Some(0),
-    priv full: Option<TerminalId> = .None,
+    priv retired: Vec<marrow.shell.Session> = Vec.new_linear<marrow.shell.Session>(),
+    priv next: Option<u64> = .Some(1),
     priv bottom: Option<TerminalId> = .None,
     priv bottom_visible: bool = false,
     priv focus: Option<TerminalId> = .None,
     priv frame: vt.Snapshot = vt.Snapshot.empty(),
+    priv binding: Option<marrow.usage.Binding> = .None,
 }
 
 pub fn Terminals.new() -> Terminals { Terminals { jobs: Vec.new_linear<Job>() } }
@@ -98,12 +109,12 @@ priv fn Terminals.index(t: Terminals, id: TerminalId) -> Option<u64> {
     .None
 }
 
-pub fn Terminals.visible(t: Terminals, placement: Placement) -> Option<TerminalId> {
-    match placement {
-        .Full => t.full,
-        .Bottom => if t.bottom_visible { t.bottom } else { .None },
-    }
+fn Terminals.bottom(t: Terminals) -> Option<TerminalId> { t.bottom }
+pub fn Terminals.visible_bottom(t: Terminals) -> Option<TerminalId> {
+    if t.bottom_visible { t.bottom } else { .None }
 }
+
+fn Terminals.kind(t: Terminals, id: TerminalId) -> Option<Kind> { .Some(t.jobs[t.index(id)?].kind) }
 
 pub fn Terminals.focused(t: Terminals) -> Option<TerminalId> { t.focus }
 
@@ -118,24 +129,47 @@ pub fn Terminals.mode(t: Terminals) -> Option<Mode> {
     let .Some(id) = t.focus else { return .None }
     let .Some(at) = t.index(id) else { return .None }
     let job = t.jobs[at]
-    .Some(if job.in_input { .Input } else { .Normal })
+    .Some(if job.in_input { .Input } else if job.inspection.visual is .Some(v) { .Visual(v.kind) } else { .Normal })
+}
+
+fn Terminals.focus_caret(t: Terminals) -> Option<marrow.layout.Caret> {
+    let at = t.index(t.focus?)?
+    let job = t.jobs[at]
+    if job.in_input {
+        let cursor = job.session.terminal().cursor()
+        .Some(marrow.layout.Caret { row: cursor.row, column: cursor.col })
+    } else {
+        let p = job.inspection.viewport_caret(job.session.terminal())
+        .Some(marrow.layout.Caret { row: p.abs_row, column: p.col })
+    }
+}
+
+pub fn Terminals.can_open_keymaps(t: Terminals) -> bool {
+    let .Some(id) = t.focus else { return false }
+    let .Some(at) = t.index(id) else { return false }
+    let job = t.jobs[at]
+    !job.in_input && job.inspection.can_route_global()
 }
 
 pub fn Terminals.state(t: Terminals, id: TerminalId) -> Option<State> {
     let .Some(at) = t.index(id) else { return .None }
     let job = t.jobs[at]
-    .Some(if job.session.exit_status() is .Some(status) { .Failed(status) }
-        else if job.session.accepts_input() { .Running } else { .Draining })
+    .Some(if job.session.exit_status() is .Some(status) {
+        if status == .Exited(0u32) { .Exited } else { .Failed(status) }
+    } else if job.session.accepts_input() { .Running } else { .Draining })
 }
 
 /// Blurs the terminal for a document window without hiding the buffer. Pass a
 /// visible ID to focus a terminal: a live job re-enters Terminal Input on focus.
 pub fn Terminals.focus(mut t: Terminals, id: Option<TerminalId>) -> bool {
     if id == t.focus { return false }
-    if id.is_some() && t.full != id && (!t.bottom_visible || t.bottom != id) { return false }
+    if id is .Some(wanted) {
+        let .Some(at) = t.index(wanted) else { return false }
+        if t.jobs[at].kind == .BottomShell && t.visible_bottom() != id { return false }
+    }
     if t.focus is .Some(old) && t.index(old) is .Some(at) {
         t.jobs[at].escape_prefix = false
-        t.jobs[at].g_prefix = false
+        t.jobs[at].inspection.cancel()
     }
     t.focus = id
     if id is .Some(wanted) && t.index(wanted) is .Some(at) {
@@ -144,106 +178,86 @@ pub fn Terminals.focus(mut t: Terminals, id: Option<TerminalId>) -> bool {
     true
 }
 
-/// Show an existing buffer at its original placement and focus it. Replaces only
-/// the visible Full buffer, not its job. A hidden bottom buffer remains unique.
+/// Reveal the bottom shell or focus a pane job that the frontend has shown.
 pub fn Terminals.show(mut t: Terminals, id: TerminalId) -> bool {
     let .Some(at) = t.index(id) else { return false }
-    let job = t.jobs[at]
-    if job.placement == .Bottom { t.bottom_visible = true } else { t.full = .Some(id) }
-    let _ = t.focus(.Some(id))
-    true
-}
-
-/// Hide without closing. If the bottom shell had focus, return to the visible
-/// Full terminal, if any; otherwise the frontend resumes document focus.
-pub fn Terminals.hide(mut t: Terminals, placement: Placement) -> bool {
-    let .Some(id) = t.visible(placement) else { return false }
-    if placement == .Bottom { t.bottom_visible = false } else { t.full = .None }
+    if t.jobs[at].kind == .BottomShell { t.bottom_visible = true }
     if t.focus == .Some(id) {
-        let _ = t.focus(if placement == .Bottom { t.full } else { .None })
-    }
+        // Resume even if the same job was already focused in inspection.
+        t.jobs[at].escape_prefix = false
+        let _ = t.jobs[at].enter_input()
+    } else { let _ = t.focus(.Some(id)) }
     true
 }
 
-/// Resolve configured shell paths from Marrow's absolute launch directory; `cwd`
-/// is where the child runs. Fork/exec may wait. No buffer is installed on error.
-pub fn Terminals.open_shell(mut t: Terminals, config: marrow.config.Config, launch_dir: str,
-    cwd: str, size: vt.GridSize, placement: Placement) -> TerminalId
-    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
-    let program = try { config.resolve_shell(launch_dir)? } catch { e => fail .Config(move e) }
-    t.open_program(program, [], cwd, size, placement)?
+/// Hiding leaves the bottom shell alive; the frontend restores pane focus.
+pub fn Terminals.hide_bottom(mut t: Terminals) -> bool {
+    let .Some(id) = t.visible_bottom() else { return false }
+    t.bottom_visible = false
+    if t.focus == .Some(id) { let _ = t.focus(.None) }
+    true
 }
 
-/// Spawn an explicit executable and argv without a shell command parser.
-/// Prefer an absolute executable path if the child has a different cwd.
-pub fn Terminals.open_program(mut t: Terminals, program: str, args: [str], cwd: str,
-    size: vt.GridSize, placement: Placement) -> TerminalId
-    needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { Error } {
-    let id = t.next_id(placement)?
-    let session = try { marrow.shell.Session.spawn(program, args, cwd, size)? }
-        catch { e => fail .Io(move e) }
-    t.install(id, placement, move session)
-    id
+priv fn Terminals.next_id(t: Terminals, kind: Kind) -> TerminalId fails { Error } {
+    t.check_room(kind)?
+    TerminalId { serial: t.next ?? 0 }
 }
 
-priv fn Terminals.next_id(t: Terminals, placement: Placement) -> TerminalId fails { Error } {
-    if placement == .Bottom && t.bottom.is_some() { fail .BottomExists }
+fn Terminals.check_room(t: Terminals, kind: Kind) fails { Error } {
+    if kind == .BottomShell && t.bottom.is_some() { fail .BottomExists }
     if t.jobs.len_linear() == MAX_TERMINALS { fail .Limit }
-    let .Some(serial) = t.next else { fail .IdsExhausted }
-    TerminalId { serial }
+    if t.next.is_none() { fail .IdsExhausted }
 }
 
 /// Install a freshly spawned Session returned by a worker. If the editor filled
 /// the slot in the meantime, the rejected session is returned for explicit reap.
-pub fn Terminals.attach(mut t: Terminals, placement: Placement, move session: marrow.shell.Session)
+pub fn Terminals.attach(mut t: Terminals, kind: Kind, move session: marrow.shell.Session)
     -> Result<TerminalId, (Error, marrow.shell.Session)> {
-    let available = try t.next_id(placement)
+    let available = try t.next_id(kind)
     match move available {
-        .Ok(id) => { t.install(id, placement, move session); .Ok(id) },
+        .Ok(id) => { t.install(id, kind, move session); .Ok(id) },
         .Err(error) => .Err((move error, move session)),
     }
 }
 
-priv fn Terminals.install(mut t: Terminals, id: TerminalId, placement: Placement, move session: marrow.shell.Session) {
+fn Terminals.replace_failed(mut t: Terminals, id: TerminalId, move session: marrow.shell.Session)
+    -> Result<TerminalId, (Error, marrow.shell.Session)> {
+    let .Some(at) = t.index(id) else { return .Err((.Missing, move session)) }
+    if !(t.state(id) is .Some(.Failed(_))) { return .Err((.NotRestartable, move session)) }
     let in_input = session.accepts_input()
-    t.jobs.push_linear(Job { id, placement, session: move session, in_input })
+    let kind = t.jobs[at].kind
+    let old = std.mem.replace(mut t.jobs[at], Job { id, kind, session: move session, in_input })
+    let Job { session: previous, .. } = move old
+    t.retire(move previous)
+    if !in_input { t.jobs[at].begin_inspection() }
+    .Ok(id)
+}
+
+priv fn Terminals.install(mut t: Terminals, id: TerminalId, kind: Kind, move session: marrow.shell.Session) {
+    let in_input = session.accepts_input()
+    t.jobs.push_linear(Job { id, kind, session: move session, in_input })
     t.next = if id.serial == u64.MAX { .None } else { .Some(id.serial + 1) }
-    if placement == .Bottom { t.bottom = .Some(id) }
+    if !in_input { t.jobs[t.jobs.len_linear() - 1].begin_inspection() }
+    if kind == .BottomShell { t.bottom = .Some(id) }
     let _ = t.show(id)
-}
-
-/// Hide, reveal, or lazily launch the bottom shell. `size` is only used for new
-/// jobs: the frontend resizes existing visible jobs after laying out its panes.
-pub fn Terminals.toggle_bottom(mut t: Terminals, config: marrow.config.Config, launch_dir: str,
-    size: vt.GridSize) -> Option<TerminalId>
-    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { Error } {
-    if t.hide(.Bottom) { return .None }
-    if t.bottom is .Some(id) { let _ = t.show(id); return .Some(id) }
-    .Some(t.open_shell(config, launch_dir, launch_dir, size, .Bottom)?)
-}
-
-/// Explicit close may block when stopping a live child. Hide is the cheap,
-/// non-destructive alternative. A retired ID cannot affect a replacement job.
-pub fn Terminals.close(mut t: Terminals, id: TerminalId) -> bool needs { pty.PtySys, std.os.Libc } {
-    let old = t.detach(id)
-    if move old is .Some(session) {
-        let _ = marrow.shell.Session.shutdown(move session)
-        true
-    } else { false }
 }
 
 /// Remove a buffer without reaping: transfer the session to a shutdown worker
 /// or consume it inline with `marrow.shell.Session.shutdown(move session)`.
 pub fn Terminals.detach(mut t: Terminals, id: TerminalId) -> Option<marrow.shell.Session> {
     let .Some(at) = t.index(id) else { return .None }
-    if t.full == .Some(id) { let _ = t.hide(.Full) }
-    if t.bottom == .Some(id) { let _ = t.hide(.Bottom); t.bottom = .None }
+    if t.bottom == .Some(id) { let _ = t.hide_bottom(); t.bottom = .None }
+    if t.focus == .Some(id) { let _ = t.focus(.None) }
     let old = t.jobs.try_remove(at)
     match move old {
         .Some(job) => { let Job { session, .. } = move job; .Some(move session) },
         .None => .None,
     }
 }
+
+fn Terminals.retire(mut t: Terminals, move session: marrow.shell.Session) { t.retired.push_linear(move session) }
+fn Terminals.retiring(t: Terminals) -> bool { t.retired.len_linear() != 0 }
+fn Terminals.take_retired(mut t: Terminals) -> Option<marrow.shell.Session> { t.retired.try_remove(0) }
 
 priv fn stop(move j: Job) needs { pty.PtySys, std.os.Libc } {
     let Job { session, .. } = move j
@@ -253,14 +267,15 @@ priv fn stop(move j: Job) needs { pty.PtySys, std.os.Libc } {
 /// Consume the manager on every exit path. Restore the outer Host before waiting
 /// on live child cleanup when the frontend is completely shutting down.
 pub fn Terminals.shutdown(move t: Terminals) needs { pty.PtySys, std.os.Libc } {
-    let Terminals { jobs, .. } = move t
+    let Terminals { jobs, retired, .. } = move t
     Vec.drain_with(move jobs) { move job => stop(move job) }
+    Vec.drain_with(move retired) { move session => { let _ = marrow.shell.Session.shutdown(move session) } }
 }
 
 /// One nonblocking read/write turn per live job (including hidden ones). Never
 /// drain a single child until idle. Completed failures stop polling, but retain
 /// their VT. A fatal transport error stops and removes only the broken child.
-pub fn Terminals.pump(mut t: Terminals, now: u64) -> Turn needs { pty.PtySys, std.os.Libc } {
+pub fn Terminals.pump(mut t: Terminals, now: u64, panes: [TerminalId]) -> Turn needs { pty.PtySys, std.os.Libc } {
     let turn = Turn {}
     let live = false
     let busy = false
@@ -268,27 +283,28 @@ pub fn Terminals.pump(mut t: Terminals, now: u64) -> Turn needs { pty.PtySys, st
     while at < t.jobs.len_linear() {
         if t.jobs[at].session.exit_status().is_some() { at += 1; continue }
         let id = t.jobs[at].id
-        let visible = t.full == .Some(id) || (t.bottom_visible && t.bottom == .Some(id))
+        let projected = for pane in panes { if pane == id { break true } } else { false }
+        let visible = t.visible_bottom() == .Some(id) || t.focus == .Some(id) || projected
         let input = t.jobs[at].in_input
         let pumped = try t.jobs[at].session.pump()
         match move pumped {
             .Err(error) => {
-                let _ = t.close(id)
+                match move t.detach(id) { .Some(session) => t.retire(move session), .None => {} }
                 turn.redraw = turn.redraw || visible
                 turn.notices.push(.TransportFailed(id, move error))
                 continue
             },
             .Ok(progress) => {
+                if progress && !input { t.jobs[at].refresh_inspection() }
                 if t.jobs[at].session.exit_status() is .Some(status) {
-                    if status == .Exited(0u32) {
-                        let _ = t.close(id)
+                    if status == .Exited(0u32) && t.jobs[at].kind != .LazyGit {
+                        match move t.detach(id) { .Some(session) => t.retire(move session), .None => {} }
                         turn.notices.push(.ClosedCleanly(id))
                         turn.redraw = turn.redraw || visible
                         continue
-                    } else {
-                        t.jobs[at].inspect()
-                        turn.notices.push(.Failed(id, status))
                     }
+                    t.jobs[at].inspect()
+                    turn.notices.push(if status == .Exited(0u32) { .Exited(id) } else { .Failed(id, status) })
                     turn.redraw = turn.redraw || visible
                 } else {
                     live = true
@@ -311,23 +327,31 @@ pub fn Terminals.resize(mut t: Terminals, id: TerminalId, size: vt.GridSize) -> 
     let .Some(at) = t.index(id) else { fail .Missing }
     if t.jobs[at].session.terminal().size() == size { return false }
     try { t.jobs[at].session.resize(size)? } catch { e => fail .Io(move e) }
-    t.jobs[at].row = std.num.min(t.jobs[at].row, size.rows - 1)
-    t.jobs[at].col = std.num.min(t.jobs[at].col, size.cols - 1)
+    if !t.jobs[at].in_input { t.jobs[at].refresh_inspection() }
     true
 }
 
 /// Compose cells only, in the supplied body rectangle. Paint other panes and
 /// the status row separately; apply only the focused caret after composing.
 pub fn Terminals.paint(mut t: Terminals, id: TerminalId, mut screen: terminal.Screen,
-    area: ui.tokens.Area, colors: marrow.terminal_view.Colors) -> Option<marrow.terminal_view.ScreenCaret> {
-    if t.visible(.Full) != .Some(id) && t.visible(.Bottom) != .Some(id) { return .None }
+    area: ui.tokens.Area, colors: marrow.terminal_view.Colors, theme: marrow.theme.Theme = marrow.theme.Theme {})
+    -> Option<marrow.terminal_view.ScreenCaret> {
     let .Some(at) = t.index(id) else { return .None }
+    if t.jobs[at].kind == .BottomShell && t.visible_bottom() != .Some(id) { return .None }
     t.jobs[at].session.snapshot_into(mut t.frame)
     let job = t.jobs[at]
-    let caret: marrow.terminal_view.Caret = if t.focus != .Some(id) { .Hidden }
+    let focused = t.focus == .Some(id)
+    let vt = job.session.terminal()
+    let caret: marrow.terminal_view.Caret = if !focused { .Hidden }
         else if job.in_input { .Program }
-        else { .Inspection { row: job.row, col: job.caret_col(), shape: .Block } }
-    marrow.terminal_view.paint(mut screen, area, job.session.terminal(), t.frame, colors, caret, [])
+        else {
+            let p = job.inspection.viewport_caret(vt)
+            .Inspection { row: p.abs_row, col: p.col, shape: .Block }
+        }
+    let marks: Vec<marrow.terminal_view.Highlight> = if focused && !job.in_input {
+        job.inspection.highlights(vt, marrow.view.grid_color(theme.selection), marrow.view.grid_color(theme.search_match))
+    } else { [] }
+    marrow.terminal_view.paint(mut screen, area, vt, t.frame, colors, caret, marks.view_of())
 }
 
 /// Read an individual viewport row, including retained scrollback when scrolled.
@@ -340,26 +364,29 @@ pub fn Terminals.row_text(t: Terminals, id: TerminalId, row: u64) -> Option<str>
 
 priv fn Job.inspect(mut j: Job) {
     if !j.in_input { return }
-    let cursor = j.session.terminal().cursor()
-    j.row = cursor.row
-    j.col = cursor.col
     j.in_input = false
     j.escape_prefix = false
-    j.g_prefix = false
+    j.begin_inspection()
+}
+
+priv fn Job.begin_inspection(mut j: Job) { j.inspection.begin(j.session.terminal()) }
+
+priv fn Job.refresh_inspection(mut j: Job) {
+    let delta = j.inspection.refresh(j.session.terminal())
+    j.scroll(delta)
 }
 
 priv fn Job.enter_input(mut j: Job) -> bool {
     if !j.session.accepts_input() { return false }
     j.in_input = true
-    j.g_prefix = false
+    j.inspection.cancel()
+    j.inspection.search.clear_hit()
     j.session.scroll(.Bottom)
     true
 }
 
-priv fn Job.caret_col(j: Job) -> u64 {
-    let vt = j.session.terminal()
-    let col = j.col
-    if col > 0 && vt.cell(j.row, col).width() is .WideTail { col - 1 } else { col }
+priv fn Job.scroll(mut j: Job, delta: i64) {
+    if delta != 0 { j.session.scroll(.Delta(delta)) }
 }
 
 priv fn control(mods: u8, code: u32, key: u32, target: u32) -> bool {
@@ -379,13 +406,43 @@ priv fn prefix_key(mods: u8, code: u32, key: u32) -> bool {
 /// not the latest Host.read chunk. Intercept paste confirmation before routing.
 pub fn Terminals.handle(mut t: Terminals, event: terminal.Event, input: [u8]) -> Route
     fails { std.sys.IoError } {
+    t.binding = .None
     if t.focus is .Some(id) && t.index(id) is .Some(at) {
-        return t.jobs[at].handle(event, input)?
+        let input_mode = t.jobs[at].in_input
+        let prefix = if t.jobs[at].escape_prefix { t.jobs[at].usage_prefix } else { 0u8 }
+        let visual = t.jobs[at].inspection.visual.is_some()
+        let prior = t.jobs[at].inspection.command
+        let route = t.jobs[at].handle(event, input)?
+        if event is .Key { code, mods, kind, key, .. } && kind != terminal.KEY_RELEASE {
+            if route is .ToggleBottom || route is .Redraw && toggle_key(mods, code, key) {
+                t.binding = .Some(marrow.usage.Binding { context: .Terminal, mode: if input_mode { 't' } else { 'n' },
+                    keys: toggle_token(code, key).to_u64() })
+            } else if input_mode && prefix != 0 && route is .GuardedQuit | .Redraw {
+                let suffix = marrow.usage.ctrl(if control(mods, code, key, 'q') { 'q' } else { 'n' })
+                t.binding = .Some(marrow.usage.Binding { context: .Terminal, mode: 't', keys: marrow.usage.append(prefix.to_u64(), suffix) })
+            } else if route is .Focus(_) {
+                t.binding = .Some(marrow.usage.Binding { context: .Terminal, mode: 't', keys: marrow.usage.ctrl(code.to_u8()).to_u64() })
+            } else if route is .CycleTab(_) {
+                t.binding = .Some(marrow.usage.Binding { context: .Terminal, mode: 'n', keys: marrow.usage.append('g', code.to_u8()) })
+            } else if !input_mode && (route is .Redraw | .Yank | .SearchPrompt(_, _) | .SearchStarted ||
+                route is .Pass && code == ':' && kind == terminal.KEY_PRESS) {
+                t.binding = prior.binding(code, mods, visual)
+            }
+        }
+        return route
     }
     if event is .Key { code, mods, kind, key, .. } && toggle_key(mods, code, key) {
-        return if kind == terminal.KEY_PRESS { .ToggleBottom } else { .Handled }
+        if kind != terminal.KEY_PRESS { return .Handled }
+        t.binding = .Some(marrow.usage.Binding { context: .Document, mode: 'n', keys: toggle_token(code, key).to_u64() })
+        return .ToggleBottom
     }
     .Pass
+}
+
+fn Terminals.binding(t: Terminals) -> Option<marrow.usage.Binding> { t.binding }
+
+priv fn toggle_token(code: u32, key: u32) -> u8 {
+    if code == '_' || key == '_' { marrow.usage.CTRL_UNDERSCORE } else { marrow.usage.CTRL_SLASH }
 }
 
 priv fn Job.handle(mut j: Job, event: terminal.Event, input: [u8]) -> Route fails { std.sys.IoError } {
@@ -393,9 +450,9 @@ priv fn Job.handle(mut j: Job, event: terminal.Event, input: [u8]) -> Route fail
         // Shortcut releases aren't useful and must not reach a child. This slice
         // only forwards presses/repeats even when the child requests key releases.
         if kind == terminal.KEY_RELEASE { return .Handled }
-        if toggle_key(mods, code, key) {
+        if toggle_key(mods, code, key) && (j.in_input || j.inspection.can_route_global()) {
             if kind != terminal.KEY_PRESS { return .Handled }
-            if j.in_input && j.placement == .Full { j.inspect(); return .Redraw }
+            if j.in_input && j.kind != .BottomShell { j.inspect(); return .Redraw }
             return .ToggleBottom
         }
         if !j.in_input { return j.inspect_key(code, mods, kind) }
@@ -410,7 +467,15 @@ priv fn Job.handle(mut j: Job, event: terminal.Event, input: [u8]) -> Route fail
             }
         } else if prefix {
             j.escape_prefix = true
+            j.usage_prefix = if code == '4' || key == '4' { marrow.usage.CTRL_FOUR } else { marrow.usage.CTRL_BACKSLASH }
             return .Handled
+        } else if j.kind is .ProjectShell | .Shell && mods == terminal.MOD_CTRL {
+            let direction: Option<marrow.layout.Direction> = match code {
+                'h' => .Some(.Left), 'j' => .Some(.Down), 'k' => .Some(.Up), 'l' => .Some(.Right), _ => .None,
+            }
+            if direction is .Some(wanted) {
+                return if kind == terminal.KEY_PRESS { .Focus(wanted) } else { .Handled }
+            }
         }
     } else if !(event is .Paste { .. }) { return .Pass }
     if !j.in_input { return .Handled }
@@ -424,47 +489,75 @@ priv fn Job.handle(mut j: Job, event: terminal.Event, input: [u8]) -> Route fail
 }
 
 priv fn Job.inspect_key(mut j: Job, code: u32, mods: u8, kind: u8) -> Route {
-    let size = j.session.terminal().size()
-    let prior_g = j.g_prefix
-    j.g_prefix = false
-    if mods == terminal.MOD_CTRL {
-        let count = std.num.max(1u64, size.rows / 2).to_i64()
-        if code == 'u' { j.session.scroll(.Delta(count)); return .Redraw }
-        if code == 'd' { j.session.scroll(.Delta(-count)); return .Redraw }
-        if code == 'b' { j.session.scroll(.PageUp); return .Redraw }
-        if code == 'f' { j.session.scroll(.PageDown); return .Redraw }
-        return .Handled
+    let waiting = j.inspection.refused || j.inspection.search.running()
+    let action = j.inspection.key(j.session.terminal(), code, mods, kind == terminal.KEY_REPEAT)
+    match action {
+        .Handled => .Handled,
+        .Draw(delta) => { j.scroll(delta); if waiting { .Cancelled } else { .Redraw } },
+        .Reject(issue) => .Rejected(issue),
+        .Input => if j.enter_input() { .Redraw } else { .Handled },
+        .CommandPrompt => .Pass,
+        .CycleTab(backward) => if j.kind == .BottomShell { .Handled } else { .CycleTab(backward) },
+        .Yank => .Yank,
+        .LazyGit => if j.kind == .BottomShell { .Handled } else { .LazyGit },
+        .SearchPrompt(backward, count) => .SearchPrompt(backward, count),
+        .SearchAgain(reverse, count) => {
+            let t = j.session.terminal()
+            if j.inspection.search.again(marrow.terminal_inspection.active(t), j.inspection.point(t), reverse, count) {
+                .SearchStarted
+            } else { .Rejected(.NoQuery) }
+        },
     }
-    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .Handled }
-    match code {
-        'i' | 'I' | 'a' | 'A' => if kind == terminal.KEY_PRESS && j.enter_input() { .Redraw } else { .Handled },
-        ':' => .Pass,
-        n if n == 'h' || n == terminal.KEY_LEFT => {
-            let col = j.caret_col()
-            if col > 0 { j.col = col - 1 }
-            .Redraw
-        },
-        n if n == 'l' || n == terminal.KEY_RIGHT => {
-            let col = j.caret_col()
-            let wide = j.session.terminal().cell(j.row, col).width() is .Wide
-            j.col = std.num.min(size.cols - 1, col + if wide { 2u64 } else { 1u64 })
-            .Redraw
-        },
-        n if n == 'j' || n == terminal.KEY_DOWN => {
-            if j.row + 1 < size.rows { j.row += 1 } else { j.session.scroll(.Delta(-1)) }
-            .Redraw
-        },
-        n if n == 'k' || n == terminal.KEY_UP => {
-            if j.row > 0 { j.row -= 1 } else { j.session.scroll(.Delta(1)) }
-            .Redraw
-        },
-        n if n == '0' || n == terminal.KEY_HOME => { j.col = 0; .Redraw },
-        n if n == '$' || n == terminal.KEY_END => { j.col = size.cols - 1; .Redraw },
-        n if n == terminal.KEY_PAGE_UP => { j.session.scroll(.PageUp); .Redraw },
-        n if n == terminal.KEY_PAGE_DOWN => { j.session.scroll(.PageDown); .Redraw },
-        'g' if prior_g => { j.session.scroll(.Top); j.row = 0; j.col = 0; .Redraw },
-        'g' => { j.g_prefix = true; .Handled },
-        'G' => { j.session.scroll(.Bottom); j.row = size.rows - 1; j.col = 0; .Redraw },
-        _ => .Handled,
+}
+
+fn Terminals.take_yank(mut t: Terminals) -> Result<(u8, marrow.editing.Register), marrow.terminal_inspection.Issue> {
+    let .Some(id) = t.focus else { return .Err(.Lost) }
+    let .Some(at) = t.index(id) else { return .Err(.Lost) }
+    let .Some(capture) = t.jobs[at].inspection.capture.take() else { return .Err(.Lost) }
+    let result = capture.read(t.jobs[at].session.terminal())
+    t.jobs[at].scroll(capture.scroll())
+    match move result {
+        .Ok(value) => .Ok((capture.slot(), move value)),
+        .Err(error) => .Err(error),
     }
+}
+
+fn Terminals.search_start(mut t: Terminals, id: TerminalId, move query: str, backward: bool, count: u64) -> bool {
+    if t.focus != .Some(id) { return false }
+    let .Some(at) = t.index(id) else { return false }
+    if t.jobs[at].in_input { return false }
+    let p = t.jobs[at].inspection.point(t.jobs[at].session.terminal())
+    t.jobs[at].inspection.search.begin(marrow.terminal_inspection.active(t.jobs[at].session.terminal()), p, move query, backward, count)
+}
+
+fn Terminals.search_step(mut t: Terminals) -> Option<marrow.terminal_inspection.Progress> {
+    let at = t.index(t.focus?)?
+    if t.jobs[at].in_input || !t.jobs[at].inspection.search.running() { return .None }
+    let progress = t.jobs[at].inspection.search.step(marrow.terminal_inspection.active(t.jobs[at].session.terminal()))
+    if progress is .Match(hit) {
+        let delta = t.jobs[at].inspection.go(t.jobs[at].session.terminal(), vt.AbsPoint.new(hit.row, hit.start))
+        t.jobs[at].scroll(delta)
+    }
+    .Some(progress)
+}
+
+fn Terminals.cancel_search(mut t: Terminals) {
+    if t.focus is .Some(id) && t.index(id) is .Some(at) { t.jobs[at].inspection.search.cancel() }
+}
+
+fn Terminals.feedback(t: Terminals) -> str {
+    if t.focus is .Some(id) && t.index(id) is .Some(at) {
+        let inspection = t.jobs[at].inspection
+        if inspection.refused { return "Terminal output is read-only · Esc cancels" }
+        if inspection.search.running() { return "Searching terminal · Esc cancels" }
+    }
+    ""
+}
+
+fn Terminals.pending(t: Terminals) -> str {
+    if t.focus is .Some(id) && t.index(id) is .Some(at) {
+        let c = t.jobs[at].inspection.command
+        if c.pending() { return c.label() }
+    }
+    ""
 }

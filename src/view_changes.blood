@@ -1,0 +1,31 @@
+namespace marrow.view
+
+// The sidebar reserves its own columns for status marks and counts. Use
+// the same cell metrics, selections and match spans as document rows.
+fn draw_change_path(mut g: terminal.Grid, editor: marrow.editing.Editor, row: u64, x: u64, y: u64,
+    width: u64, plain: terminal.Style, matches: [marrow.search.Span], theme: marrow.theme.Theme) -> Option<ScreenCaret>
+{
+    let text = editor.source()
+    let line = text.line(row)?
+    let scratch = ""
+    let selection = SelectionPaint {}
+    if editor.mode() is .Visual(kind) {
+        selection.linewise = kind == .Linewise
+        if kind == .Blockwise { selection.block = editor.block_selection() }
+        else { selection.span = editor.linear_selection() }
+    }
+    let left = 0u64
+    let caret: Option<ScreenCaret> = .None
+    let at = editor.cursor()
+    if at >= line.start && at <= line.end {
+        let (column, span) = storage_metrics(g, text, line, at, mut scratch)
+        let size = std.num.min(span, width)
+        left = keep_visible(0, width, column, size)
+        caret = .Some(ScreenCaret { x: x + column - left, y, span: size })
+    }
+    let ink = DocumentInk { plain, ..document_ink(theme) }
+    let search = SearchPaint { spans: matches, preview_cursor: .None }
+    paint_storage_row(mut g, Row { x, y, width, left }, text, line, ink, selection, .Some(search), .None, .None,
+        theme.syntax, mut scratch)
+    caret
+}

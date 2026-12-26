@@ -9,11 +9,20 @@ const MACRO_DEPTH: u64 = 26
 @derive(Copy, Eq)
 pub enum MacroError { Empty, Recursion, ModeMismatch, Unsupported, Refused, Limit }
 
-enum MacroInput { Modal(Key), Insert(InsertAction) }
+enum MacroInput {
+    Position { line: Option<u64>, first_nonblank: bool, place: ScreenPlacement },
+    Search(marrow.search.RecordedSearch),
+    Modal(Key), Insert(InsertAction), RepeatFind { reverse: bool, find: Option<Find> },
+    Page { down: bool, distance: u64, first_nonblank: bool = false }, ScreenOperator { down: bool, distance: u64 },
+}
 struct MacroStep { mode: Mode, input: MacroInput }
 struct Recording { slot: u8, steps: Vec<MacroStep>, bytes: u64 = 0 }
 
 struct Macros {
+    placement: Option<(ScreenPlacement, u64)> = .None,
+    turns: Vec<u64> = [],
+    search: Option<marrow.search.PlaybackSearch> = .None,
+    search_budget: u64 = 0,
     slots: Map<u8, Recording> = Map.new(),
     recording: Option<Recording> = .None,
     last: Option<u8> = .None,
@@ -63,9 +72,16 @@ fn Editor.handle_recorded(mut e: Editor, key: Key) -> bool {
         return true
     }
     if e.call.is_some() && e.call_key(key) { return true }
+    // A repeat motion depends on state that may predate the recording.
+    // Literal punctuation in Insert, replace and find targets stays literal.
+    let repeat = !(mode is .Insert) && key is .Text(";" | ",") &&
+        e.command.prefix is .None && !e.awaiting_surround_delimiter()
     let accepted = e.handle_key(key)
     if !accepted { e.invalidate_macro_recording(); return false }
-    e.capture_macro(mode, .Modal(key.clone()), key_bytes(key))
+    let input: MacroInput = if repeat { .RepeatFind { reverse: key is .Text(","), find: e.last_find.clone() } }
+        else { .Modal(key.clone()) }
+    let bytes = input.bytes()
+    e.capture_macro(mode, move input, bytes)
     true
 }
 
@@ -84,7 +100,10 @@ fn Editor.capture_macro(mut e: Editor, mode: Mode, move input: MacroInput, bytes
 
 fn MacroInput.bytes(input: MacroInput) -> u64 {
     match input {
+        .Search(search) => search.query.text().len(),
         .Modal(key) => key_bytes(key),
+        .RepeatFind { find, .. } => if find is .Some(f) { f.needle.len() } else { 0 },
+        .Page { .. } | .ScreenOperator { .. } | .Position { .. } => 0,
         .Insert(.Complete { text, .. }) => text.len(),
         .Insert(_) => 0,
     }
@@ -105,6 +124,8 @@ fn Editor.play_macro(mut e: Editor, symbol: str, count: u64) -> bool {
     if recorded.steps.is_empty() { e.macros.error = .Some(.Empty); return true }
     if outer {
         e.macros.last = .Some(slot)
+        e.macros.search = .None
+        e.macros.search_budget = marrow.search.MAX_DOCUMENT_BYTES
         e.macros.steps = MACRO_STEPS
         e.macros.text = MACRO_TEXT
         e.macros.edits = MACRO_EDITS
@@ -120,13 +141,53 @@ fn Editor.play_macro(mut e: Editor, symbol: str, count: u64) -> bool {
             let bytes = step.input.bytes()
             if bytes > e.macros.text || !e.charge_macro_steps(1) { e.macros.error = .Some(.Limit); break }
             e.macros.text -= bytes
+            let before = e.cursor()
             let accepted = match step.input {
+                .Position { line, first_nonblank, place } => {
+                    e.position_screen(line, first_nonblank, place)
+                    e.macros.placement = .Some((place, e.cursor()))
+                    e.macros.turns.clear()
+                    true
+                },
+                .Search(search) => e.play_search(search),
+                .Page { down, distance, first_nonblank } => {
+                    e.command = Pending {}
+                    e.display_goal = .None
+                    if e.display_motion is .Some(motion) {
+                        let rows = motion.input
+                        if motion.generation != e.text_revision { rows.hint = .None }
+                        if first_nonblank || distance != 0 { e.step_display(rows, down, distance, first_nonblank) }
+                    } else if e.charge_macro_steps(distance) {
+                        let row = e.storage.line_of(e.cursor())
+                        let target = if down { std.num.min(row + distance, e.storage.line_count() - 1) }
+                            else { row.saturating_sub(distance) }
+                        e.viewport_move(target, first_nonblank)
+                    }
+                    e.display_goal = .None
+                    true
+                },
+                .ScreenOperator { down, distance } => {
+                    let row = e.storage.line_of(e.cursor())
+                    if (down && row + distance >= e.storage.line_count()) || (!down && distance > row) {
+                        e.fail_macro(.Refused)
+                        true
+                    } else {
+                        e.apply_screen_operator(if down { row + distance } else { row - distance }, .None)
+                    }
+                },
                 .Modal(key) => e.handle_key(key),
+                .RepeatFind { reverse, find } => {
+                    let saved = std.mem.replace(mut e.last_find, find.clone())
+                    let ok = e.handle_key(.Text(if reverse { "," } else { ";" }))
+                    e.last_find = move saved
+                    ok
+                },
                 .Insert(action) if e.completion_eligible() => {
                     if e.apply_insert_action(action) { e.remember_insert_action(action.clone()); true } else { false }
                 },
                 .Insert(_) => false,
             }
+            if before != e.cursor() && !(step.input is .Position { .. }) { e.note_macro_motion() }
             if !accepted { e.macros.error = .Some(.Unsupported); break }
         }
         if e.macros.error.is_none() && (!(e.mode is .Normal) || !e.command.echo.is_empty()) {
@@ -136,6 +197,66 @@ fn Editor.play_macro(mut e: Editor, symbol: str, count: u64) -> bool {
     }
     let _ = e.macros.stack.try_pop()
     if outer && e.macros.error.is_some() { e.abort_macro_edit() }
+    true
+}
+
+fn Editor.pause_recording(mut e: Editor) -> Option<Recording> { e.macros.recording.take() }
+
+// Following a monotonic run of caret moves needs only its endpoint. Retain
+// reversals so a return towards the middle of the pane doesn't erase a scroll.
+// Bound both splice remapping and the final wrapped projection.
+priv fn Editor.note_macro_motion(mut e: Editor) {
+    let at = e.cursor()
+    let n = e.macros.turns.len()
+    if n > 0 && e.macros.turns[n - 1] == at { return }
+    if n >= 2 {
+        let a = e.macros.turns[n - 2]
+        let b = e.macros.turns[n - 1]
+        if (a <= b && b <= at) || (a >= b && b >= at) {
+            e.macros.turns[n - 1] = at
+            return
+        }
+    }
+    if n == 32 { let _ = e.macros.turns.try_remove(0) }
+    e.macros.turns.push(at)
+}
+
+fn Editor.macro_turns(e: Editor) -> [u64] from { e } { e.macros.turns.view_of() }
+
+fn Editor.macro_placement(e: Editor) -> Option<(ScreenPlacement, u64)> {
+    let (place, anchor) = e.macros.placement?
+    .Some((place, e.storage.caret(std.num.min(anchor, e.storage.len()), false)))
+}
+
+fn Editor.resume_recording(mut e: Editor, move recording: Recording, move search: Option<marrow.search.RecordedSearch>) {
+    e.macros.recording = .Some(move recording)
+    if move search is .Some(step) {
+        let bytes = step.query.text().len()
+        e.capture_macro(.Normal, .Search(move step), bytes)
+    }
+}
+
+fn Editor.take_macro_search(mut e: Editor) -> Option<marrow.search.PlaybackSearch> { e.macros.search.take() }
+
+priv fn Editor.play_search(mut e: Editor, search: marrow.search.RecordedSearch) -> bool {
+    e.command = Pending {}
+    let size = e.storage.len()
+    // The document matcher enforces its own hit, regex and fuzzy work
+    // limits. Charge all modes against one budget across nested replay.
+    let cached = search.cached(e.macros.search, e.text_revision())
+    let cost = if cached { 16384u64 } else { std.num.max(16384, size) }
+    if cost > e.macros.search_budget {
+        e.fail_macro(.Limit)
+        return true
+    }
+    e.macros.search_budget -= cost
+    let previous = e.macros.search.take()
+    let .Ok((result, target)) = move try search.play(e.source(), e.text_revision(), e.cursor(), move previous) else {
+        e.fail_macro(.Refused)
+        return true
+    }
+    e.macros.search = .Some(move result)
+    if target is .Some(hit) { e.move_to(hit.cursor) } else { e.fail_macro(.Refused) }
     true
 }
 

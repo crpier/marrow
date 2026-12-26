@@ -33,6 +33,7 @@ fn Session.restore_origin(mut s: Session, origin: SearchOrigin) {
 struct SearchDraft { input: marrow.prompt.Prompt, casing: marrow.search.Case = .Default }
 
 struct SearchPrompt {
+    recording: Option<marrow.editing.Recording> = .None,
     origin: SearchOrigin,
     direction: marrow.search.Direction,
     count: u64,
@@ -51,6 +52,8 @@ struct FileSearch {
     view_state: marrow.search.SearchView = marrow.search.SearchView.new(),
     repeat_state: marrow.search.RepeatSearch = marrow.search.RepeatSearch.new(),
     prompt: Option<SearchPrompt> = .None,
+    direct: Option<SelectionSearch> = .None,
+    direct_landing: Option<SearchOrigin> = .None,
     last_visit: Option<marrow.buffers.Id> = .None,
     histories: [marrow.prompt.History; 3] = [marrow.prompt.History.new(), marrow.prompt.History.new(), marrow.prompt.History.new()],
     serial: u64 = 0,
@@ -89,6 +92,7 @@ fn SearchPrompt.cycle(mut p: SearchPrompt) {
 
 fn Session.reset_search_view(mut s: Session) {
     s.cancel_search()
+    s.search.direct_landing = .None
     s.search.view_state = marrow.search.SearchView.new()
     s.search.refresh_at = 0
     s.review = .None
@@ -96,12 +100,14 @@ fn Session.reset_search_view(mut s: Session) {
 
 fn Session.begin_search(mut s: Session, direction: marrow.search.Direction, count: u64) {
     s.cancel_search()
+    s.search.direct_landing = .None
     let .Some(origin) = s.search_origin() else { return }
     s.search.serial += 1
     s.navigation.jumps.end_run(origin.pane)
     s.search.view_state.begin(origin.cursor, direction, count)
     let kind = if direction == .Forward { marrow.prompt.Kind.Forward } else { marrow.prompt.Kind.Backward }
-    let prompt = SearchPrompt { origin, direction, count, draft: SearchDraft { input: marrow.prompt.Prompt.new(kind, "") } }
+    let prompt = SearchPrompt { origin, direction, count, recording: s.buffers.pause_recording(origin.id),
+        draft: SearchDraft { input: marrow.prompt.Prompt.new(kind, "") } }
     s.attach_prompt(mut prompt.draft.input)
     s.refresh_search_history(mut prompt)
     s.search.prompt = .Some(move prompt)
@@ -114,6 +120,9 @@ fn Session.cancel_search(mut s: Session) {
     s.search.center = false
     s.search.preview_cell = .None
     s.restore_origin(prompt.origin)
+    if s.is_current(prompt.origin) && move prompt.recording is .Some(recording) {
+        s.buffers.resume_recording(prompt.origin.id, move recording, .None)
+    }
 }
 
 fn Session.preview_search(mut s: Session, now: u64) {
@@ -144,13 +153,17 @@ fn Session.accept_search(mut s: Session, now: u64) {
             s.search.view_state.accept(snapshot, origin.revision, mut s.search.repeat_state)?
         } else { return } // A nonempty Enter may only commit a checked preview.
     } catch { marrow.search.SearchError { message } => { s.notify(move message, now); return } }
-    if move s.search.prompt.take() is .Some(closed) {
+    let count = prompt.count
+    let reuse = prompt.query().text().is_empty()
+    let recording: Option<marrow.editing.Recording> = if move s.search.prompt.take() is .Some(closed) {
         let text = closed.draft.input.text()
         s.search.histories[mode_index(closed.mode)].remember(text)
         s.detach_prompt(mut closed.draft.input)
-    }
+        move closed.recording
+    } else { .None }
     if target.is_none() { s.restore_origin(origin) }
     s.land_search(target, origin.cursor, false, now)
+    if move recording is .Some(r) { s.buffers.resume_recording(origin.id, move r, s.search.repeat_state.recorded(count, false, reuse)) }
 }
 
 fn no_modifier(mods: u8) -> bool {
@@ -166,6 +179,7 @@ fn Session.search_key(mut s: Session, code: u32, mods: u8, body: marrow.layout.A
     if p.submitting {
         s.search.prompt = .Some(move p)
         if cancel_key(code, mods) {
+            s.hit_key(.Search, code, mods)
             s.cancel_search()
             s.navigation.fence = true
         }
@@ -174,14 +188,20 @@ fn Session.search_key(mut s: Session, code: u32, mods: u8, body: marrow.layout.A
     p.draft.input.set_suggestions_visible(marrow.view.prompt_suggestion_capacity(body, s.search.preview_cell) > 0)
     let before = p.draft.input.mode()
     let action: marrow.prompt.Action = if p.draft.input.ready() && mods == terminal.MOD_CTRL && code == 't' {
+        s.hit(.Search, marrow.usage.ctrl('t').to_u64())
         p.cycle()
         .Changed
     } else if p.draft.input.ready() && mods == terminal.MOD_CTRL && code == 'y' {
         try {
             p.draft.casing = if p.query().is_case_insensitive()? { .Sensitive } else { .Insensitive }
+            s.hit(.Search, marrow.usage.ctrl('y').to_u64())
             .Changed
         } catch { marrow.search.SearchError { message } => .Refused(move message) }
-    } else if move document_key(code, mods, before) is .Some(key) { p.draft.input.handle(key) }
+    } else if move document_key(code, mods, if p.draft.input.searching_draft() { .Insert } else { before }) is .Some(key) {
+        let result = p.draft.input.handle(key)
+        s.hit_prompt(p.draft.input, .Search)
+        move result
+    }
     else { .None }
     if before != p.draft.input.mode() { s.refresh_search_history(mut p) }
     s.search.prompt = .Some(move p)
@@ -225,6 +245,7 @@ fn search_count(pending: str) -> Option<u64> {
 }
 
 fn Session.normal_search_key(mut s: Session, code: u32, count: u64, now: u64) {
+    s.search.direct_landing = .None
     if code == '/' || code == '?' {
         s.begin_search(if code == '/' { .Forward } else { .Backward }, count)
         return
@@ -245,12 +266,16 @@ fn Session.normal_search_key(mut s: Session, code: u32, count: u64, now: u64) {
         }
     } catch { marrow.search.SearchError { message } => { s.notify(move message, now); return } }
     let elsewhere = (code == 'n' || code == 'N') && s.search.last_visit.is_some() && s.search.last_visit != .Some(id)
+    let recording = s.buffers.pause_recording(id)
     s.land_search(target, cursor, elsewhere, now)
+    if move recording is .Some(r) {
+        s.buffers.resume_recording(id, move r, s.search.repeat_state.recorded(count, code == 'N', code is 'n' | 'N'))
+    }
 }
 
 fn Session.land_search(mut s: Session, target: Option<marrow.search.Target>, origin: u64, elsewhere: bool, now: u64) {
     s.search.last_visit = .Some(s.active.id)
-    let .Some(hit) = target else { s.search.center = false; s.notify("No matches", now); return }
+    let .Some(hit) = target else { s.search.center = false; s.recall_notice("No matches", now); return }
     let _ = s.buffers.jump_to(s.active.id, hit.cursor)
     s.record_jump(.Loaded { buffer: s.active.id, offset: origin })
     if elsewhere && s.search.repeat_state.query() is .Some(query) {
@@ -299,12 +324,18 @@ fn position_text(position: Option<marrow.search.Position>) -> str {
 }
 
 fn Session.feedback(s: Session) -> str {
+    if s.search.direct is .Some(job) {
+        return if s.is_current(job.origin) { "Searching… Esc cancels" }
+            else { "Search canceled: document changed · Esc resumes" }
+    }
     if !s.notice.is_empty() { return s.notice.clone() }
     if s.search.prompt is .Some(prompt) {
         if prompt.submitting { return "Searching… Esc cancels" }
         if !prompt.feedback.is_empty() { return prompt.feedback.clone() }
         return ""
     }
+    let substitute = s.substitute_feedback()
+    if !substitute.is_empty() { return move substitute }
     if s.command is .Some(prompt) && prompt.preview_text().is_some() { return "Esc restores the draft" }
-    s.review_feedback()
+    ""
 }

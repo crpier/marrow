@@ -1,0 +1,87 @@
+namespace marrow.project
+
+test "Projects override replaces defaults and accepts only bounded absolute bases" {
+    assert project_bases("/home/user", .None) == ["/home/user/Projects", "/home/user/.config/nvim",
+        "/home/user/.dotfiles", "/home/user/vault"]
+    assert project_bases("relative", .None).is_empty()
+    assert project_bases("/home/user", .Some(":relative:/with space::/another:./project")) == ["/with space", "/another"]
+    assert project_bases("/home/user", .Some("")).is_empty()
+    let many = ""
+    for _ in 0..40 { many.push("/path:") }
+    assert project_bases("", .Some(move many)).len() == 32
+}
+
+test "Projects discovery keeps launch and visit order, deduplicates roots and bounds base depth" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-projects")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for path in ["launch/.git", "launch/sub", "history/.git", "history/src", "bases/z/.git", "bases/a",
+            "bases/one/two/three/.git", "bases/.hidden/.git", "bases/container/two/.git"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, path))?
+        }
+        // A linked worktree marker is a file, not a directory. Discovery
+        // must not read it; the Git worker verifies it on explicit Enter.
+        put(root, "bases/a/.git", "gitdir: elsewhere\n")?
+        put(root, "bases/a/visible.txt", "not part of the preview\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "bases/a/folder"))?
+        let launch = std.path.join(root, "launch/sub")
+        let recent = [std.path.join(root, "history/src/recent.txt"), std.path.join(root, "launch/file.txt"),
+            std.path.join(root, "history/second.txt")]
+        let bases = [std.path.join(root, "bases"), std.path.join(root, "history")]
+        let projects = find_projects(launch, recent, bases)
+        let names = [entry.path.clone() for entry in projects]
+        let expected = [std.path.join(root, path) for path in ["launch", "history", "bases/a", "bases/container/two", "bases/z"]]
+        assert names == expected
+        assert projects[2].preview_entries(5) == ["folder/", "visible.txt"]
+        std.sys.Fs.rename(std.path.join(root, "bases/a"), std.path.join(root, "away"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "bases/a/.git"))?
+        assert !projects[2].current() && projects[2].preview_entries(5).is_empty()
+    }
+}
+
+test "Projects picker resumes the selected identity, not its former index or same-name replacement" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-projects-picker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        for path in ["first/.git", "second/.git", "third/.git"] { std.sys.Fs.make_dir_all(std.path.join(dir, path))? }
+        let projects = find_projects(dir, [], [])
+        let rows: Vec<marrow.picker.Candidate> = [project_row(project) for project in projects]
+        assert rows.len() == 3
+        let c = marrow.picker_ui.Controller.new()
+        let origin = marrow.picker_ui.Origin { pane: marrow.layout.PaneId { value: 1 } }
+        let w = c.begin(.Projects(dir.clone()), origin)
+        assert c.install(w.ticket, rows.clone())
+        assert c.handle(.Edit(.Tab), 5, origin) is .Stay && c.picker().mark_count() == 0
+        assert c.handle(.Control('q'), 5, origin) is .Stay && c.picker().pin_targets().is_empty()
+        assert c.handle(.Control('s'), 5, origin) is .Stay && c.handle(.Control('v'), 5, origin) is .Stay
+        assert c.handle(.Edit(.Enter), 0, origin) is .Stay
+        assert c.handle(.Edit(.Down), 5, origin) is .Stay
+        let .Commit(h) = c.handle(.Edit(.Enter), 5, origin) else { assert false; return }
+        assert h.intent is .VisitProject(root) && root == projects[1]
+        assert !c.can_commit(h, marrow.picker_ui.Origin { pane: origin.pane, revision: 1 }, 5)
+        assert c.finish(h, .Some("refused")) && c.active()
+        c.close()
+        let store = marrow.buffers.Store.new()
+        let .Discover(resume) = c.launch(.Resume, Facts { launch: dir.clone() }, origin, store) else { assert false; return }
+        assert c.install(resume.ticket, [rows[1].clone(), rows[0].clone()])
+        assert c.picker().selection() == .Some(0u64)
+        assert c.picker().selected() is .Some(row) && row.target is .Project(root) && root == projects[1]
+        c.close()
+        // A different checkout at the old location is a stale anchor too.
+        let second = projects[1].path.clone()
+        std.sys.Fs.rename(second, std.path.join(dir, "away"))?
+        std.sys.Fs.make_dir_all(std.path.join(second, ".git"))?
+        let .Discover(refresh) = c.launch(.Resume, Facts { launch: dir.clone() }, origin, store) else { assert false; return }
+        assert c.install(refresh.ticket, [project_row(checkout_at(second) ?? { assert false; return }), rows[0].clone()])
+        assert c.problem().contains("Results changed")
+        assert c.handle(.Edit(.Enter), 5, origin) is .Stay
+        assert c.handle(.Edit(.Down), 5, origin) is .Stay
+        assert c.handle(.Edit(.Enter), 5, origin) is .Commit(_)
+    }
+}
+
+priv fn project_row(root: Checkout) -> marrow.picker.Candidate {
+    marrow.picker.Candidate { target: .Project(root.clone()), label: root.path.clone() }
+}

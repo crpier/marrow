@@ -130,15 +130,71 @@ fn Session.pump_pi_sessions(mut s: Session, mut t: TerminalUi, mut roam: marrow.
             if list.check.is_some() {
                 list.check = .None
                 s.picker.feedback = move why
-            } else { let _ = s.picker.control.reject(list.ticket, why) }
+                s.reports.messages.remember("Pi session picker could not verify the selection")
+            } else if s.picker.control.reject(list.ticket, why) {
+                s.reports.messages.remember("Pi session picker could not load sessions · :health node")
+            }
         },
         .Finished => {
             list.check = .None
-            let _ = s.picker.control.reject(list.ticket, "Roam session list ended before its reply")
+            let reason = "Roam session list ended before its reply"
+            if s.picker.control.reject(list.ticket, reason) { s.reports.messages.remember(reason) }
         },
     }
     s.pi.sessions = .Some(move list)
     redraw
+}
+
+fn Session.pi_thinking(mut s: Session, now: u64) {
+    if s.pi.tab.is_none() { s.notify("Open Pi first", now); return }
+    s.pi.thinking = !s.pi.thinking
+    s.pi.painted = .None
+    s.pi.refresh = true
+    s.notify(if s.pi.thinking { "Pi thinking visible" } else { "Pi thinking hidden" }, now)
+}
+
+fn pi_exchange(entries: [PiEntry], key: str, rows: u64) -> Vec<str> {
+    let index = for i in 0..entries.len { if "${entries[i].offset}" == key { break i } } else { return [] }
+    if entries[index].kind == 't' {
+        let lines: Vec<str> = []
+        for line in std.text.split_views(entries[index].output, "\n") {
+            if lines.len() == rows { break }
+            lines.push(line.to_owned())
+        }
+        return move lines
+    }
+    let first = index
+    while first > 0 && entries[first].kind != 'p' { first -= 1 }
+    let lines: Vec<str> = []
+    for i in first..entries.len {
+        let entry = entries[i]
+        if i != first && entry.kind == 'p' { break }
+        if entry.kind == 't' || entry.text.is_empty() { continue }
+        if lines.len() >= rows && i <= index && rows > 0 { let _ = lines.try_remove(lines.len() - 1) }
+        if lines.len() >= rows { break }
+        let name = if entry.kind == 'p' { "You" } else { "Pi" }
+        lines.push("$name: ${entry.text}")
+    }
+    move lines
+}
+
+fn Session.pi_find_rows(s: Session, tools: bool, replies: bool) -> Vec<marrow.picker.Candidate> {
+    let rows: Vec<marrow.picker.Candidate> = []
+    for entry in s.pi.entries {
+        if tools && entry.kind != 't' || !tools && !(entry.kind == 'p' || replies && entry.kind == 'a') { continue }
+        let status = match entry.kind { 'p' => "You", 'a' => "Pi", _ => if entry.tool.starts_with("call") { "Tool call" } else { "Tool output" } }
+        rows.push(marrow.picker.Candidate { target: .PiChoice { key: "${entry.offset}", accent: entry.kind == 'p' },
+            label: entry.text.clone(), status })
+    }
+    move rows
+}
+
+fn Session.pi_find(mut s: Session, tools: bool, now: u64) {
+    if s.pi.tab.is_none() { s.notify("Open Pi first", now); return }
+    s.begin_picker_input(now)
+    let rows = s.pi_find_rows(tools, false)
+    let pick = s.picker.control.begin(.PiFind { projection: s.pi.projection, tools, replies: false }, s.pi_picker_origin())
+    let _ = s.picker.control.install(pick.ticket, move rows)
 }
 
 fn Session.pi_agents(mut s: Session, roam: marrow.roam.Client, now: u64) {
@@ -191,11 +247,14 @@ fn Session.pi_roster_status(mut s: Session, roam: marrow.roam.Client) {
 }
 
 fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, event: terminal.Event, now: u64) -> bool
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs }
 {
     let .Some(source) = s.picker.control.picker().source() else { return false }
     if !source.pi_choices() { return false }
     let sessions = source is .PiSessions(_)
+    let options = source is .PiOptions(_)
+    let commands: Option<u64> = if source is .PiCommands(epoch, _) { .Some(epoch) } else { .None }
+    let transcript: Option<u64> = if source is .PiFind { projection, .. } { .Some(projection) } else { .None }
     let .Key { code, mods, kind, .. } = event else { return false }
     if mods == terminal.MOD_CTRL && code is 'y' | 'g' { return true }
     if code != terminal.KEY_ENTER || !no_modifier(mods) { return false }
@@ -204,7 +263,36 @@ fn Session.pi_picker_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.r
     s.picker.control.fit(height)
     let .Some(key) = move s.picker.control.pi_choice(height, s.pi_picker_origin()) else { return true }
     s.pi_fence()
-    if sessions {
+    if commands is .Some(epoch) {
+        if s.pi.epoch != .Some(epoch) || s.pi.attaching() { s.picker.feedback = "Attachment changed; reopen the picker"; return true }
+        s.picker.control.close()
+        s.picker_action(.Closed, now)
+        s.pi_choose_command(mut t, mut roam, key, now)
+    } else if options {
+        let .Some(list) = s.pi.choices else { return true }
+        if s.pi.epoch != .Some(list.epoch) { s.picker.feedback = "Attachment changed; reopen the picker"; return true }
+        let selected: Option<marrow.roam.Choice> = for i in 0..list.rows.len() {
+            if "$i" == key { break .Some(list.rows[i].clone()) }
+        } else { .None }
+        let .Some(choice) = move selected else { return true }
+        s.picker.control.close()
+        s.picker_action(.Closed, now)
+        s.pi.choices = .None
+        s.pi_configure(mut roam, .Select(move choice), now)
+    } else if transcript is .Some(version) {
+        if version != s.pi.projection || s.pi.tab.is_none() {
+            s.picker.feedback = "Transcript changed; reopen the picker"
+            return true
+        }
+        let target: Option<u64> = for entry in s.pi.entries { if "${entry.offset}" == key { break .Some(entry.offset) } } else { .None }
+        let .Some(at) = target else { return true }
+        s.picker.control.close()
+        s.picker_action(.Closed, now)
+        s.pi_focus(mut t, false, now)
+        s.pi.follow_tail = false
+        let _ = s.buffers.jump_to(s.active.id, at)
+        s.finish_viewport_motion()
+    } else if sessions {
         let .Some(list) = move s.pi.sessions.take() else { return true }
         if list.check.is_none() {
             if list.epoch != s.pi.epoch || s.pi.attaching() {

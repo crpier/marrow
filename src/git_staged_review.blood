@@ -6,6 +6,8 @@ struct StagedStamp {
     root: str,
     marker: std.sys.Stat,
     commit: Option<str>,
+    historical: Option<str> = .None,
+    range: str = "",
     watched: Vec<StagedWatch>,
 }
 
@@ -32,7 +34,7 @@ fn StagedStamp.recheck(s: StagedStamp, repo: Repository, now: u64)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     check_worktree(repo, now)?
-    if head(repo, now)? != s.commit { fail stale_staged() }
+    if s.historical.is_none() && head(repo, now)? != s.commit { fail stale_staged() }
     s.validate()?
 }
 
@@ -86,19 +88,76 @@ fn staged_git_path(repo: Repository, name: str, now: u64) -> std.path.OsPath
 
 struct StagedPaths { stamp: StagedStamp, paths: Vec<ReviewPath>, patch: Option<StagedPatch> }
 
-fn staged_paths(start: str, root: str, current: str) -> StagedPaths
+priv fn resolve_revision(repo: Repository, revision: str, now: u64) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    if revision.is_empty() || revision.len() > PATH_LIMIT || revision.starts_with("-") ||
+        revision.contains(":") || revision.contains("..") {
+        fail Error { message: "Invalid commit name" }
+    }
+    let out = run(repo.directory, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$revision^{commit}"], 128, now)?
+    if !exited(out, 0) || !valid_oid(lf_record(out.stdout)?) { fail Error { message: "Cannot resolve Git commit" } }
+    utf8(lf_record(out.stdout)?, "Git commit")?
+}
+
+// Keep symbolic range endpoints for explicit refresh. Single commits stay
+// pinned even when selected through HEAD or a moving branch name.
+priv fn commit_stamp(repo: Repository, revision: str, now: u64) -> StagedStamp
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let marker = checkout_marker(repo.directory)?
+    let split = std.bytes.find(revision, 0, revision.len(), "..")
+    if split < revision.len() {
+        let merge = split + 2 < revision.len() && revision.byte(split + 2) == '.'
+        let start = split + (if merge { 3 } else { 2 })
+        let left = resolve_revision(repo, revision[0..split], now)?
+        let right = resolve_revision(repo, revision[start..revision.len()], now)?
+        let base = if merge {
+            let out = run(repo.directory, ["merge-base", "--all", left.clone(), right.clone()], 256, now)?
+            if !exited(out, 0) || !valid_oid(lf_record(out.stdout)?) { fail Error { message: "Expected one Git merge base" } }
+            utf8(lf_record(out.stdout)?, "Git merge base")?
+        } else { move left }
+        return StagedStamp { root: repo.directory.clone(), marker, commit: .Some(move base), historical: .Some(move right),
+            range: revision.clone(), watched: [] }
+    }
+    // Read the actual parent header so shallow history cannot silently
+    // become an empty baseline.
+    let id = resolve_revision(repo, revision, now)?
+    let object = run(repo.directory, ["cat-file", "commit", id.clone()], RECORD_LIMIT, now)?
+    if !exited(object, 0) { fail git_error("Git commit", object) }
+    let bytes = object.stdout.view_of()
+    let end = std.bytes.find_byte(bytes, 0, bytes.len, 10)
+    if end >= bytes.len || end < 5 || !std.bytes.eq(bytes[0..5], "tree ") || !valid_oid(bytes[5..end]) {
+        fail malformed("Git commit tree")
+    }
+    let next = std.bytes.find_byte(bytes, end + 1, bytes.len, 10)
+    let parent: Option<str> = .None
+    if next >= end + 8 && std.bytes.eq(bytes[end + 1..end + 8], "parent ") {
+        let raw = bytes[end + 8..next]
+        if !valid_oid(raw) { fail malformed("Git commit parent") }
+        parent = .Some(utf8(raw, "Git commit parent")?)
+    } else if next < end + 8 || !std.bytes.eq(bytes[end + 1..end + 8], "author ") {
+        fail malformed("Git root commit")
+    }
+    StagedStamp { root: repo.directory.clone(), marker, commit: move parent, historical: .Some(move id), watched: [] }
+}
+
+fn staged_paths(start: str, root: str, current: str, revision: str = "") -> StagedPaths
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
     let now = std.sys.Clock.now()
     let .Some(repo) = discover_live_directory(start, now)? else { fail Error { message: "No Git worktree for Staged changes" } }
     if !root.is_empty() && repo.directory != root { fail stale_staged() }
-    let stamp = staged_stamp(repo, now)?
+    let stamp = if revision.is_empty() { staged_stamp(repo, now)? } else { commit_stamp(repo, revision, now)? }
     // Raw cached records contain only IDs, modes and names. No worktree stat
     // refresh, filters, diff drivers, textconv or rename pairing. Intent-to-add
     // is not staged content, and unmerged records do not represent stage 0.
-    let args: Vec<str> = ["diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--no-ext-diff",
-        "--no-textconv", "--no-color", "--no-relative", "-O/dev/null", "--ita-invisible-in-index", "--ignore-submodules=all"]
+    let args: Vec<str> = if stamp.historical.is_some() { ["diff-tree", "-r", "--root", "--no-commit-id"] }
+        else { ["diff", "--cached", "--ita-invisible-in-index"] }
+    for flag in ["--raw", "--no-abbrev", "-z", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--no-color", "--no-relative", "-O/dev/null", "--ignore-submodules=all"] { args.push(flag.clone()) }
     if stamp.commit is .Some(id) { args.push(id.clone()) }
+    if stamp.historical is .Some(id) { args.push(id.clone()) }
     args.push("--")
     let out = run(repo.directory, args, RECORD_LIMIT, now)?
     if !exited(out, 0) { fail git_error("Staged changes listing", out) }
@@ -249,6 +308,15 @@ fn open_staged_patch(stamp: StagedStamp, path: str) -> StagedPatch
 fn staged_patch(file: File, stamp: StagedStamp, now: u64) -> StagedPatch
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
 {
+    if stamp.historical is .Some(id) {
+        let base: Option<Entry> = if stamp.commit is .Some(parent) { tree_entry(file, parent, now)? } else { .None }
+        let tip = tree_entry(file, id, now)?
+        if base == tip { fail Error { message: "No changes for this path in the selected commit" } }
+        let old = text(blob(file.repo, base, now)?, base.is_some())?
+        let new = text(blob(file.repo, tip, now)?, tip.is_some())?
+        let changes = compare_blobs(file.repo, base, tip, old, new, now)?
+        return snapshot_patch(old, new, changes.view_of())
+    }
     let diff = file.staged_at(now)?
     if diff.commit != stamp.commit || diff.index_path != stamp.watched[0].path { fail stale_staged() }
     if diff.index.is_none() && diff.base.is_none() || is_intent(diff.index) || diff.index == diff.base {
@@ -281,17 +349,21 @@ struct StagedPatch {
 }
 
 fn Comparison.staged_text(diff: Comparison) -> StagedPatch {
+    snapshot_patch(diff.old, diff.new, diff.changes.view_of())
+}
+
+priv fn snapshot_patch(old: Text, new: Text, changes: [Hunk]) -> StagedPatch {
     let patch = StagedPatch { text: "", kinds: [], hunks: [] }
     let next = 0u64
-    for h in diff.changes {
-        for row in next..h.new_rows.start { patch.append(diff.new, row, ' ') }
+    for h in changes {
+        for row in next..h.new_rows.start { patch.append(new, row, ' ') }
         patch.hunks.push(patch.kinds.len())
         if h.old_rows.start != h.old_rows.end && h.new_rows.start != h.new_rows.end { patch.replacement = true }
-        for row in h.old_rows.start..h.old_rows.end { patch.append(diff.old, row, '-') }
-        for row in h.new_rows.start..h.new_rows.end { patch.append(diff.new, row, '+') }
+        for row in h.old_rows.start..h.old_rows.end { patch.append(old, row, '-') }
+        for row in h.new_rows.start..h.new_rows.end { patch.append(new, row, '+') }
         next = h.new_rows.end
     }
-    for row in next..rows(diff.new) { patch.append(diff.new, row, ' ') }
+    for row in next..rows(new) { patch.append(new, row, ' ') }
     move patch
 }
 

@@ -12,6 +12,7 @@ pub enum Language {
 
 @derive(Copy, Eq, std.Show)
 pub enum Role {
+    Plain, Module, EnumMember,
     Keyword, Conditional, Comment, Todo, String, Literal, Function, Type, Operator,
     Attribute, Punctuation, Property, Parameter, Receiver, Interpolation, Emphasis, Strong,
 }
@@ -24,7 +25,8 @@ pub fn Role.foreground(role: Role, colors: marrow.theme.SyntaxTheme) -> Option<m
         .Todo | .Literal => colors.literal,
         .String => colors.string,
         .Function => colors.function,
-        .Type => colors.r#type,
+        .Type | .Module => colors.r#type,
+        .EnumMember => colors.enum_member,
         .Operator => colors.operator,
         .Attribute => colors.attribute,
         .Punctuation => colors.punctuation,
@@ -32,12 +34,12 @@ pub fn Role.foreground(role: Role, colors: marrow.theme.SyntaxTheme) -> Option<m
         .Parameter => colors.parameter,
         .Receiver => colors.receiver,
         .Interpolation => colors.interpolation,
-        .Emphasis | .Strong => return .None,
+        .Plain | .Emphasis | .Strong => return .None,
     })
 }
 
 pub fn Role.bold(role: Role) -> bool { role is .Todo | .Strong }
-pub fn Role.italic(role: Role) -> bool { role is .Emphasis | .Conditional }
+pub fn Role.italic(role: Role) -> bool { role is .Emphasis | .Conditional | .Module }
 
 /// Half-open UTF-8 byte range, not a grapheme index or a display-cell range.
 @derive(Copy, Eq, std.Show)
@@ -272,8 +274,17 @@ priv fn emit(mut out: Vec<Span>, start: u64, end: u64, role: Role) {
     }
 }
 
+const TODO_TAGS: [str; 6] = ["TODO", "FIXME", "HACK", "NOTE", "BUG", "XXX"]
+
 /// A whole tag is an ASCII tag bounded by non-word Unicode scalars, as in Rust Den.
 priv fn comment(line: str, base: u64, start: u64, end: u64, mut out: Vec<Span>) {
+    // Every recognized tag contains uppercase ASCII. Most comments can
+    // skip Unicode word-boundary checks entirely.
+    let candidate = for i in start..end {
+        let b = line.byte(i)
+        if b >= 'A' && b <= 'Z' { break true }
+    } else { false }
+    if !candidate { emit(mut out, base + start, base + end, .Comment); return }
     let tail = start
     let at = start
     while at < end && out.len() <= MAX_SPANS {
@@ -285,7 +296,8 @@ priv fn comment(line: str, base: u64, start: u64, end: u64, mut out: Vec<Span>) 
         }
         if at - begin < 3 || at - begin > 5 { continue }
         let token = line[begin..at]
-        if token is "TODO" | "FIXME" | "HACK" | "NOTE" | "BUG" | "XXX" {
+        let tagged = for tag in TODO_TAGS { if tag == token { break true } } else { false }
+        if tagged {
             emit(mut out, base + tail, base + begin, .Comment)
             emit(mut out, base + begin, base + at, .Todo)
             tail = at

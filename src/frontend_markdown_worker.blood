@@ -1,10 +1,10 @@
 namespace marrow.frontend
 
 @derive(Copy)
-enum MarkdownPurpose { Explicit { ticket: u64 }, Refresh(marrow.buffers.Id, u64), Outline }
+enum MarkdownPurpose { Explicit { ticket: u64 }, Refresh(marrow.buffers.Id, u64), Outline, Media(marrow.buffers.Id, u64, bool) }
 
 @derive(Copy)
-struct MarkdownDisplay { obscured: bool = false, document_focused: bool = true }
+struct MarkdownDisplay { document_focused: bool = true }
 
 @derive(Copy)
 struct MarkdownVersion { source: marrow.buffers.Id, revision: u64, purpose: MarkdownPurpose }
@@ -12,7 +12,7 @@ struct MarkdownVersion { source: marrow.buffers.Id, revision: u64, purpose: Mark
 struct MarkdownJob { version: MarkdownVersion, text: str, previous: Option<str> }
 struct MarkdownReply { version: MarkdownVersion, result: Result<MarkdownResult, marrow.markdown.TooLarge> }
 
-enum MarkdownResult { Outline(Vec<marrow.markdown.Heading>), Projection(MarkdownProjection) }
+enum MarkdownResult { Outline(Vec<marrow.markdown.Heading>), Projection(MarkdownProjection), Media(Option<ReaderPicture>) }
 struct MarkdownProjection {
     editor: marrow.editing.Editor,
     metadata: marrow.markdown.ReaderMetadata,
@@ -30,23 +30,29 @@ fn project_markdown(move text: str, previous: Option<str>) -> MarkdownProjection
     let shift: Option<marrow.markdown.ReaderShift> = if previous is .Some(before) {
         .Some(marrow.markdown.ReaderShift.between(before, snapshot.text))
     } else { .None }
-    let marrow.markdown.ReaderText { text, verbatim, metadata } = snapshot.into_reader()
-    let editor = marrow.editing.Editor.reader(move text, move verbatim)
+    let marrow.markdown.ReaderText { text, verbatim, metadata, tables } = snapshot.into_reader()
+    let editor = marrow.editing.Editor.reader(move text, move verbatim, move tables)
     MarkdownProjection { editor: move editor, metadata: move metadata, shift }
 }
 
-fn markdown_worker(work: std.sync.Channel<MarkdownJob>, replies: std.sync.Channel<MarkdownReply>) {
+fn markdown_worker(work: std.sync.Channel<MarkdownJob>, replies: std.sync.Channel<MarkdownReply>)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock } {
     loop {
         let job = try { work.recv()? } catch { std.sync.ChannelClosed {} => return }
         if work.is_closed() { return }
         let version = job.version
-        let result = try MarkdownJob.project(move job)
+        let result: Result<MarkdownResult, marrow.markdown.TooLarge> = if version.purpose is .Media(_, index, video) {
+            // Unreadable and unsupported local media retain their text labels.
+            .Ok(.Media(try { .Some(read_picture(job.text, index, video)?) } catch {
+                ImageError { .. } => .None, std.sys.IoError { .. } => .None,
+            }))
+        } else { try MarkdownJob.project(move job) }
         if replies.send(MarkdownReply { version, result: move result }).is_err() { return }
     }
 }
 
 fn Session.can_refresh_reader(s: Session, display: MarkdownDisplay, reader: marrow.buffers.Id) -> bool {
-    if display.obscured || s.follow.pending.is_some() || s.web.intent.is_some() || !s.workspace.is_displayed(reader) { return false }
+    if s.follow.pending.is_some() || s.web.intent.is_some() || !s.workspace.is_displayed(reader) { return false }
     if s.active.id != reader { return true }
     if !display.document_focused { return true }
     let .Some(buffer) = s.buffers.get(reader) else { return false }
@@ -62,7 +68,7 @@ fn Session.markdown_work_needed(s: Session) -> bool {
 }
 
 fn Session.outline_due(s: Session, display: MarkdownDisplay) -> u64 {
-    if display.obscured || !display.document_focused { return 0 }
+    if !display.document_focused { return 0 }
     let .Some(watch) = s.markdown.watch else { return 0 }
     if s.current_headings(.Source).is_some() || s.markdown_source_error().is_some() { return 0 }
     watch.at
@@ -89,14 +95,14 @@ fn Session.markdown_version(s: Session, display: MarkdownDisplay, now: u64) -> O
 }
 
 fn Session.schedule_markdown(mut s: Session, display: MarkdownDisplay, now: u64) {
-    if !display.obscured && display.document_focused && s.active_source_outline() is .Some(source) {
+    if display.document_focused && s.active_source_outline() is .Some(source) {
         if !(s.markdown.watch is .Some(watch) && watch.source == source) {
             s.markdown.watch = .Some(MarkdownWatch { source, at: now + MARKDOWN_SETTLE_NS })
         }
     } else { s.markdown.watch = .None }
     for i in 0..s.markdown.readers.len() {
         let reader = s.markdown.readers[i]
-        if display.obscured || !s.workspace.is_displayed(reader.reader) {
+        if !s.workspace.is_displayed(reader.reader) {
             if reader.refresh_at != 0 {
                 // Re-arm on the next visible turn, not from an old deadline.
                 s.markdown.readers[i].seen = s.markdown.readers[i].revision
@@ -148,6 +154,9 @@ fn Session.pump_markdown(mut s: Session, display: MarkdownDisplay, work: std.syn
             s.markdown.busy = work.try_send(MarkdownJob { version, text: buffer.editor().text(), previous: move previous }).is_ok()
         }
     }
+    if !s.markdown.busy && move s.next_picture() is .Some(job) {
+        s.markdown.busy = work.try_send(move job).is_ok()
+    }
     let due = if s.markdown.busy { now + MARKDOWN_POLL_NS } else { 0u64 }
     if !s.markdown.busy {
         due = s.outline_due(display)
@@ -157,7 +166,9 @@ fn Session.pump_markdown(mut s: Session, display: MarkdownDisplay, work: std.syn
             }
         }
     }
-    s.markdown.due = due
+    let playback = s.play_pictures(now)
+    s.markdown.due = next_deadline(due, playback.0)
+    if playback.1 { redraw = true }
     redraw
 }
 
@@ -166,13 +177,22 @@ fn Session.finish_markdown(mut s: Session, display: MarkdownDisplay, move reply:
     let .Some(buffer) = s.buffers.get(version.source) else { return false }
     if version.revision != buffer.revision() { return false }
     match version.purpose {
+        .Media(id, _, _) => {
+            let .Some(i) = s.markdown.by_reader(id) else { return false }
+            if s.markdown.readers[i].source != version.source || s.markdown.readers[i].revision != version.revision { return false }
+            if move result is .Ok(.Media(.Some(picture))) {
+                s.markdown.readers[i].pictures.add(move picture)
+                return true
+            }
+            return false
+        },
         .Outline => {
             let source = MarkdownSource { id: version.source, revision: version.revision }
-            if !display.document_focused || display.obscured || s.active_source_outline() != .Some(source) { return false }
+            if !display.document_focused || s.active_source_outline() != .Some(source) { return false }
             let outline: Result<Vec<marrow.markdown.Heading>, marrow.markdown.TooLarge> = match move result {
                 .Ok(.Outline(headings)) => .Ok(move headings),
                 .Err(err) => .Err(err),
-                .Ok(.Projection(_)) => return false,
+                .Ok(.Projection(_) | .Media(_)) => return false,
             }
             s.markdown.outline = .Some(MarkdownOutline { source, result: move outline })
             return true
@@ -198,14 +218,15 @@ fn Session.finish_markdown(mut s: Session, display: MarkdownDisplay, move reply:
     match move result {
         .Err(err) => {
             let limit = err.limit / 1024
-            if version.purpose is .Refresh(_, _) { s.notify("Markdown preview out of date: projection exceeds $limit KiB", now) }
-            else { s.notify("Markdown projection exceeds $limit KiB", now) }
+            if version.purpose is .Refresh(_, _) { s.recall_notice("Markdown preview out of date: projection exceeds $limit KiB", now) }
+            else { s.recall_notice("Markdown projection exceeds $limit KiB", now) }
         },
-        .Ok(.Outline(_)) => return false,
+        .Ok(.Outline(_) | .Media(_)) => return false,
         .Ok(.Projection(projection)) => {
             let index = s.install_markdown(version.source, version.revision, move projection, now)
             if index is .Some(i) && version.purpose is .Explicit { .. } {
                 s.visit_reader(i)
+                s.coaching.finish(.Render, now)
                 // Publication is outside input dispatch: do not discard the
                 // tail of the user's *next* read using a prior command fence.
                 s.navigation.fence = false
@@ -234,6 +255,9 @@ fn Session.install_markdown(mut s: Session, source: marrow.buffers.Id, revision:
         }
         s.buffers.refresh_reader(id, move editor)
         s.markdown.readers[i].metadata = move metadata
+        s.markdown.readers[i].git_version = .None
+        s.markdown.readers[i].signs.clear()
+        if s.markdown.readers[i].revision != revision { s.markdown.readers[i].pictures = ReaderPictures {} }
         s.markdown.readers[i].revision = revision
         s.markdown.readers[i].seen = revision
         s.markdown.readers[i].refresh_at = 0

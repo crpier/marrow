@@ -2,14 +2,20 @@ namespace marrow.frontend
 
 struct ItemLabel {
     name: str,
-    dirty: bool,
+    dirty: bool = false,
+    readonly: bool = false,
 }
 
-fn ItemLabel.width(label: ItemLabel, grid: terminal.Grid) -> u64 {
-    ui.tokens.str_width_with(label.name, grid.width_method) + if label.dirty { 4 } else { 2 }
+priv fn ItemLabel.marker(label: ItemLabel) -> str {
+    if label.dirty { if label.readonly { " + -" } else { " +" } }
+    else if label.readonly { " -" } else { "" }
 }
 
-fn suffix_start(path: str, boundary: u64) -> u64 {
+priv fn ItemLabel.width(label: ItemLabel, method: ui.tokens.WidthMethod) -> u64 {
+    ui.tokens.str_width_with(label.name, method) + label.marker().len() + 2
+}
+
+priv fn suffix_start(path: str, boundary: u64) -> u64 {
     let end = boundary
     while end > 0 {
         if path.byte(end - 1) == '/' { break }
@@ -18,56 +24,167 @@ fn suffix_start(path: str, boundary: u64) -> u64 {
     end
 }
 
-fn Session.item_label(s: Session, items: [marrow.buffers.Id], index: u64) -> ItemLabel {
-    let .Some(buffer) = s.buffers.get(items[index]) else { return ItemLabel { name: "[Closed]", dirty: false } }
-    if buffer.pi_private() { return ItemLabel { name: buffer.snapshot_label().to_owned(), dirty: false } }
-    if buffer.read_only() { return ItemLabel { name: buffer.snapshot_label().to_owned(), dirty: false } }
-    let path = buffer.path()
-    if path.is_empty() {
-        let count = index + 1
-        return ItemLabel { name: "[No Name $count]", dirty: buffer.dirty() }
-    }
-    let start = suffix_start(path, path.len())
-    while start > 0 {
-        let suffix: view str = path[start..path.len()]
-        if !s.duplicate_suffix(items, index, suffix) { break }
-        start = suffix_start(path, start - 1)
-    }
-    let name: view str = path[start..path.len()]
-    let safe = if terminal.has_term_hazard(name) { terminal.sanitize_visible(name) } else { name.to_owned() }
-    ItemLabel { name: move safe, dirty: buffer.dirty() }
+priv fn row_label(text: str) -> str {
+    if terminal.has_term_hazard(text) { terminal.sanitize_visible(text) } else { text.clone() }
 }
 
-fn Session.duplicate_suffix(s: Session, items: [marrow.buffers.Id], index: u64, suffix: str) -> bool {
-    for i in 0..items.len() {
-        if i == index { continue }
-        if s.buffers.get(items[i]) is .Some(other) {
-            let path = other.path()
-            if path.len() >= suffix.len() && path.ends_with(suffix) {
-                let before = path.len() - suffix.len()
-                if before == 0 || path.byte(before - 1) == '/' { return true }
-            }
+priv fn Session.row_path(s: Session, id: marrow.buffers.Id, reader: bool) -> view str from { s } {
+    if s.buffers.get(id) is .Some(buffer) {
+        if !reader && !buffer.read_only() && !buffer.pi_private() { return buffer.path() }
+        if reader && buffer.markdown_reader() && buffer.web_info().is_none() && s.markdown.by_reader(id) is .Some(i) {
+            return s.markdown.readers[i].path
+        }
+    }
+    ""
+}
+
+priv fn Session.item_label(s: Session, items: [marrow.buffers.Id], index: u64) -> ItemLabel {
+    let id = items[index]
+    let .Some(buffer) = s.buffers.get(id) else { return ItemLabel { name: "[Closed]" } }
+    let readonly = buffer.read_only()
+    let reader = buffer.markdown_reader()
+    let path = s.row_path(id, reader)
+    let name = if path.is_empty() {
+        if buffer.web_info() is .Some(web) {
+            let url = marrow.web.display_url(web.url)
+            if reader { "$url [Rendered]" } else { url.to_owned() }
+        } else if buffer.pi_private() || readonly || buffer.raw_name() {
+            let label = buffer.snapshot_label()
+            let clean: view str = if readonly && label.ends_with(" [-]") { label[0..label.len() - 4] } else { label }
+            clean.to_owned()
+        } else { "[No Name ${index + 1}]" }
+    } else {
+        let start = suffix_start(path, path.len())
+        while start > 0 {
+            if !s.duplicate_suffix(items, id, path[start..], reader) { break }
+            start = suffix_start(path, start - 1)
+        }
+        let suffix: view str = path[start..]
+        if reader { "$suffix [Rendered]" } else { suffix.to_owned() }
+    }
+    ItemLabel { name: row_label(name), dirty: buffer.dirty(), readonly }
+}
+
+priv fn Session.duplicate_suffix(s: Session, items: [marrow.buffers.Id], id: marrow.buffers.Id, suffix: str, reader: bool) -> bool {
+    for other in items {
+        if other == id { continue }
+        let path = s.row_path(other, reader)
+        if path.len() >= suffix.len() && path.ends_with(suffix) {
+            let before = path.len() - suffix.len()
+            if before == 0 || path.byte(before - 1) == '/' { return true }
         }
     }
     false
 }
 
-fn row_color(color: marrow.theme.ThemeColor) -> terminal.Color {
+fn Session.row_items(s: Session, t: TerminalUi, tab: marrow.windows.TabId) -> (Vec<ItemLabel>, u64) {
+    let items = s.workspace.open_items(tab)
+    let .Some(window) = s.workspace.tab_window(tab) else { return ([], 0) }
+    let focused = t.projects.view_for(window.id, window.current.item)
+    let labels: Vec<ItemLabel> = []
+    let current = 0u64
+    for i in 0..items.len() {
+        if s.covered_placeholder(t.projects, tab, items[i]) { continue }
+        if items[i] == window.current.item { current = labels.len() }
+        labels.push(s.item_label(items.view_of(), i))
+    }
+    for id in t.projects.tab_jobs(tab) {
+        let .Some(kind) = t.jobs.kind(id) else { continue }
+        if focused is .Some(view) && view.job == id { current = labels.len() }
+        labels.push(ItemLabel { name: id.label(kind) })
+    }
+    (move labels, current)
+}
+
+struct TabLabel { full: str, compact: str }
+
+priv fn TabLabel.new(item: ItemLabel, number: str, dirty: bool) -> TabLabel {
+    let readonly = if item.readonly { " -" } else { "" }
+    let plus = if dirty { " +" } else { "" }
+    let badge = if dirty { "+" } else { "" }
+    TabLabel { full: " $number ${item.name}$plus$readonly ", compact: " $number$badge " }
+}
+
+priv fn Session.row_tabs(s: Session, t: TerminalUi, tabs: [marrow.windows.TabId], active: marrow.windows.TabId,
+    active_label: ItemLabel) -> (Vec<TabLabel>, u64)
+{
+    let labels: Vec<TabLabel> = []
+    let selected = 0u64
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        let current = tab == active
+        let mark = if current { "*" } else { "" }
+        let number = "[${i + 1}$mark]"
+        let dirty = if s.workspace.owned_items(tab) is .Some(owned) {
+            for visit in owned {
+                if s.buffers.get(visit.item) is .Some(buffer) && buffer.dirty() { break true }
+            } else { false }
+        } else { false }
+        if current {
+            selected = labels.len()
+            labels.push(TabLabel.new(active_label, number, dirty))
+        } else {
+            let .Some(window) = s.workspace.tab_window(tab) else { continue }
+            let id = window.current.item
+            let label = if t.projects.view_for(window.id, id) is .Some(v) && t.jobs.kind(v.job) is .Some(kind) {
+                ItemLabel { name: v.job.label(kind) }
+            } else {
+                let items = s.workspace.open_items(tab)
+                let index = for j in 0..items.len() { if items[j] == id { break j } } else { items.len() }
+                if index < items.len() { s.item_label(items.view_of(), index) } else { ItemLabel { name: "[Closed]" } }
+            }
+            labels.push(TabLabel.new(label, number, dirty))
+        }
+    }
+    (move labels, selected)
+}
+
+@derive(Copy)
+struct LabelRange { first: u64, end: u64, width: u64 }
+
+// Keep the focus, then its nearest predecessors and successors in order.
+priv fn label_range(widths: [u64], focus: u64, budget: u64) -> LabelRange {
+    if widths.is_empty() || budget == 0 { return LabelRange { first: 0, end: 0, width: 0 } }
+    let width = widths[focus]
+    let first = focus
+    let end = focus + 1
+    while first > 0 && width + widths[first - 1] <= budget {
+        first -= 1
+        width += widths[first]
+    }
+    while end < widths.len && width + widths[end] <= budget {
+        width += widths[end]
+        end += 1
+    }
+    LabelRange { first, end, width }
+}
+
+priv fn row_color(color: marrow.theme.ThemeColor) -> terminal.Color {
     match color { .Terminal => .Default, .Rgb { r, g, b } => terminal.rgb(r, g, b) }
 }
 
-fn paint_item_label(mut grid: terminal.Grid, label: ItemLabel, x: u64, y: u64, width: u64,
-    ink: terminal.Style)
-{
+priv fn paint_item_label(mut grid: terminal.Grid, labels: [ItemLabel], index: u64, x: u64, y: u64, width: u64, ink: terminal.Style) {
     if width == 0 { return }
     terminal.clear_rect(mut grid, terminal.rect(x, y, width, 1), ink)
-    let pad = if width > 2 { 1u64 } else { 0u64 }
-    let marker = if label.dirty && width >= 5 { " +" } else { "" }
-    let end = terminal.put_str_fit(mut grid, x + pad, y, width - 2 * pad - marker.len(), label.name, ink, .Right)
-    if !marker.is_empty() { let _ = terminal.put_str(mut grid, end, y, marker, ink) }
+    let label = labels[index]
+    let method = grid.width_method
+    let flags = label.marker()
+    let pad = if width >= flags.len() + 4 { 1u64 } else { 0u64 }
+    let short = flags.trim_view()
+    let marker: view str = if width > flags.len() { flags }
+        else if width > short.len() { short } else { "" }
+    let budget = width.saturating_sub(2 * pad + marker.len())
+    let name = ui.tokens.fit_with(label.name, budget, .Left, method)
+    let stamp = "#${index + 1} "
+    let collision = budget > stamp.len() && label.width(method) > width && for i in 0..labels.len {
+        if i != index && ui.tokens.fit_with(labels[i].name, budget, .Left, method) == name { break true }
+    } else { false }
+    let identity = if collision { "$stamp${ui.tokens.fit_with(label.name, budget - stamp.len(), .Left, method)}" } else { move name }
+    let end = terminal.put_str(mut grid, x + pad, y, identity, ink)
+    let _ = terminal.put_str_clipped(mut grid, end, y, width - (end - x), marker, ink)
 }
 
-fn Session.paint_open_items(s: Session, mut grid: terminal.Grid, body: marrow.layout.Area) {
+fn Session.paint_open_items(s: Session, t: TerminalUi, mut grid: terminal.Grid, body: marrow.layout.Area) {
     if body.width == 0 { return }
     let row = terminal.rect(body.x, body.y, body.width, 1)
     terminal.push_clip(mut grid, row)
@@ -76,56 +193,37 @@ fn Session.paint_open_items(s: Session, mut grid: terminal.Grid, body: marrow.la
     let selected = terminal.style_fg_bg(row_color(s.theme.status_foreground), row_color(s.theme.picker_selection))
     terminal.clear_rect(mut grid, row, normal)
     let tab = s.workspace.active_tab()
-    let ids = s.workspace.open_items(tab)
-    let labels: Vec<ItemLabel> = []
-    let current = 0u64
-    let total_width = 0u64
-    for i in 0..ids.len() {
-        let label = s.item_label(ids.view_of(), i)
-        total_width += label.width(grid)
-        labels.push(move label)
-        if ids[i] == s.active.id { current = i }
-    }
+    let (labels, current) = s.row_items(t, tab)
     if labels.is_empty() { return }
-    let x = body.x
-    let remaining = body.width
-    let current_width = labels[current].width(grid)
+    let method = grid.width_method
+    let room = body.width
     let tabs = s.workspace.tab_ids()
-    if tabs.len() > 1 && remaining > current_width {
-        let room = remaining - current_width - 1
-        let names: Vec<str> = []
-        let total = 0u64
-        let active_tab = 0u64
-        for i in 0..tabs.len() {
-            let number = i + 1
-            let active = tabs[i] == tab
-            let mark = if active { "*" } else { "" }
-            let text = " [$number$mark]"
-            total += text.len()
-            names.push(move text)
-            if active { active_tab = i }
+    if tabs.len() > 1 {
+        let (names, active) = s.row_tabs(t, tabs.view_of(), tab, labels[current])
+        let full_width = 0u64
+        for label in names { full_width += ui.tokens.str_width_with(label.full, method) }
+        let full = full_width <= room / 2
+        let widths: Vec<u64> = []
+        for label in names { widths.push(if full { ui.tokens.str_width_with(label.full, method) } else { label.compact.len() }) }
+        // Always leave a cell for the selected buffer, even if wider than half
+        // is needed for the active tab's number by itself.
+        if !widths.is_empty() && widths[active] < room {
+            let span = label_range(widths.view_of(), active, std.num.max(room / 2, widths[active]))
+            room -= span.width
+            let x = body.x + room
+            for i in span.first..span.end {
+                let label = if full { names[i].full } else { names[i].compact }
+                x = terminal.put_str(mut grid, x, body.y, label, if i == active { selected } else { normal })
+            }
         }
-        // On narrow screens retain the current tab if its label fits beside
-        // the selected buffer; otherwise omit tabs before clipping that buffer.
-        let first = if total <= room { 0u64 } else { active_tab }
-        for i in first..names.len() {
-            let name = names[i]
-            if name.len() + current_width + 1 > remaining { break }
-            let _ = terminal.put_str(mut grid, x, body.y, name, if i == active_tab { selected } else { normal })
-            x += name.len()
-            remaining -= name.len()
-        }
-        if x != body.x { x += 1; remaining -= 1 }
     }
-    // Preserve open order where possible, but never hide the active item just
-    // because previous items consume the available width.
-    let first = if total_width <= remaining { 0u64 } else { current }
-    for i in first..labels.len() {
-        let width = labels[i].width(grid)
-        if i != current && width > remaining { break }
-        let used = std.num.min(width, remaining)
-        paint_item_label(mut grid, labels[i], x, body.y, used, if i == current { selected } else { normal })
+    let widths: Vec<u64> = []
+    for label in labels { widths.push(label.width(method)) }
+    let span = label_range(widths.view_of(), current, room)
+    let x = body.x
+    for i in span.first..span.end {
+        let used = std.num.min(widths[i], body.x + room - x)
+        paint_item_label(mut grid, labels.view_of(), i, x, body.y, used, if i == current { selected } else { normal })
         x += used
-        remaining -= used
     }
 }

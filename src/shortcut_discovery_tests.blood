@@ -1,0 +1,124 @@
+namespace marrow.keymaps
+
+test "prefix help selects bounded continuations from the active keymap scope" {
+    let scratch = Scope { context: .File }
+    let search = continuations(scratch, "s", 'n')
+    assert search.len() == 6 && search[0] == "sk  Search contextual keymaps"
+    let changed = continuations(scratch, "sg", 'n')
+    assert changed.len() == 2 && changed[0] == "sgc  Search changed files" && changed[1] == "sgb  Search local Git branches"
+    for echo in ["^W", "2^W3"] {
+        let rows = continuations(scratch, echo, 'n')
+        assert rows.len() == 6 && rows[0] == "Ctrl-w s  Split window below"
+    }
+    assert continuations(scratch, "27z", 'v').len() == 6
+    let visual_space = continuations(scratch, " ", 'v')
+    assert visual_space.len() == 3 && visual_space.any(|row| row.starts_with("Space y  "))
+    assert visual_space.any(|row| row.starts_with("Space xv  ")) && visual_space.any(|row| row.starts_with("Space xu  "))
+    let operator = continuations(scratch, "2d3i", 'n')
+    assert operator.len() == 6 && operator[0].starts_with("diw  ")
+    assert operator.any(|row| row.starts_with("dip  "))
+    assert continuations(scratch, "12", 'n').is_empty() && continuations(scratch, "s", 'i').is_empty()
+    assert continuations(scratch, "[o", 'n', true).is_empty()
+}
+
+test "prefix help leaves out unavailable language, comment and Markdown bindings" {
+    let plain = Scope { context: .File }
+    for echo in ["gr", "gc", "[["] { assert continuations(plain, echo, 'n').is_empty() }
+    let named = Scope { context: .File, named: true, markdown: true, comment: true, lsp: true }
+    assert continuations(named, "gr", 'n').len() == 5
+    assert continuations(named, "gc", 'n').len() == 3
+    assert continuations(named, "gm", 'n').is_empty() // Already a complete key, not a continuation.
+    let previous = continuations(named, "[", 'n')
+    assert previous.any(|row| row.starts_with("[[  "))
+    assert !continuations(plain, "m", 'n').any(|row| row.starts_with("mm  "))
+    assert continuations(named, "m", 'n').any(|row| row.starts_with("mm  "))
+}
+
+test "function-motion prefix help is structural and operator-aware" {
+    let source = Scope { context: .File, structural: true }
+    let plain = Scope { context: .File }
+    assert continuations(plain, "2y2]", 'n').is_empty()
+    let normal = continuations(source, "]", 'n')
+    assert normal.any(|row| row == "]m  Next function start")
+    assert normal.any(|row| row.starts_with("] Space  "))
+    let visual = continuations(source, "3[", 'v')
+    assert visual.len() == 2 && visual[0] == "[m  Previous function start"
+    let operator = continuations(source, "2y2]", 'n')
+    assert operator.len() == 2 && operator[1] == "y]M  Next function end"
+}
+
+test "structural swap prefix help is Normal-only and language-scoped" {
+    let source = Scope { context: .File, structural: true }
+    let plain = Scope { context: .File }
+    let swaps = continuations(source, "S", 'n')
+    assert swaps.len() == 4 && swaps[0] == "Sp  Swap with next parameter or argument"
+    assert swaps[3] == "SF  Swap with previous function or method"
+    assert continuations(plain, "S", 'n').is_empty()
+    assert continuations(source, "1S", 'n').is_empty()
+    let visual = continuations(source, "S", 'v')
+    assert visual.len() == 1 && visual[0] == "S{pair}  Surround selection"
+    assert continuations(source, "dS", 'n').is_empty()
+}
+
+namespace marrow.frontend
+
+test "prefix help waits once per unchanged chord, then forgets it on cancellation or owner change" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        let t = TerminalUi { launch_dir: "", config: marrow.config.Config.load()? }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.picker.prefix = 's'
+        s.track_prefix(t, 11)
+        let first = s.prefix_deadline()
+        assert first == 11 + PREFIX_PAUSE_NS
+        s.track_prefix(t, 31) // No new chord.
+        assert s.prefix_deadline() == first && !s.tick_prefix(t, first - 1)
+        assert s.prefix_help is .Some(waiting) && waiting.rows.is_empty()
+        assert s.tick_prefix(t, first) && s.prefix_deadline() == 0
+        assert s.prefix_help is .Some(shown) && shown.rows[0].starts_with("sk  ")
+        assert !s.tick_prefix(t, first + 1)
+
+        s.picker.prefix = 'g'
+        s.track_prefix(t, first + 10)
+        let next = s.prefix_deadline()
+        assert next == first + 10 + PREFIX_PAUSE_NS
+        assert s.prefix_help is .Some(waiting) && waiting.rows.is_empty()
+        assert !s.tick_prefix(t, next - 1)
+        assert s.tick_prefix(t, next) && s.prefix_help is .Some(shown) && shown.rows[0].starts_with("sgc  ")
+        s.picker.prefix = 0
+        s.track_prefix(t, next + 1)
+        assert s.prefix_help.is_none()
+
+        s.picker.prefix = 's'
+        s.track_prefix(t, next + 2)
+        s.begin_command("")
+        assert !s.tick_prefix(t, next + 3) && s.prefix_help.is_none() && s.prefix_deadline() == 0
+        s.track_prefix(t, next + 4)
+        assert s.prefix_help.is_none() // Can't arm from the underlying editor.
+    }
+}
+
+namespace marrow.view
+
+test "prefix help fits around the caret and preserves wide cells at toast edges" {
+    let g = terminal.new_grid(48, 5)
+    let area = marrow.layout.Area { width: 48, height: 4 }
+    let theme = marrow.theme.Theme.macchiato()
+    let rows = ["zz  Center caret line", "zt  Top", "zb  Bottom", "z-  Last"]
+    let safe = terminal.default_style()
+    // Desired toast width is 23, so the right-hand box starts at column 25.
+    let _ = terminal.put_str(mut g, 24, 0, "界", safe)
+    let _ = terminal.put_str(mut g, 0, 0, "界", safe)
+    paint_prefix_help(mut g, area, .Some(ScreenCaret { x: 0, y: 0, span: 2 }), rows[..], theme)
+    assert terminal.cell_text(g, 0, 0) == "界" && terminal.cell_text(g, 24, 0) == "界"
+    assert row_text(g, 27, 0, 2) == "zz" && row_text(g, 26, 2, 2) == "zb"
+    assert terminal.cell_text(g, 26, 3) == " " && terminal.verify_invariants(g)
+
+    let _ = terminal.put_str(mut g, 46, 0, "界", safe)
+    paint_prefix_help(mut g, area, .Some(ScreenCaret { x: 46, y: 0, span: 2 }), rows[..], theme)
+    assert terminal.cell_text(g, 46, 0) == "界" && row_text(g, 1, 0, 2) == "zz"
+    paint_prefix_help(mut g, marrow.layout.Area { width: 1, height: 1 }, .None, rows[..], theme)
+    assert terminal.verify_invariants(g)
+}

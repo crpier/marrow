@@ -53,9 +53,9 @@ fn FollowRequest.run(move req: FollowRequest, state: Option<str>) -> FollowResul
                 let projection: Option<MarkdownProjection> = .None
                 if destination.live.is_none() {
                     let limit = if destination.render { marrow.markdown.MAX_SOURCE_BYTES } else { marrow.files.FOLLOW_READ_BYTES }
-                    let saved = target.read(limit)?
-                    if destination.render { projection = .Some(project_markdown(saved.clone(), previous)?) }
-                    file = .Some(marrow.buffers.prepare_lsp_file(target.canonical, move saved, target.observed, state))
+                    let saved = target.open(limit)?
+                    if destination.render { projection = .Some(project_markdown(saved.text().to_owned(), previous)?) }
+                    file = .Some(marrow.buffers.prepare_lsp_file(move saved, target.observed, state))
                 } else if move text is .Some(snapshot) {
                     projection = .Some(project_markdown(move snapshot, previous)?)
                 }
@@ -109,9 +109,10 @@ fn Session.follow_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: st
     let .Some(count) = modal_count(pending[0..pending.len() - 1]) else { return false }
     if kind != terminal.KEY_PRESS { return true }
     s.buffers.cancel_pending(s.active.id)
-    if count > 1 { s.notify("File references do not take a count", now); return true }
+    if count > 1 { s.recall_notice("File references do not take a count", now); return true }
+    s.hit_document(marrow.usage.append(marrow.usage.chord("g"), code.to_u8()))
     try { s.begin_follow(code == 'F', launch, now)? } catch {
-        marrow.follow.Error { message } => s.notify(move message, now),
+        marrow.follow.Error { message } => s.report_notice(move message, "Cannot follow file reference", now),
     }
     true
 }
@@ -161,7 +162,7 @@ fn Session.cancel_follow(mut s: Session, now: u64) {
     s.follow.pending = .None
     s.follow.queued = .None
     s.follow.draining = true
-    s.notify("File follow canceled", now)
+    s.recall_notice("File follow canceled", now)
 }
 
 fn FollowUi.deadline(f: FollowUi, now: u64) -> u64 {
@@ -189,7 +190,7 @@ fn Session.pump_follow(mut s: Session, work: std.sync.Channel<FollowWork>, repli
             } catch {
                 marrow.follow.Error { message } => {
                     s.follow.pending = .None
-                    s.notify(move message, now)
+                    s.report_notice(move message, "Cannot follow file reference", now)
                 },
             }
             return true

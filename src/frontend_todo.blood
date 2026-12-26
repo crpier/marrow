@@ -1,0 +1,18 @@
+namespace marrow.frontend
+
+fn Session.jump_todo(mut s: Session, backward: bool, count: u64, now: u64) {
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    if buffer.read_only() || buffer.pi_private() { return }
+    if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now); return }
+    let cursor = buffer.editor().cursor()
+    let revision = buffer.editor().text_revision()
+    // Input can be drained in a batch before the next draw. Use the same
+    // revision/path-checked cache as painting, but refresh it before querying.
+    let .Some(index) = s.syntax_index(id) else { return }
+    if s.syntax[index].cache.todo_target(revision, cursor, backward, count) is .Some(at) {
+        let origin = s.here()
+        s.land_navigation(marrow.windows.Visit { item: id, position: marrow.windows.Position { cursor: at } })
+        s.record_jump(origin)
+    } else { s.recall_notice(if backward { "No previous TODO comment" } else { "No next TODO comment" }, now) }
+}

@@ -1,12 +1,17 @@
 namespace marrow.frontend
 
 struct DiffList {
+    tree: Option<ChangesTree> = .None,
     paths: Vec<marrow.git.ReviewPath>,
     visible: bool,
     focused: bool = false,
     selected: u64 = 0,
     top: u64 = 0,
-    count: u64 = 0,
+    reader: Option<marrow.editing.Editor> = .None,
+    prompt: Option<marrow.prompt.Prompt> = .None,
+    search: marrow.search.SearchView = marrow.search.SearchView.new(),
+    repeat: marrow.search.RepeatSearch = marrow.search.RepeatSearch.new(),
+    search_count: u64 = 1,
     staged: Option<marrow.git.StagedStamp> = .None,
 }
 
@@ -18,16 +23,22 @@ struct DiffScan {
     refresh: bool,
 }
 
-fn Session.scan_diff_list(mut s: Session, current: str, launch: str, options: DiffOptions, refresh: bool, now: u64) {
+fn Session.scan_diff_list(mut s: Session, current: str, launch: str, options: DiffOptions, refresh: bool, now: u64,
+    move revision: str = "") {
     if options.staged {
         let root = if s.active_diff() is .Some(i) { s.diff.views[i].root.clone() } else { "" }
         let path = if s.active_diff() is .Some(i) { s.diff.views[i].path.clone() } else { current.clone() }
         let start = if !root.is_empty() { root.clone() } else if path.is_empty() { launch.clone() }
             else { std.path.parent(path) ?? launch.clone() }
+        if refresh && s.active_diff() is .Some(i) && s.diff.views[i].list is .Some(list) &&
+            list.staged is .Some(stamp) && stamp.historical is .Some(id) {
+            revision = if stamp.range.is_empty() { id.clone() } else { stamp.range.clone() }
+        }
+        let historical = !revision.is_empty()
         s.begin_diff_load()
         let request = DiffScan { epoch: s.diff.epoch, origin: s.picker_origin(), options, refresh }
-        s.diff.queued = .Some(.ScanStaged { request, start, root, current: move path })
-        s.notify("Scanning Staged changes…", now)
+        s.diff.queued = .Some(.ScanStaged { request, start, root, current: move path, revision: move revision })
+        s.notify(if historical { "Scanning Commit changes…" } else { "Scanning Staged changes…" }, now)
         return
     }
     let root = if refresh && s.active_diff() is .Some(i) { s.diff.views[i].root.clone() } else { "" }
@@ -43,7 +54,7 @@ fn Session.scan_diff_list(mut s: Session, current: str, launch: str, options: Di
             !b.path().is_empty() && b.path().starts_with(scope) {
             bytes += b.editor().source().len()
             if bytes > 32 * 1024 * 1024 || live.len() >= 256 {
-                s.notify("Changes scan exceeds the open-buffer budget", now)
+                s.recall_notice("Changes scan exceeds the open-buffer budget", now)
                 return
             }
             let _ = live.insert(b.path().to_owned(), b.editor().text())
@@ -57,10 +68,10 @@ fn Session.scan_diff_list(mut s: Session, current: str, launch: str, options: Di
 
 fn Session.refresh_diff_list(mut s: Session, now: u64) {
     if !(s.active_diff() is .Some(i) && s.diff.views[i].list.is_some()) {
-        s.notify(":gitdiffrefresh requires a :gitdiffall comparison", now)
+        s.recall_notice(":gitdiffrefresh requires a :gitdiffall comparison", now)
         return
     }
-    let staged = s.staged_active()
+    let staged = s.active_diff() is .Some(view_index) && s.diff.views[view_index].list is .Some(paths) && paths.staged.is_some()
     if !staged { s.git.probe = true }
     s.scan_diff_list("", "", DiffOptions { staged }, true, now)
 }
@@ -70,60 +81,125 @@ fn Session.finish_diff_scan(mut s: Session, request: DiffScan, move result: Resu
 {
     if !s.diff.pending || request.epoch != s.diff.epoch { return }
     s.diff.pending = false
-    if request.origin != s.picker_origin() { s.notify("Git Changes target changed", now); return }
+    if request.origin != s.picker_origin() { s.recall_notice("Git Changes target changed", now); return }
     let scan = match move result {
         .Ok(paths) => move paths,
-        .Err(err) => { s.notify("Git Changes: ${safe_inspection_text(err.message, false)}", now); return },
+        .Err(err) => { s.report_notice("Git Changes: ${safe_inspection_text(err.message, false)}", "Git Changes scan failed · :health git", now); return },
     }
-    try { scan.validate()? } catch { err => { s.notify("Git Changes: ${safe_inspection_text(err.message, false)}", now); return } }
+    try { scan.validate()? } catch { err => { s.report_notice("Git Changes: ${safe_inspection_text(err.message, false)}", "Git Changes scan no longer valid", now); return } }
     if request.refresh {
         let .Some(i) = s.active_diff() else { return }
-        if s.diff.views[i].root != scan.root { s.notify("Git worktree changed", now); return }
+        if s.diff.views[i].root != scan.root { s.recall_notice("Git worktree changed", now); return }
         if move s.diff.views[i].list.take() is .Some(list) {
             let current = s.diff.views[i].path
             let selected = if list.selected < list.paths.len() { list.paths[list.selected].path.clone() } else { current.clone() }
-            list.paths = move scan.paths
+            if move list.tree.take() is .Some(tree) {
+                tree.files = move scan.paths
+                list.tree = .Some(move tree)
+                list.rebuild_tree()
+            } else { list.paths = move scan.paths }
             list.select_path(selected)
-            let at = list.lower_bound(current)
-            let present = at < list.paths.len() && list.paths[at].path == current
+            let present = list.file_index(current).is_some()
             s.diff.views[i].list = .Some(move list)
-            s.notify(if present { "Refreshed Git Changes" } else { "Current file is no longer in Git Changes" }, now)
+            s.git.sent = .None
+            s.recall_notice(if present { "Refreshed Git Changes" } else { "Current file is no longer in Git Changes" }, now)
+        } else if request.options.hierarchy {
+            let current = s.diff.views[i].path.clone()
+            s.diff.views[i].list = .Some(changes_tree(move scan.root, move scan.paths, current))
         }
         return
     }
-    if scan.paths.is_empty() { s.notify("No unstaged tracked text changes", now); return }
+    if request.options.hierarchy {
+        let .Some(b) = s.buffers.get(s.active.id) else { return }
+        let path = b.path().to_owned()
+        let list = changes_tree(scan.root.clone(), move scan.paths, path)
+        let renamed_from = list.rename_source(path).to_owned()
+        s.diff.initial = .Some(move list)
+        s.queue_diff_open(move path, move scan.root, request.options, false, now, 0, move renamed_from)
+        return
+    }
+    if scan.paths.is_empty() { s.recall_notice("No working text changes", now); return }
     let list = DiffList { paths: move scan.paths, visible: request.options.show_list }
     if s.buffers.get(s.active.id) is .Some(b) {
         let i = list.lower_bound(b.path())
         if i < list.paths.len() && list.paths[i].path == b.path() { list.selected = i }
     }
     let path = list.paths[list.selected].path.clone()
+    let renamed_from = list.paths[list.selected].renamed_from.clone()
     s.diff.initial = .Some(move list)
-    s.queue_diff_open(move path, move scan.root, request.options, false, now)
+    s.queue_diff_open(move path, move scan.root, request.options, false, now, 0, move renamed_from)
 }
 
 fn repo_prefix(root: str) -> str { if root.ends_with("/") { root.clone() } else { "$root/" } }
 
 fn DiffList.lower_bound(list: DiffList, path: str) -> u64 {
+    path_lower_bound(list.paths.view_of(), path)
+}
+
+fn path_lower_bound(paths: [marrow.git.ReviewPath], path: str) -> u64 {
     let lo = 0u64
-    let hi = list.paths.len()
+    let hi = paths.len
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if list.paths[mid].path.cmp(path) is .Less { lo = mid + 1 } else { hi = mid }
+        if paths[mid].path.cmp(path) is .Less { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
 
+fn DiffView.rename_source(v: DiffView) -> view str {
+    if v.list is .Some(list) && list.file_index(v.path) is .Some(i) {
+        if list.tree is .Some(tree) { return tree.files[i].renamed_from }
+        return list.paths[i].renamed_from
+    }
+    ""
+}
+
+fn DiffList.rename_source(list: DiffList, path: str) -> view str from { list } {
+    if list.file_index(path) is .Some(i) { return list.files()[i].renamed_from }
+    ""
+}
+
 fn DiffList.select_path(mut list: DiffList, path: str) {
+    list.reader = .None
+    list.search = marrow.search.SearchView.new()
     let i = list.lower_bound(path)
     if i < list.paths.len() && list.paths[i].path == path { list.selected = i }
     else { list.selected = std.num.min(list.selected, list.paths.len().saturating_sub(1)) }
 }
 
-fn DiffList.update_path(mut list: DiffList, root: str, path: str, changed: bool) {
+fn DiffList.update_path(mut list: DiffList, root: str, path: str, patch: marrow.git.ReviewPatch) {
+    if move list.tree.take() is .Some(tree) {
+        let selected = if list.selected < list.paths.len() { list.paths[list.selected].path.clone() } else { path.clone() }
+        let flat = DiffList { paths: move tree.files, visible: false }
+        let before = flat.paths.len()
+        flat.update_flat(root, path, patch)
+        tree.files = move flat.paths
+        let rebuild = before != tree.files.len()
+        list.tree = .Some(move tree)
+        if rebuild {
+            list.rebuild_tree()
+            list.select_path(selected)
+        } else {
+            let at = list.lower_bound(path)
+            if at < list.paths.len() && list.paths[at].path == path { list.paths[at].counts = .Some(patch.counts()) }
+        }
+        return
+    }
+    list.update_flat(root, path, patch)
+}
+
+fn DiffList.update_flat(mut list: DiffList, root: str, path: str, patch: marrow.git.ReviewPatch) {
+    let untracked = patch.addition() || !patch.renamed_from.is_empty()
+    let changed = untracked || !patch.blocks.is_empty()
     let at = list.lower_bound(path)
     let present = at < list.paths.len() && list.paths[at].path == path
+    if present {
+        list.paths[at].untracked = untracked
+        list.paths[at].counts = .Some(patch.counts())
+    }
     if changed == present { return }
+    list.reader = .None
+    list.search = marrow.search.SearchView.new()
     if present {
         let _ = list.paths.try_remove(at)
         if at < list.selected { list.selected -= 1 }
@@ -133,7 +209,7 @@ fn DiffList.update_path(mut list: DiffList, root: str, path: str, changed: bool)
         if !path.starts_with(prefix) { return }
         let label = marrow.project.path_label(std.path.OsPath.from_str(path[prefix.len()..path.len()]))
         if at <= list.selected && !list.paths.is_empty() { list.selected += 1 }
-        try { list.paths.insert(at, marrow.git.ReviewPath { path: path.clone(), label })? } catch { std.NotFound {} => { assert false } }
+        try { list.paths.insert(at, marrow.git.ReviewPath { path: path.clone(), label, untracked, counts: .Some(patch.counts()) })? } catch { std.NotFound {} => { assert false } }
     }
 }
 
@@ -141,16 +217,22 @@ fn Session.jump_diff_file(mut s: Session, backward: bool, count: u64, now: u64) 
     let .Some(i) = s.active_diff() else { return false }
     let v = s.diff.views[i]
     let .Some(list) = v.list else { return false }
-    let at = list.lower_bound(v.path)
-    let present = at < list.paths.len() && list.paths[at].path == v.path
+    let files = list.files()
+    let at = path_lower_bound(files, v.path)
+    let present = at < files.len && files[at].path == v.path
     let step = std.num.max(1, count)
-    if (backward && at == 0) || (!backward && at + (if present { 1 } else { 0 }) >= list.paths.len()) {
-        s.notify("No further file in Git Changes", now)
+    if (backward && at == 0) || (!backward && at + (if present { 1 } else { 0 }) >= files.len) {
+        s.recall_notice("No further file in Git Changes", now)
         return true
     }
     let target = if backward { at.saturating_sub(step) }
-        else { std.num.min(at.saturating_add(step - if present { 0 } else { 1 }), list.paths.len() - 1) }
-    s.open_diff_list_row(target, now)
+        else { std.num.min(at.saturating_add(step - if present { 0 } else { 1 }), files.len - 1) }
+    let path = files[target].path.clone()
+    let .Some(paths) = s.diff.views[i].list.take() else { return true }
+    paths.reveal(path)
+    let visible = paths.lower_bound(path)
+    s.diff.views[i].list = .Some(move paths)
+    s.open_diff_list_row(visible, now)
     true
 }
 
@@ -158,32 +240,58 @@ fn Session.open_diff_list_row(mut s: Session, at: u64, now: u64) {
     let .Some(i) = s.active_diff() else { return }
     if move s.diff.views[i].list.take() is .Some(list) {
         let path = if at < list.paths.len() { list.paths[at].path.clone() } else { "" }
+        if at < list.paths.len() && list.paths[at].directory {
+            list.toggle_directory(path)
+            s.diff.views[i].list = .Some(move list)
+            return
+        }
+        let renamed_from = if at < list.paths.len() { list.paths[at].renamed_from.clone() } else { "" }
         let current = path == s.diff.views[i].path
-        if current { list.focused = false; list.selected = at }
+        if current { list.focused = false; list.selected = at; list.reader = .None }
         let stamp: Option<marrow.git.StagedStamp> = if !current && !path.is_empty() && list.staged is .Some(v) { .Some(v.clone()) } else { .None }
         s.diff.views[i].list = .Some(move list)
         if !current && !path.is_empty() {
             if move stamp is .Some(v) { s.queue_staged_open(move path, DiffOptions { staged: true }, move v, .None, true, now) }
             else {
                 let root = s.diff.views[i].root.clone()
-                s.queue_diff_open(move path, move root, DiffOptions {}, true, now)
+                s.queue_diff_open(move path, move root, DiffOptions {}, true, now, 0, move renamed_from)
             }
         }
     }
 }
 
 fn Session.diff_normal_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, launch: str, now: u64) -> bool {
+    if no_modifier(mods) && pending == "g" && code == 'A' {
+        if kind == terminal.KEY_PRESS {
+            s.hit_document(marrow.usage.chord("gA"))
+            let _ = s.buffers.handle(s.active.id, .Escape)
+            s.stage_project(launch, .None)
+        }
+        return true
+    }
     if no_modifier(mods) && pending == "g" && code == 'D' {
         if kind == terminal.KEY_PRESS {
+            s.hit_document(marrow.usage.chord("gD"))
             let _ = s.buffers.handle(s.active.id, .Escape)
             let _ = s.git_diff_command("gitdiffall", "", launch, now)
         }
         return true
     }
     let .Some(i) = s.active_diff() else { return false }
+    let working_hunk = s.diff.views[i].staged_rows.is_none() ||
+        (s.diff.views[i].staged_rows is .Some(rows) && rows.inspection is .Some(info) && info.stage == 0)
+    if working_hunk && pending == "g" && code == '/' && no_modifier(mods) {
+        if kind == terminal.KEY_PRESS {
+            s.hit_document(marrow.usage.chord("g/"))
+            s.open_hunk(i, now)
+        }
+        return true
+    }
     if s.diff.views[i].list.is_none() { return false }
     if (pending == " " && no_modifier(mods) && code == 'e') || (pending.is_empty() && mods == terminal.MOD_CTRL && code == 'h') {
         if kind == terminal.KEY_PRESS {
+            if pending == " " { s.hit_document(marrow.usage.chord(" e")) }
+            else { s.hit_document(marrow.usage.ctrl('h').to_u64()) }
             let _ = s.buffers.handle(s.active.id, .Escape)
             if move s.diff.views[i].list.take() is .Some(list) {
                 list.visible = true
@@ -200,13 +308,34 @@ fn Session.diff_list_focused(s: Session) -> bool {
     s.active_diff() is .Some(i) && s.diff.views[i].list is .Some(list) && list.focused
 }
 
-fn Session.diff_list_input(mut s: Session, event: terminal.Event, body: marrow.layout.Area, launch: str, now: u64) -> bool {
+fn Session.diff_list_input(mut s: Session, event: terminal.Event, data: [u8], body: marrow.layout.Area, launch: str, now: u64) -> bool {
     if s.command.is_some() || !s.diff_list_focused() { return false }
     let .Some(i) = s.active_diff() else { return false }
+    if s.diff.views[i].list is .Some(active) && active.prompt.is_some() {
+        let .Some(list) = s.diff.views[i].list.take() else { return true }
+        let message = list.search_input(event, data)
+        s.diff.views[i].list = .Some(move list)
+        if !message.is_empty() { s.notify(move message, now) }
+        return true
+    }
     let .Key { code, mods, kind, .. } = event else { return true }
     if kind == terminal.KEY_RELEASE { return true }
-    let leave = cancel_key(code, mods) || (mods == terminal.MOD_CTRL && code == 'l') || (no_modifier(mods) && code == 'q')
-    if code == ':' && no_modifier(mods) && kind == terminal.KEY_PRESS { s.begin_command(""); return true }
+    if s.picker.help_prefix == .Some(.Changes) {
+        if kind == terminal.KEY_PRESS {
+            s.picker.help_prefix = .None
+            if code == 'k' && no_modifier(mods) {
+                s.hit_document(marrow.usage.chord("sk"))
+                s.consumed_suffix = .Some(code)
+                s.begin_keymaps(marrow.keymaps.Scope { context: .Changes }, true, now)
+            }
+        }
+        return true
+    }
+    let idle = !(s.diff.views[i].list is .Some(active) && active.reader is .Some(reader) &&
+        (reader.mode() != .Normal || !reader.pending().is_empty()))
+    let leave = (mods == terminal.MOD_CTRL && code == 'l') ||
+        (idle && (cancel_key(code, mods) || (no_modifier(mods) && code == 'q')))
+    if idle && code == ':' && no_modifier(mods) && kind == terminal.KEY_PRESS { s.begin_command(""); return true }
     let window = pane_area(s.workspace.geometry(body), s.active.pane)
     if !leave && !(window is .Some(pane) && diff_list_width(pane) != 0) {
         s.explorer.changes_leader = false
@@ -220,33 +349,128 @@ fn Session.diff_list_input(mut s: Session, event: terminal.Event, body: marrow.l
         }
         return true
     }
-    if code == ' ' && no_modifier(mods) && kind == terminal.KEY_PRESS {
+    if idle && code == ' ' && no_modifier(mods) && kind == terminal.KEY_PRESS {
         s.explorer.changes_leader = true
         return true
     }
     let .Some(list) = s.diff.views[i].list.take() else { return false }
     let selected: Option<u64> = .None
-    if leave { list.focused = false; list.count = 0 }
-    else if no_modifier(mods) { selected = list.key(code, kind) }
+    let message = ""
+    if leave { list.focused = false; list.reader = .None }
+    else if idle && code == 's' && mods == 0 {
+        if kind == terminal.KEY_PRESS { s.picker.help_prefix = .Some(.Changes) }
+    }
+    else if !list.paths.is_empty() && window is .Some(pane) {
+        let (target, notice) = list.key(mut s.buffers, code, mods, kind, pane.height.saturating_sub(1), s.diff.views[i].path)
+        selected = target
+        message = move notice
+    }
     s.diff.views[i].list = .Some(move list)
+    if !message.is_empty() { s.notify(move message, now) }
     if selected is .Some(at) { s.open_diff_list_row(at, now) }
     true
 }
 
-fn DiffList.key(mut list: DiffList, code: u32, kind: u8) -> Option<u64> {
-    if code >= '0' && code <= '9' {
-        list.count = std.num.min(10000, list.count * 10 + code.to_u64() - '0')
-        return .None
+// Only path text enters the generated editor. Status marks, counts and
+// truncation belong exclusively to the renderer.
+fn DiffList.take_reader(mut list: DiffList) -> marrow.editing.Editor {
+    if move list.reader.take() is .Some(reader) { return move reader }
+    let text = ""
+    let at = 0u64
+    for i in 0..list.paths.len() {
+        if i > 0 { text.push("\n") }
+        if i == list.selected { at = text.len() }
+        text.push(list.paths[i].label)
     }
-    let count = std.num.max(1, list.count)
-    list.count = 0
-    let last = list.paths.len().saturating_sub(1)
-    if code == 'j' || code == terminal.KEY_DOWN { list.selected = std.num.min(last, list.selected + count) }
-    else if code == 'k' || code == terminal.KEY_UP { list.selected = list.selected.saturating_sub(count) }
-    else if code == 'G' { list.selected = last }
-    else if code == terminal.KEY_HOME { list.selected = 0 }
-    else if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS { return .Some(list.selected) }
-    .None
+    let reader = marrow.editing.Editor.snapshot(move text)
+    reader.jump_to(at)
+    move reader
+}
+
+fn DiffList.put_reader(mut list: DiffList, move reader: marrow.editing.Editor) {
+    list.selected = reader.source().line_of(reader.cursor())
+    list.reader = .Some(move reader)
+}
+
+fn DiffList.key(mut list: DiffList, mut buffers: marrow.buffers.Store, code: u32, mods: u8, kind: u8,
+    height: u64, current: str) -> (Option<u64>, str) {
+    let reader = list.take_reader()
+    let mode = reader.mode()
+    let pending = reader.pending()
+    let count = search_count(pending)
+    let message = ""
+    let target: Option<u64> = .None
+    if mode == .Normal && pending == "g" && no_modifier(mods) && code == 'f' {
+        reader.cancel_pending()
+        if list.tree.is_some() && list.file_index(current).is_some() {
+            list.reveal(current)
+            list.select_path(current)
+            return (.None, "")
+        }
+        let at = list.lower_bound(current)
+        if at < list.paths.len() && list.paths[at].path == current { reader.jump_to(reader.source().line_start(at) ?? 0) }
+        else { message = "Current file is no longer listed" }
+    } else if mode == .Normal && no_modifier(mods) && code == terminal.KEY_ENTER {
+        reader.cancel_pending()
+        if kind == terminal.KEY_PRESS { target = .Some(list.selected) }
+    } else if mode == .Normal && count.is_some() && no_modifier(mods) && code is '/' | '?' {
+        reader.cancel_pending()
+        list.search_count = count ?? 1
+        list.prompt = .Some(marrow.prompt.Prompt.new(if code == '?' { .Backward } else { .Forward }, ""))
+    } else if mode == .Normal && count.is_some() && no_modifier(mods) && code is 'n' | 'N' {
+        reader.cancel_pending()
+        try {
+            let hit = list.search.repeat_in(reader.source(), 0, reader.cursor(), count ?? 1, code == 'N', list.repeat)?
+            if hit is .Some(found) { reader.jump_to(found.cursor) } else { message = "No matching path" }
+        } catch { marrow.search.SearchError { message: notice } => message = move notice }
+    } else if mode == .Normal && count.is_some() && mods == terminal.MOD_CTRL && code is 'u' | 'd' | 'b' | 'f' {
+        let page = if code is 'u' | 'd' { height / 2 } else { height.saturating_sub(2) }
+        let distance = std.num.max(1, page) * (count ?? 1)
+        let row = if code is 'u' | 'b' { list.selected.saturating_sub(distance) }
+            else { std.num.min(list.paths.len() - 1, list.selected + distance) }
+        reader.jump_to(reader.source().line_start(row) ?? 0)
+    } else if move document_key(code, mods, mode) is .Some(key) {
+        let _ = buffers.handle_generated(mut reader, key)
+    }
+    list.put_reader(move reader)
+    (target, move message)
+}
+
+fn DiffList.search_input(mut list: DiffList, event: terminal.Event, data: [u8]) -> str {
+    let .Some(p) = list.prompt.take() else { return "" }
+    let action: marrow.prompt.Action = match event {
+        .Key { code, mods, kind, .. } if kind == terminal.KEY_PRESS || (kind != terminal.KEY_RELEASE && code != terminal.KEY_ENTER) =>
+            if move document_key(code, mods, p.mode()) is .Some(key) { p.handle(key) } else { .None },
+        .Paste { span } => {
+            let a = span.off.to_u64()
+            let b = a + span.len.to_u64()
+            if b <= data.len { p.paste(data[a..b]) } else { .None }
+        },
+        _ => .None,
+    }
+    let message = ""
+    match move action {
+        .Dismiss => {},
+        .Submit(query) => {
+            let reader = list.take_reader()
+            try {
+                marrow.search.enforce_limits(reader.source().len(), query)?
+                let text = reader.text()
+                list.search.begin(reader.cursor(), if p.kind() == .Backward { .Backward } else { .Forward }, list.search_count)
+                let _ = list.search.preview(text, 0, marrow.search.Query.typed(.Exact, query, .Default))?
+                let hit = list.search.accept(text, 0, mut list.repeat)?
+                if hit is .Some(found) { reader.jump_to(found.cursor) } else { message = "No matching path" }
+            } catch { marrow.search.SearchError { message: notice } => {
+                let _ = list.search.cancel()
+                message = move notice
+                list.prompt = .Some(move p)
+            } }
+            list.put_reader(move reader)
+        },
+        .Refused(notice) => { message = move notice; list.prompt = .Some(move p) },
+        _ => list.prompt = .Some(move p),
+    }
+    move message
 }
 
 fn diff_list_width(area: marrow.layout.Area) -> u64 { if area.width >= 56 { std.num.min(34, area.width / 3) } else { 0 } }
@@ -263,7 +487,9 @@ fn paint_diff_list(mut grid: terminal.Grid, area: marrow.layout.Area, mut list: 
     terminal.clear_rect(mut grid, rect, plain)
     terminal.clear_rect(mut grid, terminal.rect(area.x, area.y, area.width, 1), title)
     let _ = terminal.put_str_clipped(mut grid, area.x, area.y, area.width,
-        if list.staged.is_some() { " Staged changes" } else { " Changes" }, title)
+        if list.staged is .Some(stamp) && !stamp.range.is_empty() { " Range changes" }
+        else if list.staged is .Some(stamp) && stamp.historical.is_some() { " Commit changes" }
+        else if list.staged.is_some() { " Staged changes" } else { " Changes" }, title)
     let height = area.height - 1
     if height == 0 { return .None }
     if list.paths.is_empty() {
@@ -282,12 +508,36 @@ fn paint_diff_list(mut grid: terminal.Grid, area: marrow.layout.Area, mut list: 
         let ink = if active { marrow.view.style(theme.overlay_foreground, theme.picker_selection) }
             else if current { marrow.view.style(theme.overlay_foreground, theme.status_background) } else { plain }
         terminal.clear_rect(mut grid, terminal.rect(area.x, y, area.width, 1), ink)
-        let _ = terminal.put_str(mut grid, area.x, y, if current { "› " } else { "  " }, ink)
+        let indent = std.num.min(row.depth * 2, area.width / 3)
+        let marker = if row.directory {
+                if list.tree is .Some(tree) && tree.expanded.contains_str(row.path) { "▾ " } else { "▸ " }
+            } else if row.conflict { if current { "›!" } else { " !" } }
+            else if !row.renamed_from.is_empty() { if current { "›→" } else { " →" } }
+            else if row.deleted { if current { "›-" } else { " -" } }
+            else if row.untracked { if current { "›+" } else { " +" } } else if current { "› " } else { "  " }
+        let _ = terminal.put_str(mut grid, area.x + indent, y, marker, ink)
+        let x = area.x + indent + 2
+        let width = area.width - indent - 2
+        if row.counts is .Some(counts) && !terminal.has_term_hazard(row.label) {
+            let totals = "+${counts.added} −${counts.removed}"
+            let cells = totals.len() - 2 // U+2212 occupies one cell.
+            if row.label.len() + cells + 2 <= width {
+                let bg = if active { theme.picker_selection } else if current { theme.status_background } else { theme.overlay_background }
+                let _ = terminal.put_str(mut grid, area.x + area.width - cells - 1, y, totals, marrow.view.style(theme.overlay_muted, bg))
+                width -= cells + 2
+            }
+        }
+        if focused && list.reader is .Some(reader) {
+            let cell = marrow.view.draw_change_path(mut grid, reader, i, x, y, width, ink,
+                list.search.highlights(0), theme)
+            if active { caret = cell }
+            continue
+        }
         if terminal.has_term_hazard(row.label) {
             let safe = terminal.sanitize_visible(row.label)
-            let _ = terminal.put_str_fit(mut grid, area.x + 2, y, area.width - 2, safe, ink, .Left)
-        } else { let _ = terminal.put_str_fit(mut grid, area.x + 2, y, area.width - 2, row.label, ink, .Left) }
-        if active { caret = .Some(marrow.view.ScreenCaret { x: area.x + 2, y }) }
+            let _ = terminal.put_str_fit(mut grid, x, y, width, safe, ink, .Left)
+        } else { let _ = terminal.put_str_fit(mut grid, x, y, width, row.label, ink, .Left) }
+        if active { caret = .Some(marrow.view.ScreenCaret { x, y }) }
     }
     caret
 }

@@ -1,0 +1,192 @@
+namespace marrow.frontend
+
+const HEALTH_PATH_BYTES: u64 = 32 * 1024
+const HEALTH_PATH_ENTRIES: u64 = 64
+const HEALTH_FILE_BYTES: u64 = 4096
+const HEALTH_NS: u64 = 250_000_000
+
+struct HealthTool { name: str, purpose: str, fallback: str }
+
+// Only tools that the current editor invokes. This is not a package list or
+// a claim that finding an executable makes its service usable.
+const HEALTH_TOOLS: [HealthTool; 21] = [
+    HealthTool { name: "git", purpose: "Git file lists, checkout discovery, hunks and changes.", fallback: "Use :e PATH or sF with rg; local editing still works." },
+    HealthTool { name: "rg", purpose: "Filesystem files, project search and TODO results.", fallback: "Use / for file-local search or :e PATH to open a file." },
+    HealthTool { name: "blood", purpose: "Blood language server (blood lsp).", fallback: "Bundled highlighting and local word completion still work." },
+    HealthTool { name: "rust-analyzer", purpose: "Rust navigation, diagnostics and completion.", fallback: "Bundled highlighting and local word completion still work." },
+    HealthTool { name: "cargo", purpose: "Resolve Rust workspaces and the package edition for gq.", fallback: "Local Rust editing and standalone Rust formatting still work." },
+    HealthTool { name: "rustfmt", purpose: "Format the unsaved Rust buffer with gq.", fallback: "Local editing and highlighting still work; no formatter runs." },
+    HealthTool { name: "ty", purpose: "Python navigation, diagnostics and completion.", fallback: "Bundled highlighting, indentation and local word completion still work." },
+    HealthTool { name: "typescript-language-server", purpose: "JavaScript and TypeScript navigation, diagnostics and completion.", fallback: "Bundled highlighting and local word completion still work." },
+    HealthTool { name: "ruff", purpose: "Lint unsaved Python; apply safe fixes, sort imports and format with gq.", fallback: "Local editing and ty still work; no Ruff lint or formatting." },
+    HealthTool { name: "prettier", purpose: "Format unsaved JS, JSX, TS, TSX and named Angular templates with gq.", fallback: "Local editing and highlighting still work; no formatter runs." },
+    HealthTool { name: "ngserver", purpose: "Angular template language tooling (also needs project packages).", fallback: "Bundled template highlighting and local editing still work." },
+    HealthTool { name: "hunspell", purpose: "Prose spelling and suggestions (also needs a local dictionary).", fallback: "Prose editing and wrapping still work." },
+    HealthTool { name: "curl", purpose: "Open or refresh HTTP(S) documents.", fallback: "Local file editing still works." },
+    HealthTool { name: "gio", purpose: "Move Explorer deletions to Trash on Linux.", fallback: "Explorer browsing and renaming still work without Trash." },
+    HealthTool { name: "node", purpose: "Run the Pi Roam bridge and Node-based tools.", fallback: "Local editing still works; see docs/roam.md for Roam setup." },
+    HealthTool { name: "fish", purpose: "First default shell candidate for embedded terminals.", fallback: "Marrow tries bash next when no shell is configured." },
+    HealthTool { name: "bash", purpose: "Backup default shell candidate for embedded terminals.", fallback: "File editing does not require an embedded shell." },
+    HealthTool { name: "lazygit", purpose: "Space lg opens LazyGit in the current window.", fallback: "Use gD for Git changes. Marrow does not install LazyGit." },
+    HealthTool { name: "pbpaste", purpose: "Read the system clipboard on macOS.", fallback: "Editor registers and puts still work." },
+    HealthTool { name: "wl-paste", purpose: "Read the system clipboard when WAYLAND_DISPLAY is set.", fallback: "Editor registers and puts still work." },
+    HealthTool { name: "xclip", purpose: "Read the system clipboard on X11 (no WAYLAND_DISPLAY).", fallback: "Editor registers and puts still work." },
+]
+
+@derive(Copy)
+enum HealthFilter { All, One(u64) }
+
+@derive(Copy)
+struct HealthJob { serial: u64, filter: HealthFilter, lsp: bool, spell: bool }
+
+struct HealthReply { serial: u64, rows: Vec<str> }
+
+fn health_filter(arg: str) -> Option<HealthFilter> {
+    if arg.is_empty() { return .Some(.All) }
+    for i in 0..HEALTH_TOOLS.len { if HEALTH_TOOLS[i].name == arg { return .Some(.One(i)) } }
+    .None
+}
+
+fn Session.open_health(mut s: Session, arg: str) {
+    s.reports.serial += 1
+    let serial = s.reports.serial
+    let filter = health_filter(arg)
+    let source: Vec<str> = if filter.is_some() { ["Checking executable paths…"] }
+        else { ["Unknown tool. Use :health to list supported tools."] }
+    s.reports.open = .Some(Report { kind: .Health(serial), source: move source })
+    s.reports.queued = if filter is .Some(selected) {
+        .Some(HealthJob { serial, filter: selected, lsp: s.lsp.enabled, spell: s.spell.enabled })
+    } else { .None }
+}
+
+fn Reports.finish_health(mut r: Reports, move reply: HealthReply) -> bool {
+    r.busy = false
+    if !(r.open is .Some(report) && report.kind is .Health(serial) && serial == reply.serial) { return false }
+    r.open = .Some(Report { kind: .Health(reply.serial), source: move reply.rows })
+    true
+}
+
+priv fn health_absolute(path: str) -> bool {
+    path.starts_with("/") && path.len() <= HEALTH_FILE_BYTES && !terminal.has_term_hazard(path) &&
+        !path.split("/").contains(".") && !path.split("/").contains("..")
+}
+
+priv fn health_executable(root: std.os.DirFd, path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == std.sys.FileKind.File &&
+            root.access_bytes(path, std.os.X_OK)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+struct HealthPaths { dirs: Vec<str> = [], limited: bool = false }
+
+fn HealthPaths.parse(path: str) -> HealthPaths {
+    if path.len() > HEALTH_PATH_BYTES { return HealthPaths { limited: true } }
+    let paths = HealthPaths {}
+    let entries = path.split(":")
+    paths.limited = entries.len() > HEALTH_PATH_ENTRIES
+    for i in 0..std.num.min(entries.len(), HEALTH_PATH_ENTRIES) {
+        let dir = entries[i]
+        if health_absolute(dir) && !paths.dirs.view_of().any(|entry| entry == dir) { paths.dirs.push(dir.clone()) }
+    }
+    move paths
+}
+
+priv fn health_candidate(root: std.os.DirFd, dir: str, name: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let path = std.path.join(dir, name)
+    if path.len() <= HEALTH_FILE_BYTES && health_executable(root, path) { .Some(move path) } else { .None }
+}
+
+// Same absolute-only PATH policy for a requested launch and its health report.
+fn trusted_path_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let root = try { std.os.DirFd.open_dir("/")? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.DirFd.close_quiet(move root)
+    let paths = HealthPaths.parse(std.sys.Env.var("PATH") ?? "")
+    for dir in paths.dirs {
+        if move health_candidate(root, dir, name) is .Some(path) { return .Some(move path) }
+    }
+    .None
+}
+
+@derive(Copy)
+struct HealthScan { serial: u64, deadline: u64 }
+
+priv fn HealthScan.stopped(scan: HealthScan, generation: std.sync.Atomic<u64>) -> bool needs { std.sys.Clock } {
+    generation.load(.Acquire) != scan.serial || std.sys.Clock.now() >= scan.deadline
+}
+
+priv fn HealthScan.find(scan: HealthScan, root: std.os.DirFd, dirs: [str], name: str, generation: std.sync.Atomic<u64>) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    for dir in dirs {
+        if scan.stopped(generation) { return .None }
+        if move health_candidate(root, dir, name) is .Some(path) { return .Some(move path) }
+    }
+    .None
+}
+
+priv fn HealthScan.blood(scan: HealthScan, root: std.os.DirFd, dirs: [str], generation: std.sync.Atomic<u64>) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Clock }
+{
+    let explicit = std.sys.Env.var("BLOOD") ?? ""
+    if !explicit.is_empty() {
+        if !scan.stopped(generation) && health_absolute(explicit) && health_executable(root, explicit) {
+            return "Found blood · $explicit"
+        }
+        return "Missing blood · BLOOD must name an absolute executable file (no fallback with an override)."
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !scan.stopped(generation) && health_absolute(home) {
+        let installed = std.path.join(home, ".blood/bin/blood")
+        if installed.len() <= HEALTH_FILE_BYTES && health_executable(root, installed) { return "Found blood · $installed" }
+    }
+    if move scan.find(root, dirs, "blood", generation) is .Some(path) { "Found blood · $path" }
+    else { "Missing blood · set BLOOD to an absolute executable path." }
+}
+
+fn HealthJob.run(job: HealthJob, generation: std.sync.Atomic<u64>) -> HealthReply
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock }
+{
+    let serial = job.serial
+    let scan = HealthScan { serial, deadline: std.sys.Clock.now() + HEALTH_NS }
+    if generation.load(.Acquire) != serial { return HealthReply { serial, rows: [] } }
+    let root = try { std.os.DirFd.open_dir("/")? } catch {
+        std.os.Errno { code } => return HealthReply { serial, rows: ["Cannot check executable permissions: ${std.sys.io_of(code, "").kind.message()}"] },
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    let paths = HealthPaths.parse(std.sys.Env.var("PATH") ?? "")
+    let clipboard = paste_tool()
+    let rows: Vec<str> = []
+    for i in 0..HEALTH_TOOLS.len {
+        if job.filter is .One(index) && index != i { continue }
+        if scan.stopped(generation) { break }
+        let tool = HEALTH_TOOLS[i]
+        let name = tool.name
+        let clipboard_tool = name is "pbpaste" | "wl-paste" | "xclip"
+        let inactive = clipboard_tool && name != clipboard || name == "gio" && !std.os.linux()
+        if inactive && job.filter is .All { continue }
+        let location = if inactive { "Not used here: $name" }
+            else if name == "blood" { scan.blood(root, paths.dirs.view_of(), generation) }
+            else if move scan.find(root, paths.dirs.view_of(), name, generation) is .Some(path) { "Found $name · $path" }
+            else { "Missing $name · no executable found in checked paths." }
+        if scan.stopped(generation) { break }
+        if rows.len() != 0 { rows.push("") }
+        rows.push(move location)
+        rows.push(tool.purpose.clone())
+        rows.push(tool.fallback.clone())
+        if (name is "blood" | "rust-analyzer" | "cargo" | "ty" | "typescript-language-server" | "ngserver") && !job.lsp {
+            rows.push("Language tooling is disabled (MARROW_LSP=off).")
+        }
+        if name == "hunspell" && !job.spell { rows.push("Spelling is disabled (MARROW_SPELL=off).") }
+        if name is "fish" | "bash" { rows.push("Configured shells were not checked.") }
+        if clipboard_tool {
+            if inactive { rows.push("This session selects $clipboard for clipboard paste.") }
+            else { rows.push("Clipboard copy uses the outer terminal; support not checked.") }
+        }
+    }
+    if generation.load(.Acquire) != serial { return HealthReply { serial, rows: [] } }
+    rows.push("")
+    if paths.limited || scan.stopped(generation) { rows.push("Lookup budget reached; report may be incomplete.") }
+    rows.push("Checks trusted absolute paths only; no tools run. Versions, dictionaries and service readiness were not checked.")
+    HealthReply { serial, rows: move rows }
+}

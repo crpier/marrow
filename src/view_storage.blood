@@ -69,14 +69,15 @@ fn paint_storage_row(mut g: terminal.Grid, row: Row, text: marrow.text_store.Tex
     ink: DocumentInk, selection: SelectionPaint, search: Option<SearchPaint>, preview: Option<u64>,
     source: Option<SourcePaint>, syntax: marrow.theme.SyntaxTheme, mut scratch: str)
 {
+    let brackets = BracketPaint {}
     paint_storage_fragment(mut g, row, text, line, line.start, line.end, true, false,
-        ink, selection, search, preview, source, syntax, mut scratch)
+        ink, selection, search, preview, source, syntax, mut scratch, mut brackets)
 }
 
 fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: marrow.text_store.Text, line: marrow.text_store.Line,
     from: u64, to: u64, last: bool, wrapped: bool, ink: DocumentInk, selection: SelectionPaint,
     search: Option<SearchPaint>, preview: Option<u64>, source: Option<SourcePaint>, syntax: marrow.theme.SyntaxTheme,
-    mut scratch: str)
+    mut scratch: str, mut brackets: BracketPaint)
 {
     let clip = terminal.clip_rect(g)
     let clip_right = clip.x.to_u64() + clip.w.to_u64()
@@ -105,6 +106,7 @@ fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: marrow.text_stor
         }
         return
     }
+    let yank = yank_row(if source is .Some(paint) { paint.yank } else { .None }, line)
     let at = from
     let column = if wrapped { row.left } else { 0u64 }
     loop {
@@ -113,7 +115,7 @@ fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: marrow.text_stor
         if cut > at || at == to {
             let fragment = RowFragment { origin: at, to: cut - at, next: line.next, row_start: line.start,
                 column, last: last && cut == to, wrapped }
-            column = paint_fragment(mut g, row, chunk, fragment, ink, selection, search, preview, source, syntax)
+            column = paint_fragment(mut g, row, chunk, fragment, ink, selection, search, preview, source, syntax, yank, mut brackets)
             at = cut
         } else {
             let next = text.next_from(at, mut scratch)
@@ -121,7 +123,7 @@ fn paint_storage_fragment(mut g: terminal.Grid, row: Row, text: marrow.text_stor
             assert ok
             let fragment = RowFragment { origin: at, to: scratch.len(), next: line.next, row_start: line.start,
                 column, last: last && next == to, wrapped }
-            column = paint_fragment(mut g, row, scratch, fragment, ink, selection, search, preview, source, syntax)
+            column = paint_fragment(mut g, row, scratch, fragment, ink, selection, search, preview, source, syntax, yank, mut brackets)
             at = next
         }
         if at >= to || column >= right { break }
@@ -137,15 +139,55 @@ pub fn draw_storage_with_syntax(mut g: terminal.Grid, area: marrow.layout.Area, 
         theme, SelectionPaint {}, .None, .Some(source))
 }
 
+fn substitute_anchor(text: marrow.text_store.Text, highlights: [marrow.search.Span], top: u64, height: u64) -> u64 {
+    if highlights.len == 0 { return 0 }
+    let found = match_floor(highlights, text.line_start(top) ?? text.len())
+    if found < highlights.len {
+        let span = highlights[found]
+        if text.line_of(span.start) < top + height { return span.start }
+    }
+    highlights[0].start
+}
+
+/// Draw a checked substitution in its own coordinates. The caller supplies
+/// a temporary viewport and uses the returned cell only to place the prompt.
+pub fn draw_substitute(mut g: terminal.Grid, area: marrow.layout.Area, mut viewport: Viewport,
+    projected: marrow.text_store.Text, highlights: [marrow.search.Span],
+    theme: marrow.theme.Theme, wrap: bool, flow: marrow.display_rows.Flow) -> DocumentCaret
+{
+    let top = viewport.top_line()
+    let at = substitute_anchor(projected, highlights, top, area.height)
+    // Wrapped checkpoints carry byte offsets for the original source.
+    viewport.set_top_line(top)
+    let doc = DocumentText { flat: "", storage: projected, indexed: true }
+    let cursor = projected.caret(at, false)
+    let empty: [marrow.syntax.Span; 0] = []
+    let paint = SourcePaint { spans: empty[0..0], guides: .Off, wrap, flow, wrap_center: true, keep_visible_top: true }
+    paint_document(mut g, area, mut viewport, doc, cursor, theme, SelectionPaint {},
+        .Some(SearchPaint { spans: highlights }), .Some(paint))
+}
+
+/// Coordinates of the real caret, even while a projection is drawn over it.
+pub fn source_position(g: terminal.Grid, text: marrow.text_store.Text, cursor: u64) -> (u64, u64) {
+    let row = text.line_of(cursor)
+    let .Some(line) = text.line(row) else { return (row, 0u64) }
+    let scratch = ""
+    let (column, _) = storage_metrics(g, text, line, cursor, mut scratch)
+    (row, column)
+}
+
 /// Layout counterpart for directional focus before another frame is drawn.
-pub fn Viewport.storage_caret(v: Viewport, text: marrow.text_store.Text, cursor: u64, area: marrow.layout.Area) -> marrow.layout.Caret {
+pub fn Viewport.storage_caret(v: Viewport, text: marrow.text_store.Text, cursor: u64, area: marrow.layout.Area,
+    scroll_context: bool = false) -> marrow.layout.Caret
+{
     if area.width == 0 || area.height == 0 { return marrow.layout.Caret {} }
     let row = text.line_of(cursor)
     let lines = text.line_count()
     let numbers = std.num.min(7, digits(lines))
     let gutter = if area.width > numbers + 1 { numbers + 1 } else { 0 }
     let width = area.width - gutter
-    let top = std.num.min(keep_visible(v.top, area.height, row, 1), lines - std.num.min(area.height, lines))
+    let top = if scroll_context { v.followed_line(row, area.height, lines - 1) }
+        else { std.num.min(keep_visible(v.top, area.height, row, 1), lines.saturating_sub(area.height)) }
     let .Some(line) = text.line(row) else { return marrow.layout.Caret {} }
     let col = text.column_at(line.start, std.num.min(cursor, line.end))
     let span = if cursor < line.end { text.cell_width(cursor, text.next(cursor), col) } else { 1u64 }

@@ -1,0 +1,96 @@
+namespace marrow.files
+
+const WORKSPACE_PATH_BYTES: u64 = 4096
+
+fn workspace_relative(path: str) -> bool {
+    if path.is_empty() || path.len() > WORKSPACE_PATH_BYTES || terminal.has_term_hazard(path) { return false }
+    let depth = 0u64
+    for part in path.split("/") {
+        if part is "" | "." | ".." { return false }
+        depth += 1
+    }
+    depth <= 128
+}
+
+// Unlike resolving a path, walking one component at a time pins the scope and
+// cannot follow a directory replaced by a symlink during startup.
+fn open_plain_dir(path: str) -> std.os.DirFd from {} needs { std.os.Libc } fails { std.os.Errno } {
+    if path == "/" { return std.os.DirFd.open_dir_nofollow("/")? }
+    if !path.starts_with("/") || !workspace_relative(path[1..]) { fail std.os.Errno { code: std.os.EINVAL } }
+    let root = std.os.DirFd.open_dir_nofollow("/")?
+    defer std.os.DirFd.close_quiet(move root)
+    let suffix = path[1..].clone()
+    let parts = std.text.split_views(suffix, "/")
+    try { review_dir(root, parts.view_of(), false)? } catch {
+        std.os.Errno { code } => fail std.os.Errno { code },
+        _ => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+fn at_stat(dir: std.os.DirFd, leaf: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
+    try { .Some(std.sys.stat_meta(dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)) } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => .None,
+        _ => ?,
+    }
+}
+
+fn dir_id(dir: std.os.DirFd) -> Option<std.sys.FileId> needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_meta(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?).file_id()
+}
+
+// Charge every byte, including unsuccessful reads and the EOF probe. When
+// no budget remains, callers require the full declared size and unchanged
+// regular-file metadata; never read an extra byte just to check EOF.
+fn read_budget(fd: std.os.Fd, size: u64, mut remaining: u64) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if size > remaining { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    while bytes.len() < size {
+        let count = std.sys.Fs.read_some_max(fd, mut bytes, std.num.min(size - bytes.len(), READ_WINDOW))?
+        if count == 0 { return .None }
+        remaining -= count
+    }
+    if remaining > 0 {
+        let probe = std.bytes.Bytes.new()
+        let count = std.sys.Fs.read_some_max(fd, mut probe, 1)?
+        remaining -= count
+        if count != 0 { return .None }
+    }
+    .Some(move bytes)
+}
+
+priv fn unavailable(reason: str) -> Error { Error { description: reason.clone() } }
+
+fn read_workspace_file(root: std.os.DirFd, path: str, relative: str, mut remaining: u64) -> (File, std.sys.Stat)
+    needs { std.sys.Fs, std.os.Libc } fails { Error }
+{
+    if !workspace_relative(relative) { fail unavailable("unsafe relative file path") }
+    let parts = std.text.split_views(relative, "/")
+    let leaf = parts[parts.len() - 1]
+    try {
+        let parent = review_dir(root, parts.view_of()[0..parts.len() - 1], false)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let parent_id = dir_id(parent)?
+        let .Some(before) = at_stat(parent, leaf)? else { fail unavailable("missing") }
+        if before.kind != .File { fail unavailable("not a regular file") }
+        if before.len > remaining { fail unavailable("file text budget exceeded") }
+        let fd = parent.open_at_bytes(leaf, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+        defer std.os.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != before { fail unavailable("file changed") }
+        let .Some(bytes) = move read_budget(fd, before.len, mut remaining)? else { fail unavailable("file size changed") }
+        let directory = std.path.parent(path) ?? "/"
+        let current = open_plain_dir(directory)?
+        defer std.os.DirFd.close_quiet(move current)
+        if std.sys.Fs.stat_fd(fd)? != before || dir_id(current)? != parent_id || at_stat(current, leaf)? != .Some(before) {
+            fail unavailable("file changed")
+        }
+        let text = std.bytes.Bytes.into_str(move bytes)?
+        (observed_file(path.clone(), move text, before, parent_id), before)
+    } catch {
+        std.os.Errno { code } => fail unavailable(std.sys.io_of(code, path).kind.message()),
+        std.sys.IoError { kind, .. } => fail unavailable(kind.message()),
+        std.Malformed { .. } => fail unavailable("not UTF-8"),
+        _ => ?,
+    }
+}

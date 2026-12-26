@@ -1,0 +1,173 @@
+namespace marrow.picker_ui
+
+priv fn keymap_origin() -> Origin { Origin { pane: marrow.layout.PaneId { value: 7 } } }
+
+priv fn make_help(scope: marrow.keymaps.Scope) -> Controller {
+    let c = Controller.new()
+    let w = c.begin(.Keymaps(scope, false), keymap_origin())
+    let _ = c.install(w.ticket, marrow.picker.keymap_rows(scope, false))
+    move c
+}
+
+priv fn selected_mapping(c: Controller) -> str {
+    if c.picker().selected() is .Some(row) { row.label.clone() } else { "" }
+}
+
+priv fn has_key(scope: marrow.keymaps.Scope, mapping: str) -> bool {
+    let rows = marrow.picker.keymap_rows(scope, false)
+    for row in rows { if row.label == mapping { return true } }
+    false
+}
+
+test "Keymaps ranks exact mappings and actions without changing picker query semantics" {
+    let origin = keymap_origin()
+    let c = make_help(marrow.keymaps.Scope { context: .File, named: true })
+    assert c.handle(.Paste("save"), 8, origin) is .Stay && selected_mapping(c) == ":w"
+    assert c.handle(.Control('u'), 8, origin) is .Stay && selected_mapping(c) == "h"
+    assert c.handle(.Paste(":w"), 8, origin) is .Stay && selected_mapping(c) == ":w"
+    assert c.handle(.Control('t'), 8, origin) is .Stay
+    assert c.handle(.Paste("^:w$|^:q$"), 8, origin) is .Stay && c.picker().count() == 2
+    assert selected_mapping(c) == ":w" && c.picker().row(1) is .Some(row) && row.label == ":q"
+    assert c.handle(.Control('t'), 8, origin) is .Stay
+    assert c.handle(.Paste("save"), 8, origin) is .Stay && selected_mapping(c) == ":w"
+    assert c.handle(.Control('t'), 8, origin) is .Stay && c.picker().query() == ":w"
+}
+
+test "Keymaps preserves active draft and mode across scope toggles and cannot open, mark, or pin" {
+    let origin = keymap_origin()
+    let c = make_help(marrow.keymaps.Scope { context: .File })
+    assert c.handle(.Paste("Down Arrow"), 12, origin) is .Stay && selected_mapping(c) == "Down Arrow"
+    assert c.handle(.Edit(.Enter), 0, origin) is .Stay && !c.keymap_example()
+    assert c.handle(.Edit(.Enter), 12, origin) is .Stay && c.keymap_example()
+    for key in [Input.Edit(.Tab), .Control('q'), .Control('s'), .Control('v'), .Control('o'), .Control('y')] {
+        assert c.handle(key, 12, origin) is .Stay
+    }
+    assert c.picker().mark_count() == 0 && c.picker().plan(.Current).is_none() && c.picker().preview_request().is_none()
+    assert !c.has_pending_open()
+    assert c.handle(.Edit(.Escape), 12, origin) is .Stay && c.editor().mode() == .Normal
+    assert c.handle(.Control('g'), 12, origin) is .Stay
+    assert c.picker().source() is .Some(.Keymaps(_, true)) && c.picker().count() >= 3
+    assert c.editor().text() == "Down Arrow" && c.editor().mode() == .Normal
+    assert c.handle(.Control('g'), 12, origin) is .Stay && c.editor().text() == "Down Arrow"
+    assert c.picker().source() is .Some(.Keymaps(_, false)) && c.picker().count() == 1
+    assert c.handle(.Control('c'), 12, origin) is .Closed
+    let .Discover(w) = c.resume(origin) else { assert false; return }
+    let .Keymaps(scope, all) = w.source else { assert false; return }
+    assert c.install(w.ticket, marrow.picker.keymap_rows(scope, all))
+    assert !all && c.picker().query() == "Down Arrow" && selected_mapping(c) == "Down Arrow"
+}
+
+test "Keymaps offers structural objects by language and size without needing an LSP" {
+    let source = marrow.keymaps.Scope { context: .File, named: true, structural: true }
+    let unsupported = marrow.keymaps.Scope { context: .File, named: true, lsp: true }
+    for key in ["if", "af", "ia", "aa"] {
+        assert has_key(source, key) && !has_key(unsupported, key)
+    }
+}
+
+test "Special windows keep their own commands separate from file and picker actions" {
+    let explorer = marrow.keymaps.Scope { context: .Explorer }
+    let list = marrow.keymaps.Scope { context: .QuickfixWindow }
+    let reader = marrow.keymaps.Scope { context: .Reader }
+    let web = marrow.keymaps.Scope { context: .Web }
+    for scope in [explorer, list, reader, web] {
+        assert has_key(scope, "sk") && !has_key(scope, ":wa") && !has_key(scope, "Tab")
+    }
+    assert has_key(explorer, "Ctrl-s") && !has_key(list, "Ctrl-s")
+    assert has_key(list, "dd") && has_key(list, "Ctrl-q")
+    assert has_key(reader, "sh") && !has_key(reader, ":w")
+    assert has_key(web, ":e") && !has_key(web, "dd")
+    let working = marrow.keymaps.Scope { context: .Working }
+    let staged = marrow.keymaps.Scope { context: .Staged, changes: true }
+    assert has_key(working, "g.") && !has_key(working, "]f")
+    assert !has_key(staged, "g.") && has_key(staged, "]f")
+    assert has_key(marrow.keymaps.Scope { context: .Changes }, "Enter")
+    assert has_key(marrow.keymaps.Scope { context: .PiDraft }, "Ctrl-y")
+    assert !has_key(marrow.keymaps.Scope { context: .PiTranscript }, "Ctrl-y")
+    assert !has_key(marrow.keymaps.Scope { context: .PiQueue }, "Ctrl-y")
+}
+
+test "Keymaps shares editor motions without leaking edits or overriding local actions" {
+    for context in [marrow.keymaps.Context.Reader, .Web, .Staged, .Changes, .PiTranscript, .PiQueue] {
+        let scope = marrow.keymaps.Scope { context }
+        let rows = marrow.picker.keymap_rows(scope, false)
+        for key in ["j", "gE", "gg", "y", "iw", "/", "n"] {
+            let matches = 0u64
+            for row in rows { if row.label == key { matches += 1 } }
+            assert matches == 1
+        }
+        for key in ["dd", "p", ":w", "g.", "Ctrl-r"] { assert !has_key(scope, key) }
+    }
+    let draft = marrow.keymaps.Scope { context: .PiDraft }
+    for key in ["dd", "sf", "s\"", ":xit", "Space Space g"] { assert has_key(draft, key) }
+    let rename = marrow.keymaps.Scope { context: .Working, changes: true, tracked: false }
+    assert has_key(rename, "Space e") && !has_key(rename, "g>") && !has_key(rename, "ih")
+    let file = marrow.keymaps.Scope { context: .File, named: true }
+    for key in ["gD", "g>", "ih", "Ctrl-w =", ":sp", "stP", "gJ", "@@", "<p", "gp"] {
+        assert has_key(file, key)
+    }
+    assert !has_key(marrow.keymaps.Scope { context: .File }, "g>")
+}
+
+test "Keymaps respects Quickfix, single-line prompt and terminal motion owners" {
+    let quickfix = marrow.keymaps.Scope { context: .QuickfixWindow }
+    assert has_key(quickfix, "gg") && has_key(quickfix, "Ctrl-w p") && !has_key(quickfix, "Ctrl-w v")
+    let shell = marrow.keymaps.Scope { context: .Terminal }
+    assert has_key(shell, "gE") && has_key(shell, "f{char}") && !has_key(shell, "g_")
+    for context in [marrow.keymaps.Context.Command, .Search, .QuickfixSearch] {
+        let scope = marrow.keymaps.Scope { context }
+        assert has_key(scope, "iw") && has_key(scope, "u") && has_key(scope, "N")
+        assert !has_key(scope, "o") && !has_key(scope, ":w")
+    }
+}
+
+test "Keymaps scopes actions to the actual picker source" {
+    assert has_key(marrow.keymaps.Scope { context: .File, named: true }, ":copylink")
+    assert !has_key(marrow.keymaps.Scope { context: .File }, ":copylink")
+    let project = marrow.picker.Source.Projects("/").keymap_scope()
+    assert has_key(project, "Enter") && has_key(project, "Ctrl-t") && has_key(project, "Down Arrow")
+    for missing in ["sf", "Tab", "Ctrl-g", "Ctrl-s", "Ctrl-v", "Ctrl-q", "Ctrl-y", "dd"] { assert !has_key(project, missing) }
+    let bookmarks = marrow.picker.Source.Bookmarks("/").keymap_scope()
+    for key in ["dd", "J", "K", "Ctrl-q", "Ctrl-s", "Ctrl-v", "Tab"] { assert has_key(bookmarks, key) }
+    assert !has_key(bookmarks, "Ctrl-o") && !has_key(bookmarks, "Ctrl-y")
+    let quickfix = marrow.picker.Source.Quickfix.keymap_scope()
+    assert has_key(quickfix, "dd") && has_key(quickfix, "Ctrl-s") && !has_key(quickfix, "Ctrl-q") && !has_key(quickfix, "J")
+    let recent = marrow.picker.Source.Recent
+    assert has_key(recent.keymap_scope(false, false, true), "Ctrl-y") && !has_key(recent.keymap_scope(), "Ctrl-y")
+    let path_only = recent.keymap_scope(false, true, true)
+    assert has_key(path_only, "Ctrl-y") && !has_key(path_only, "Ctrl-s") && !has_key(path_only, "Enter")
+}
+
+namespace marrow.picker_view
+
+test "Keymaps displays aligned columns and cannot toggle example without space" {
+    let c = marrow.picker_ui.Controller.new()
+    let origin = marrow.picker_ui.Origin { pane: marrow.layout.PaneId { value: 1 } }
+    let scope = marrow.keymaps.Scope { context: .File }
+    let w = c.begin(.Keymaps(scope, false), origin)
+    assert c.install(w.ticket, marrow.picker.keymap_rows(scope, false))
+    let theme = marrow.theme.Theme.macchiato()
+    let g = terminal.new_grid(135, 32)
+    let body = marrow.layout.Area { width: 135, height: 31 }
+    let local = draw_keymaps(mut g, body, mut c, "File buffer", theme)
+    assert local.caret.is_some()
+    let full = label_grid(g, body)
+    assert full.contains("Keymaps: File buffer") && !full.contains("Context") && !full.contains("Preview")
+    assert full.contains("Mode Mapping") && full.contains("Alias for") && full.contains("Description")
+    assert c.handle(.Control('g'), keymap_input_rows(body, c, false), origin) is .Stay
+    let _ = draw_keymaps(mut g, body, mut c, "File buffer", theme)
+    assert label_grid(g, body).contains("Context") && terminal.verify_invariants(g)
+    for width in [22u64, 43, 59, 62, 65, 81] {
+        let middle = marrow.layout.Area { width, height: 12 }
+        let _ = draw_keymaps(mut g, middle, mut c, "File buffer", theme)
+        assert terminal.verify_invariants(g)
+    }
+    let tiny = marrow.layout.Area { width: 10, height: 1 }
+    assert keymap_input_rows(tiny, c, true) == 0
+    assert c.handle(.Edit(.Enter), keymap_input_rows(tiny, c, true), origin) is .Stay && !c.keymap_example()
+    let _ = draw_keymaps(mut g, tiny, mut c, "File buffer", theme)
+    assert terminal.verify_invariants(g)
+    assert c.handle(.Edit(.Enter), keymap_input_rows(body, c, true), origin) is .Stay && c.keymap_example()
+    let _ = draw_keymaps(mut g, body, mut c, "File buffer", theme)
+    assert label_grid(g, body).contains("Example: Normal") && label_grid(g, body).contains("Ctrl-c: return to File buffer")
+}

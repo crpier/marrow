@@ -1,0 +1,63 @@
+namespace marrow.lsp
+
+// Match the admitted size of the bundled parsers (parse_fresh is
+// not interruptible). No lexer or alternate grammar can prove these roles.
+const OCCURRENCE_MAX_BYTES: u64 = marrow.editing.STRUCTURAL_MAX_BYTES
+priv const OCCURRENCE_REPLY_LIMIT: u64 = 4096
+
+priv fn occurrence_kind(path: str) -> Option<marrow.editing.FileKind> {
+    match std.path.extension_view_in(.Posix, path) {
+        .Some("rs") => .Some(.Rust),
+        .Some("js" | "jsx") => .Some(.JavaScript),
+        .Some("ts") => .Some(.TypeScript),
+        .Some("tsx") => .Some(.Tsx),
+        .Some("py" | "pyi") => .Some(.Python),
+        _ => .None,
+    }
+}
+
+fn occurrences_supported(path: str) -> bool { occurrence_kind(path).is_some() }
+
+priv fn occurrence_ranges(value: std.json.Cursor, uri: str, text: str, encoding: Encoding)
+    -> Vec<ByteSpan> fails { std.json.Bad } {
+    if value.kind()? is .Null { return [] }
+    if !(value.kind()? is .Array) || text.len() > OCCURRENCE_MAX_BYTES { fail bad_reply() }
+    let cursor = value
+    let map = source_map(text, encoding)
+    let ranges: Vec<ByteSpan> = []
+    let count = 0u64
+    // Also bound the sum of column walks through long lines with many spans.
+    let budget = 256 * 1024u64
+    while cursor.next_elem()? is .Some(entry) {
+        count += 1
+        if count > OCCURRENCE_REPLY_LIMIT { fail bad_reply() }
+        if entry.field("uri")?.as_str()? != uri { continue }
+        let .Some(range) = range_from_json(entry.field("range")?) else { fail bad_reply() }
+        if range.start.line != range.end.line || range.start.character >= range.end.character ||
+            range.end.character > budget / 2 { fail bad_reply() }
+        budget -= range.end.character * 2
+        let .Some(span) = source_span(map, range) else { fail bad_reply() }
+        if !grapheme_edge(text, span.start) || !grapheme_edge(text, span.end) { fail bad_reply() }
+        ranges.push(span)
+    }
+    ranges.sort_by(|a, b| span_order(a, b))
+    let out: Vec<ByteSpan> = []
+    for span in ranges {
+        if !out.is_empty() {
+            let prior = out[out.len() - 1]
+            if prior == span { continue }
+            if prior.end > span.start { fail bad_reply() }
+        }
+        out.push(span)
+    }
+    move out
+}
+
+fn occurrence_ring(path: str, text: str, cursor: u64, spans: [ByteSpan]) -> Vec<ByteSpan> {
+    if spans.len < 2 || !spans.any(|span| span.start <= cursor && cursor < span.end) { return [] }
+    let .Some(kind) = occurrence_kind(path) else { return [] }
+    let .Some(proven) = move marrow.editing.occurrence_identifiers(text, kind) else { return [] }
+    let ring = [span for span in spans if proven.contains(marrow.editing.OccurrenceIdentifier { start: span.start, end: span.end })]
+    if ring.len() < 2 || !ring.any(|span| span.start <= cursor && cursor < span.end) { return [] }
+    move ring
+}

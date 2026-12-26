@@ -1,0 +1,68 @@
+namespace marrow.editing
+
+test "history preview compares sibling and current revisions without touching route or editing state" {
+    let e = Editor.new("base\r\nnext")
+    e.visual_keys("\"ayiwciwearlier")
+    assert e.handle(.Escape) && e.handle(.Text("u"))
+    e.visual_keys("ciwlatest")
+    assert e.handle(.Escape) && e.mark_saved(2)
+    let generation = e.text_revision()
+    let caret = e.cursor()
+    let .Some(sibling) = move e.history_difference(1) else { assert false; return }
+    assert sibling.from == 2 && sibling.removed == "latest" && sibling.added == "earlier"
+    let .Some(current) = move e.history_difference(2) else { assert false; return }
+    assert current.from == 0 && current.removed == "base" && current.added == "latest"
+    assert e.history().entry(0) is .Some(root) && root.preferred_child == .Some(2)
+    assert e.text_revision() == generation && e.cursor() == caret && !e.is_dirty()
+    assert e.text() == "latest\r\nnext"
+    assert e.visit_revision(1) && e.cursor() == 6 && e.is_dirty()
+    assert e.history().entry(0) is .Some(root) && root.preferred_child == .Some(1)
+    e.visual_keys("j0.")  // Still repeat the last *edit*, not the history visit.
+    assert e.text() == "earlier\r\nlatest"
+    e.visual_keys("\"aP")  // Still the yank made before the fork.
+    assert e.text() == "earlier\r\nlatesbaset"
+}
+
+test "history preview skips long borrowed prefixes and clips changed excerpts at scalar boundaries" {
+    let prefix = "α".repeat(18_000)
+    let e = Editor.new("${prefix}éOLD\r\nuntouched")
+    let after = "${prefix}êNEW\r\n"
+    assert e.replace_range(0, prefix.len() + 7, after, prefix.len())
+    let .Some(diff) = move e.history_difference(1) else { assert false; return }
+    assert diff.removed == "éOLD\r\n" && diff.added == "êNEW\r\n"
+    let .Some(reverse) = move e.history_difference(0) else { assert false; return }
+    assert reverse.removed == diff.added && reverse.added == diff.removed
+    let end = e.source().len()
+    let addition = "👩".repeat(90)
+    assert e.replace_range(end, end, addition, end)
+    let .Some(insertion) = move e.history_difference(2) else { assert false; return }
+    assert insertion.removed.is_empty() && insertion.added == "👩".repeat(64)
+    assert e.history_difference(99).is_none()
+}
+
+test "history preview projects a group in both directions and detects identical revision text" {
+    let e = Editor.new("a\r\nmiddle\r\nz")
+    assert e.replace_ranges(0, [
+        RangeEdit { span: SelectedSpan { start: 0, end: 1 }, text: "start" },
+        RangeEdit { span: SelectedSpan { start: 11, end: 12 }, text: "end" },
+    ], 0)
+    assert e.text() == "start\r\nmiddle\r\nend"
+    let .Some(group) = move e.history_difference(1) else { assert false; return }
+    assert group.from == 0 && group.removed == "a\r\nmiddle\r\nz" && group.added == "start\r\nmiddle\r\nend"
+    let end = e.source().len()
+    assert e.replace_range(0, end, "a\r\nmiddle\r\nz", 0)
+    let .Some(equal) = move e.history_difference(0) else { assert false; return }
+    assert equal.removed.is_empty() && equal.added.is_empty()
+    assert e.visit_revision(0) && e.handle(.Text("i"))
+    assert e.history_difference(1).is_none()
+}
+
+test "history preview refuses an over-budget route without losing the checked visit" {
+    let e = Editor.new("a")
+    for i in 0..513 {
+        let next = if i % 2 == 0 { "b" } else { "a" }
+        assert e.replace_range(0, 1, next, 0)
+    }
+    assert e.current_revision() == 513 && e.history_difference(0).is_none()
+    assert e.text() == "b" && e.visit_revision(0) && e.text() == "a"
+}

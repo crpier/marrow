@@ -1,0 +1,173 @@
+namespace marrow.frontend
+
+const OCCURRENCE_IDLE_NS: u64 = 150_000_000
+const OCCURRENCE_PREVIEW_NS: u64 = 500_000_000
+const OCCURRENCE_JUMP_NS: u64 = 2_000_000_000
+
+@derive(Copy, Eq)
+struct OccurrenceMotion { backward: bool, count: u64 }
+
+struct OccurrenceRing {
+    origin: marrow.picker_ui.Origin,
+    epoch: u64,
+    // Empty is a settled miss for this origin, not a reason to poll again.
+    spans: Vec<marrow.search.Span>,
+}
+
+fn Session.idle_backed_document(s: Session, t: TerminalUi) -> bool {
+    s.backed_document() && s.idle_document(t)
+}
+
+fn Session.idle_document(s: Session, t: TerminalUi) -> bool {
+    let working = s.active_diff() is .Some(i) && s.diff.views[i].staged_rows.is_none() && !s.diff_list_focused()
+    s.discovery_owner(t, working) && (working || s.ordinary_document()) && s.history.is_none() &&
+        s.spell.menu.is_none() && s.spell.pending.is_none() && s.close_ui.review.is_none() && !s.compare.active() && !s.compare.draining &&
+        s.search.direct.is_none() && !s.quickfix.draining && !s.follow.draining &&
+        !s.web.draining && !s.pi.draining && !s.diff.draining && !s.refactor.draining &&
+        t.search.is_none() && t.projects.prefix == 0 && s.pi.chord == .Idle &&
+        !s.window_keys.pending() && s.picker.prefix == 0 && s.item_prefix == 0 &&
+        s.wrap_prefix == 0 && !s.lsp.prefix &&
+        s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().mode() == .Normal &&
+        !buffer.editor().discarding_insert_body() && !buffer.editor().discarding_clipboard_change() &&
+        buffer.editor().recording_macro().is_none()
+}
+
+priv fn Session.occurrence_owner(s: Session, t: TerminalUi) -> bool {
+    s.lsp.enabled && s.idle_backed_document(t) && s.buffers.get(s.active.id) is .Some(buffer) &&
+        marrow.lsp.occurrences_supported(buffer.path()) && buffer.editor().source().len() <= marrow.lsp.OCCURRENCE_MAX_BYTES
+}
+
+priv fn Session.occurrence_current(s: Session, t: TerminalUi, ring: OccurrenceRing) -> bool {
+    ring.epoch == s.lsp.epoch && s.lsp.workspace.is_some() && s.occurrence_owner(t) &&
+        ring.origin == s.picker_origin()
+}
+
+fn Session.occurrence_paint(s: Session, t: TerminalUi) -> Option<[marrow.search.Span]> from s {
+    if s.lsp.occurrences is .Some(ring) && s.occurrence_current(t, ring) && !ring.spans.is_empty() {
+        .Some(ring.spans.view_of())
+    } else { .None }
+}
+
+// Cancel pending requests through the same input fence as foreground LSP.
+// A settled ring survives only its own chord and the digits of its count.
+fn Session.occurrence_activity(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) -> bool {
+    s.lsp.occurrence_due = now + OCCURRENCE_IDLE_NS
+    let .Some(ring) = s.lsp.occurrences else { return false }
+    if s.occurrence_current(t, ring) && event is .Key { code, mods, .. } {
+        let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+        let pending = buffer.editor().pending()
+        if modal_count(pending).is_some() && (mods == terminal.MOD_CTRL && code is 'n' | 'p' ||
+            no_modifier(mods) && code >= '0' && code <= '9' && (code != '0' || !pending.is_empty())) { return false }
+    }
+    let visible = !ring.spans.is_empty()
+    s.lsp.occurrences = .None
+    visible
+}
+
+fn Session.start_occurrence(mut s: Session, motion: Option<OccurrenceMotion>, now: u64) {
+    s.lsp.generation += 1
+    s.lsp.query = .Some(LspQuery { generation: s.lsp.generation, origin: s.picker_origin(), command: .Occurrences(motion) })
+    s.lsp.submitted = false
+    s.lsp.query_at = now
+}
+
+fn Session.occurrence_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: u8, pending: str, now: u64) -> bool {
+    if mods != terminal.MOD_CTRL || !(code is 'n' | 'p') || !s.idle_backed_document(t) { return false }
+    let .Some(count) = search_count(pending) else { return false }
+    if kind != terminal.KEY_PRESS { return true }
+    s.hit_document(marrow.usage.ctrl(code.to_u8()).to_u64())
+    if !pending.is_empty() { let _ = s.buffers.handle(s.active.id, .Escape) }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return true }
+    if !marrow.lsp.occurrences_supported(buffer.path()) {
+        s.recall_notice("Symbol jumps require Rust, Python, JS, JSX, TS or TSX", now)
+        return true
+    }
+    if buffer.editor().source().len() > marrow.lsp.OCCURRENCE_MAX_BYTES {
+        s.recall_notice("Symbol jumps are limited to 512 KiB", now)
+        return true
+    }
+    if !s.lsp.enabled || (s.lsp.workspace is .Some(space) && s.lsp.path == buffer.path() && !space.references) {
+        s.recall_notice("Symbol jumps need language server references", now)
+        return true
+    }
+    s.navigation.jumps.end_run(s.active.pane)
+    let motion = OccurrenceMotion { count, backward: code == 'p' }
+    if s.occurrence_paint(t).is_some() { s.jump_occurrence(motion) }
+    else if s.occurrence_caret() {
+        s.start_occurrence(.Some(motion), now)
+        s.lsp.retry = !s.lsp.opening && s.lsp.workspace.is_none()
+    }
+    true
+}
+
+priv fn Session.occurrence_caret(s: Session) -> bool {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    let editor = buffer.editor()
+    let .Some(byte) = editor.source().byte_at(editor.cursor()) else { return false }
+    // Cheap punctuation skip, not a token test. Only the worker proves the role.
+    std.text.is_ascii_alpha(byte) || std.text.is_ascii_digit(byte) || byte is '_' | '$' | '#' | '\\' || byte >= 128
+}
+
+fn Session.occurrence_preview_at(s: Session, t: TerminalUi) -> u64 {
+    if s.lsp.query.is_some() || s.lsp.applying || s.lsp.sync_at != 0 || !s.occurrence_owner(t) { return 0 }
+    let .Some(space) = s.lsp.workspace else { return 0 }
+    if !space.references || space.indexing || space.epoch != s.lsp.epoch { return 0 }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return 0 }
+    if !buffer.editor().pending().is_empty() || buffer.path() != s.lsp.path ||
+        !space.sent.any(|stamp| stamp.source.id == s.active.id && stamp.source.revision == buffer.revision() && stamp.path == s.lsp.path) {
+        return 0
+    }
+    if s.lsp.occurrences is .Some(ring) && s.occurrence_current(t, ring) || !s.occurrence_caret() { return 0 }
+    s.lsp.occurrence_due
+}
+
+fn Session.fence_occurrences(mut s: Session, t: TerminalUi, generation: std.sync.Atomic<u64>) -> bool {
+    if s.lsp.query is .Some(query) && query.command is .Occurrences(_) &&
+        (!s.occurrence_owner(t) || query.origin != s.picker_origin()) { s.cancel_lsp_lookup(generation) }
+    if s.lsp.occurrences is .Some(ring) && !s.occurrence_current(t, ring) {
+        let visible = !ring.spans.is_empty()
+        s.lsp.occurrences = .None
+        return visible
+    }
+    false
+}
+
+fn Session.finish_occurrences(mut s: Session, t: TerminalUi, query: LspQuery, epoch: u64, spans: [marrow.lsp.ByteSpan]) -> bool {
+    if !(s.lsp.query is .Some(current) && current.generation == query.generation) { return false }
+    let .Occurrences(motion) = query.command else { return false }
+    s.lsp.query = .None
+    s.lsp.submitted = false
+    if epoch != s.lsp.epoch || !(s.lsp.workspace is .Some(space) && space.epoch == epoch && !space.indexing) ||
+        !s.occurrence_owner(t) || s.picker_origin() != query.origin ||
+        !(s.buffers.get(s.active.id) is .Some(buffer) && buffer.path() == s.lsp.path && buffer.editor().pending().is_empty()) { return false }
+    let visible = spans.len != 0
+    s.lsp.occurrences = .Some(OccurrenceRing { origin: query.origin, epoch,
+        spans: [marrow.search.Span { start: span.start, end: span.end } for span in spans] })
+    if motion is .Some(jump) { s.jump_occurrence(jump) }
+    visible
+}
+
+priv fn occurrence_landing(spans: [marrow.search.Span], cursor: u64, motion: OccurrenceMotion) -> Option<u64> {
+    if spans.len < 2 { return .None }
+    let step = motion.count % spans.len
+    if step == 0 { return .None }
+    for i in 0..spans.len {
+        if spans[i].start <= cursor && cursor < spans[i].end {
+            let distance = if motion.backward { spans.len - step } else { step }
+            return .Some(spans[(i + distance) % spans.len].start)
+        }
+    }
+    .None
+}
+
+priv fn Session.jump_occurrence(mut s: Session, motion: OccurrenceMotion) {
+    let .Some(ring) = s.lsp.occurrences else { return }
+    let .Some(cursor) = occurrence_landing(ring.spans.view_of(), ring.origin.cursor, motion) else { return }
+    let origin = s.here()
+    s.land_navigation(marrow.windows.Visit { item: s.active.id, position: marrow.windows.Position { cursor } })
+    s.record_jump(origin)
+    if move s.lsp.occurrences.take() is .Some(ready) {
+        ready.origin = s.picker_origin()
+        s.lsp.occurrences = .Some(move ready)
+    }
+}

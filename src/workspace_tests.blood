@@ -1,0 +1,166 @@
+namespace marrow.workspace
+
+priv fn one_file(path: str) -> Snapshot {
+    let point = Place { file: 0, line: std.u64.MAX, column: std.u64.MAX }
+    let layout = marrow.layout.Layout.new(marrow.layout.PaneId { value: 0 })
+    Snapshot { paths: [path.clone()], tabs: [SavedTab { items: [point], recent: [0], layout: .Some(move layout),
+        windows: [point], active: .Some(marrow.layout.PaneId { value: 0 }), focused: true }] }
+}
+
+priv fn valid_auto(decoded: Snapshot) -> bool {
+    decoded.paths == ["a/é.txt"] && decoded.tabs.len() == 1 && decoded.tabs[0].windows[0].column == std.u64.MAX
+}
+
+test "workspace codec checks bounds, traversal, duplicates, tree structure and complete decoding" {
+    let source = one_file("a/é.txt").encode()
+    assert valid_auto(decode_snapshot(source.view_of())?)
+    for n in 0..source.len() { assert (try decode_snapshot(source.view_of()[0..n])).is_err() }
+    source.push_byte(0)
+    assert (try decode_snapshot(source.view_of())).is_err()
+    for path in ["", "/etc/passwd", "../a", "a/../b", "a/./b", "a//b", "a/", "a\0b", "a\x1b[31mb"] {
+        let invalid = one_file(path).encode()
+        assert (try decode_snapshot(invalid.view_of())) is .Err(.Invalid)
+    }
+    let too_many = std.bytes.Bytes.new()
+    too_many.push_str("MARROWL1")
+    too_many.push_byte(65)
+    assert (try decode_snapshot(too_many.view_of())) is .Err(.Limit)
+    let duplicate = one_file("a")
+    duplicate.paths.push("a")
+    let encoded = duplicate.encode()
+    assert (try decode_snapshot(encoded.view_of())) is .Err(.Invalid)
+    let foreign = one_file("a")
+    foreign.tabs[0].windows[0].file = 64
+    let encoded = foreign.encode()
+    assert (try decode_snapshot(encoded.view_of())) is .Err(.Invalid)
+    let malformed: Vec<marrow.layout.Shape> = [.Branch { axis: .Rows, share: 5000 }, .Leaf]
+    assert marrow.layout.Layout.from_shape(malformed.view_of()).is_none()
+    malformed.push(.Leaf)
+    assert marrow.layout.Layout.from_shape(malformed.view_of()).is_some()
+    malformed[0] = .Branch { axis: .Rows, share: 10000 }
+    assert marrow.layout.Layout.from_shape(malformed.view_of()).is_none()
+    for _ in 0..64 { malformed.push(.Leaf) }
+    assert marrow.layout.Layout.from_shape(malformed.view_of()).is_none()
+}
+
+test "workspace layout writes are first-writer wins even when the new payload is identical" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-workspace-state")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let project = std.sys.Fs.resolve(temp.path())?
+        let state = std.path.join(project, "state")
+        let (first, empty) = Store.open(state, project)?
+        let (stale, _) = Store.open(state, project)?
+        assert empty.paths.is_empty() && !std.sys.Fs.exists(state)?
+        first.save(one_file("a"))?
+        assert (try stale.save(one_file("b"))) is .Err(.Changed)
+        let (same, saved) = Store.open(state, project)?
+        let (stale, _) = Store.open(state, project)?
+        assert saved.paths == ["a"]
+        same.save(one_file("a"))?
+        assert (try stale.save(one_file("b"))) is .Err(.Changed)
+        let (session, _) = Store.open(state, project)?
+        let path = std.path.join(std.path.join(state, "marrow/workspaces"), session.leaf)
+        let backup = std.path.join(project, "backup")
+        std.sys.Fs.rename(path, backup)?
+        std.sys.Fs.symlink(backup, path)?
+        assert (try Store.open(state, project)) is .Err(.Unsafe)
+        assert (try session.save(one_file("b"))) is .Err(.Unsafe)
+        assert std.sys.Fs.lstat(path)?.kind == .Symlink
+        let before = std.sys.Fs.read(backup)?
+        assert decode_snapshot(before.view_of())?.paths == ["a"]
+    }
+}
+
+test "workspace captures a saved file behind generated and scratch views, not pending text or never-written names" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-workspace-hidden")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let project = std.sys.Fs.resolve(temp.path())?
+        let state = std.path.join(project, "state")
+        let note = std.path.join(project, "a.txt")
+        let never = std.path.join(project, "new.txt")
+        std.sys.write_text(note, "hello\r\né👩‍💻")?
+        let buffers = marrow.buffers.Store.new()
+        buffers.set_state_root(.Some(state.clone()))
+        let file = buffers.open(note)?
+        let missing = buffers.open(never)?
+        let initial = marrow.windows.Visit { item: file, position: marrow.windows.Position { cursor: 9 } }
+        let w = marrow.windows.Workspace.new(initial)
+        assert buffers.handle(file, .Text("x")) && buffers.save(file, "")? is .Saved(_)
+        assert buffers.handle(file, .Text("x"))
+        // Generated tools and a scratch tab do not acquire a backing path
+        // merely because they overlap or derive their contents from a file.
+        let view = buffers.open_snapshot("a.txt", marrow.editing.Editor.new("GENERATED-DRAFT"))?
+        w.select(marrow.windows.Visit { item: view })
+        w.retain_item(marrow.windows.Visit { item: missing })
+        let scratch = buffers.open("")?
+        assert w.new_tab(marrow.windows.Visit { item: scratch }) is .Ok(_)
+        let snapshot = Snapshot.capture(w, buffers, project)?
+        assert snapshot.paths == ["a.txt"] && snapshot.tabs.len() == 1 && snapshot.tabs[0].layout.is_none()
+        let (store, _) = Store.open(state, project)?
+        store.save(snapshot)?
+        std.sys.write_text(never, "appeared later")?
+        let fresh = marrow.buffers.Store.new()
+        fresh.set_state_root(.Some(state.clone()))
+        let (next, saved) = Store.open(state, project)?
+        let restored = next.restore(saved, mut fresh)?
+        let .Some(workspace) = move restored.workspace else { assert false; return }
+        assert workspace.tab_count() == 1 && workspace.pane_count() == 1 && fresh.open_ids().len() == 1
+        let visit = workspace.active().current
+        let .Some(opened) = fresh.get(visit.item) else { assert false; return }
+        assert opened.path() == note && !opened.dirty() && opened.editor().text() == "ello\r\né👩‍💻"
+        assert visit.position.cursor == 9
+        assert fresh.handle(visit.item, .Text("u"))
+        assert fresh.get(visit.item) is .Some(undone) && undone.editor().text() == "hello\r\né👩‍💻"
+    }
+}
+
+test "workspace capture stops at 64 distinct files and deduplicates views" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-workspace-file-limit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let project = std.sys.Fs.resolve(temp.path())?
+        let buffers = marrow.buffers.Store.new()
+        let first = buffers.open("")?
+        let w = marrow.windows.Workspace.new(marrow.windows.Visit { item: first })
+        for i in 0..MAX_FILES {
+            let path = std.path.join(project, "file-$i")
+            std.sys.write_text(path, "same disk bytes")?
+            let visit = marrow.windows.Visit { item: buffers.open(path)? }
+            w.retain_item(visit)
+            if i == 0 {
+                assert w.new_tab(visit).is_ok()
+                assert w.cycle_tab(false, .Some(1)).is_ok()
+            }
+        }
+        let captured = Snapshot.capture(w, buffers, project)?
+        assert captured.paths.len() == MAX_FILES && captured.tabs.len() == 2
+        let encoded = captured.encode()
+        assert decode_snapshot(encoded.view_of())?.paths.len() == MAX_FILES
+        let overflow = std.path.join(project, "overflow")
+        std.sys.write_text(overflow, "disk bytes")?
+        w.retain_item(marrow.windows.Visit { item: buffers.open(overflow)? })
+        assert (try Snapshot.capture(w, buffers, project)) is .Err(.Limit)
+    }
+}
+
+test "workspace budget stops actual reads even when metadata underreports length" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-workspace-budget")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("text")?
+        std.sys.write_text(path, "abcdefgh")?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let budget = 4u64
+        let .Some(head) = move marrow.files.read_budget(fd, 4, mut budget)? else { assert false; return }
+        assert std.bytes.eq(head.view_of(), "abcd") && budget == 0
+        // When budget permits, the probe detects underreported size. Its byte
+        // is charged too, and no read is attempted when the budget is zero.
+        budget = 4
+        assert (move marrow.files.read_budget(fd, 0, mut budget)?).is_none() && budget == 3
+        let .Some(tail) = move marrow.files.read_budget(fd, 3, mut budget)? else { assert false; return }
+        assert std.bytes.eq(tail.view_of(), "fgh") && budget == 0
+    }
+}

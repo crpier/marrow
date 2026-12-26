@@ -1,0 +1,29 @@
+namespace marrow.view
+
+fn paint_spell(mut g: terminal.Grid, pane: marrow.layout.Area, at: ScreenCaret, word: str,
+    choices: [str], selected: u64, theme: marrow.theme.Theme) -> bool
+{
+    let .Some(box) = inspection_box(pane, at, choices.len + 2) else { return false }
+    let title = "Spell: $word"
+    let title_width = ui.tokens.str_width_with(title, g.width_method)
+    let longest = 0u64
+    for choice in choices { longest = std.num.max(longest, ui.tokens.str_width_with(choice, g.width_method)) }
+    let want = std.num.max(std.num.clamp(title_width + 6, 24, 60), longest + 4)
+    let width = std.num.min(pane.width, want)
+    let room = width - 3
+    // Navigation and Enter can arrive in one input burst before the next draw.
+    // Gate on every choice, not just the current row, so none can be clipped.
+    if longest > room { return false }
+    let label = if title_width + 2 <= room { move title } else { "Spell" }
+    let area = marrow.layout.Area { width, x: std.num.clamp(at.x, pane.x, pane.x + pane.width - width), ..box }
+    inspection_border(mut g, area, label, .None, false, theme)
+    let rows = area.height - 2
+    let first = selected.saturating_sub(rows - 1)
+    for i in first..std.num.min(choices.len, first + rows) {
+        let y = area.y + 1 + i - first
+        let ink = style(theme.overlay_foreground, if i == selected { theme.picker_selection } else { theme.overlay_background })
+        terminal.clear_rect(mut g, terminal.rect(area.x + 1, y, area.width - 2, 1), ink)
+        let _ = terminal.put_str_clipped(mut g, area.x + 2, y, room, choices[i], ink)
+    }
+    true
+}

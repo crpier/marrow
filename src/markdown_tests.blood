@@ -1,5 +1,23 @@
 namespace marrow.markdown;
 
+test "markdown constrained tables wrap cells and carry inline marks across rows" {
+    let source = "| Id | Action | Last |\n|---|---|---|\n| 1 | [**alpha beta gamma delta**](file.md) | 界面 |\n"
+    let wide = render(source)?
+    let at = std.bytes.find(wide.text, 0, wide.text.len(), "delta")
+    assert wide.link_at(at) == .Some("file.md") && wide.marks_at(at).strong
+    let text = marrow.text_store.Text.new(wide.text.clone())
+    let blocks = marrow.display_rows.Blocks { literal: wide.verbatim.view_of(), tables: wide.tables.view_of() }
+    let scratch = ""
+    for width in [22u64, 80u64, 8u64] {
+        let space = marrow.display_rows.Space { width, flow: .Prose }
+        let row = marrow.display_rows.containing(text, space, at, .None, .None, mut scratch, .Some(blocks))
+        assert row.start.row == 2 && row.horizontal == (width == 8)
+        assert (row.start.byte > row.line.start) == (width == 22)
+        let p = marrow.display_rows.point(text, space, row, at, mut scratch)
+        assert marrow.display_rows.destination(text, space, row, p.column, false, mut scratch).byte == at
+    }
+}
+
 // Ported from Rust's projection_removes_markup_and_retains_overlapping_styles.
 test "markdown projection keeps nested marks and selectable CRLF prose" {
     let source = "# **A _heading_**\r\n\r\nA [link](https://example.invalid)\r\nwrapped `code`.\r\n\r\n9. One\r\n10. Two\r\n"

@@ -94,6 +94,10 @@ fn LspWorker.check_edits(w: LspWorker, move work: EditCheck, replies: std.sync.C
     }
 }
 
+priv fn verify_edit_baseline(path: str, text: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { marrow.files.verify_baseline(path, text)? } catch { e => fail std.sys.io(.Invalid, e.message()) }
+}
+
 fn preflight_edits(server: Server, move check: EditCheck, state: Option<str>, generation: std.sync.Atomic<u64>) -> Vec<CheckedEdit>
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let EditCheck { query, origin_path, proposal, baselines, .. } = move check
@@ -105,20 +109,20 @@ fn preflight_edits(server: Server, move check: EditCheck, state: Option<str>, ge
     for file in move proposal.plan.files {
         if query.generation != generation.load(.Acquire) { return [] }
         let i = result.len()
-        let disk: view str = if file.disk is .Some(text) { text } else {
-            let .Some(text) = baselines[i] else { fail std.sys.io(.Invalid, "edit target has no saved baseline") }
-            text
-        }
         if lsp_stamp(server, file.path) != proposal.sources[i] { fail std.sys.io(.Invalid, "refactor buffer identity changed") }
-        let observed = try { marrow.files.verify_baseline(file.path, disk)? } catch {
-            e => fail std.sys.io(.Invalid, e.message()),
-        }
-        let target: CheckedTarget = if proposal.sources[i] is .Some(source) { .Live(source) } else {
-            let .Some(text) = file.disk.take() else { fail std.sys.io(.Invalid, "missing edit target snapshot") }
+        let (target, observed): (CheckedTarget, std.sys.Stat) = if proposal.sources[i] is .Some(source) {
+            let observed = if file.disk is .Some(text) { verify_edit_baseline(file.path, text)? }
+                else if baselines[i] is .Some(text) { verify_edit_baseline(file.path, text)? }
+                else { fail std.sys.io(.Invalid, "edit target has no saved baseline") }
+            (.Live(source), observed)
+        } else {
+            let .Some(text) = move file.disk.take() else { fail std.sys.io(.Invalid, "missing edit target snapshot") }
+            let (saved, observed) = try { marrow.files.capture_baseline(file.path, move text)? }
+                catch { e => fail std.sys.io(.Invalid, e.message()) }
             let undo_bytes = marrow.history.lsp_undo_size(state, file.path)
             if undo_bytes > undo_budget { fail std.sys.io(.Invalid, "refactor undo history exceeds read limit") }
             undo_budget -= undo_bytes
-            .Unopened(marrow.buffers.prepare_lsp_file(file.path, move text, observed, state))
+            (.Unopened(marrow.buffers.prepare_lsp_file(move saved, observed, state)), observed)
         }
         let ranges: Vec<marrow.editing.RangeEdit> = []
         for edit in move file.edits {

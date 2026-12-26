@@ -1,0 +1,32 @@
+namespace marrow.editing
+
+test "visible brackets match only under the caret or directly left in Insert" {
+    let text = marrow.text_store.Text.new("(界[β]\r\n  (x)\r\n)")
+    let end = text.len() - 1
+    let all = SelectedSpan { start: 0, end: text.len() }
+    assert visible_brackets(text, 0, all, false) == .Some((0, end))
+    assert visible_brackets(text, end, all, false) == .Some((end, 0))
+    assert visible_brackets(text, 4, all, false) == .Some((4, 7))
+    assert visible_brackets(text, 1, all, false).is_none()
+    assert visible_brackets(text, text.len(), all, true) == .Some((end, 0))
+    assert visible_brackets(text, 0, SelectedSpan { start: 0, end }, false).is_none()
+    assert visible_brackets(text, end, SelectedSpan { start: 8, end: text.len() }, false).is_none()
+    let decorated = marrow.text_store.Text.new("(x(\u{301})")
+    assert visible_brackets(decorated, 0, SelectedSpan { start: 0, end: decorated.len() }, false)
+        == .Some((0, decorated.len() - 1))
+    assert visible_brackets(decorated, 2, SelectedSpan { start: 0, end: decorated.len() }, false).is_none()
+}
+
+test "visible bracket scans cross storage pieces in both directions and stop at 64 KiB" {
+    let within = "[${std.text.repeat("x", BRACKET_SCAN_BYTES - 2)}]"
+    let text = marrow.text_store.Text.new(move within)
+    let span = SelectedSpan { start: 0, end: text.len() }
+    assert text.view_range(marrow.text_store.Span { start: 0, end: span.end }).is_none()
+    assert visible_brackets(text, 0, span, false) == .Some((0, span.end - 1))
+    assert visible_brackets(text, span.end - 1, span, false) == .Some((span.end - 1, 0))
+    let too_far = "[${std.text.repeat("x", BRACKET_SCAN_BYTES - 6)}界界]"
+    let other = marrow.text_store.Text.new(move too_far)
+    let bounds = SelectedSpan { start: 0, end: other.len() }
+    assert visible_brackets(other, 0, bounds, false).is_none()
+    assert visible_brackets(other, bounds.end - 1, bounds, false).is_none()
+}

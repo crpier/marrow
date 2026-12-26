@@ -113,6 +113,181 @@ test "navigation recorded CRLF put shifts the parked viewport and invalidates ma
     }
 }
 
+priv fn yank_keys(mut s: Session, keys: str) {
+    for key in keys.chars() { s.document_input(.Text(std.text.from_scalar(key)), 10) }
+}
+
+priv fn assert_operation_marks(s: Session, start: u64, end: u64) {
+    let id = s.active.id
+    let text = text_at(s, id)
+    assert s.navigation.marks.automatic(id, '[', text) == .Some(start)
+    assert s.navigation.marks.automatic(id, ']', text) == .Some(end)
+}
+
+test "normal line yanks mark the first and last grapheme without making an edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nav-yank-lines")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("marks.txt")?
+        let text = "origin\r\n  foo\r\n👩‍💻\r\n\r\nlast é"
+        let s = navigation_edit_fixture(path, text)?
+        let id = s.active.id
+        let .Some(before) = s.buffers.get(id) else { assert false; return }
+        let revision = before.revision()
+        let generation = before.editor().text_revision()
+        yank_keys(mut s, "jll2yy")
+        assert_operation_marks(s, 8, 15)
+        yank_keys(mut s, "2Y")
+        assert_operation_marks(s, 8, 15)
+        yank_keys(mut s, "3yy") // The last copied row is empty, before CRLF.
+        assert_operation_marks(s, 8, 28)
+        yank_keys(mut s, "yG") // The final unterminated grapheme combines two scalars.
+        assert_operation_marks(s, 8, 35)
+        let .Some(after) = s.buffers.get(id) else { assert false; return }
+        assert after.revision() == revision && after.editor().text_revision() == generation
+        assert !after.dirty() && text_at(s, id) == text
+        assert s.navigation.marks.automatic(id, '.', text).is_none()
+    }
+}
+
+test "normal yanks use the resolved motion and leave Visual marks and edit history alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nav-yank-motion")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("marks.txt")?
+        let text = "alpha beta 👩‍💻\r\nnext ()"
+        let s = navigation_edit_fixture(path, text)?
+        let id = s.active.id
+        yank_keys(mut s, "lrxwvl")
+        s.document_input(.Escape, 11)
+        let changed = "axpha beta 👩‍💻\r\nnext ()"
+        let .Some(before) = s.buffers.get(id) else { assert false; return }
+        let revision = before.revision()
+        let generation = before.editor().text_revision()
+        yank_keys(mut s, "0y2w")
+        assert_operation_marks(s, 0, 10)
+        yank_keys(mut s, "$$\"ayB") // Backwards, excluding the caret's emoji.
+        assert_operation_marks(s, 6, 10)
+        yank_keys(mut s, "0wlyiw")
+        assert_operation_marks(s, 6, 9)
+        yank_keys(mut s, "0\"_yl") // Discard the text, not the operation marks.
+        assert_operation_marks(s, 0, 0)
+        yank_keys(mut s, "$$y$")
+        assert_operation_marks(s, 11, 11)
+        for refused in ["0y0", "yf!", "10001yy", "j$$yi("] {
+            yank_keys(mut s, refused)
+            assert_operation_marks(s, 11, 11)
+        }
+        assert s.navigation.marks.automatic(id, '.', changed) == .Some(1)
+        assert s.navigation.marks.automatic(id, '<', changed) == .Some(6)
+        assert s.navigation.marks.automatic(id, '>', changed) == .Some(7)
+        let .Some(after) = s.buffers.get(id) else { assert false; return }
+        assert after.revision() == revision && after.editor().text_revision() == generation
+        assert after.dirty() && text_at(s, id) == changed
+        yank_keys(mut s, "uu")
+        assert text_at(s, id) == text
+        assert_operation_marks(s, 1, 1) // No-op undo didn't resurrect the yank.
+        s.document_input(.Redo, 12)
+        s.document_input(.Redo, 13)
+        assert text_at(s, id) == changed
+        assert_operation_marks(s, 1, 1)
+        yank_keys(mut s, "j0.")
+        assert text_at(s, id) == "axpha beta 👩‍💻\r\nxext ()" // Dot is still the replace.
+    }
+}
+
+test "screen yanks and an editable EOF row use the exact linewise capture" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nav-yank-screen")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("marks.txt")?
+        let text = "aa\r\n👩‍💻\r\n"
+        let s = navigation_edit_fixture(path, text)?
+        yank_keys(mut s, "jy")
+        s.document_input(.Text("H"), 11, .None, .Some(0))
+        assert_operation_marks(s, 0, 4)
+        yank_keys(mut s, "yy") // Captures the separator, not the editable EOF row.
+        assert_operation_marks(s, 4, 4)
+        yank_keys(mut s, "Gyy") // The empty EOF line still yanks a linewise newline.
+        assert_operation_marks(s, 17, 17)
+        yank_keys(mut s, "gg10001y")
+        s.document_input(.Text("M"), 12, .None, .Some(1))
+        assert_operation_marks(s, 17, 17)
+    }
+}
+
+test "clipboard yanks mark only a queued copy and never touch local registers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nav-yank-clipboard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("marks.txt")?
+        let long = std.text.repeat("x", 65537)
+        let text = "local\nclip\n$long"
+        let s = navigation_edit_fixture(path, text)?
+        let id = s.active.id
+        yank_keys(mut s, "yiwj0 y$")
+        assert_operation_marks(s, 6, 9)
+        let .Some(events) = move s.buffers.take_clipboard_events() else { assert false; return }
+        let .Some(request) = move events.request else { assert false; return }
+        assert request.action is .WriteOsc5522(wire) && wire == marrow.clipboard.osc5522_text("clip")?
+        yank_keys(mut s, "gg\"+yy") // Busy; no packet and no new marks.
+        let .Some(busy) = move s.buffers.take_clipboard_events() else { assert false; return }
+        assert busy.request.is_none() && busy.notice == .Some("Clipboard request already in progress")
+        assert_operation_marks(s, 6, 9)
+        assert s.buffers.finish_clipboard(.Some(id), request.id, .Done).is_none()
+        yank_keys(mut s, "G\"+Y") // Too large even without a competing copy.
+        let .Some(oversized) = move s.buffers.take_clipboard_events() else { assert false; return }
+        assert oversized.request.is_none() && oversized.notice.is_some()
+        assert_operation_marks(s, 6, 9)
+        yank_keys(mut s, "V\"+y")
+        assert_operation_marks(s, 6, 9) // Leaving Visual on a rejected copy isn't a yank.
+        assert s.navigation.marks.automatic(id, '<', text) == .Some(11)
+        assert s.buffers.registers().lookup(48) is .Some(value) && value.text == "local"
+        assert s.buffers.get(id) is .Some(after) && !after.dirty()
+    }
+}
+
+test "macro yank marks follow execution order around splices" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nav-yank-macro")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("marks.txt")?
+        let text = "first row\r\nsecond row\r\nthird row"
+        let s = navigation_edit_fixture(path, text)?
+        yank_keys(mut s, "qayiwlqj0@a")
+        assert_operation_marks(s, 11, 16) // Macro doesn't have to end with the yank key.
+        yank_keys(mut s, "0qbyiwwrXq3G0@b")
+        assert_operation_marks(s, 29, 29) // A subsequent edit supersedes the captured yank.
+        yank_keys(mut s, "0qcrZwyiwq2G0@c")
+        assert_operation_marks(s, 18, 20) // A yank after a splice supersedes its operation marks.
+        let changed = "first row\r\nZecond Xow\r\nZhird Xow"
+        assert text_at(s, s.active.id) == changed
+        assert s.navigation.marks.automatic(s.active.id, '.', changed) == .Some(11)
+    }
+}
+
+test "Git hunk yanks mark the revision-matched line object only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nav-yank-hunk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("marks.txt")?
+        let s = navigation_edit_fixture(path, "top\r\nfirst\r\n👩‍💻\r\nend")?
+        let id = s.active.id
+        let .Some(before) = s.buffers.get(id) else { assert false; return }
+        s.git.id = .Some(id)
+        s.git.map = .Some(GitMap { revision: before.revision(), version: 1, stops: [1],
+            hunks: [marrow.git.Hunk { old_rows: marrow.git.Span { start: 1, end: 1 },
+                new_rows: marrow.git.Span { start: 1, end: 3 }, landing: 1 }] })
+        yank_keys(mut s, "jyi")
+        assert s.git_object_key('h', 0, terminal.KEY_PRESS, 11)
+        assert_operation_marks(s, 5, 12)
+        yank_keys(mut s, "Grxgg0yljyi")
+        assert s.git_object_key('h', 0, terminal.KEY_PRESS, 12)
+        assert_operation_marks(s, 0, 0)
+        assert s.notice == "No added or modified Git hunk lines here"
+    }
+}
+
 test "navigation keeps parked carets in the surviving text of a recorded surround" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("nav-surround")?

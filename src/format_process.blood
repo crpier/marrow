@@ -1,0 +1,68 @@
+namespace marrow.format
+
+// One cancellation token and deadline for the entire formatting request.
+// Keep I/O nonblocking, and never capture stderr (source and paths).
+@derive(Copy)
+struct Budget { deadline: u64 }
+
+fn Budget.remaining(b: Budget, cancel: std.sync.Atomic<bool>) -> u64 fails { Error } {
+    if cancel.load(.Acquire) { fail Error { message: "Editing context changed" } }
+    let left = b.deadline.saturating_sub(std.perf.now_ns())
+    if left == 0 { fail timed_out() }
+    left
+}
+
+priv fn timed_out() -> Error { Error { message: "Timed out" } }
+
+fn Budget.exchange(b: Budget, cancel: std.sync.Atomic<bool>, move cmd: std.sys.Command,
+    label: str, input: str, findings_exit: bool = false) -> str needs { std.sys.Process, std.sys.Clock } fails { Error }
+{
+    cmd.timeout_ns = b.remaining(cancel)?
+    let failure = Error { message: "$label failed" }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        // Abort/reap even if the peer stalls partway through either pipe. Do
+        // not reap the leader before EOF; a descendant may hold stdout open.
+        defer std.sys.IoChild.abort(move child)
+        let output = std.bytes.Bytes.with_capacity(8192)
+        let source: [u8] = input
+        let sent = 0u64
+        let input_open = true
+        loop {
+            let wait = std.num.min(b.remaining(cancel)?, 8_000_000)
+            let wrote = if sent == source.len { 0u64 } else {
+                try { child.write_some(source[sent..std.num.min(source.len, sent + 4096)])? } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                    _ => ?,
+                }
+            }
+            sent += wrote
+            if input_open && sent == source.len { child.close_stdin(); input_open = false }
+            let read = try { child.read_stdout_within(mut output, if wrote == 0 { wait } else { 0 })? } catch {
+                std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => continue,
+                _ => ?,
+            }
+            if output.len() > MAX_BYTES { fail Error { message: "$label output exceeds 1 MiB" } }
+            if read == 0 {
+                if input_open { fail failure }
+                break
+            }
+        }
+        let status = loop {
+            let wait = std.num.min(b.remaining(cancel)?, 8_000_000)
+            if child.try_wait()? is .Some(exit) { break exit }
+            std.sys.Clock.sleep(std.time.nanos(wait))
+        }
+        if !(status is .Code { code: 0 }) && !(findings_exit && status is .Code { code: 1 }) { fail failure }
+        try { output.into_str()? } catch {
+            std.Malformed { .. } => fail Error { message: "$label returned invalid UTF-8" },
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail timed_out(),
+        std.sys.IoError { .. } => fail failure,
+        _ => ?,
+    }
+}

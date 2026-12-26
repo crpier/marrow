@@ -6,7 +6,7 @@ const MAX_COUNT: u64 = 10000
 enum Operator { Delete, Change, Yank }
 
 @derive(Copy)
-priv enum Prefix { None, Leader, G, Comment, Shift(bool), Object(bool), Find(FindKind), Replace, Register, Record, Play }
+priv enum Prefix { None, Leader, G, Comment, Shift(bool), Bracket(bool), Swap, Object(bool), Find(FindKind), Replace, Register, Record, Play }
 
 struct Pending {
     operator: Option<Operator> = .None,
@@ -17,6 +17,7 @@ struct Pending {
     inner: u64 = 0,
     echo: str = "",
     register: u8 = UNNAMED,
+    usage_keys: u64 = 0,
 }
 
 fn Pending.count(p: Pending) -> u64 {
@@ -101,10 +102,12 @@ priv fn Editor.parse_modal(mut e: Editor, key: Key) -> bool {
                 return true
             }
             if symbol == "r" { return e.start_prefix(.Replace, symbol) }
+            if key is .Text("S") && !e.read_only { return e.start_prefix(.Swap, symbol) }
             if symbol == ">" || symbol == "<" { return e.start_prefix(.Shift(symbol == ">"), symbol) }
         } else if (visual || operator.is_some()) && (symbol == "i" || symbol == "a") {
             return e.start_prefix(.Object(symbol == "a"), symbol)
         }
+        if symbol is "[" | "]" { return e.start_prefix(.Bracket(symbol == "["), symbol) }
         let find: Option<FindKind> = match symbol {
             "f" => .Some(FindKind { backward: false, till: false }),
             "F" => .Some(FindKind { backward: true, till: false }),
@@ -145,8 +148,22 @@ priv fn Editor.parse_modal(mut e: Editor, key: Key) -> bool {
         .Record => !e.read_only && key is .Text(_) && e.start_recording(symbol, count),
         .Play => !e.read_only && key is .Text(_) && e.play_macro(symbol, count),
         .Shift(right) => {
+            if symbol == "p" { return e.run_edit(.ShiftLast(right), count) }
             if symbol != (if right { ">" } else { "<" }) { return false }
             e.run_edit(.Rows(.Shift(right)), count)
+        },
+        .Swap => {
+            if !(key is .Text("p" | "P" | "f" | "F")) { return false }
+            e.run_edit(.Swap(StructuralSwap { function: symbol is "f" | "F", backward: symbol is "P" | "F" }), count)
+        },
+        .Bracket(backward) => {
+            if !(key is .Text(_)) { return false }
+            if symbol is "m" | "M" {
+                let edge: FunctionEdge = if symbol == "M" { .End } else { .Start }
+                return e.dispatch_motion(move pending, .FunctionBoundary { backward, edge }, symbol)
+            }
+            !visual && operator.is_none() && register == UNNAMED && symbol == " " &&
+                e.run_edit(.BlankLine(backward), count)
         },
         .Comment => {
             let edit: Edit = match symbol {
@@ -169,15 +186,15 @@ priv fn Editor.parse_modal(mut e: Editor, key: Key) -> bool {
             }
             if symbol == "v" && operator.is_none() { e.reselect(); return true }
             if symbol == "J" && operator.is_none() {
-                return if visual { e.visual_edit(.Join(true), count, register) }
-                    else { e.run_edit(.Join(true), count) }
+                return e.run_edit(.Join(true), count)
             }
             if !visual && operator.is_none() && (symbol == "p" || symbol == "P") {
                 if register == CLIPBOARD { return e.unavailable_clipboard_read() }
                 return e.run_edit(.Put { placement: PutPlacement { before: symbol == "P", leave_after: true }, register }, count)
             }
-            if !visual && operator.is_none() && symbol == "s" {
-                return e.begin_surround(move pending, .Word, symbol)
+            if operator.is_none() && symbol == "s" {
+                let input: SurroundInput = if visual { .Visual { allow_count: false } } else { .Word }
+                return e.begin_surround(move pending, input, symbol)
             }
             let motion: Motion = match symbol {
                 "g" => .FirstLine, "_" => .LastNonblank,
@@ -206,6 +223,11 @@ priv fn Editor.parse_modal(mut e: Editor, key: Key) -> bool {
         },
     }
 }
+
+/// The bracket prefix owns one key, not a paste or a workspace shortcut.
+fn Editor.awaiting_bracket_suffix(e: Editor) -> bool { e.command.prefix is .Bracket(_) }
+
+fn Editor.awaiting_structural_suffix(e: Editor) -> bool { e.command.prefix is .Bracket(_) | .Swap }
 
 priv fn Editor.start_prefix(mut e: Editor, kind: Prefix, symbol: str) -> bool {
     e.command.prefix = kind

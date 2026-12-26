@@ -1,0 +1,190 @@
+namespace marrow.frontend
+
+// ProjectShells owns tab membership and views. Derive both presentations
+// from that projection, not from the document visit parked under a terminal.
+fn ProjectShells.job_window(p: ProjectShells, w: marrow.windows.Workspace, tab: marrow.windows.TabId,
+    id: marrow.terminals.TerminalId) -> Option<marrow.layout.PaneId> {
+    if w.tab_window(tab) is .Some(win) && p.view_for(win.id, win.current.item) is .Some(v) && v.job == id {
+        return .Some(win.id)
+    }
+    let windows = w.tab_windows(tab)?
+    for win in windows {
+        if p.view_for(win.id, win.current.item) is .Some(v) && v.job == id { return .Some(win.id) }
+    }
+    .None
+}
+
+fn ProjectShells.document_window(p: ProjectShells, w: marrow.windows.Workspace, tab: marrow.windows.TabId,
+    id: marrow.buffers.Id) -> Option<marrow.layout.PaneId> {
+    let first = w.picker_window(tab, id)?
+    if p.view_for(first, id).is_none() { return .Some(first) }
+    for win in w.tab_windows(tab)? {
+        if win.current.item == id && p.view_for(win.id, id).is_none() { return .Some(win.id) }
+    }
+    .None
+}
+
+// Keep the empty fallback visit so hiding or exiting the last job can reveal
+// scratch, but don't list it as an open item while the terminal replaces its
+// last visible window in this tab. A real scratch (including dirty startup
+// text) remains reachable independently of its overlay.
+fn Session.covered_placeholder(s: Session, p: ProjectShells, tab: marrow.windows.TabId, id: marrow.buffers.Id) -> bool {
+    if s.startup != .Some(id) || !(s.buffers.get(id) is .Some(buffer) && !buffer.dirty() &&
+        buffer.path().is_empty() && buffer.editor().source().len() == 0) { return false }
+    let covered = false
+    let .Some(windows) = s.workspace.tab_windows(tab) else { return false }
+    for win in windows {
+        if win.current.item != id { continue }
+        if p.view_for(win.id, id).is_none() { return false }
+        covered = true
+    }
+    covered
+}
+
+fn Session.terminal_item_row(s: Session, p: ProjectShells) -> bool {
+    let tab = s.workspace.active_tab()
+    let jobs = p.tab_job_count(tab)
+    jobs > 1 || jobs == 1 && s.row_needed_for_terminal(p)
+}
+
+fn Session.row_needed_for_terminal(s: Session, p: ProjectShells, projecting: bool = false) -> bool {
+    let tab = s.workspace.active_tab()
+    // Also used before showing the first terminal. Predict suppression of
+    // the initial empty placeholder only if this pane is its last real view.
+    let .Some(items) = s.workspace.owned_items(tab) else { return false }
+    if items.len != 1 { return !items.is_empty() }
+    let id = items[0].item
+    if s.covered_placeholder(p, tab, id) { return false }
+    if !projecting || s.startup != .Some(id) || s.active.id != id || s.workspace.pane_count() != 1 { return true }
+    let .Some(buffer) = s.buffers.get(id) else { return true }
+    buffer.dirty() || !buffer.path().is_empty() || buffer.editor().source().len() != 0
+}
+
+@derive(Copy)
+struct TerminalChoice { id: marrow.terminals.TerminalId, state: marrow.terminals.State }
+
+struct BufferPicker {
+    owner: TerminalOwner,
+    jobs: Vec<TerminalChoice> = [],
+    drawn: Option<marrow.terminals.TerminalId> = .None,
+}
+
+fn PickerUi.set_buffer_results_visible(mut p: PickerUi, visible: bool) {
+    if move p.buffers_view.take() is .Some(snapshot) {
+        snapshot.drawn = if visible && p.control.picker().selected() is .Some(row) && row.target is .Terminal(id) {
+            .Some(id)
+        } else { .None }
+        p.buffers_view = .Some(move snapshot)
+    }
+}
+
+fn TerminalChoice.state_label(choice: TerminalChoice, visible: bool) -> str {
+    match choice.state {
+        .Running => if visible { "running" } else { "hidden · running" },
+        .Draining => "exiting",
+        .Exited => "exited",
+        .Failed(_) => "failed",
+    }
+}
+
+fn TerminalUi.buffer_choices(t: TerminalUi) -> BufferPicker {
+    let jobs: Vec<TerminalChoice> = []
+    for job in t.projects.jobs {
+        if !job.tabs.is_empty() && t.jobs.state(job.id) is .Some(state) {
+            jobs.push(TerminalChoice { id: job.id, state })
+        }
+    }
+    BufferPicker { owner: t.owner(), jobs: move jobs }
+}
+
+fn Session.append_terminal_picker_rows(s: Session, t: TerminalUi, snapshot: BufferPicker, mut rows: Vec<marrow.picker.Candidate>) {
+    let tabs = s.workspace.tab_ids()
+    for choice in snapshot.jobs {
+        let .Some(kind) = t.jobs.kind(choice.id) else { continue }
+        let visible = false
+        let membership = "["
+        for i in 0..tabs.len() {
+            if !t.projects.owns_job(tabs[i], choice.id) { continue }
+            let shown = t.projects.job_window(s.workspace, tabs[i], choice.id).is_some()
+            append_buffer_membership(mut membership, i + 1, shown)
+            visible = visible || shown
+        }
+        let prefix = if tabs.len() > 1 { "$membership] " } else { "" }
+        rows.push(marrow.picker.Candidate { target: .Terminal(choice.id),
+            label: "$prefix${choice.id.label(kind)} · ${choice.state_label(visible)}" })
+    }
+}
+
+fn Session.listed_picker_buffer(s: Session, p: ProjectShells, id: marrow.buffers.Id, tabs: [marrow.windows.TabId]) -> bool {
+    if s.startup != .Some(id) { return true }
+    let covered = for tab in tabs { if s.covered_placeholder(p, tab, id) { break true } } else { false }
+    if !covered { return true }
+    for tab in tabs {
+        if s.workspace.open_items(tab).contains(id) && !s.covered_placeholder(p, tab, id) { return true }
+    }
+    false
+}
+
+fn append_buffer_membership(mut label: str, tab: u64, shown: bool) {
+    if label.len() > 1 { label.push(",") }
+    std.text.push_u64(mut label, tab)
+    if shown { label.push("*") }
+}
+
+fn Session.open_picked_terminal(mut s: Session, mut t: TerminalUi, id: marrow.terminals.TerminalId,
+    mode: marrow.picker.OpenMode, now: u64) fails { marrow.picker.Error } {
+    let .Some(snapshot) = s.picker.buffers_view else { fail picker_open_error("Reopen Open Buffers to select a terminal") }
+    if snapshot.drawn != .Some(id) { fail picker_open_error("Wait for visible terminal results") }
+    let live = t.jobs.state(id)
+    let same = for choice in snapshot.jobs {
+        if choice.id == id { break live == .Some(choice.state) }
+    } else { false }
+    if !same || live == .Some(.Draining) || !t.projects.has_job(id) {
+        fail picker_open_error("Terminal job changed; reopen Open Buffers")
+    }
+    let current = s.workspace.active_tab()
+    if mode == .Existing {
+        let tab = current
+        let pane = t.projects.job_window(s.workspace, tab, id)
+        if pane.is_none() {
+            for other in s.workspace.tab_ids() {
+                if t.projects.job_window(s.workspace, other, id) is .Some(shown) {
+                    tab = other
+                    pane = .Some(shown)
+                    break
+                }
+            }
+        }
+        let .Some(target) = pane else { fail picker_open_error("Terminal is hidden; Enter opens it here") }
+        s.prepare_workspace()
+        assert s.workspace.focus_tab(tab)
+        assert s.workspace.focus(target)
+        if s.workspace.quickfix().focused { s.leave_quickfix(false) }
+        s.activate_document()
+    } else {
+        if mode != .Current { fail picker_open_error("Terminal jobs cannot be opened in a picker split") }
+        if s.pi_tab() || s.staged_active() || s.active_diff().is_some() {
+            fail picker_open_error("Focus a document window to open a terminal")
+        }
+        let extra_row = s.row_needed_for_terminal(t.projects, true) ||
+            !t.projects.owns_job(current, id) && !t.projects.tab_jobs(current).is_empty()
+        let area = pane_area(s.workspace.geometry(document_body(t), extra_row), s.active.pane)
+        if !(area is .Some(room) && room.height >= vt.MIN_DIM && room.width >= vt.MIN_DIM) {
+            fail picker_open_error("Not enough room for the terminal")
+        }
+        s.prepare_workspace()
+    }
+    s.show_project_shell(mut t, id, now)
+    s.consumed_suffix = .Some(if mode == .Existing { 'o' } else { terminal.KEY_ENTER })
+}
+
+namespace marrow.picker_ui
+
+fn Controller.select_current_terminal(mut c: Controller, id: marrow.terminals.TerminalId) {
+    for i in 0..c.core.count() {
+        if c.core.row(i) is .Some(row) && row.target is .Terminal(job) && job == id {
+            c.core.select(i)
+            return
+        }
+    }
+}

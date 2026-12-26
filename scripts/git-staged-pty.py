@@ -94,6 +94,13 @@ def mixed(binary, r):
         y, x = diff.row_with(marrow, "added_index")
         assert diff.cell_at(marrow, y, x).bg == "3b474a"
         assert attack not in marrow.output and not spy.exists()
+        marrow.send(b"skgf")
+        marrow.see("Keymaps: Staged diff")
+        marrow.see("Open the working file")
+        marrow.send(b"\r")
+        marrow.see("Example: Normal · gf")
+        marrow.send(b"\x03")
+        marrow.see(HEADER)
         marrow.send(b"gg]c")
         marrow.cursor_on("r")
         marrow.send(b"/removed_exact\r")
@@ -143,7 +150,7 @@ def mixed(binary, r):
         outside.write_bytes(b"private outside\n")
         r.path.unlink()
         r.path.symlink_to(outside)
-        marrow.send(b"gf")
+        marrow.send(b"gF")
         marrow.see("No safe existing working file")
         assert outside.read_bytes() == b"private outside\n" and r.path.is_symlink()
         r.path.unlink()
@@ -181,7 +188,7 @@ def unborn(binary, r):
         assert marrow.screen.cursor.x > marrow.screen.columns // 2
         assert "Staged changes" not in screen(marrow)
         # A working file not already in the Store is also opened in a real tab.
-        marrow.send(b"gf")
+        marrow.send(b"gF")
         marrow.see("[2*]")
         marrow.status("NORMAL", buffer=extra.name, dirty=False)
         marrow.send(b":q\r")
@@ -281,6 +288,151 @@ exec {shlex.quote(r.real_git)} "$@"
     unchanged(r, {NAME: stable, extra.name: b"refreshed staged second\n"}, initial)
 
 
+def historical(binary, r):
+    root = r.git("rev-parse", "HEAD").decode().strip()
+    with r.editor(binary, NAME) as marrow:
+        marrow.see("SAVED FIVE")
+        marrow.send(b":gitdiffall --commit=HEAD\r")
+        marrow.see("Commit changes")
+        marrow.see(f"Commit {root[:8]} (read-only)")
+        marrow.see("row 01")
+        assert "SAVED FIVE" not in screen(marrow)
+        r.path.write_text("next commit\n")
+        other = r.repo / "z-added.txt"
+        other.write_text("addition in next commit\n")
+        r.git("add", ".")
+        r.git("commit", "-qm", "Advance branch")
+        index = r.index.read_bytes()
+        marrow.send(b":gitdiffrefresh\r")
+        marrow.see("Refreshed Commit changes")
+        marrow.see("row 01")
+        assert "next commit" not in screen(marrow)
+        marrow.send(b":gitdiffall --commit=HEAD --unified\r")
+        marrow.see("next commit")
+        marrow.see("row 01")
+        marrow.send(b"]f")
+        marrow.see("addition in next commit")
+        marrow.send(b":w\r")
+        marrow.see("is read-only")
+        marrow.send(b"gf")
+        marrow.wait(lambda: "Commit changes" not in screen(marrow), "working tab replaced the commit view")
+        marrow.status("NORMAL", buffer=other.name, dirty=False)
+        marrow.send(b":qa!\r")
+        marrow.finish()
+        unchanged(r, {NAME: b"next commit\n", other.name: b"addition in next commit\n"}, index)
+
+
+def ranges(binary, r):
+    r.git("checkout", "-qb", "left")
+    r.path.write_text("left branch\n")
+    r.git("commit", "-qam", "Left")
+    r.git("checkout", "-qb", "right", "HEAD^")
+    r.path.write_text("right branch\n")
+    r.git("commit", "-qam", "Right")
+    with r.editor(binary, NAME) as marrow:
+        marrow.see("right branch")
+        marrow.send(b":gitdiffall --range=left..right --unified\r")
+        marrow.see("Range changes")
+        marrow.see("left branch")
+        marrow.see("right branch")
+        marrow.send(b":gitdiffall --range=left...right --unified\r")
+        marrow.see("row 01")
+        assert "left branch" not in screen(marrow)
+        r.path.write_text("updated right\n")
+        r.git("commit", "-qam", "Advance right")
+        marrow.send(b":gitdiffrefresh\r")
+        marrow.see("Refreshed Range changes")
+        marrow.see("updated right")
+        marrow.see("row 01")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+
+
+def exploration(binary, r):
+    r.path.write_text("context\nold\nmore\n")
+    r.git("commit", "-qam", "Before")
+    r.path.write_text("context\nnew\nmore\n")
+    r.git("add", "--", NAME)
+    r.path.write_text("context\nwork\nmore\n")
+    index = r.index.read_bytes()
+    with r.editor(binary, NAME) as marrow:
+        marrow.see("work")
+        marrow.send(b":gitdiffall --staged\r")
+        marrow.see(HEADER)
+        marrow.send(b":coverage comparison\r")
+        marrow.see("0/2 changes")
+        marrow.send(b"gg]u")
+        marrow.see("2/2 changes")
+        marrow.send(b" xu")
+        marrow.see("0/2 changes")
+        marrow.absent_for("2/2 changes", seconds=0.45)
+        marrow.send(b"j")
+        marrow.see("2/2 changes")
+        marrow.send(b"gf")
+        marrow.see("work")
+        marrow.send(b":gitdiffall --unified\r")
+        marrow.see("Index →")
+        marrow.send(b":coverage comparison\r")
+        marrow.see("0/2 changes")
+        marrow.send(b"gg]u")
+        marrow.see("Hunk 1/1 · read-only · 1/2")
+        marrow.send(ESC)
+        marrow.send(b" xv")
+        marrow.see("2/2 changes")
+        marrow.send(b":coverage previous\r")
+        marrow.see("Exploration resumed")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    unchanged(r, {NAME: b"context\nwork\nmore\n"}, index)
+
+
+def transfer(binary, r):
+    r.path.write_text("before\ncontext\n")
+    r.git("commit", "-qam", "Before")
+    r.path.write_text("after\ncontext\n")
+    with r.editor(binary, NAME) as marrow:
+        marrow.see("after")
+        marrow.send(b":coverage unstaged\r")
+        marrow.see("0/2 changes")
+        marrow.send(b" xv")
+        marrow.see("2/2 changes")
+        marrow.absent_for("Staged Git hunk", seconds=0.45)
+        marrow.send(b"g.")
+        marrow.see("Staged Git hunk")
+        marrow.absent_for("Cannot check staged visits", seconds=0.45)
+        marrow.send(b"su")
+        marrow.see("Staged · 1/1 files · 2/2 changes · paused")
+        marrow.send(b"\x03")
+        marrow.wait(lambda: "Explorations" not in screen(marrow), "picker closed")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    assert r.staged() == b"after\ncontext\n"
+
+
+def unstage(binary, r):
+    r.path.write_text("before\ncontext\n")
+    r.git("commit", "-qam", "Before")
+    r.path.write_text("after\ncontext\n")
+    r.git("add", "--", NAME)
+    with r.editor(binary, NAME) as marrow:
+        marrow.see("after")
+        marrow.send(b":coverage staged\r")
+        marrow.see("0/2 changes")
+        marrow.send(b" xv")
+        marrow.see("2/2 changes")
+        r.git("restore", "--staged", "--", NAME)
+        marrow.send(b" xr")
+        marrow.see("0/0 changes")
+        marrow.absent_for("Cannot check staged visits", seconds=0.45)
+        marrow.send(b"su")
+        marrow.see("Unstaged · 1/1 files · 2/2 changes · paused")
+        marrow.send(b"\x03")
+        marrow.wait(lambda: "Explorations" not in screen(marrow), "picker closed")
+        marrow.send(b":qa!\r")
+        marrow.finish()
+    assert r.staged() == b"before\ncontext\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -290,7 +442,7 @@ def main():
     if not git:
         parser.error("real Git is required on the isolated PATH")
     git = str(Path(git).resolve(strict=True))
-    for test in (mixed, unborn, stale_refresh):
+    for test in (exploration, transfer, unstage, mixed, unborn, stale_refresh, historical, ranges):
         with tempfile.TemporaryDirectory(prefix="marrow-staged-pty.") as root:
             test(str(binary), Repo(Path(root).resolve(), git))
     print("Blood staged Git PTY passed")

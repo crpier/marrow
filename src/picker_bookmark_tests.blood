@@ -1,0 +1,56 @@
+namespace marrow.picker_ui
+
+priv fn bookmark_candidate(name: str, missing: bool = false) -> marrow.picker.Candidate {
+    marrow.picker.Candidate { target: .Bookmark(std.path.OsPath.from_str("/work/$name")),
+        label: name.clone(), anchor_missing: missing }
+}
+
+test "bookmark management sees only current visible rows and preserves query operators and undo" {
+    let c = Controller.new()
+    let origin = Origin { pane: marrow.layout.PaneId { value: 1 } }
+    let work = c.begin(.Bookmarks("/work"), origin)
+    assert c.install(work.ticket, [bookmark_candidate("alpha.txt"), bookmark_candidate("beta.txt")])
+    assert c.handle(.Paste("alpha"), 4, origin) is .Stay
+    assert c.handle(.Edit(.Tab), 4, origin) is .Stay && c.picker().mark_count() == 1
+    assert c.handle(.Edit(.Escape), 4, origin) is .Stay
+    assert c.handle(.Edit(.Text("0")), 4, origin) is .Stay
+    assert c.handle(.Edit(.Text("d")), 4, origin) is .Stay
+    assert c.handle(.Edit(.Text("w")), 4, origin) is .Stay && c.editor().text() == ""
+    assert c.handle(.Edit(.Text("u")), 4, origin) is .Stay && c.editor().text() == "alpha"
+    assert c.handle(.Edit(.Text("d")), 0, origin) is .Stay
+    assert c.handle(.Edit(.Text("d")), 0, origin) is .Stay && c.problem() == "Resize to view results"
+    assert c.handle(.Edit(.Text("J")), 0, origin) is .Stay && c.picker().mark_count() == 1
+    let .Commit(edit) = c.handle(.Edit(.Text("J")), 4, origin) else { assert false; return }
+    assert edit.intent is .EditBookmark(path, .Down) && path.eq_bytes("/work/alpha.txt")
+    assert c.can_commit(edit, origin, 4) && !c.can_commit(edit, origin, 0)
+    let shifted = Origin { cursor: 1, ..origin }
+    assert !c.can_commit(edit, shifted, 4)
+    let target = marrow.picker.Target.Bookmark(std.path.OsPath.from_str("/work/alpha.txt"))
+    c.replace_bookmarks([bookmark_candidate("beta.txt"), bookmark_candidate("alpha.txt")], .Some(move target), 4)
+    assert c.keep_open(edit) && c.picker().mark_count() == 0
+    assert c.editor().text() == "alpha" && c.picker().selected() is .Some(row) && row.label == "alpha.txt"
+    assert c.handle(.Edit(.Text("d")), 4, origin) is .Stay
+    assert c.handle(.Edit(.Text("d")), 4, origin) is .Commit(remove) && remove.intent is .EditBookmark(_, .Remove)
+}
+
+test "bookmark resume reranks by path, drops missing marks, and refuses a blind open" {
+    let c = Controller.new()
+    let origin = Origin { pane: marrow.layout.PaneId { value: 1 } }
+    let work = c.begin(.Bookmarks("/work"), origin)
+    assert c.install(work.ticket, [bookmark_candidate("alpha.txt"), bookmark_candidate("beta.txt"), bookmark_candidate("gamma.txt")])
+    assert c.handle(.Paste(".txt"), 4, origin) is .Stay
+    assert c.handle(.Edit(.Tab), 4, origin) is .Stay
+    assert c.handle(.Edit(.Tab), 4, origin) is .Stay
+    assert c.handle(.Control('c'), 4, origin) is .Closed
+    let action = provide { std.sys.Host } {
+        c.launch(.Resume, marrow.project.Facts { launch: "/elsewhere" }, origin, marrow.buffers.Store.new())
+    }
+    let .Discover(resume) = move action else { assert false; return }
+    assert resume.source is .Bookmarks(root) && root == "/work"
+    assert c.install(resume.ticket, [bookmark_candidate("gamma.txt"), bookmark_candidate("alpha.txt", true), bookmark_candidate("beta.txt")])
+    assert c.editor().text() == ".txt" && c.picker().selected() is .Some(row) && row.label == "gamma.txt"
+    assert c.picker().mark_count() == 1 && c.problem().contains("Results changed")
+    assert c.handle(.Edit(.Enter), 4, origin) is .Stay
+    assert c.handle(.Edit(.Tab), 4, origin) is .Stay
+    assert c.handle(.Control('q'), 4, origin) is .Commit(pin) && pin.intent is .Pin(plan) && plan.count == 2
+}

@@ -1,0 +1,147 @@
+namespace marrow.editing
+
+fn function_swap_pair(syntax: StructuralSyntax, text: str, at: u64, kind: FileKind, backward: bool) -> Option<SwapPair> {
+    let target = first_nonblank(text, at, line_end(text, at))
+    let .Some(definitions) = move collect_definitions(syntax, text, kind) else { return .None }
+    for prototype in definitions.prototypes {
+        if structural_contains(prototype, target) { return .None }
+    }
+    let current: Option<Definition> = .None
+    for item in definitions.items {
+        if syntax.expired() { return .None }
+        if structural_contains(item.outer, target) && !(current is .Some(old) && !prefer_definition(item, old, target)) {
+            current = .Some(item)
+        }
+    }
+    let .Some(item) = current else { return .None }
+    if !swap_scope(syntax, syntax.range(item.node), target, kind, true) { return .None }
+    let .Some(parent) = swap_parent(syntax, item.owner) else { return .None }
+    let .Some(children) = move swap_children(syntax, parent) else { return .None }
+    let i = 0u64
+    while i < children.len() && children[i].id != item.owner.id { i += 1 }
+    if i == children.len() || !swappable_definition(syntax, item, parent, kind) { return .None }
+    let .Some(start) = swap_definition_start(syntax, text, kind, item, children.view_of(), i) else { return .None }
+    let peer = if backward {
+        if start == 0 { return .None }
+        start - 1
+    } else {
+        let next = i + 1
+        while next < children.len() && swap_metadata(syntax, text, kind, children[next]) { next += 1 }
+        if next == children.len() { return .None }
+        next
+    }
+    let sibling: Option<Definition> = .None
+    for candidate in definitions.items {
+        if candidate.owner.id == children[peer].id && swappable_definition(syntax, candidate, parent, kind) {
+            if sibling.is_some() { return .None }
+            sibling = .Some(candidate)
+        }
+    }
+    let .Some(other) = sibling else { return .None }
+    if swap_definition_start(syntax, text, kind, other, children.view_of(), peer).is_none() { return .None }
+    let right_index = if backward { i } else { peer }
+    if right_index + 1 < children.len() {
+        let next = children[right_index + 1]
+        if swap_comment(syntax, next) && (!swap_metadata(syntax, text, kind, next) ||
+            syntax.range(next).start < line_end(text, if backward { item.outer.end } else { other.outer.end })) { return .None }
+    }
+    let left = if backward { other.outer } else { item.outer }
+    let right = if backward { item.outer } else { other.outer }
+    if left.end > right.start || !structural_space(text[left.end..right.start]) ||
+        trailing_swap_comment(text, right.end, false) { return .None }
+    if at < item.outer.start {
+        // From indentation, follow the equivalent column, but don't relocate
+        // unequal indentation or include anything else on the same row.
+        let a = line_start(text, left.start)
+        let b = line_start(text, right.start)
+        let indent = text[a..left.start]
+        if !structural_space(indent) || indent != text[b..right.start] { return .None }
+        left.start = a
+        right.start = b
+    }
+    .Some(SwapPair { left, right })
+}
+
+priv fn swappable_definition(syntax: StructuralSyntax, item: Definition, parent: tree_sitter.QueryNode, kind: FileKind) -> bool {
+    if kind is .Python { return structural_name(syntax, parent, "module") || structural_name(syntax, parent, "block") }
+    if !kind.js_family() { return item.owner.id == item.node.id }
+    if structural_name(syntax, item.node, "method_definition") { return structural_name(syntax, parent, "class_body") }
+    if structural_name(syntax, item.node, "function_declaration") ||
+        structural_name(syntax, item.node, "generator_function_declaration") {
+        return item.owner.id == item.node.id || structural_name(syntax, item.owner, "export_statement")
+    }
+    if !structural_name(syntax, item.node, "arrow_function") || item.owner.id == item.node.id { return false }
+    // Objects and motions also recognize expressions and wider wrappers. A
+    // swap may only take a const with one simple binding and that exact arrow.
+    let binding = "(lexical_declaration kind: \"const\" . (variable_declarator name: (identifier) value: (arrow_function) @arrow) .)"
+    let pattern = if structural_name(syntax, item.owner, "export_statement") {
+        "(export_statement declaration: ${binding})"
+    } else { binding }
+    let .Some(query) = move syntax.query(pattern) else { return false }
+    let cursor = structural_children(syntax, item.owner)
+    tree_sitter.query_cursor_set_max_start_depth(mut cursor, .Some(0u32))
+    let .Some(hit) = syntax.next(mut cursor, query) else { return false }
+    let captures = tree_sitter.query_cursor_captures(cursor, hit)
+    captures.len() == 1 && captures[0].node.id == item.node.id && !tree_sitter.query_cursor_did_exceed_match_limit(cursor)
+}
+
+priv fn swap_definition_start(syntax: StructuralSyntax, text: str, kind: FileKind, item: Definition,
+    children: [tree_sitter.QueryNode], index: u64) -> Option<u64> {
+    let i = index
+    let edge = syntax.range(item.owner).start
+    while i > 0 && swap_metadata(syntax, text, kind, children[i - 1]) {
+        let .Some(span) = structural_checked_node(text, children[i - 1]) else { return .None }
+        if span.end > edge || !structural_space(text[span.end..edge]) { return .None }
+        edge = span.start
+        i -= 1
+    }
+    // The shared object range may include interleaved comments. A swap can
+    // transfer only verified, contiguous metadata siblings, not that trivia.
+    if edge != item.outer.start { return .None }
+    if i > 0 && swap_comment(syntax, children[i - 1]) {
+        let before = syntax.range(children[i - 1])
+        let bytes = text[before.start..before.end]
+        if !(kind is .Rust) || !(bytes.starts_with("//!") || bytes.starts_with("/*!")) { return .None }
+    }
+    if !swap_clean_header(syntax, item, kind) || swap_comment_at_end(syntax, item, kind) { return .None }
+    .Some(i)
+}
+
+priv fn swap_metadata(syntax: StructuralSyntax, text: str, kind: FileKind, node: tree_sitter.QueryNode) -> bool {
+    if kind is .Rust && structural_name(syntax, node, "attribute_item") { return true }
+    if kind.js_family() && structural_name(syntax, node, "decorator") { return true }
+    if !swap_comment(syntax, node) { return false }
+    let .Some(span) = syntax.checked(text, node) else { return false }
+    if !(kind is .Rust) && !structural_space(text[line_start(text, span.start)..span.start]) { return false }
+    let comment = text[span.start..span.end]
+    match kind {
+        .Rust => rust_outer_doc(comment),
+        .Blood => structural_name(syntax, node, "doc_comment"),
+        .JavaScript | .TypeScript | .Tsx => comment.starts_with("/**"),
+        _ => false,
+    }
+}
+
+priv fn swap_comment_at_end(syntax: StructuralSyntax, item: Definition, kind: FileKind) -> bool {
+    // A JS expression or wrapper can absorb trailing trivia into its extent.
+    if !kind.js_family() { return false }
+    let end = item.outer.end
+    let .Some(query) = move syntax.query("(comment) @comment") else { return true }
+    let cursor = syntax.cursor(end - 1, end)
+    if syntax.next(mut cursor, query).is_some() { return true }
+    tree_sitter.query_cursor_did_exceed_match_limit(cursor)
+}
+
+priv fn swap_clean_header(syntax: StructuralSyntax, item: Definition, kind: FileKind) -> bool {
+    if kind is .Rust || kind.js_family() && !structural_name(syntax, item.node, "method_definition") { return true }
+    let .Some(children) = move swap_children(syntax, item.node) else { return false }
+    let leading = false
+    for child in children {
+        if structural_name(syntax, child, "attribute") || structural_name(syntax, child, "decorator") {
+            leading = true
+        } else if swap_comment(syntax, child) {
+            if leading { return false }
+        } else if !structural_name(syntax, child, "visibility") { break }
+    }
+    true
+}

@@ -259,5 +259,48 @@ test "picker UI submits project grep, preserves filter drafts across options and
         assert pin.intent is .Pin(plan) && plan.count == 1
         assert c.can_commit(pin, origin, 5) && !c.can_commit(pin, origin, 0)
         assert c.finish(pin, .None) && !c.active()
+        assert c.launch(.Grep(.Word), marrow.project.Facts { launch: root.clone() }, origin, store) is .Stay
+        assert c.handle(.Paste("eed"), 3, origin) is .Stay
+        assert c.search_matches().len() == 1
+        assert c.handle(.Edit(.Down), 1, origin) is .Stay && c.editor().text() == "eed"
+        assert c.handle(.Edit(.Tab), 0, origin) is .Stay && c.editor().text() == "eed"
+        assert c.handle(.Edit(.Tab), 1, origin) is .Stay && c.editor().text() == "Needle"
+        assert c.handle(.Edit(.Escape), 1, origin) is .Stay
+        assert c.handle(.Edit(.Text("u")), 1, origin) is .Stay && c.editor().text() == "eed"
+        assert c.handle(.Edit(.Text("A")), 1, origin) is .Stay
+        assert c.handle(.Edit(.Up), 1, origin) is .Stay
+        let .Discover(draft) = c.handle(.Edit(.Enter), 1, origin) else { assert false; return }
+        assert draft.source is .Grep(req) && req.query == "eed" && req.pattern is .Word
+    }
+}
+
+test "picker TODO filter keeps its mode and disk scope on resume, without transferring stale marks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-picker-todo-ui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let path = tmp.join("match.txt")?
+        std.sys.write_text(path, "TODO target before\n")?
+        let store = marrow.buffers.Store.new()
+        let id = store.open("")?
+        let origin = fixture_origin(store, id)
+        let c = Controller.new()
+        let scope = marrow.project.Facts { launch: root.clone() }.resolve()?
+        let work = c.begin(.Grep(marrow.project.Grep { scope, query: "", pattern: .Todo }), origin)
+        assert c.install(work.ticket, work.run(store, [id])?)
+        assert c.handle(.Control('o'), 5, origin) is .Stay && c.grep_prompt().is_none()
+        assert c.handle(.Control('t'), 5, origin) is .Stay
+        assert c.handle(.Paste("target"), 5, origin) is .Stay
+        let .Discover(disk) = c.handle(.Control('d'), 5, origin) else { assert false; return }
+        assert !c.install(work.ticket, []) && c.install(disk.ticket, disk.run(store, [id])?)
+        assert c.handle(.Edit(.Tab), 5, origin) is .Stay && c.picker().mark_count() == 1
+        assert c.handle(.Control('d'), 5, origin) is .Stay && c.problem().contains("clear marks")
+        c.close()
+        std.sys.write_text(path, "TODO target after\n")?
+        let .Discover(resumed) = c.launch(.Resume, marrow.project.Facts { launch: root }, origin, store) else { assert false; return }
+        assert resumed.source is .Grep(req) && req.pattern is .Todo && req.disk_only
+        assert c.install(resumed.ticket, resumed.run(store, [id])?)
+        assert c.picker().mode() is .Regex && c.picker().query() == "target"
+        assert c.picker().mark_count() == 0 && c.problem().contains("Results changed")
     }
 }

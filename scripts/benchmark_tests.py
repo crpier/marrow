@@ -10,10 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-import pyte
 from wcwidth import wcswidth
 
 import benchmark as bench
+from pty_screen import screen_and_stream
 
 
 class FixtureTests(unittest.TestCase):
@@ -56,8 +56,7 @@ class FrameTests(unittest.TestCase):
     def setUp(self):
         # Exercise the same emulator and oracle without launching a binary.
         self.pty = object.__new__(bench.Pty)
-        self.pty.screen = pyte.Screen(bench.COLS, bench.ROWS)
-        self.pty.stream = pyte.ByteStream(self.pty.screen)
+        self.pty.screen, self.pty.stream = screen_and_stream(bench.COLS, bench.ROWS)
         self.pty.tail = b""
         self.pty.eof = False
         self.pty.send = Mock(return_value=1.0)
@@ -75,6 +74,34 @@ class FrameTests(unittest.TestCase):
         self.assertTrue(self.pty.frame("§record e\u0301té 界", "INSERT", True, 1))
         self.assertFalse(self.pty.frame("§§record e\u0301té 界", "INSERT", True, 1))
         self.assertFalse(self.pty.frame("§record e\u0301té 界", "INSERT", False, 1))
+
+    def test_retained_redraw_at_middle_insert(self):
+        # Captured plain-48k jump: SD makes row 18 the base for the partial
+        # repaint of row 19. Keep just those source rows and the caret delta.
+        text = "record 00456 | east dispatch desk | returned to sender"
+        corrupt = "record 00456 | north loading bay | helturned to sender"
+        for scroll, expected in (("", corrupt), ("\x1b[1;23r\x1b[T\x1b[r", text)):
+            with self.subTest(scroll=bool(scroll)):
+                self.feed("\x1bc\x1b[18;1H 17 record 00018 | east dispatch desk | ready for routing"
+                          "\x1b[19;1H 18 record 00019 | north loading bay | held for inventory")
+                self.feed(f"\x1b[24;1H{' NORMAL ' + bench.FILE:<101}1:1")
+                self.feed(scroll + "\x1b[19;1H\x1b[38;2;183;189;248m456\x1b[10C"
+                          "\x1b[38;2;202;211;245m456\x1b[26Cturned to sender"
+                          "\x1b[24;1H\x1b[2G\x1b[48;2;30;32;48mINSERT\x1b[92C456\x1b[19;5H")
+                self.assertEqual(self.pty.row(18), f"456 {expected}")
+                self.assertEqual(self.pty.frame(text, "INSERT", False, 0), bool(scroll))
+
+    def test_scroll_moves_only_rows_within_margins(self):
+        self.feed("\x1b[1;1Hfirst\x1b[17;1Hlast retained\x1b[18;1Hdiscarded\x1b[24;1Hstatus"
+                  "\x1b[1;23r\x1b[8;5H\x1b[6")
+        self.feed("T")  # The CSI can be split across reads.
+        self.assertEqual((self.pty.row(0), self.pty.row(5), self.pty.row(6), self.pty.row(22)),
+                         ("", "", "first", "last retained"))
+        self.feed("\x1b[S")
+        self.assertEqual((self.pty.row(5), self.pty.row(21), self.pty.row(22), self.pty.row(23)),
+                         ("first", "last retained", "", "status"))
+        cursor = self.pty.screen.cursor
+        self.assertEqual((cursor.x, cursor.y), (4, 7))
 
     def test_waits_for_matching_chunk_and_sync_end(self):
         chunks = iter([(1.01, f"\x1b[{bench.ROWS};1H INSERT {bench.FILE} [+]\x1b[1;1H"),

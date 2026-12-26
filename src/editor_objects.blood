@@ -32,6 +32,7 @@ fn TextObject.parse(symbol: str, around: bool) -> Option<TextObject> {
         "w" | "W" => .Word(symbol == "W"),
         "p" => .Paragraph, "s" => .IdentifierPart, "_" => .Line,
         "f" => .Structural(.Function), "a" => .Structural(.Argument),
+        "c" => .Structural(.Class), "y" => .Structural(.Docstring),
         _ => {
             let key = if symbol == "b" { "(" } else if symbol == "B" { "{" } else { symbol }
             let .Some(delimiter) = Delimiter.parse(key) else { return .None }
@@ -60,19 +61,30 @@ fn TextObject.span(object: TextObject, text: marrow.text_store.Text, at: u64, co
     }
 }
 
+fn Editor.has_structural_objects(e: Editor) -> bool {
+    (e.file_kind.js_family() || e.file_kind is .Blood | .Rust | .Python) && e.storage.len() <= STRUCTURAL_MAX_BYTES
+}
+
 fn Editor.object_span(e: Editor, object: TextObject, count: u64) -> Option<Span> {
     if object.kind is .Structural(kind) {
-        if !(e.file_kind is .JavaScript | .Blood) || count != 1 || e.storage.len() > STRUCTURAL_MAX_BYTES {
-            return .None
-        }
+        if count != 1 || !e.has_structural_objects() { return .None }
         let text = e.text()
         return structural_span(text, e.cursor(), e.file_kind, kind, object.around)
     }
     object.span(e.storage, e.cursor(), count)
 }
 
-fn Editor.operator_target(e: Editor, operator: Operator, motion: Motion, count: u64) -> Option<Span> {
+fn Editor.operator_target(mut e: Editor, operator: Operator, motion: Motion, count: u64) -> Option<Span> {
     if motion is .Object(object) { return e.object_span(object, count_or_one(count)) }
+    if motion is .FunctionBoundary { backward, edge } {
+        let at = e.cursor()
+        let .Some(target) = e.function_target(backward, edge, count_or_one(count)) else { return .None }
+        let span = between(at, target)
+        // Function starts are characterwise exclusive, even across rows.
+        // Ends include the rightmost grapheme in either direction.
+        if edge is .End { span.end = e.storage.next(span.end) }
+        return .Some(span)
+    }
     operator_span(e.storage, e.cursor(), operator, motion, count)
 }
 

@@ -1,0 +1,206 @@
+namespace marrow.usage
+
+struct Entry { id: Binding, label: str }
+
+struct Inventory { entries: Vec<Entry> = [], by_label: Map<str, Binding> = Map.new() }
+
+priv fn Inventory.add(mut inv: Inventory, context: Context, keys: u64, mode: u8 = 0) {
+    let id = Binding { context, mode, keys }
+    let label = id.label()
+    if inv.by_label.contains_str(label) { return }
+    inv.by_label.insert(label.clone(), id)
+    inv.entries.push(Entry { id, label: move label })
+}
+
+priv fn Inventory.keys(mut inv: Inventory, context: Context, keys: str, mode: u8 = 0, prefix: u64 = 0) {
+    for i in 0..keys.len() { inv.add(context, append(prefix, keys.byte(i)), mode) }
+}
+
+priv fn Inventory.specials(mut inv: Inventory, context: Context, keys: [u8], mode: u8 = 0, prefix: u64 = 0) {
+    for token in keys { inv.add(context, append(prefix, token), mode) }
+}
+
+priv fn Inventory.controls(mut inv: Inventory, context: Context, keys: str, mode: u8 = 0, prefix: u64 = 0) {
+    for i in 0..keys.len() { inv.add(context, append(prefix, ctrl(keys.byte(i))), mode) }
+}
+
+priv fn Inventory.motions(mut inv: Inventory, context: Context, mode: u8, prefix: u64,
+    operator: bool = false, surround: bool = false) {
+    let ordinary = "hjkl0^$$G_+-wWbBeE{}%;,"
+    let extra = if operator || mode == 'v' { "nr" } else { "" }
+    let all = "$ordinary$extra"
+    let collect: Vec<u64> = []
+    for i in 0..all.len() { collect.push(append(prefix, all.byte(i))) }
+    for k in [LEFT, RIGHT, UP, DOWN, HOME, END] { collect.push(append(prefix, k)) }
+    for k in ["gg", "ge", "gE", "g_", "[m", "]m", "[M", "]M"] {
+        collect.push((prefix << 16) | chord(k))
+    }
+    for k in [102u8, 70u8, 116u8, 84u8] { collect.push(append(append(prefix, k), CHAR)) }
+    if operator || mode == 'v' {
+        for lead in [105u8, 97u8] {
+            let objects = "wWps_facybB()[]{}<>\x27\x22`"
+            for j in 0..objects.len() { collect.push(append(append(prefix, lead), objects.byte(j))) }
+        }
+    }
+    for keys in collect { inv.add(context, if surround { append(keys, PAIR) } else { keys }, mode) }
+}
+
+priv fn Inventory.terminal_motions(mut inv: Inventory, mode: u8, prefix: u64) {
+    inv.keys(.Terminal, "hjkl0^$$GwWbBeE;,", mode, prefix)
+    inv.specials(.Terminal, [UP, DOWN, LEFT, RIGHT, HOME, END], mode, prefix)
+    inv.keys(.Terminal, "geE", mode, append(prefix, 'g'))
+    for find in [102u8, 70u8, 116u8, 84u8] {
+        inv.add(.Terminal, append(append(prefix, find), CHAR), mode)
+    }
+    if prefix != 0 || mode == 'v' {
+        for lead in [105u8, 97u8] {
+            inv.keys(.Terminal, "wWs_bB()[]{}<>\x27\x22`", mode, append(prefix, lead))
+        }
+    }
+}
+
+priv fn Inventory.modal(mut inv: Inventory, context: Context) {
+    for mode in [110u8, 118u8] {
+        inv.motions(context, mode, 0)
+        inv.keys(context, "vVJ", mode)
+        inv.specials(context, [ESC, ctrl('c'), ctrl('v'), ctrl('a'), ctrl('x'), DEL], mode)
+        for g in ["gv", "gJ"] { inv.add(context, chord(g), mode) }
+        inv.controls(context, "ax", mode, chord("g"))
+        inv.add(context, append(chord("gs"), PAIR), mode)
+    }
+    inv.keys(context, "iaAIoOxXDCYpP.u", 'n')
+    if context == .Document { inv.keys(context, "pPfF", 'n', chord("S")) }
+    for seq in ["cc", "dd", "yy", "gp", "gP", "gcc", "gco", "gcO", ">>", "<<", ">p", "<p", "[ ", "] ", "@@"] {
+        inv.add(context, chord(seq), 'n')
+    }
+    for lead in ["d", "c", "y", " y"] {
+        inv.motions(context, 'n', chord(lead), true)
+    }
+    inv.add(context, chord(" yy"), 'n')
+    inv.motions(context, 'n', chord("ys"), true, true)
+    inv.add(context, append(chord("yss"), PAIR), 'n')
+    inv.add(context, append(chord("ds"), PAIR), 'n')
+    inv.add(context, append(append(chord("cs"), PAIR), PAIR), 'n')
+    inv.add(context, append(chord("r"), CHAR), 'n')
+    inv.add(context, append(chord("q"), SLOT), 'n')
+    inv.add(context, append(chord("q"), APPEND), 'n')
+    inv.add(context, append(chord("@"), SLOT), 'n')
+    inv.keys(context, "q", 'n')
+    inv.controls(context, "r", 'n')
+    inv.keys(context, "odxcypP<>IA", 'v')
+    inv.add(context, chord(" y"), 'v')
+    inv.add(context, chord("gc"), 'v')
+    inv.add(context, append(chord("S"), PAIR), 'v')
+    inv.specials(context, [ESC, ENTER, TAB, BS, DEL, LEFT, RIGHT, UP, DOWN, HOME, END], 'i')
+    inv.controls(context, "caeuw", 'i')
+}
+
+fn inventory() -> Inventory {
+    let inv = Inventory {}
+    for i in 0..EX.len { inv.add(.Ex, i + 1) }
+    // A shared modal action has one identity, even when dispatched by a
+    // prompt or read-only view. Only owner-specific actions get extra rows.
+    inv.modal(.Document)
+    for keys in ["cih", "dih", "yih", " yih"] { inv.add(.Document, chord(keys), 'n') }
+    inv.add(.Document, chord("ih"), 'v')
+    inv.keys(.Document, ":/?*#nNQHMLK", 'n')
+    inv.keys(.Document, ":", 'v')
+    inv.add(.Document, chord("//"), 'v')
+    inv.controls(.Document, "sqoihjkldufbtnp", 'n')
+    inv.controls(.Document, "dufbs", 'v')
+    inv.controls(.Document, "s", 'i')
+    inv.specials(.Document, [CTRL_SLASH, CTRL_UNDERSCORE, CTRL_CARET, CTRL_SIX], 'n')
+    for seq in ["@:", "ZQ", " d", " e", " E", " lg", "y!", "gt", "gT", "gf", "gF", "gm", "gD", "gA", "g;", "gd", "gq",
+        "grs", "grr", "gri", "gra", "grn", "g/", "gl", "gL", "g.", "g>", "g,", "g<",
+        "yow", "[ow", "]ow", "yos", "[os", "]os", "[f", "]f", "sgc", "sgb", "sto", "stp", "stP", "stl"] {
+        inv.add(.Document, chord(seq), 'n')
+    }
+    inv.keys(.Document, " fFprokhdq/?wlW\"uU", 'n', chord("s"))
+    inv.keys(.Document, "pservu", 'n', chord(" x"))
+    inv.keys(.Document, "vu", 'v', chord(" x"))
+    inv.keys(.Document, "masdfqg", 'n', chord("m"))
+    inv.specials(.Document, [MARK], 'n', chord("m"))
+    inv.specials(.Document, [MARK], 'n', chord("`"))
+    inv.keys(.Document, "`\".^<>[]0123456789", 'n', chord("`"))
+    inv.keys(.Document, "piacsgbnruzftTmMhHCN/ov", 'n', chord("  "))
+    inv.add(.Document, chord("  a"), 'v')
+    inv.keys(.Document, "qQtcdbivu123456[", 'n', chord("["))
+    inv.keys(.Document, "qQtcdbivu123456]", 'n', chord("]"))
+    inv.keys(.Document, "HML", 'v')
+    for seq in [" e", " E", "gf", "dd", "o", "O", "u", "sk"] { inv.add(.Explorer, chord(seq), 'n') }
+    inv.keys(.Explorer, "HML", 'n')
+    inv.controls(.Explorer, "udbfs", 'n')
+    inv.specials(.Explorer, [ENTER], 'n')
+    inv.keys(.Pi, "Kq", 'n')
+    for key in ["[p", "]p", "[a", "]a", "[t", "]t", "[e", "]e", "[i", "]i"] { inv.add(.Pi, chord(key), 'n') }
+    inv.specials(.Pi, [ENTER, ESC, CTRL_CARET, CTRL_SIX], 'n')
+    for mode in [110u8, 105u8, 118u8] { inv.controls(.Pi, "gyc", mode) }
+    inv.keys(.Terminal, "iIaAY", 'n')
+    inv.keys(.Terminal, "oOy", 'v')
+    inv.add(.Terminal, chord("yy"), 'n')
+    for mode in [110u8, 118u8] {
+        inv.keys(.Terminal, "vV:/?nN", mode)
+        inv.controls(.Terminal, "vcudbf", mode)
+        inv.specials(.Terminal, [ESC, PAGE_UP, PAGE_DOWN], mode)
+        inv.terminal_motions(mode, 0)
+    }
+    inv.terminal_motions('n', chord("y"))
+    for keys in ["sk", "s ", "sr", " lg", "[b", "]b"] { inv.add(.Terminal, chord(keys), 'n') }
+    inv.keys(.Terminal, "gasdf", 'n', chord("m"))
+    inv.keys(.Terminal, "tT", 'n', chord("g"))
+    inv.keys(.Terminal, "hjklwWtbp", 'n', ctrl('w').to_u64())
+    inv.controls(.Terminal, "hjklwbtp", 'n', ctrl('w').to_u64())
+    inv.specials(.Terminal, [UP, DOWN, LEFT, RIGHT, BS], 'n', ctrl('w').to_u64())
+    inv.controls(.Terminal, "hjkl", 't')
+    inv.specials(.Terminal, [CTRL_CARET, CTRL_SIX], 'n')
+    for mode in [110u8, 116u8] { inv.specials(.Terminal, [CTRL_SLASH, CTRL_UNDERSCORE], mode) }
+    for prefix in [CTRL_BACKSLASH, CTRL_FOUR] { inv.controls(.Terminal, "nq", 't', prefix.to_u64()) }
+    inv.keys(.Quickfix, "qQ:/?nN", 'n')
+    inv.specials(.Quickfix, [ENTER], 'n')
+    inv.controls(.Quickfix, "qk", 'n')
+    inv.keys(.Quickfix, "kpwWtc", 'n', ctrl('w').to_u64())
+    inv.controls(.Quickfix, "kpwt", 'n', ctrl('w').to_u64())
+    inv.specials(.Quickfix, [UP], 'n', ctrl('w').to_u64())
+    for seq in ["[q", "[Q", "]q", "]Q", "gt", "gT", "dd", "sk"] { inv.add(.Quickfix, chord(seq), 'n') }
+    for mode in [110u8, 118u8] {
+        inv.keys(.Document, "tz.b-=g", mode, chord("z"))
+        inv.specials(.Document, [ENTER], mode, chord("z"))
+    }
+    for lead in ["c", "d", "y", " y"] { inv.keys(.Document, "HML", 'n', chord(lead)) }
+    inv.keys(.Document, "sSvhjklwWtbHJKLpcqo=+-><_|", 'n', ctrl('w').to_u64())
+    inv.controls(.Document, "svhjklwbtpcqo", 'n', ctrl('w').to_u64())
+    inv.specials(.Document, [LEFT, RIGHT, UP, DOWN, BS], 'n', ctrl('w').to_u64())
+    inv.keys(.Usage, "qjkgGu")
+    inv.specials(.Usage, [ESC, UP, DOWN, HOME, END])
+    inv.controls(.Usage, "cdu")
+    for context in [Context.Prompt, Context.Search, Context.QuickfixSearch] {
+        inv.specials(context, [ESC, ENTER, UP, DOWN, TAB])
+        inv.controls(context, "c")
+        inv.add(context, chord("sk"), 'n')
+    }
+    inv.controls(.Search, "ty")
+    for context in [Context.Prompt, Context.Search] { inv.keys(context, "/?nN") }
+    inv.keys(.Picker, "Q")
+    inv.specials(.Picker, [UP, DOWN, ESC, ENTER, TAB])
+    inv.controls(.Picker, "cjkstvgrzqfyod")
+    inv.add(.Picker, chord("sk"), 'n')
+    inv.specials(.GrepDraft, [ENTER, UP, DOWN, TAB])
+    inv.controls(.GrepDraft, "yd")
+    inv.keys(.Bookmark, "JK")
+    inv.add(.Bookmark, chord("dd"))
+    inv.add(.Quickfix, chord("dd"))
+    inv.controls(.Registers, "dc")
+    inv.specials(.Registers, [ENTER, ESC])
+    inv.specials(.Keymaps, [ENTER, ESC, UP, DOWN])
+    inv.keys(.Keymaps, "Q")
+    inv.controls(.Keymaps, "gcjktr")
+    inv.specials(.CompletionOpen, [CTRL_SPACE])
+    inv.specials(.CompletionDocs, [CTRL_SPACE])
+    for context in [Context.Completion, Context.Import, Context.Path, Context.Call, Context.CallNext, Context.CallExit] { inv.specials(context, [TAB]) }
+    inv.specials(.Completion, [DOWN, UP])
+    inv.controls(.Completion, "enpud")
+    inv.specials(.History, [ESC, ENTER, UP, DOWN, HOME, END])
+    inv.keys(.History, "qjk")
+    inv.controls(.History, "c")
+    move inv
+}

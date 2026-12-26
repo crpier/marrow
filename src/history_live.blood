@@ -31,20 +31,14 @@ priv struct LiveEdge { id: u64, forward: bool }
 @derive(Copy)
 priv struct AppliedChange { id: u64, index: u64, forward: bool }
 
-/// The editor owns both the current text and this tree. For external callers
-/// keep using authenticated History.visit. Validate each exact preimage and
-/// the source and destination scalar carets; roll back the completed prefix
-/// on refusal without changing the route, current revision or published deltas.
-fn History.visit_storage(mut h: History, mut text: marrow.text_store.Text, target: u64,
-    mut edits: Vec<LiveSplice>) -> Option<u64> fails { Error }
-{
-    if h.grouping { fail Error.Invalid }
-    if target >= h.len() || target == h.current { return .None }
+// IDs increase on every edge, so lifting the greater ID cannot skip the fork.
+fn History.route(h: History, target: u64, limit: u64) -> Vec<LiveEdge> fails { Error } {
     let from = h.current
     let to = target
     let up: Vec<LiveEdge> = []
     let down: Vec<LiveEdge> = []
     while from != to {
+        if up.len() + down.len() >= limit { fail Error.Limit }
         if from > to {
             up.push(LiveEdge { id: from, forward: false })
             from = h.nodes[from].parent
@@ -54,10 +48,23 @@ fn History.visit_storage(mut h: History, mut text: marrow.text_store.Text, targe
         }
     }
     for i in 0..down.len() { up.push(down[down.len() - 1 - i]) }
+    move up
+}
+
+/// The editor owns both the current text and this tree. For external callers
+/// keep using authenticated History.visit. Validate each exact preimage and
+/// the source and destination scalar carets; roll back the completed prefix
+/// on refusal without changing the route, current revision or published deltas.
+fn History.visit_storage(mut h: History, mut text: marrow.text_store.Text, target: u64,
+    mut edits: Vec<LiveSplice>) -> Option<u64> fails { Error }
+{
+    if h.grouping { fail Error.Invalid }
+    if target >= h.len() || target == h.current { return .None }
+    let route = h.route(target, u64.MAX)?
     let applied: Vec<AppliedChange> = []
     let base = edits.len()
     let caret = 0u64
-    for edge in up {
+    for edge in route {
         let n = h.nodes[edge.id]
         if !text.is_boundary(if edge.forward { n.before } else { n.after }) {
             rollback_route(h, mut text, applied)
@@ -94,7 +101,9 @@ fn History.visit_storage(mut h: History, mut text: marrow.text_store.Text, targe
             fail Error.Invalid
         }
     }
-    for child in down { h.nodes[h.nodes[child.id].parent].preferred = child.id }
+    for edge in route {
+        if edge.forward { h.nodes[h.nodes[edge.id].parent].preferred = edge.id }
+    }
     h.current = target
     h.digest = .None
     .Some(caret)

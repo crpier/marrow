@@ -1,0 +1,110 @@
+namespace marrow.spell
+
+priv fn tokens(text: str, prose: Prose) -> Vec<str> {
+    let words: Vec<str> = []
+    let last = 0u64
+    for range in spans(text, prose) {
+        assert range.start >= last && range.start < range.end
+        words.push(text[range.start..range.end].clone())
+        last = range.end
+    }
+    move words
+}
+
+test "spell prepares only Markdown prose in exact source order" {
+    let source = "---\r\nprivatefront: entry\r\n---\r\n# Héadline\r\n\r\n> The `bad_symbol` [lable](relative/path \"tooltip\") can’t. &amp;\r\n\r\n> ```rust\r\n> notprose\r\n> ```\r\n\r\n    indentedcode\r\n\r\n<https://autolink.invalid> https://bare.invalid joe@host.invalid\r\n\r\n[reference]: secret.md\r\n\r\n[capshun][reference] <!-- hiddeninline --> **bold**"
+    let words = tokens(source, .Markdown)
+    assert words.len() == 6
+    let want = ["Héadline", "The", "lable", "can’t", "capshun", "bold"]
+    for i in 0..words.len() { assert words[i] == want[i] }
+    assert normalized(words[3]) == "can't"
+    assert !valid_word("@protocol") && !valid_word("^wrld") && !valid_word("two words") && !valid_word("abc123")
+    assert !valid_word("a".repeat(MAX_WORD + 1))
+}
+
+test "spell skips Git comments, scissors and verbose patches" {
+    let words = tokens("Fix café\n\n# Committing\nDocument behavior\ndiff --git x y\n+notprose", .Commit)
+    assert words.len() == 4 && words[0] == "Fix" && words[1] == "café" && words[2] == "Document" && words[3] == "behavior"
+    let clipped = tokens("Fix café\n# ------------------------ >8 ------------------------\nignored", .Commit)
+    assert clipped.len() == 2 && clipped[1] == "café"
+    assert prose_path("/x/COMMIT_EDITMSG") == .Commit && prose_path("/x/README.MD") == .Markdown && prose_path("/x/file.rs") == .Plain
+}
+
+test "spell suggestions require the exact protected word and cap ordered safe choices" {
+    let list = parse_guesses("@(#) Hunspell\n& wrld 11 1: world, world, wo\x1brld, World, world wide, fourth, fifth, sixth, seventh, eighth, ninth\n\n", "wrld")?
+    assert list.len() == 8 && list[0] == "world" && list[1] == "World" && list[2] == "world wide" && list[7] == "eighth"
+    assert parse_guesses("@(#) Hunspell\n# wrld 1\n\n", "wrld")?.is_empty()
+    assert (try parse_guesses("@(#) Hunspell\n& other 1 1: word\n\n", "wrld")).is_err()
+    assert (try parse_guesses("@(#) Hunspell\n& wrld 1 1: world\n& ignored 1 2: other\n\n", "wrld")).is_err()
+    assert (try parse_guesses("& wrld 1 1: world\n\n", "wrld")).is_err()
+    assert (try parse_guesses("@(#) Hunspell\n& wrld 1 1: world\n", "wrld")).is_err()
+}
+
+namespace marrow.frontend
+
+test "spell refuses an old check and suggestion after an edit and undo restore the same bytes" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-spell")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = navigation_edit_fixture(dir.join("notes.md")?, "wrld")?
+        let t = TerminalUi { launch_dir: "", config: marrow.config.Config.load()?,
+            frame: marrow.layout.Area { width: 72, height: 8 } }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let id = s.active.id
+        let version = SpellVersion { id, revision: s.picker_origin().revision, prose: .Markdown }
+        let span = marrow.search.Span { start: 0, end: 4 }
+        s.finish_spell(t, .Check(SpellCheck { version, result: .Ok([span]) }), 1)
+        s.begin_spell(t, false, 2)
+        let .Some(.Suggest(serial, word)) = move s.spell.queued.take() else { assert false; return }
+        assert s.spell.pending == .Some(serial)
+        s.document_input(.Text("x"), 3)
+        s.document_input(.Text("u"), 4)
+        assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "wrld" && !buffer.dirty()
+        s.spell.checked.clear()
+        s.finish_spell(t, .Check(SpellCheck { version, result: .Ok([span]) }), 5)
+        assert s.spell.checked.is_empty()
+        s.finish_spell(t, .Suggest(serial, move word, .Ok(["world"])), 6)
+        assert s.spell.menu.is_none() && s.spell.pending.is_none()
+        assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "wrld" && !buffer.dirty()
+    }
+}
+
+namespace marrow.keymaps
+
+test "spell chords are discoverable without replacing viewport aliases or wrap" {
+    let scope = Scope { context: .File, named: true, markdown: true }
+    let z = continuations(scope, "z", 'n')
+    assert z.len() == 6 && z[0].starts_with("zt  ") && z[3].starts_with("z=  ") && z[4].starts_with("zg  ")
+    let counted = continuations(scope, "2z", 'n')
+    assert counted[0].starts_with("zt  ")
+    let visual = continuations(scope, "z", 'v')
+    assert visual.len() == 6 && visual[5].starts_with("z-  ")
+    for prefix in ["yo", "[o", "]o"] {
+        let rows = continuations(scope, prefix, 'n')
+        assert rows.len() == 2 && rows[0].starts_with("${prefix}w  ") && rows[1].starts_with("${prefix}s  ")
+    }
+}
+
+namespace marrow.view
+
+test "spell underline follows wrapped source bytes without replacing syntax or search background" {
+    let theme = marrow.theme.Theme.macchiato()
+    let editor = marrow.editing.Editor.new("abcdef hélo tail")
+    let spans = [marrow.syntax.Span { start: 7, end: 12, role: .Function }]
+    let marks = [marrow.search.Span { start: 7, end: 12 }]
+    let grid = terminal.new_grid(10, 5)
+    let viewport = Viewport.new()
+    let _ = draw_editor_with_syntax(mut grid, marrow.layout.Area { width: 10, height: 4 }, mut viewport,
+        editor, theme, .Some(SearchPaint { spans: marks[..] }), SourcePaint { spans: spans[..], wrap: true, spelling: .Some(marks[..]) })
+    let total = 0u64
+    for y in 0..4 {
+        for x in 0..10 {
+            let ink = terminal.cell_style(grid, x, y)
+            if terminal.attr_has(ink.attr, terminal.ATTR_UNDERLINE) {
+                assert ink.bg == grid_color(theme.search_match)
+                total += 1
+            }
+        }
+    }
+    assert total == 4 && terminal.verify_invariants(grid)
+}

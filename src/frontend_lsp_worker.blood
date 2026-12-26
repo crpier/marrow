@@ -13,11 +13,12 @@ struct LspStamp { path: str, source: LspRevision }
 struct LspSnapshot { stamp: LspStamp, text: str, clean: bool }
 struct LspWorkspace {
     epoch: u64, root: str, language: marrow.lsp.Language, sent: Vec<LspStamp>,
-    completion: bool, triggers: Vec<str>,
+    completion: bool, triggers: Vec<str>, references: bool, indexing: bool = false,
 }
 
 @derive(Copy, Eq)
-enum LspCommand { Navigate(marrow.lsp.Navigation), Hover, Rename, Actions, Complete { start: u64, trigger: CompletionReason }, Choose { batch: u64, item: u64 } }
+enum LspCommand { Navigate(marrow.lsp.Navigation), Hover, Rename, Actions, Occurrences(Option<OccurrenceMotion>),
+    Complete { start: u64, trigger: CompletionReason }, Choose { batch: u64, item: u64 } }
 
 @derive(Copy, Eq)
 enum CompletionReason { Invoked, Character(u32), Incomplete }
@@ -40,16 +41,21 @@ struct LspUpdate {
 enum LspWork { Focus { epoch: u64, path: str }, Update(LspUpdate), CheckEdits(EditCheck) }
 
 enum LspReply {
+    Progress(u64, Vec<marrow.lsp.Task>),
+    Colors { epoch: u64, source: LspRevision, path: str, spans: Vec<marrow.syntax.Span> },
+    Outline { epoch: u64, source: LspRevision, path: str, symbols: Vec<marrow.lsp.Symbol> },
     Ready(LspWorkspace),
+    Indexing { epoch: u64, indexing: bool },
     Applied(u64),
     Failed(u64, str),
     Result { query: LspQuery, rows: Vec<LspRow>, files: Vec<marrow.buffers.LspFile> = [], problem: str = "" },
     Help { query: LspQuery, text: str },
+    Occurrences { query: LspQuery, epoch: u64, spans: Vec<marrow.lsp.ByteSpan> },
     Suggestions { query: LspQuery, epoch: u64, rows: Vec<ServerSuggestion>, incomplete: bool },
     Accepted { query: LspQuery, epoch: u64, edit: Option<marrow.editing.InsertCompletion>, signature: str = "" },
     EditReview { query: LspQuery, epoch: u64, proposals: Vec<EditProposal> },
     CheckedEdits { query: LspQuery, epoch: u64, result: Result<Vec<CheckedEdit>, str> },
-    Findings { source: LspRevision, items: Vec<marrow.lsp.Diagnostic>, workspace: Vec<LspRevision> },
+    Findings { source: LspRevision, items: Vec<marrow.lsp.Diagnostic>, workspace: Vec<LspRevision>, focus: Option<u64> = .None },
 }
 
 struct Server {
@@ -63,6 +69,8 @@ struct Server {
 }
 
 struct LspWorker {
+    outline: OutlineRequest = OutlineRequest {},
+    angular: AngularWatch = AngularWatch {},
     servers: Vec<Server> = [],
     epoch: u64 = 0,
     path: str = "",
@@ -89,7 +97,7 @@ fn lsp_worker(work: std.sync.Channel<LspWork>, replies: std.sync.Channel<LspRepl
         worker.cancel_stale(generation.load(.Acquire))
         let delay = if worker.servers.is_empty() { 0u64 }
             else if worker.servers.any(|server| server.session.output_pending()) { 2_000_000 }
-            else if worker.lookup.is_some() || worker.update.is_some() || !worker.published { LSP_POLL_NS }
+            else if worker.lookup.is_some() || worker.update.is_some() || !worker.published || !worker.angular.checks.is_empty() { LSP_POLL_NS }
             else { 60_000_000 }
         let input: Option<LspWork> = if delay == 0 {
             try { .Some(work.recv()?) } catch { std.sync.ChannelClosed {} => .None }
@@ -105,8 +113,12 @@ fn lsp_worker(work: std.sync.Channel<LspWork>, replies: std.sync.Channel<LspRepl
         }
         worker.cancel_stale(generation.load(.Acquire))
         worker.pump(work, replies, generation, state)
+        worker.check_angular(replies)
     }
-    shutdown_servers(move worker.servers)
+    let LspWorker { angular, servers, .. } = move worker
+    let AngularWatch { checks, .. } = move angular
+    for check in move checks { AngularCheck.close(move check) }
+    shutdown_servers(move servers)
 }
 
 fn LspWorker.cancel_stale(mut w: LspWorker, generation: u64) needs { std.sys.Clock } {
@@ -121,6 +133,8 @@ fn LspWorker.cancel_stale(mut w: LspWorker, generation: u64) needs { std.sys.Clo
 fn LspWorker.focus(mut w: LspWorker, epoch: u64, move path: str,
     work: std.sync.Channel<LspWork>, replies: std.sync.Channel<LspReply>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    w.angular.stop()
+    w.outline = OutlineRequest {}
     if w.active() is .Some(i) {
         let _ = w.servers[i].session.cancel()
         w.servers[i].session.cancel_diagnostic_check()
@@ -188,7 +202,27 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
             },
             .Ok(events) => for event in move events {
                 match move event {
-                    .ServerStatus { quiescent } => w.servers[i].indexing = !quiescent,
+                    .ServerStatus { quiescent } => {
+                        if w.servers[i].indexing == quiescent {
+                            w.servers[i].indexing = !quiescent
+                            if active && !quiescent {
+                                if w.outline.request.is_some() { let _ = w.servers[i].session.cancel() }
+                                w.outline = OutlineRequest {}
+                            }
+                            if active && w.published && w.servers[i].session.language() == .Rust &&
+                                w.servers[i].session.supports(.Occurrences) {
+                                if !quiescent && w.lookup is .Some(query) && query.command is .Occurrences(_) {
+                                    // Discard the old ticket even if its reply follows
+                                    // this status in the same read. Explicit movement
+                                    // keeps its input generation and original deadline.
+                                    let _ = w.servers[i].session.cancel()
+                                    w.request = .None
+                                    if query.command is .Occurrences(.None) { w.lookup = .None }
+                                }
+                                let _ = replies.send(.Indexing { epoch: w.epoch, indexing: !quiescent })
+                            }
+                        }
+                    },
                     .Diagnostics(batch) => {
                         let server = w.servers[i]
                         if batch.is_current(server.session) && lsp_stamp(server, batch.path) is .Some(source)
@@ -202,6 +236,18 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
                         }
                     },
                     .Reply { ticket, result } => {
+                        if active && w.outline.request == .Some(ticket.id) {
+                            w.outline.request = .None
+                            if ticket.is_current(w.servers[i].session) && ticket.path == w.path &&
+                                w.outline.source is .Some(source) && source.revision == ticket.revision {
+                                match move result {
+                                    .Symbols(symbols) => { let _ = replies.send(.Outline { epoch: w.epoch, source, path: w.path.clone(), symbols: move symbols }) },
+                                    .Semantic(spans) => { let _ = replies.send(.Colors { epoch: w.epoch, source, path: w.path.clone(), spans: move spans }) },
+                                    _ => (),
+                                }
+                            }
+                            continue
+                        }
                         if active && w.request == .Some(ticket.id) && w.lookup is .Some(query) {
                             w.request = .None
                             if query.generation != generation.load(.Acquire) {
@@ -210,6 +256,17 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
                                 w.lookup = .None
                                 if query.command is .Rename | .Actions {
                                     let _ = replies.send(.Result { query, rows: [], problem: "Refactor canceled: stale language reply" })
+                                } else if query.command is .Occurrences(_) {
+                                    let _ = replies.send(.Occurrences { query, epoch: w.epoch, spans: [] })
+                                }
+                            } else if query.command is .Occurrences(_) {
+                                w.lookup = .None
+                                let spans = if move result is .Occurrences(raw) &&
+                                    w.servers[i].session.synced_text(ticket.path) is .Some(text) {
+                                    marrow.lsp.occurrence_ring(ticket.path, text, query.origin.cursor, raw.view_of())
+                                } else { [] }
+                                if query.generation == generation.load(.Acquire) {
+                                    let _ = replies.send(.Occurrences { query, epoch: w.epoch, spans: move spans })
                                 }
                             } else if query.command is .Complete { .. } | .Choose { .. } {
                                 w.completion_reply(i, query, move ticket, move result, replies)
@@ -229,15 +286,25 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
     }
     let .Some(active) = w.active() else { return }
     if w.servers[active].session.phase() != .Ready { return }
+    let progress = w.servers[active].session.progress(std.sys.Clock.now(), !w.published)
     if !w.published {
         w.published = true
         let server = w.servers[active]
         let _ = replies.send(.Ready(LspWorkspace { epoch: w.epoch, root: server.session.root().to_owned(),
             language: server.session.language(), sent: server.sent.clone(),
-            completion: server.session.supports(.Completion), triggers: server.session.completion_triggers().to_vec() }))
+            completion: server.session.supports(.Completion), triggers: server.session.completion_triggers().to_vec(),
+            references: server.session.supports(.Occurrences),
+            indexing: server.session.language() == .Rust && server.indexing }))
     }
+    if move progress is .Some(tasks) { let _ = replies.send(.Progress(w.epoch, move tasks)) }
     if w.update.is_some() && !w.servers[active].session.output_pending() {
         let .Some(update) = w.update.take() else { return }
+        if w.outline.request.is_some() {
+            let _ = w.servers[active].session.cancel()
+            w.outline.request = .None
+            if w.outline.semantic { w.outline.semantic_due = std.sys.Clock.now() + 120_000_000 }
+            else { w.outline.due = std.sys.Clock.now() + 450_000_000 }
+        }
         let applied = try apply_lsp_update(mut w.servers[active], update, w.path, work)
         if work.is_closed() { return }
         if applied is .Err(e) {
@@ -262,9 +329,26 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
     // Do not start the request's reply timer while unsaved snapshots are
     // still waiting to be written in front of it.
     if w.request.is_some() || w.servers[active].session.output_pending() { return }
-    let .Some(query) = w.lookup else { w.servers[active].session.check_diagnostics(w.path); return }
+    let .Some(query) = w.lookup else {
+        w.servers[active].session.check_diagnostics(w.path)
+        w.request_outline(active)
+        return
+    }
     if query.generation != generation.load(.Acquire) { w.lookup = .None; return }
-    if query.command is .Navigate(_) | .Rename | .Actions && w.servers[active].session.language() == .Rust && w.servers[active].indexing {
+    let indexing = w.servers[active].session.language() == .Rust && w.servers[active].indexing
+    if query.command is .Occurrences(motion) {
+        // The UI cancels passive work on the indexing notification. A later
+        // ready notification must allow a new preview at the very same caret.
+        if indexing && motion.is_none() { w.lookup = .None; return }
+        // Check the original deadline even if indexing started and finished
+        // during one pump. Repeated index changes must not extend a jump.
+        if !w.servers[active].session.supports(.Occurrences) || std.sys.Clock.now() >= w.index_deadline {
+            w.lookup = .None
+            let _ = replies.send(.Occurrences { query, epoch: w.epoch, spans: [] })
+            return
+        }
+        if indexing { return }
+    } else if indexing && query.command is .Navigate(_) | .Rename | .Actions {
         if std.sys.Clock.now() < w.index_deadline { return }
         w.lookup = .None
         let _ = replies.send(.Result { query, rows: [], problem: "Language server is still indexing" })
@@ -288,6 +372,15 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
         let origin = query.origin
         w.request = .Some(match query.command {
             .Navigate(kind) => w.servers[active].session.navigate(kind, w.path, origin.revision, origin.cursor, LOOKUP_NS)?,
+            .Occurrences(motion) => {
+                if !(lsp_stamp(server, w.path) is .Some(source) && origin.item == .Some(source.id) && source.revision == origin.revision) {
+                    w.lookup = .None
+                    let _ = replies.send(.Occurrences { query, epoch: w.epoch, spans: [] })
+                    return
+                }
+                let timeout = if motion.is_some() { OCCURRENCE_JUMP_NS } else { OCCURRENCE_PREVIEW_NS }
+                w.servers[active].session.references_for_occurrences(w.path, origin.revision, origin.cursor, timeout)?
+            },
             .Hover => {
                 if !server.session.supports(.Hover) {
                     w.lookup = .None
@@ -316,6 +409,8 @@ fn LspWorker.pump(mut w: LspWorker, work: std.sync.Channel<LspWork>, replies: st
         w.lookup = .None
         if query.command is .Complete { .. } {
             let _ = replies.send(.Suggestions { query, epoch: w.epoch, rows: [], incomplete: false })
+        } else if query.command is .Occurrences(_) {
+            let _ = replies.send(.Occurrences { query, epoch: w.epoch, spans: [] })
         } else { let _ = replies.send(.Result { query, rows: [], problem: lsp_problem(e) }) }
     } }
 }

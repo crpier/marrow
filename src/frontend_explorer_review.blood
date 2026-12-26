@@ -58,12 +58,12 @@ fn Session.review_explorer(mut s: Session, t: TerminalUi, now: u64) {
     let tree = s.explorer.trees[i]
     s.navigation.fence = true
     if tree.edited.is_empty() {
-        s.notify("No pending Explorer operations", now)
+        s.recall_notice("No pending Explorer operations", now)
         s.explorer.release_drain = true
         return
     }
     let plan = try { explorer_plan(tree, b.editor().source())? }
-        catch { error => { s.notify(error.message, now); s.explorer.release_drain = true; return } }
+        catch { error => { s.report_notice(error.message, "Cannot review the Explorer plan", now); s.explorer.release_drain = true; return } }
     let rows = Vec.with_capacity<str>(plan.len())
     for c in plan { rows.push(c.caption()) }
     let focus = s.explorer_focus(document_body(t))
@@ -97,9 +97,9 @@ fn Session.explorer_review_input(mut s: Session, t: TerminalUi, event: terminal.
     if s.explorer.release_drain { return true }
     let .Some(review) = move s.explorer.review.take() else { return false }
     if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS {
-        if cancel_key(code, mods) {
+        if cancel_key(code, mods) || no_modifier(mods) && code == 'q' {
             s.explorer.release_drain = true
-            s.notify("Explorer plan not applied", now)
+            s.recall_notice("Explorer plan not applied", now)
             return true
         }
         if no_modifier(mods) && review.consent == .Shown {
@@ -131,7 +131,7 @@ fn Session.explorer_review_idle(mut s: Session, t: TerminalUi, now: u64) -> bool
     let drained = std.mem.replace(mut s.explorer.release_drain, false)
     let .Some(review) = move s.explorer.review.take() else { return drained }
     if !s.explorer_context(t, review.intent) {
-        s.notify("Explorer review no longer matches the focused tree", now)
+        s.recall_notice("Explorer review no longer matches the focused tree", now)
         return true
     }
     if review.consent == .Approved {

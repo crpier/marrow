@@ -9,9 +9,9 @@ struct PutPlacement { before: bool, leave_after: bool = false }
 enum Edit {
     Operate { operator: Operator, motion: Motion, register: u8 = UNNAMED },
     Insert(Placement), OpenComment(bool), Put { placement: PutPlacement, register: u8 }, Replace(str), Join(bool),
-    Number(NumberChange), Rows(RowChange),
+    Number(NumberChange), Rows(RowChange), BlankLine(bool), ShiftLast(bool),
     Visual { action: VisualAction, shape: SelectionShape, register: u8 },
-    Surround(SurroundEdit),
+    Surround(SurroundEdit), Swap(StructuralSwap),
 }
 
 enum InsertAction {
@@ -35,7 +35,9 @@ const MAX_EXPANSION_BYTES: u64 = 1024 * 1024
 const MAX_PUT_BYTES: u64 = 64 * 1024 * 1024
 
 fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
-    if !e.explorer_rows.is_empty() && (edit is .OpenComment(_) | .Insert(.Above | .Below)) { return true }
+    if !e.explorer_rows.is_empty() && (edit is .OpenComment(_) | .Insert(.Above | .Below) | .BlankLine(_) | .ShiftLast(_)) {
+        return true
+    }
     if e.read_only && !(edit is .Operate { operator: .Yank, .. } | .Visual { action: .Operate(.Yank), .. }) {
         if edit is .Insert(_) | .OpenComment(_) | .Operate { operator: .Change, .. } |
             .Visual { action: .Operate(.Change) | .BlockInsert(_), .. } { e.refuse_snapshot_insert() }
@@ -44,14 +46,17 @@ fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
     let external = edit is .Operate { register: CLIPBOARD, .. } |
         .Visual { action: .Operate(_), register: CLIPBOARD, .. }
     if external && !e.begin_clipboard_action() { return true }
+    if edit is .Swap(_) && count != 0 { e.refuse_swap(.Count); return true }
     if count > MAX_COUNT {
         if edit is .Insert(_) | .OpenComment(_) | .Operate { operator: .Change, .. } { e.mode = .Insert }
         e.fail_macro(.Limit)
         return true
     }
-    let steps = count_or_one(count)
+    // Visual joins and last-change shifts derive their rows from context.
+    let steps = if edit is .ShiftLast(_) || edit is .Join(_) && e.mode is .Visual(_) { 1 } else { count_or_one(count) }
     if steps > 1 && edit is .Surround(.Word(_) | .Change { .. }) { e.fail_macro(.Refused); return true }
     if !(edit is .Insert(_) | .OpenComment(_)) && !e.charge_macro_steps(steps - 1) { return true }
+    let recipe_count = if edit is .ShiftLast(_) { 0 } else { count }
     let changed = match edit {
         .Operate { operator, motion, register } => e.operate(operator, motion, count, register),
         .Insert(placement) => {
@@ -73,11 +78,18 @@ fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
         },
         .Number(change) => e.adjust_number(change, .None, .None, steps),
         .Rows(change) => e.change_rows(change, steps),
+        .BlankLine(above) => e.blank_lines(above, steps),
+        .ShiftLast(right) => e.shift_last_change(right),
         .Put { placement, register } => e.put(placement, steps, register),
         .Visual { action, shape, register } => e.run_visual(action, shape, register, steps),
         .Replace(replacement) => e.replace_graphemes(replacement, steps),
-        .Join(literal) => e.join_lines(std.num.max(2, steps), literal),
+        .Join(literal) => {
+            let .Some(rows) = e.join_lines(count, literal) else { return true }
+            recipe_count = rows
+            true
+        },
         .Surround(surround) => e.run_surround(surround, count),
+        .Swap(swap) => e.swap_structure(swap),
     }
     // A clipboard cut's recipe is local-only; the black hole also preserves
     // all local registers when dot repeats the edit later.
@@ -89,9 +101,9 @@ fn Editor.run_edit(mut e: Editor, move edit: Edit, count: u64) -> bool {
         }
     }
     if e.insert is .Some(_) {
-        e.set_insert_recipe(Recipe { edit: move edit, count })
+        e.set_insert_recipe(Recipe { edit: move edit, count: recipe_count })
     } else if changed {
-        e.last_edit = .Some(Recipe { edit: move edit, count })
+        e.last_edit = .Some(Recipe { edit: move edit, count: recipe_count })
     }
     true
 }
@@ -104,8 +116,10 @@ fn Editor.refuse_snapshot_insert(mut e: Editor) {
 }
 
 fn Editor.repeat_edit(mut e: Editor, count: u64) -> bool {
-    if count > MAX_COUNT { return true }
     let .Some(last) = e.last_edit else { return true }
+    if count != 0 && last.edit is .Swap(_) { e.refuse_swap(.Count); return true }
+    if count > MAX_COUNT { return true }
+    if count != 0 && last.edit is .ShiftLast(_) { e.fail_macro(.Refused); return true }
     let saved = last.clone()
     let Recipe { edit, count: previous_count, body } = move saved
     let _ = e.run_edit(move edit, if count == 0 { previous_count } else { count })
@@ -121,7 +135,7 @@ fn Editor.repeat_edit(mut e: Editor, count: u64) -> bool {
 
 fn Editor.operate(mut e: Editor, operator: Operator, motion: Motion, count: u64, register: u8) -> bool {
     let .Some(span) = e.operator_target(operator, motion, count) else {
-        if operator is .Change && motion is .Object(TextObject { kind: .Structural(_), .. }) {
+        if operator is .Change && motion is .FunctionBoundary { .. } | .Object(TextObject { kind: .Structural(_), .. }) {
             // Consume an attempted Insert body without moving, editing, or
             // replacing the last repeat. The existing groupless Insert exits
             // on Escape/Ctrl-c; repeat restores Normal itself on a refusal.
@@ -144,7 +158,8 @@ fn Editor.operate_span(mut e: Editor, operator: Operator, span: Span, register: 
     }
     let value = e.capture_span(start, end, if span.linewise { .Linewise } else { .Characterwise })
     if operator is .Yank {
-        e.store_yank(register, move value)
+        let shape = YankRegion.Linear { span: SelectedSpan { start, end }, linewise: span.linewise }
+        e.store_yank(register, move value, yank_endpoints(text, start, end, span.linewise), move shape)
         return false
     }
     if !(operator is .Change) && span.linewise && start == end && start > 0 {
@@ -163,6 +178,17 @@ fn Editor.operate_span(mut e: Editor, operator: Operator, span: Span, register: 
     let changed = e.splice(start, end, "", start)
     if changed { e.store_cut(register, move value, move wire) }
     changed
+}
+
+// Linewise register text includes a real or synthesized terminator. The
+// operation mark belongs to the last grapheme on the last copied row, or to
+// the row start if it's empty. A half-open range never includes the next row.
+fn yank_endpoints(text: marrow.text_store.Text, start: u64, end: u64, linewise: bool = false) -> YankEndpoints {
+    if start == end { return YankEndpoints { first: start, last: start } }
+    if !linewise { return YankEndpoints { first: start, last: text.prev(end) } }
+    let row = text.row_start(end - 1)
+    let tail = text.row_end(row)
+    YankEndpoints { first: start, last: if tail == row { row } else { text.prev(tail) } }
 }
 
 priv fn Editor.put(mut e: Editor, placement: PutPlacement, count: u64, slot: u8) -> bool {
@@ -227,18 +253,25 @@ fn Editor.replace_graphemes(mut e: Editor, replacement: str, count: u64) -> bool
     e.splice(start, end, std.text.repeat(replacement, count), start + replacement.len() * (count - 1))
 }
 
-fn Editor.join_lines(mut e: Editor, count: u64, literal: bool) -> bool {
-    e.join_at(e.cursor(), count, literal)
-}
-
-fn Editor.join_at(mut e: Editor, at: u64, count: u64, literal: bool) -> bool {
+// On success, record the selected row count rather than the selection shape.
+// This lets dot replace the count just as it does for a Normal join.
+fn Editor.join_lines(mut e: Editor, count: u64, literal: bool) -> Option<u64> {
+    let at = e.cursor()
+    let rows = count
+    if e.selection() is .Some(s) {
+        at = std.num.min(s.anchor, s.head)
+        let last = std.num.max(s.anchor, s.head)
+        rows = e.storage.line_of(last) - e.storage.line_of(at) + 1
+        if rows < 2 || rows > MAX_COUNT { e.fail_macro(.Refused); return .None }
+        e.end_visual()
+    }
     let text = e.storage
     let start = text.row_end(at)
     let row = text.row_after(start)
     let end = start
     let joined = ""
     let needs_space = start > text.row_start(start) && !last_is_space(text, start)
-    for _ in 1..count {
+    for _ in 1..std.num.max(2, rows) {
         // A terminal line break is not another line to join.
         if row == text.len() { break }
         end = text.row_end(row)
@@ -250,8 +283,8 @@ fn Editor.join_at(mut e: Editor, at: u64, count: u64, literal: bool) -> bool {
         }
         row = text.row_after(end)
     }
-    if start == end || joined.contains(QUOTE_CELL) || joined.contains(QUOTE_EDITED_CELL) { e.fail_macro(.Refused); return false }
-    e.splice(start, end, joined, start)
+    if start == end || joined.contains(QUOTE_CELL) || joined.contains(QUOTE_EDITED_CELL) { e.fail_macro(.Refused); return .None }
+    if e.splice(start, end, joined, start) { .Some(rows) } else { .None }
 }
 
 fn last_is_space(text: marrow.text_store.Text, end: u64) -> bool {

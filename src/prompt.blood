@@ -14,6 +14,7 @@ pub struct Prompt {
     priv kind: Kind,
     priv editor: marrow.editing.Editor,
     priv blocked: bool = false,
+    priv binding: Option<marrow.usage.Binding> = .None,
     priv rows: Vec<Suggestion> = [],
     priv selected: Option<u64> = .None,
     priv preview: Option<str> = .None,
@@ -21,6 +22,8 @@ pub struct Prompt {
     priv visible: bool = true,
     priv paths: Vec<str> = [],
     priv path_ticket: Option<u64> = .None,
+    priv local: Option<DraftSearch> = .None,
+    priv repeat: marrow.search.RepeatSearch = marrow.search.RepeatSearch.new(),
 }
 
 /// A bad seed is never truncated into a different actionable command. It
@@ -56,6 +59,12 @@ pub fn Prompt.finish_clipboard(mut p: Prompt, id: u64, completion: marrow.clipbo
 
 /// Bracketed paste is literal input, never a stream of Normal commands.
 pub fn Prompt.paste(mut p: Prompt, bytes: [u8]) -> Action {
+    if p.local.is_some() {
+        let text = try { std.bytes.to_str(bytes)? } catch {
+            std.Malformed { .. } => return p.block_local("Paste is not UTF-8"),
+        }
+        return p.local_key(.Text(move text))
+    }
     let replacing = p.editor.prompt_replacing()
     if p.blocked || (!(p.mode() is .Insert) && !replacing) { return .None }
     if bytes.len > limit(p.kind) { return p.refuse("Paste exceeds the prompt input limit") }
@@ -81,7 +90,7 @@ pub fn Prompt.selection(p: Prompt) -> Vec<marrow.editing.SelectedSpan> { p.edito
 /// True when a role-specific shortcut may run, rather than interrupting a
 /// modal prefix or accepting stale input from a rejected Insert/Change.
 pub fn Prompt.ready(p: Prompt) -> bool {
-    !p.blocked && !p.editor.prompt_rejected_insert() && p.editor.pending().is_empty()
+    p.local.is_none() && !p.blocked && !p.editor.prompt_rejected_insert() && p.editor.pending().is_empty()
 }
 
 /// Hand off on focus transitions, not every key: swap_bank cancels an
@@ -90,8 +99,16 @@ pub fn Prompt.swap_bank(mut p: Prompt, move bank: marrow.editing.Bank) -> marrow
     p.editor.swap_bank(move bank)
 }
 
+fn Prompt.binding(p: Prompt) -> Option<marrow.usage.Binding> { p.binding }
+
+fn Prompt.bind_key(mut p: Prompt, token: u8) {
+    p.binding = .Some(marrow.usage.Binding { context: .Prompt, keys: token.to_u64() })
+}
+
 pub fn Prompt.handle(mut p: Prompt, key: marrow.editing.Key) -> Action {
-    if key is .Cancel { return .Dismiss }
+    p.binding = .None
+    if p.local.is_some() { return p.local_key(key) }
+    if key is .Cancel { p.bind_key(marrow.usage.ctrl('c')); return .Dismiss }
     if p.blocked || p.editor.prompt_rejected_insert() {
         if key is .Escape {
             p.blocked = false
@@ -103,20 +120,24 @@ pub fn Prompt.handle(mut p: Prompt, key: marrow.editing.Key) -> Action {
     if key is .Escape && p.preview.is_some() {
         p.preview = .None
         p.selected = .None
+        p.bind_key(marrow.usage.ESC)
         return .Changed
     }
-    if key is .Escape && p.mode() is .Normal && p.editor.pending().is_empty() { return .Dismiss }
+    if key is .Escape && p.mode() is .Normal && p.editor.pending().is_empty() { p.bind_key(marrow.usage.ESC); return .Dismiss }
     if p.ready() {
+        if p.mode() is .Normal && p.kind is .Command | .Forward | .Backward &&
+            key is .Text("/" | "?" | "n" | "N") { return p.search_draft(key) }
         if p.kind is .Picker {
             match key {
                 .Up => return .Previous, .Down => return .Next, .Tab => return .Mark,
                 _ => {},
             }
         } else if p.mode() is .Insert {
-            if key is .Up | .Down { return p.browse(key is .Down) }
-            if key is .Tab { return p.complete() }
+            if key is .Up | .Down { p.bind_key(key.usage_token()); return p.browse(key is .Down) }
+            if key is .Tab { p.bind_key(marrow.usage.TAB); return p.complete() }
         }
         if key is .Enter {
+            p.bind_key(marrow.usage.ENTER)
             p.commit_preview()
             p.editor.invalidate_macro_recording()
             return .Submit(p.editor.text())
@@ -138,6 +159,7 @@ pub fn Prompt.handle(mut p: Prompt, key: marrow.editing.Key) -> Action {
         },
         .Clipboard => p.refuse("System clipboard commands are not available inside a prompt"),
         .Ignored | .Edited => {
+            p.binding = p.editor.binding()
             let changed = previewed || p.editor.text_revision() != before
             if changed || !(p.mode() is .Insert) { p.clear_suggestions() }
             else if p.editor.cursor() != caret { p.invalidate_paths() }

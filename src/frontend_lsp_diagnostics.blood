@@ -4,6 +4,7 @@ const FINDING_DOCUMENTS: u64 = 24
 const ANCHOR_CHECKPOINTS: u64 = 64
 
 struct Finding {
+    ruff: bool = false,
     span: marrow.lsp.ByteSpan,
     level: marrow.view.DiagnosticLevel,
     source: str,
@@ -38,16 +39,30 @@ fn LspUi.clear_findings(mut ui: LspUi, id: marrow.buffers.Id) -> bool {
 fn Session.install_diagnostics(mut s: Session, source: LspRevision, move items: Vec<marrow.lsp.Diagnostic>) -> bool {
     let .Some(buffer) = s.buffers.get(source.id) else { return false }
     if buffer.revision() != source.revision { return false }
-    let inspecting = s.lsp.inspection is .Some(preview) && preview.origin.item == .Some(source.id)
-        && preview.content is .Diagnostics(_)
-    let cleared = s.lsp.clear_findings(source.id)
-    if items.is_empty() {
-        if inspecting { s.lsp.inspection = .None }
-        return cleared
-    }
     let entries = [Finding { span: item.span, level: marrow.view.DiagnosticLevel.from_lsp(item.severity ?? 1),
         source: safe_inspection_text(item.source ?? "", false),
         message: safe_inspection_text(item.message, true) } for item in items]
+    s.publish_findings(source, move entries, false)
+}
+
+fn Session.publish_findings(mut s: Session, source: LspRevision, move entries: Vec<Finding>, ruff: bool) -> bool {
+    let .Some(buffer) = s.buffers.get(source.id) else { return false }
+    if buffer.revision() != source.revision { return false }
+    if s.lsp.findings(source.id) is .Some(i) {
+        let prior = s.lsp.diagnostics[i]
+        if prior.source == source {
+            for entry in prior.entries {
+                if entry.ruff != ruff { entries.push(entry.clone()) }
+            }
+        }
+    }
+    let inspecting = s.lsp.inspection is .Some(preview) && preview.origin.item == .Some(source.id)
+        && preview.content is .Diagnostics(_)
+    let cleared = s.lsp.clear_findings(source.id)
+    if entries.is_empty() {
+        if inspecting { s.lsp.inspection = .None }
+        return cleared
+    }
     entries.sort_by(|a, b| {
         if a.span.start == b.span.start { a.level.rank().cmp(b.level.rank()) }
         else { a.span.start.cmp(b.span.start) }
@@ -158,19 +173,24 @@ fn Session.track_diagnostics(mut s: Session, generation: u64) {
 }
 
 fn Session.track_buffer_diagnostics(mut s: Session, id: marrow.buffers.Id, generation: u64) {
-    let .Some(i) = s.lsp.findings(id) else { return }
     let .Some(buffer) = s.buffers.get(id) else { return }
+    if s.lsp.outline.take() is .Some(outline) {
+        if outline.source.id != id || outline.track(buffer.editor(), generation) {
+            s.lsp.outline = .Some(move outline)
+        }
+    }
+    let .Some(i) = s.lsp.findings(id) else { return }
     s.lsp.diagnostics[i].track(buffer.editor(), generation)
 }
 
 fn Session.open_diagnostics(mut s: Session, now: u64) {
     s.navigation.jumps.end_run(s.active.pane)
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    let .Some(i) = s.lsp.findings(s.active.id) else { s.notify("No diagnostics on this line", now); return }
+    let .Some(i) = s.lsp.findings(s.active.id) else { s.recall_notice("No diagnostics on this line", now); return }
     let batch = s.lsp.diagnostics[i]
-    if batch.staged || batch.source.revision != buffer.revision() { s.notify("No diagnostics on this line", now); return }
+    if batch.staged || batch.source.revision != buffer.revision() { s.recall_notice("No diagnostics on this line", now); return }
     let details = diagnostic_details(buffer.editor(), batch.entries.view_of())
-    if details.is_empty() { s.notify("No diagnostics on this line", now); return }
+    if details.is_empty() { s.recall_notice("No diagnostics on this line", now); return }
     s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Diagnostics(move details) })
 }
 
@@ -196,9 +216,9 @@ fn diagnostic_details(editor: marrow.editing.Editor, entries: [Finding]) -> Vec<
 
 fn Session.jump_diagnostic(mut s: Session, backward: bool, count: u64, now: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    let .Some(i) = s.lsp.findings(s.active.id) else { s.notify("No diagnostics in this document", now); return }
+    let .Some(i) = s.lsp.findings(s.active.id) else { s.recall_notice("No diagnostics in this document", now); return }
     let batch = s.lsp.diagnostics[i]
-    if batch.staged || batch.source.revision != buffer.revision() { s.notify("No diagnostics in this document", now); return }
+    if batch.staged || batch.source.revision != buffer.revision() { s.recall_notice("No diagnostics in this document", now); return }
     let text = buffer.editor().source()
     let positions: Vec<u64> = []
     for finding in batch.entries {

@@ -1,0 +1,114 @@
+namespace marrow.frontend
+
+@derive(Copy)
+enum ExSource { Synthetic, Interactive, Coached }
+
+fn ExSource.audited(source: ExSource) -> bool { !(source is .Synthetic) }
+fn ExSource.coached(source: ExSource) -> bool { source is .Coached }
+
+struct Usage {
+    uid: Option<u32> = .None,
+    delta: marrow.usage.Counts = marrow.usage.Counts.new(),
+    baseline: Option<Result<marrow.usage.Counts, marrow.usage.StateError>> = .None,
+    busy: bool = false,
+}
+
+fn Session.hit(mut s: Session, context: marrow.usage.Context, keys: u64, mode: u8 = 0) {
+    s.usage.delta.hit(context, keys, mode)
+}
+
+fn Session.hit_document(mut s: Session, keys: u64) {
+    s.hit(.Document, keys, s.document_mode().usage_mode())
+}
+
+fn Session.hit_key(mut s: Session, context: marrow.usage.Context, code: u32, mods: u8, prefix: u64 = 0, mode: u8 = 0) {
+    let token = marrow.usage.event_token(code, mods)
+    if token != 0 { s.hit(context, marrow.usage.append(prefix, token), mode) }
+}
+
+fn Session.hit_ex(mut s: Session, name: str, interactive: bool) {
+    if interactive && marrow.usage.ex(name) is .Some(id) { s.usage.delta.add(id) }
+}
+
+fn Session.hit_editor(mut s: Session, id: marrow.buffers.Id) {
+    // Routine text input (including paste) never reaches a counter or lookup.
+    if s.buffers.get(id) is .Some(buffer) && buffer.editor().binding() is .Some(binding) {
+        s.usage.delta.add(binding)
+    }
+}
+
+fn Session.hit_prompt(mut s: Session, p: marrow.prompt.Prompt, context: marrow.usage.Context) {
+    if p.binding() is .Some(binding) {
+        if binding.context == .Prompt { s.hit(context, binding.keys) }
+        else { s.usage.delta.add(binding) }
+    }
+}
+
+fn Session.hit_picker(mut s: Session, id: Option<marrow.usage.Binding>) {
+    if id is .Some(binding) { s.usage.delta.add(binding) }
+}
+
+fn persist_usage(delta: marrow.usage.Counts, owner: Option<u32>, root: str) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let uid = owner?
+    try { marrow.usage.save(root, delta, uid)?; .None } catch { e => .Some(e.message()) }
+}
+
+struct UsageRow { label: str, count: u64 }
+
+fn usage_rows(inv: marrow.usage.Inventory, baseline: marrow.usage.Counts, delta: marrow.usage.Counts,
+    unavailable: bool = false) -> (Vec<str>, u64) {
+    let rows: Vec<UsageRow> = []
+    let unused: u64 = 0
+    let widest: u64 = 6
+    for entry in inv.entries {
+        let count = baseline.get(entry.id).saturating_add(delta.get(entry.id))
+        if count == 0 { unused += 1 }
+        else { widest = std.num.max(widest, "$count".len()) }
+        rows.push(UsageRow { label: entry.label.clone(), count })
+    }
+    rows.sort_by(|a, b| {
+        if (a.count == 0) != (b.count == 0) { if a.count == 0 { .Less } else { .Greater } }
+        else if a.count != b.count { b.count.cmp(a.count) }
+        else { std.text.cmp(a.label, b.label) }
+    })
+    let source: Vec<str> = []
+    source.push("Never used ($unused)")
+    for i in 0..rows.len() + 1 {
+        if i == unused {
+            source.push("")
+            source.push("Used (${rows.len() - unused})")
+        }
+        if i == rows.len() { break }
+        let row = rows[i]
+        let count = "${row.count}"
+        let out = std.bytes.Bytes.with_capacity(widest + 2 + row.label.len())
+        for _ in count.len()..widest { out.push_byte(' ') }
+        out.push_str(count)
+        out.push_str("  ")
+        out.push_str(row.label)
+        source.push(out.into_str() ?? "")
+    }
+    if unavailable { source.push(""); source.push("Saved counts unavailable; showing this session only.") }
+    (move source, unused + 2)
+}
+
+fn Session.usage_load_pending(s: Session) -> bool {
+    s.usage.baseline.is_none() && !s.usage.busy && s.usage.uid.is_some() && s.navigation.root.is_some() &&
+        s.reports.open is .Some(report) && report.kind is .Usage(_)
+}
+
+fn Session.open_usage(mut s: Session) {
+    if s.usage.baseline.is_none() && s.usage.uid.is_some() && s.navigation.root.is_some() {
+        s.reports.open = .Some(Report { kind: .Usage(0), source: ["Reading saved usage counts…"] })
+    } else { s.display_usage() }
+}
+
+fn Session.display_usage(mut s: Session) {
+    let inv = marrow.usage.inventory()
+    let empty = marrow.usage.Counts.new()
+    let (source, used) = if s.usage.baseline is .Some(.Ok(saved)) {
+        move usage_rows(inv, saved, s.usage.delta)
+    } else { move usage_rows(inv, empty, s.usage.delta, s.usage.baseline.is_some()) }
+    s.reports.open = .Some(Report { kind: .Usage(used), source: move source })
+}

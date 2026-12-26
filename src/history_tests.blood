@@ -137,6 +137,12 @@ test "history persists a fork privately and restores only matching bytes and pat
         std.sys.write_text(doc, saved_text)?
         h.mark_saved()
         h.persist(state, doc, std.sys.Fs.read_text(doc)?)?
+        let .Some(stale) = move startup_replay(state, doc, "unrelated")? else { assert false; return }
+        assert StartupReplay.accept(move stale, std.crypto.sha256("unrelated"))?.is_none()
+        let .Some(candidate) = move startup_replay(state, doc, saved_text)? else { assert false; return }
+        let .Some(accepted) = move StartupReplay.accept(move candidate, std.crypto.sha256(saved_text))? else { assert false; return }
+        assert landing(accepted.undo(saved_text)?, "old\r\n", 0)
+        assert accepted.redo_branches() == [1u64, 2u64]
         let path = state_file(state, doc)
         let (_, store) = state_dirs(state)
         assert std.sys.Fs.stat(store)?.mode & 0o777u16 == 0o700u16

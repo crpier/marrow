@@ -1,0 +1,89 @@
+namespace marrow.editing
+
+priv fn edit_keys(mut e: Editor, keys: str) {
+    for key in keys.chars() { assert e.handle(.Text(std.text.from_scalar(key))) }
+}
+
+test "blank rows preserve CRLF and registers; a counted dot is one Normal edit" {
+    let source = "indented\r\nnext"
+    let e = Editor.new(source.clone())
+    edit_keys(mut e, "\"ayy2] ")
+    let opened = "indented\r\n\r\n\r\nnext"
+    assert e.text() == opened && e.mode() == .Normal && e.cursor() == 10 && e.current_revision() == 1
+    edit_keys(mut e, "j3.")
+    assert e.text() == "indented\r\n\r\n\r\n\r\n\r\n\r\nnext" && e.current_revision() == 2
+    edit_keys(mut e, "u")
+    assert e.text() == opened && e.cursor() == 12
+    edit_keys(mut e, "u[ ")
+    assert e.text() == "\r\nindented\r\nnext" && e.cursor() == 0 && e.is_dirty()
+    for slot in ["\"", "a"] {
+        let .Some(value) = e.register(slot) else { assert false; return }
+        assert value.text() == "indented\n" && value.kind() == .Linewise
+    }
+    edit_keys(mut e, "u")
+    assert e.text() == source && !e.is_dirty()
+}
+
+test "shifting the current undo transaction uses the changed rows, not the caret or a yank" {
+    let e = Editor.new("first\r\nlast")
+    edit_keys(mut e, "iintro")
+    assert e.handle(.Enter)
+    edit_keys(mut e, "second")
+    assert e.handle(.Enter)
+    assert e.handle(.Escape)
+    edit_keys(mut e, "Gyy2>p")
+    assert e.text() == "  intro\r\n  second\r\nfirst\r\nlast" && e.cursor() == 0
+    edit_keys(mut e, "G<p")
+    assert e.text() == "intro\r\nsecond\r\nfirst\r\nlast"
+    let .Some(value) = e.register("\"") else { assert false; return }
+    assert value.text() == "last\n" && value.kind() == .Linewise
+    edit_keys(mut e, "u")
+    assert e.text() == "  intro\r\n  second\r\nfirst\r\nlast"
+    edit_keys(mut e, "uG>p")
+    assert e.text() == "  intro\r\n  second\r\nfirst\r\nlast"
+}
+
+test "blank rows work on empty and final lines without retaining a canceled count" {
+    let e = Editor.new("root\r\n")
+    edit_keys(mut e, "G3[")
+    assert e.handle(.Cancel) && e.pending().is_empty()
+    edit_keys(mut e, "] ")
+    assert e.text() == "root\r\n\r\n" && e.cursor() == 8
+    edit_keys(mut e, ".")
+    assert e.text() == "root\r\n\r\n\r\n" && e.cursor() == 10
+    edit_keys(mut e, "10001[ ")
+    assert e.text() == "root\r\n\r\n\r\n" && e.pending().is_empty() && e.mode() == .Normal
+    let empty = Editor.new("")
+    edit_keys(mut empty, "[ ")
+    assert empty.text() == "\n" && empty.cursor() == 0
+    edit_keys(mut empty, "u] ")
+    assert empty.text() == "\n" && empty.cursor() == 1
+}
+
+test "last-change shifts handle Unicode appends without crossing a separator" {
+    for suffix in ["é", "é", "👩‍💻"] {
+        for rest in ["", "\nnext", "\r\nnext"] {
+            let original = "1é$rest"
+            let e = Editor.new(original.clone())
+            edit_keys(mut e, "A$suffix")
+            assert e.handle(.Escape)
+            if !rest.is_empty() { edit_keys(mut e, "G") }
+            edit_keys(mut e, ">p")
+            assert e.text() == "  1é$suffix$rest"
+            edit_keys(mut e, "u")
+            assert e.text() == "1é$suffix$rest"
+            edit_keys(mut e, "u")
+            assert e.text() == original && !e.is_dirty()
+        }
+    }
+}
+
+test "a shift with no current edit leaves the caret, history and repeat recipe alone" {
+    let e = Editor.new("head\r\ntail")
+    edit_keys(mut e, "A!")
+    assert e.handle(.Escape)
+    edit_keys(mut e, "uGyy>p<p")
+    assert e.text() == "head\r\ntail" && e.cursor() == 6 && e.current_revision() == 0 && !e.is_dirty()
+    edit_keys(mut e, ".")
+    assert e.text() == "head\r\ntail!" && e.current_revision() != 0
+}

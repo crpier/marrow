@@ -1,0 +1,157 @@
+namespace marrow.usage
+
+// A binding is a fixed context and up to eight normalized tokens. Operands
+// are represented by dedicated tokens, never by their value. No text is
+// constructed on the input path. Labels (not ordinals) are the disk ABI.
+const ESC: u8 = 128
+const ENTER: u8 = 129
+const TAB: u8 = 130
+const BS: u8 = 131
+const DEL: u8 = 132
+const LEFT: u8 = 133
+const RIGHT: u8 = 134
+const UP: u8 = 135
+const DOWN: u8 = 136
+const HOME: u8 = 137
+const END: u8 = 138
+const PAGE_UP: u8 = 139
+const PAGE_DOWN: u8 = 140
+const CHAR: u8 = 141
+const SLOT: u8 = 142
+const APPEND: u8 = 143
+const PAIR: u8 = 144
+const MARK: u8 = 145
+const CTRL_SPACE: u8 = 146
+const CTRL_SLASH: u8 = 147
+const CTRL_UNDERSCORE: u8 = 148
+const CTRL_CARET: u8 = 149
+const CTRL_BACKSLASH: u8 = 150
+const CTRL_SIX: u8 = 151
+const CTRL_FOUR: u8 = 152
+const CTRL_BASE: u8 = 160
+
+@derive(Copy, Eq, Hash)
+enum Context { Ex, Document, Prompt, Search, QuickfixSearch, Picker, GrepDraft,
+    Usage, CompletionOpen, CompletionDocs, Completion, Import, Path, Call, CallNext, CallExit,
+    History, Terminal, Quickfix, Bookmark, Registers, Keymaps, Explorer, Pi }
+
+@derive(Copy, Eq, Hash)
+struct Binding { context: Context, mode: u8 = 0, keys: u64 }
+
+fn Context.name(c: Context) -> str {
+    match c {
+        .Ex | .Document => "", .Prompt => "Prompt", .Search => "Search", .QuickfixSearch => "Quickfix search",
+        .Picker => "Picker", .GrepDraft => "Grep draft", .Usage => "Usage", .History => "History",
+        .CompletionOpen => "Completion open", .CompletionDocs => "Completion docs", .Completion => "Completion accept",
+        .Import => "Import accept", .Path => "Path accept", .Call => "Call accept", .CallNext => "Call next argument",
+        .CallExit => "Call exit", .Terminal => "Terminal", .Quickfix => "Quickfix", .Bookmark => "Bookmark",
+        .Registers => "Registers", .Keymaps => "Keymaps", .Explorer => "Explorer", .Pi => "Pi",
+    }
+}
+
+fn ctrl(c: u8) -> u8 { CTRL_BASE + (c - 'a') }
+fn append(keys: u64, token: u8) -> u64 { (keys << 8) | token.to_u64() }
+
+fn chord(text: str) -> u64 {
+    assert text.len() <= 8
+    let keys = 0u64
+    for i in 0..text.len() { keys = append(keys, text.byte(i)) }
+    keys
+}
+
+// Called only at a recognition site. This converts the decoded alias, not
+// a terminal event's text payload, and is never called for typed operands.
+fn event_token(code: u32, mods: u8) -> u8 {
+    if mods == terminal.MOD_CTRL {
+        if code >= 'a' && code <= 'z' { return marrow.usage.ctrl(code.to_u8()) }
+        return match code {
+            '/' => marrow.usage.CTRL_SLASH, '_' => marrow.usage.CTRL_UNDERSCORE, '6' => marrow.usage.CTRL_SIX,
+            '^' => marrow.usage.CTRL_CARET, '\\' => marrow.usage.CTRL_BACKSLASH, _ => 0,
+        }
+    }
+    if mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER) != 0 { return 0 }
+    match code {
+        k if k >= ' ' && k < 127 => k.to_u8(),
+        k if k == terminal.KEY_ESCAPE => marrow.usage.ESC, k if k == terminal.KEY_ENTER => marrow.usage.ENTER,
+        k if k == terminal.KEY_TAB => marrow.usage.TAB, k if k == terminal.KEY_BACKSPACE => marrow.usage.BS, k if k == terminal.KEY_DELETE => marrow.usage.DEL,
+        k if k == terminal.KEY_LEFT => marrow.usage.LEFT, k if k == terminal.KEY_RIGHT => marrow.usage.RIGHT,
+        k if k == terminal.KEY_UP => marrow.usage.UP, k if k == terminal.KEY_DOWN => marrow.usage.DOWN,
+        k if k == terminal.KEY_HOME => marrow.usage.HOME, k if k == terminal.KEY_END => marrow.usage.END,
+        k if k == terminal.KEY_PAGE_UP => marrow.usage.PAGE_UP, k if k == terminal.KEY_PAGE_DOWN => marrow.usage.PAGE_DOWN,
+        _ => 0,
+    }
+}
+
+fn Binding.label(b: Binding) -> str {
+    if b.context == .Ex {
+        let name = EX[b.keys - 1]
+        if name == "#address" { return ":{line}" }
+        if name == "#substitute" { return ":s" }
+        return ":$name"
+    }
+    let out = std.bytes.Bytes.new()
+    let context = b.context.name()
+    if !context.is_empty() { out.push_str(context); out.push_byte(' ') }
+    if b.mode == 'n' { out.push_str("Normal ") }
+    else if b.mode == 'i' { out.push_str("Insert ") }
+    else if b.mode == 'v' { out.push_str("Visual ") }
+    else if b.mode == 't' { out.push_str("Input ") }
+    for i in 0..8 {
+        let token = ((b.keys >> ((7 - i) * 8)) & 255).to_u8()
+        if token == 0 { continue }
+        if token >= CTRL_BASE && token < CTRL_BASE + 26u8 {
+            out.push_str("<C-")
+            out.push_byte(token - CTRL_BASE + 'a')
+            out.push_byte('>')
+        } else if token > ' ' && token < 127 { out.push_byte(token) }
+        else { out.push_str(token_name(token)) }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn token_name(token: u8) -> str {
+    match token {
+        ' ' => "<Space>", ESC => "<Esc>", ENTER => "<Enter>", TAB => "<Tab>", BS => "<BS>", DEL => "<Del>",
+        LEFT => "<Left>", RIGHT => "<Right>", UP => "<Up>", DOWN => "<Down>", HOME => "<Home>", END => "<End>",
+        PAGE_UP => "<PageUp>", PAGE_DOWN => "<PageDown>", CHAR => "{char}", SLOT => "{slot}", APPEND => "{append}",
+        PAIR => "{pair}", MARK => "{mark}", CTRL_SPACE => "<C-Space>", CTRL_SLASH => "<C-/>",
+        CTRL_UNDERSCORE => "<C-_>", CTRL_CARET => "<C-^>", CTRL_BACKSLASH => "<C-\\>", CTRL_SIX => "<C-6>", CTRL_FOUR => "<C-4>", _ => "",
+    }
+}
+
+struct Counts { priv values: Map<Binding, u64> = Map.new() }
+
+fn Counts.new() -> Counts { Counts {} }
+
+fn Counts.get(c: Counts, id: Binding) -> u64 { c.values.lookup(id) ?? 0 }
+fn Counts.empty(c: Counts) -> bool { c.values.is_empty() }
+fn Counts.add(mut c: Counts, id: Binding, count: u64 = 1) {
+    if id.keys == 0 || count == 0 { return }
+    c.values.insert(id, c.get(id).saturating_add(count))
+}
+fn Counts.hit(mut c: Counts, context: Context, keys: u64, mode: u8 = 0) {
+    c.add(Binding { context, mode, keys })
+}
+fn Counts.merge(mut c: Counts, delta: Counts) {
+    for id in delta.values.keys() { c.add(id, delta.get(id)) }
+}
+
+// Only names with handlers in this frontend. Look up a parsed command name
+// after dispatch recognizes it; the lookup returns an ordinal, not the draft.
+const EX: [str; 119] = ["#address", "#substitute", "bd", "bd!", "bdelete", "bdelete!", "bn", "bnext", "bp", "bprevious",
+    "buffers", "clo", "close", "close!", "compare", "copy", "copyfile", "copypath", "e", "e!",
+    "edit", "edit!", "enew", "explore", "exploreleft", "files", "gitdiff", "gitdiffall", "gitdiffrefresh", "health",
+    "hide", "history", "jumps", "messages", "nearback", "new", "noh", "nohlsearch", "on", "only",
+    "only!", "paste", "pi", "piabort", "piagents", "piask", "piclose", "piclose!", "pimain", "pinew",
+    "piprompt", "piqueue", "pireopen", "pireply", "piresolve", "pireview", "pisession", "pisessions", "pistash", "pithread",
+    "project", "project!", "putcut", "q", "q!", "qa", "qa!", "qall", "qall!", "qnewer",
+    "qolder", "qswap", "quit", "quit!", "recreate", "reg", "registers", "renamereview", "render", "retrycut",
+    "sp", "split", "stop", "tabclose", "tabedit", "tabnew", "term", "terminal", "usage", "vnew",
+    "vs", "vsplit", "w", "wa", "wall", "wq", "write", "x", "xit", "pirecover", "restart", "copylink", "blame", "gitblame", "Git blame",
+    "pifind", "pitools", "pithinkingview", "pimodel", "pimodelnext", "pithinking", "pithinkingnext", "piname", "picompact", "picommands", "pihistory",
+    "diffbase", "diffours", "difftheirs"]
+
+fn ex(name: str) -> Option<Binding> {
+    for i in 0..EX.len { if EX[i] == name { return .Some(Binding { context: .Ex, keys: i + 1 }) } }
+    .None
+}

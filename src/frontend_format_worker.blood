@@ -1,0 +1,144 @@
+namespace marrow.frontend
+
+fn format_worker(work: std.sync.Channel<FormatWork>, replies: std.sync.Channel<FormatReply>, cancel: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock }
+{
+    if move work.try_recv() is .Ok(job) { let _ = replies.try_send(FormatReply { result: try job.run(cancel) }) }
+}
+
+priv fn FormatOrigin.changed_directory(origin: FormatOrigin) -> marrow.format.Error {
+    marrow.format.Error { message: if origin.tool == .Rustfmt { "Rust file directory changed" } else { "File directory changed" } }
+}
+
+fn FormatOrigin.check_directory(origin: FormatOrigin)
+    needs { std.sys.Fs } fails { marrow.format.Error }
+{
+    let target = origin.target
+    try { marrow.files.require_directory(target.path, target.parent)? }
+    catch { _ => fail origin.changed_directory() }
+}
+
+fn FormatOrigin.pin_directory(origin: FormatOrigin, directory: str) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { marrow.format.Error }
+{
+    try {
+        let dir = marrow.files.open_plain_dir(directory)?
+        errdefer std.os.DirFd.close_quiet(move dir)
+        if origin.target.parent.is_none() || marrow.files.dir_id(dir)? != origin.target.parent { fail origin.changed_directory() }
+        move dir
+    } catch { std.os.Errno { .. } => fail origin.changed_directory(), _ => ? }
+}
+
+fn require_format_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { marrow.format.Error } {
+    trusted_path_tool(name) ?? fail marrow.format.Error { message: "$name not found · :health $name" }
+}
+
+priv fn FormatWork.run(job: FormatWork, cancel: std.sync.Atomic<bool>) -> Option<marrow.format.Change>
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock } fails { marrow.format.Error }
+{
+    let origin = job.origin
+    let _ = origin.budget.remaining(cancel)?
+    if job.text.contains("\0") { fail marrow.format.Error { message: "Buffer contains NUL bytes" } }
+    let program = require_format_tool(origin.tool.program())?
+    let directory = std.path.parent_in(std.path.host_flavor(), origin.target.path) ?? {
+        fail marrow.format.Error { message: "Cannot locate the file directory" }
+    }
+    // Use the directory captured at open, not whatever now occupies its
+    // pathname. Hold the pin through the pipeline, and check the pathname
+    // before every child (in particular, stdin-filename is still absolute).
+    let dir = origin.pin_directory(directory)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cwd = if std.os.linux() { "/proc/self/fd/${dir.borrow().raw_fd()}" } else { directory.clone() }
+    let run = FormatRun { origin: origin.clone(), cwd: move cwd }
+    let output = match origin.tool {
+        .Rustfmt => run.rustfmt(cancel, program, directory, job.text)?,
+        .Ruff => run.ruff(cancel, program, job.text)?,
+        .Prettier => run.source(cancel, program, "prettier", ["--stdin-filepath", origin.target.path.clone()], job.text)?,
+    }
+    let change = marrow.format.plan(job.text, output, job.newline, origin.caret.cursor)?
+    origin.check_directory()?
+    let _ = origin.budget.remaining(cancel)?
+    move change
+}
+
+priv struct FormatRun { origin: FormatOrigin, cwd: str }
+
+priv fn FormatRun.exchange(run: FormatRun, cancel: std.sync.Atomic<bool>, program: str, label: str,
+    move args: Vec<str>, input: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.format.Error }
+{
+    let _ = run.origin.budget.remaining(cancel)?
+    let cmd = format_command(program, run.cwd, move args, run.origin.tool)
+    run.origin.check_directory()?
+    run.origin.budget.exchange(cancel, move cmd, label, input)?
+}
+
+priv fn FormatRun.source(run: FormatRun, cancel: std.sync.Atomic<bool>, program: str, label: str,
+    move args: Vec<str>, input: str, may_remove_source: bool = false) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.format.Error }
+{
+    let output = run.exchange(cancel, program, label, move args, input)?
+    marrow.format.validate_output(label, input, output, may_remove_source)?
+    move output
+}
+
+priv fn FormatRun.rustfmt(run: FormatRun, cancel: std.sync.Atomic<bool>, program: str, directory: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock } fails { marrow.format.Error }
+{
+    let budget = run.origin.budget
+    let edition = if move marrow.format.nearest_manifest(directory, budget, cancel)? is .Some(manifest) {
+        let cargo = require_format_tool("cargo")?
+        let metadata = run.exchange(cancel, cargo, "cargo metadata", ["metadata", "--offline", "--locked", "--no-deps",
+            "--format-version", "1", "--manifest-path", manifest.clone()], "")?
+        let _ = budget.remaining(cancel)?
+        marrow.format.package_edition(metadata, manifest)?
+    } else { "2021" }
+    run.source(cancel, program, "rustfmt", ["--emit", "stdout", "--edition", move edition], input)?
+}
+
+priv fn ruff_stdin(move args: Vec<str>, path: str) -> Vec<str> {
+    args.push("--no-cache")
+    args.push("--stdin-filename")
+    args.push(path.clone())
+    args.push("-")
+    move args
+}
+
+priv fn FormatRun.ruff(run: FormatRun, cancel: std.sync.Atomic<bool>, program: str, input: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.format.Error }
+{
+    let path = run.origin.target.path
+    let fixes: Vec<str> = ["check", "--fix", "--no-unsafe-fixes", "--exit-zero"]
+    let fixed = run.source(cancel, program, "Ruff safe fixes", ruff_stdin(fixes.clone(), path), input, true)?
+    fixes.push("--select=I001")
+    let sorted = run.source(cancel, program, "Ruff import sort", ruff_stdin(move fixes, path), fixed)?
+    run.source(cancel, program, "Ruff format", ruff_stdin(["format"], path), sorted)?
+}
+
+fn format_command(program: str, directory: str, move args: Vec<str>, tool: marrow.format.Tool) -> std.sys.Command
+    needs { std.sys.Env }
+{
+    let cmd = std.sys.command(program)
+    cmd.cwd = directory.clone()
+    cmd.args = move args
+    let paths = HealthPaths.parse(std.sys.Env.var("PATH") ?? "")
+    let path = ""
+    for dir in paths.dirs {
+        if !path.is_empty() { path.push(":") }
+        path.push(dir)
+    }
+    let env: Vec<str> = ["PATH=$path"]
+    for name in ["HOME", "LANG", "LC_ALL"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    if tool == .Rustfmt {
+        // rustfmt and cargo may be rustup proxies. Keep installed toolchain
+        // discovery, but prevent implicit acquisition and Cargo network access.
+        env.push("RUSTUP_AUTO_INSTALL=0")
+        env.push("CARGO_NET_OFFLINE=true")
+        for name in ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+            if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+        }
+    } else if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(config) { env.push("XDG_CONFIG_HOME=$config") }
+    cmd.env = .Some(move env)
+    move cmd
+}

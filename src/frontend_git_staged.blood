@@ -1,7 +1,7 @@
 namespace marrow.frontend
 
 struct StagedProjection { editor: marrow.editing.Editor, rows: StagedRows }
-struct StagedRows { kinds: Vec<u8>, hunks: Vec<u64>, replacement: bool }
+struct StagedRows { kinds: Vec<u8>, hunks: Vec<u64>, replacement: bool, inspection: Option<marrow.git.Inspection> = .None }
 
 fn staged_projection(move patch: marrow.git.StagedPatch) -> StagedProjection {
     let marrow.git.StagedPatch { text, kinds, hunks, replacement } = move patch
@@ -10,10 +10,10 @@ fn staged_projection(move patch: marrow.git.StagedPatch) -> StagedProjection {
 
 struct StagedScan { stamp: marrow.git.StagedStamp, paths: Vec<marrow.git.ReviewPath>, patch: Option<StagedProjection> }
 
-fn scan_staged(start: str, root: str, current: str) -> StagedScan
+fn scan_staged(start: str, root: str, current: str, revision: str) -> StagedScan
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.git.Error }
 {
-    let marrow.git.StagedPaths { stamp, paths, patch } = marrow.git.staged_paths(start, root, current)?
+    let marrow.git.StagedPaths { stamp, paths, patch } = marrow.git.staged_paths(start, root, current, revision)?
     StagedScan { stamp: move stamp, paths: move paths,
         patch: if move patch is .Some(p) { .Some(staged_projection(move p)) } else { .None } }
 }
@@ -30,6 +30,9 @@ fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Re
     }
     try { scan.stamp.validate()? } catch { err => { s.staged_error(err, now); return } }
     let path = ""
+    let historical = scan.stamp.historical.is_some()
+    let refreshed = if !scan.stamp.range.is_empty() { "Refreshed Range changes" }
+        else if historical { "Refreshed Commit changes" } else { "Refreshed Staged changes" }
     let list = DiffList { paths: move scan.paths, visible: request.options.show_list, staged: .Some(move scan.stamp) }
     if request.refresh {
         let .Some(i) = s.active_diff() else { return }
@@ -44,16 +47,17 @@ fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Re
         }
         if move scan.patch is .Some(patch) {
             s.publish_staged(move path, request.options, move list, move patch, true, true, now)
-            s.notify("Refreshed Staged changes", now)
+            s.recall_notice(refreshed, now)
         } else {
             s.diff.views[i].list = .Some(move list)
             s.diff.views[i].staged_outdated = !path.is_empty()
-            s.notify(if path.is_empty() { "Refreshed Staged changes" } else { "Current file is no longer in Staged changes · snapshot" }, now)
+            s.notify(if path.is_empty() { refreshed } else if historical { "Current file is no longer in range · snapshot" }
+                else { "Current file is no longer in Staged changes · snapshot" }, now)
         }
     } else if list.paths.is_empty() {
         s.publish_staged("", request.options, move list, staged_projection(marrow.git.StagedPatch { text: "", kinds: [], hunks: [] }),
             false, false, now)
-        s.notify("No staged text changes", now)
+        s.recall_notice(if historical { "No text changes in commit" } else { "No staged text changes" }, now)
     } else {
         if s.active_diff() is .Some(i) { list.select_path(s.diff.views[i].path) }
         else if s.buffers.get(s.active.id) is .Some(b) { list.select_path(b.path()) }
@@ -76,10 +80,11 @@ fn Session.queue_staged_open(mut s: Session, move path: str, options: DiffOption
 {
     s.begin_diff_load()
     let request = StagedRequest { origin: s.picker_origin(), epoch: s.diff.epoch, options, switching }
+    let historical = stamp.historical.is_some()
     s.diff.queued = .Some(.OpenStaged { request, path, stamp })
     // Switching keeps the currently shown list intact until validation.
     s.diff.initial = move initial
-    s.notify("Opening staged Git diff…", now)
+    s.notify(if historical { "Opening commit diff…" } else { "Opening staged Git diff…" }, now)
 }
 
 fn Session.finish_staged_open(mut s: Session, request: StagedRequest, move path: str, stamp: marrow.git.StagedStamp,
@@ -106,10 +111,17 @@ fn Session.publish_staged(mut s: Session, move path: str, options: DiffOptions, 
 {
     let .Some(stamp) = list.staged else { return }
     let root = stamp.root.clone()
+    s.publish_snapshot(move root, move path, options, .Some(move list), move patch, switching, retain_position, now)
+}
+
+fn Session.publish_snapshot(mut s: Session, move root: str, move path: str, options: DiffOptions, move list: Option<DiffList>,
+    move patch: StagedProjection, switching: bool, retain_position: bool, now: u64) needs { std.sys.Fs }
+{
     let current = s.active_diff()
     if switching && current.is_none() { return }
     let prefix = repo_prefix(root)
     let name = if path.starts_with(prefix) { safe_inspection_text(path[prefix.len()..path.len()], false) }
+        else if list is .Some(paths) && paths.staged is .Some(stamp) && stamp.historical.is_some() { "Commit changes" }
         else { "Staged changes" }
     let label = "Git diff · $name [-]"
     let position = marrow.windows.Position {}
@@ -132,11 +144,13 @@ fn Session.publish_staged(mut s: Session, move path: str, options: DiffOptions, 
     if switching && current is .Some(i) {
         let old = s.diff.views[i].id
         s.workspace.review_visit(visit, false)
-        s.workspace.forget_review_item(old)
-        s.release_buffer(old, false)
+        if s.diff.views[i].staged_rows.is_some() {
+            s.workspace.forget_review_item(old)
+            s.release_buffer(old, false)
+        }
         s.diff.views[i].id = id
         s.diff.views[i].path = move path
-        s.diff.views[i].list = .Some(move list)
+        s.diff.views[i].list = move list
         s.diff.views[i].staged_rows = .Some(move rows)
         s.diff.views[i].staged_outdated = false
     } else {
@@ -153,15 +167,17 @@ fn Session.publish_staged(mut s: Session, move path: str, options: DiffOptions, 
             .Some(previous)
         }
         s.diff.views.push(DiffView { pane: s.workspace.active().id, id, path: move path, root: move root,
-            layout: options.layout, return_tab, list: .Some(move list), staged_rows: .Some(move rows) })
+            layout: options.layout, return_tab, list: move list, staged_rows: .Some(move rows) })
     }
     s.workspace.own_review()
     s.activate_document()
     s.notify("", now)
+    s.finish_review_visit(now)
+    if options.explore { s.scan_review_visits(.None, now) }
 }
 
 fn Session.staged_error(mut s: Session, error: marrow.git.Error, now: u64) {
-    s.notify("Staged diff: ${safe_inspection_text(error.message, false)}", now)
+    s.report_notice("Git review: ${safe_inspection_text(error.message, false)}", "Git review failed · :health git", now)
 }
 
 fn Session.staged_active(s: Session) -> bool {
@@ -171,11 +187,10 @@ fn Session.staged_active(s: Session) -> bool {
 fn Session.staged_working_file(mut s: Session, now: u64) {
     let .Some(i) = s.active_diff() else { return }
     let v = s.diff.views[i]
-    if v.path.is_empty() { s.notify("No working file for this comparison", now); return }
-    if !s.workspace.can_add_tab() { s.notify("No more tabs can be opened", now); return }
-    let .Some(list) = v.list else { return }
-    let .Some(stamp) = list.staged else { return }
-    let marker = stamp.marker
+    if v.path.is_empty() { s.recall_notice("No working file for this comparison", now); return }
+    if !s.workspace.can_add_tab() { s.recall_notice("No more tabs can be opened", now); return }
+    let marker = if v.staged_rows is .Some(rows) && rows.inspection is .Some(info) { info.marker }
+        else if v.list is .Some(list) && list.staged is .Some(stamp) { stamp.marker } else { return }
     let path = v.path.clone()
     let root = v.root.clone()
     let existing = s.buffers.by_path(path)
@@ -208,12 +223,12 @@ fn Session.finish_staged_working(mut s: Session, target: WorkingTarget, move res
     if target.origin != s.picker_origin() { return }
     let read = match move result {
         .Ok(read) => move read,
-        .Err(_) => { s.notify("No safe existing working file", now); return },
+        .Err(_) => { s.recall_notice("No safe existing working file", now); return },
     }
     try {
         if marrow.git.staged_working_stamp(target.root, target.path, target.marker)? != read.observed ||
             s.buffers.by_path(target.path) != target.existing { fail marrow.git.Error { message: "Working file changed" } }
-    } catch { marrow.git.Error { .. } => { s.notify("No safe existing working file", now); return } }
+    } catch { marrow.git.Error { .. } => { s.recall_notice("No safe existing working file", now); return } }
     let id = if target.existing is .Some(id) { id }
         else if move read.prepared is .Some(prepared) { s.buffers.insert_review(move prepared) }
         else { return }
@@ -223,7 +238,7 @@ fn Session.finish_staged_working(mut s: Session, target: WorkingTarget, move res
         }
     } catch { marrow.git.Error { .. } => {
         if target.existing.is_none() { s.release_buffer(id, false) }
-        s.notify("Working file changed", now)
+        s.recall_notice("Working file changed", now)
         return
     } }
     s.prepare_workspace()
@@ -250,7 +265,7 @@ fn Session.jump_staged_hunk(mut s: Session, back: bool, count: u64, now: u64) ->
         let before = if back { rows.hunks[mid] < row } else { rows.hunks[mid] <= row }
         if before { lo = mid + 1 } else { hi = mid }
     }
-    if (back && lo == 0) || (!back && lo == rows.hunks.len()) { s.notify("No further staged hunk", now); return true }
+    if (back && lo == 0) || (!back && lo == rows.hunks.len()) { s.recall_notice("No further staged hunk", now); return true }
     let at = if back { lo.saturating_sub(count) } else { std.num.min(lo.saturating_add(count.saturating_sub(1)), rows.hunks.len() - 1) }
     if source.line(rows.hunks[at]) is .Some(line) {
         let _ = s.buffers.jump_to(s.active.id, line.start)
@@ -260,15 +275,29 @@ fn Session.jump_staged_hunk(mut s: Session, back: bool, count: u64, now: u64) ->
     true
 }
 
-fn paint_staged_header(mut grid: terminal.Grid, area: marrow.layout.Area, split: bool, outdated: bool, theme: marrow.theme.Theme) {
+fn paint_staged_header(mut grid: terminal.Grid, area: marrow.layout.Area, split: bool, outdated: bool, theme: marrow.theme.Theme,
+    list: Option<DiffList>, inspection: Option<marrow.git.Inspection>) {
     if area.height == 0 || area.width == 0 { return }
     let ink = marrow.view.style(theme.status_foreground, theme.status_background)
     terminal.clear_rect(mut grid, terminal.rect(area.x, area.y, area.width, 1), ink)
-    let title = if outdated { " HEAD → Index (read-only) · snapshot" } else { " HEAD → Index (read-only)" }
+    let historical = ""
+    if list is .Some(rows) && rows.staged is .Some(stamp) && stamp.historical is .Some(id) {
+        historical = if !stamp.range.is_empty() && stamp.commit is .Some(base) { "${base[0..8]} → ${id[0..8]}" }
+            else { "Commit ${id[0..8]}" }
+    }
+    let title = if inspection is .Some(info) {
+        let side = match info.stage { 1 => "Base", 2 => "Ours", _ => "Theirs" }
+        let absent = if info.absent { " (absent)" } else { "" }
+        if info.stage == 0 { " Deleted · Index (read-only)" } else { " Conflict: $side$absent · Working snapshot (read-only)" }
+    } else if !historical.is_empty() && outdated { " Previous range (read-only) · snapshot" }
+        else if !historical.is_empty() { " $historical (read-only)" }
+        else if outdated { " HEAD → Index (read-only) · snapshot" } else { " HEAD → Index (read-only)" }
     let label_split = split && area.width >= 54
     let width = if label_split { area.width / 2 } else { area.width }
     let _ = terminal.put_str_clipped(mut grid, area.x, area.y, width, title, ink)
     if label_split {
-        let _ = terminal.put_str_clipped(mut grid, area.x + width, area.y, area.width - width, "│ Index", ink)
+        let _ = terminal.put_str_clipped(mut grid, area.x + width, area.y, area.width - width,
+            if inspection is .Some(info) { if info.disk.is_none() || info.stage == 0 { "│ Working (absent)" } else { "│ Working (read-only)" } }
+            else if historical.is_empty() { "│ Index" } else { "│ Commit" }, ink)
     }
 }

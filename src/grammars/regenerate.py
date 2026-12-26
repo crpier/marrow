@@ -22,6 +22,18 @@ STOP = 65535
 USE_RANGES = 65534
 SKIP = 32768
 PINS = {
+    "python": (
+        "a451d78f25b35d503ad0dec17306f614f4c8b57283a641d7b1021b51d8cc8016",
+        "0cd75ffaf3a8d168152edd6ff2cc6beb9324cfda6ea2fbe2ecb3d8967daa27d5",
+    ),
+    "typescript": (
+        "9d4f3f60f2de7797705c28468b35c81058f579a2102d22a321dd334fdb3c0194",
+        "e9726b55978ec454f2f7a605c1bcf8ae71e9789b3f56951ec1ced49db94ef464",
+    ),
+    "tsx": (
+        "71f14594a2387f5a988b65e20e7de7f6c6b2e20bf8a9b1a86a14c6e5b39df72a",
+        "7a5937715f8d30020fdae93b7e54875e67a9d212877c72a839e6b8277fa7c9a5",
+    ),
     "javascript": (
         "67209ca7ef6e1a4f74e29e48b5928455f892fe1821a3960fbcd62f4e972f7384",
         "e0640cfff2608513aaca6a5daa5597e8e1462352f859d4117566e9707b9f4936",
@@ -29,6 +41,10 @@ PINS = {
     "blood": (
         "8fec04bad88f8725e84d2ce8edf496cfd9a869546fcdfc40cfbad1eea45a3f68",
         "0e49bb442f362cd82b00f16834bcdfb291135ec7eeac88c7a9b169e882759a1b",
+    ),
+    "rust": (
+        "39f62add1722aae0d938dd832d122238755caca6161c662a3e1bfa3308131e5f",
+        "7d553d7d65d65477166bf007f59d526c1978d0dc566db0084aa3765e27847328",
     ),
 }
 JS_EXTERNALS = (
@@ -344,11 +360,15 @@ class Grammar:
         kw_head, kw_dfa = self.dfa("ts_lex_keywords") if kw else ((0, 0, 0), b"")
         external_rows = self.declared_rows("ts_external_scanner_states") if ext else 0
         external_data = b""
+        # Blood selects the external scanner by the BSTB name. Only this
+        # dispatch tag is shared; each dialect retains its own parser data.
+        if name in ("typescript", "tsx"):
+            name = "javascript"
         if name == "javascript" and tuple(self.names[k] for k in JS_EXTERNALS) != tuple(range(ext)):
             raise ValueError("no matching JavaScript scanner for external token order")
         if ext:
             if name != "javascript":
-                raise ValueError("Blood grammar must have no external tokens")
+                raise ValueError(f"{name} grammar must have no external tokens")
             external_data = (ints("H", array(self.read("ts_external_scanner_symbol_map"), ext))
                              + bytes(flatten(matrix(self.read("ts_external_scanner_states"), external_rows, ext))))
         rw_max = self.names.get("MAX_RESERVED_WORD_SET_SIZE", 0)

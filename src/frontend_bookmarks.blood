@@ -1,0 +1,370 @@
+namespace marrow.frontend
+
+@derive(Copy)
+enum BookmarkKey { Add, Slot(u64), Manage }
+
+fn bookmark_key(code: u32) -> Option<BookmarkKey> {
+    match code {
+        'm' => .Some(.Add), 'q' => .Some(.Manage),
+        'a' => .Some(.Slot(0)), 's' => .Some(.Slot(1)), 'd' => .Some(.Slot(2)), 'f' => .Some(.Slot(3)),
+        _ => .None,
+    }
+}
+
+struct BookmarkUi {
+    lists: Option<marrow.navigation.Bookmarks> = .None,
+    open: Option<BookmarkOpen> = .None,
+    ready: Option<BookmarkOpenReply> = .None,
+    terminal: Option<marrow.terminals.TerminalId> = .None,
+}
+
+struct BookmarkResolve {
+    serial: u64,
+    pin: str,
+    directory: str,
+    state: Option<str>,
+    add: Option<(str, std.sys.FileId)>,
+}
+
+struct BookmarkScope { root: str, loaded: Option<marrow.navigation.Bookmarks> = .None }
+
+fn BookmarkResolve.run(move work: BookmarkResolve) -> Result<BookmarkScope, str> needs { std.sys.Fs } {
+    let BookmarkResolve { pin, directory, state, add, .. } = move work
+    // Explorer and rendered/remote content do not silently supply a root.
+    // Walk .git markers only for an explicit bookmark request, on the worker.
+    let root = if pin.is_empty() {
+        let checkout = checkout_near(directory)
+        if checkout.is_empty() { move directory } else { move checkout }
+    } else { move pin }
+    if root.is_empty() { return .Err("No project for bookmarks; use :project PATH") }
+    if add is .Some((path, identity)) {
+        if !marrow.navigation.bookmark_contains(root, path) { return .Err("Bookmark a file inside the project") }
+        let .Ok(disk) = try marrow.files.bookmark_target(path) else { return .Err("Bookmark needs an existing local file") }
+        if disk.observed.file_id() != .Some(identity) { return .Err("Bookmark file changed on disk") }
+    }
+    let loaded: Option<marrow.navigation.Bookmarks> = if state is .Some(dir) {
+        try { .Some(marrow.navigation.Bookmarks.load(dir)?) } catch {
+            std.sys.IoError { kind, .. } => return .Err("Cannot read project bookmarks: ${kind.message()}"),
+            e => return .Err("Cannot read project bookmarks: ${bookmark_store_problem(e)}"),
+        }
+    } else { .None }
+    .Ok(BookmarkScope { root: move root, loaded: move loaded })
+}
+
+priv fn bookmark_store_problem(error: marrow.navigation.StoreError) -> str {
+    match error {
+        .InvalidRoot => "state root is not absolute", .UnsafeStorage => "state storage must be private and not a symlink",
+        .InvalidState => "invalid or unsupported state", .Limit => "state exceeds its size limit",
+    }
+}
+
+fn Session.persist_bookmarks(s: Session) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.bookmarks.lists is .Some(lists) && s.navigation.root is .Some(root) {
+        try {
+            let conflicts = lists.save(root)?
+            if conflicts != 0 {
+                std.sys.Stdio.eprintln("marrow: $conflicts bookmark project list(s) changed in another instance; kept the saved lists")
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => bookmark_warning(kind.message()),
+            e => bookmark_warning(bookmark_store_problem(e)),
+        }
+    }
+}
+
+priv fn bookmark_warning(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("marrow: project bookmarks not written: $message")
+}
+
+fn Session.begin_bookmark(mut s: Session, key: BookmarkKey, dir: str, now: u64,
+    shell: Option<(marrow.terminals.TerminalId, str)> = .None) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if shell.is_none() && (buffer.read_only() || buffer.pi_private() || buffer.explorer() || s.active_diff().is_some()) {
+        s.recall_notice("Bookmarks need a local document window", now)
+        return
+    }
+    let path = buffer.path()
+    let add: Option<(str, std.sys.FileId)> = if key is .Add {
+        let .Some(identity) = buffer.backing_identity() else { s.recall_notice("Bookmark an existing named file", now); return }
+        .Some((path.to_owned(), identity))
+    } else { .None }
+    let directory = if path.is_empty() { dir.clone() } else { std.path.parent(path) ?? "" }
+    let pin = if shell is .Some((_, root)) { root.clone() } else { s.picker.pin.clone() }
+    s.bookmarks.terminal = if shell is .Some((id, _)) { .Some(id) } else { .None }
+    let state: Option<str> = if s.bookmarks.lists.is_none() { s.navigation.root.clone() } else { .None }
+    s.begin_picker_input(now)
+    let origin = s.picker_origin()
+    s.picker.serial += 1
+    let serial = s.picker.serial
+    s.picker.launch = .Some(PickerLaunch { serial, action: .Bookmark(key), origin })
+    s.picker.work = .Some(.BookmarkScope(BookmarkResolve { serial, pin: move pin, directory: move directory,
+        state: move state, add: move add }))
+}
+
+fn Session.install_bookmark_scope(mut s: Session, serial: u64, move result: Result<BookmarkScope, str>,
+    body: marrow.layout.Area, now: u64) -> bool {
+    if !(s.picker.launch is .Some(current) && current.serial == serial && current.action is .Bookmark(_)) { return false }
+    let .Some(launch) = move s.picker.launch.take() else { return false }
+    let .Bookmark(key) = launch.action else { return false }
+    if launch.origin != s.picker_origin() { s.bookmarks.terminal = .None; s.picker.draining = true; return true }
+    let scope = match move result {
+        .Err(message) => { s.bookmarks.terminal = .None; s.picker.draining = true; s.report_notice(move message, "Bookmark scope resolution failed", now); return true },
+        .Ok(value) => move value,
+    }
+    let BookmarkScope { root, loaded } = move scope
+    if s.bookmarks.lists.is_none() { s.bookmarks.lists = .Some(loaded ?? marrow.navigation.Bookmarks.new()) }
+    match key {
+        .Add => {
+            let path = if s.buffers.get(s.active.id) is .Some(b) { b.path().to_owned() } else { return true }
+            let .Some(lists) = move s.bookmarks.lists.take() else { return true }
+            let message = match lists.add(root, path) {
+                .Added(slot) => "Bookmarked in slot $slot",
+                .Already(slot) => "Already bookmarked in slot $slot",
+                .Outside => "Bookmark a file inside the project",
+                .Full => "Project bookmark storage is full",
+            }
+            s.bookmarks.lists = .Some(move lists)
+            s.picker.draining = true
+            s.report_notice(move message, "Bookmark scope resolution failed", now)
+        },
+        .Manage => {
+            let work = s.picker.control.begin(.Bookmarks(move root), launch.origin)
+            s.picker_action(.Discover(move work), now)
+            for input in move launch.input {
+                if !s.picker.active() || s.picker.draining { break }
+                s.picker_input(move input, body, now)
+            }
+        },
+        .Slot(slot) => {
+            if s.bookmarks.lists is .Some(lists) && lists.files(root) is .Some(paths) && slot < paths.len() {
+                let request = s.bookmark_read(paths[slot])
+                s.picker.launch = .Some(move launch)
+                s.queue_bookmark_open([move request], .Current, .None)
+            } else {
+                s.bookmarks.terminal = .None
+                s.picker.draining = true
+                s.notify("No project bookmark in slot ${slot + 1}", now)
+            }
+        },
+    }
+    true
+}
+
+fn Session.bookmark_rows(s: Session, root: str) -> Vec<marrow.picker.Candidate> {
+    let .Some(lists) = s.bookmarks.lists else { return [] }
+    let .Some(paths) = lists.files(root) else { return [] }
+    let prefix = root.len() + (if root == "/" { 0 } else { 1 })
+    let rows = Vec.with_capacity<marrow.picker.Candidate>(paths.len())
+    for i in 0..paths.len() {
+        let path = paths[i]
+        let label = marrow.project.path_label(std.path.OsPath.from_str(path[prefix..path.len()]))
+        rows.push(marrow.picker.Candidate { target: .Bookmark(std.path.OsPath.from_str(path)),
+            label: move label, status: "${i + 1}" })
+    }
+    move rows
+}
+
+fn check_bookmark_rows(move rows: Vec<marrow.picker.Candidate>) -> Vec<marrow.picker.Candidate> needs { std.sys.Fs } {
+    for row in mut rows {
+        let .Bookmark(path) = row.target else { continue }
+        let current: Option<marrow.files.FollowTarget> = try { marrow.files.bookmark_target(path.to_str()?)? }
+        if current.is_none() {
+            row.anchor_missing = true
+            row.status.push(" !")
+        }
+    }
+    move rows
+}
+
+fn Session.edit_bookmark(mut s: Session, path: std.path.OsPath, edit: marrow.navigation.BookmarkEdit,
+    height: u64) fails { marrow.picker.Error } {
+    let .Some(.Bookmarks(current)) = s.picker.control.picker().source() else { fail picker_open_error("Bookmark list changed") }
+    let root = current.clone()
+    let text = try { path.to_str()? } catch { std.Malformed { .. } => fail picker_open_error("Invalid bookmark path") }
+    let .Some(lists) = move s.bookmarks.lists.take() else { fail picker_open_error("Bookmark list changed") }
+    let changed = lists.edit(root, text, edit)
+    s.bookmarks.lists = .Some(move lists)
+    if !changed { fail picker_open_error("Bookmark cannot move farther") }
+    let keep: Option<marrow.picker.Target> = if edit is .Remove { .None } else { .Some(.Bookmark(path.clone())) }
+    let rows = s.bookmark_rows(root)
+    s.picker.control.replace_bookmarks(move rows, keep, height)
+    s.clear_picker_preview()
+}
+
+struct BookmarkOpen {
+    serial: u64,
+    origin: marrow.picker_ui.Origin,
+    axis: Option<marrow.layout.Axis>,
+    picker: Option<marrow.picker_ui.Handoff>,
+}
+
+struct BookmarkRead { path: str, live: Option<FollowBuffer> }
+struct BookmarkWork { serial: u64, paths: Vec<BookmarkRead>, state: Option<str> }
+struct BookmarkLanding { disk: marrow.files.FollowTarget, live: Option<FollowBuffer>, file: Option<marrow.buffers.LspFile> }
+struct BookmarkOpenReply { serial: u64, result: Result<Vec<BookmarkLanding>, marrow.picker.Error> }
+
+fn BookmarkWork.run(move job: BookmarkWork) -> BookmarkOpenReply needs { std.sys.Fs, std.os.Libc } {
+    let BookmarkWork { serial, paths, state } = move job
+    let result: Result<Vec<BookmarkLanding>, marrow.picker.Error> = try {
+        let ready = Vec.with_capacity<BookmarkLanding>(paths.len())
+        let remaining = QUICKFIX_BATCH_BYTES
+        let undo_remaining = LSP_UNDO_BYTES
+        for request in move paths {
+            let disk = try { marrow.files.bookmark_target(request.path)? } catch { e => fail picker_open_error(e.message()) }
+            let file: Option<marrow.buffers.LspFile> = if request.live.is_some() { .None } else {
+                let limit = std.num.min(remaining, marrow.files.FOLLOW_READ_BYTES)
+                let source = try { marrow.files.checked_source(disk.canonical, disk.observed)? }
+                    catch { e => fail picker_open_error(e.message()) }
+                let text = if std.os.linux() {
+                    try { disk.read(limit)? } catch { e => fail picker_open_error(e.message()) }
+                } else { marrow.picker.bookmark_text(disk, limit)? }
+                let saved = try { source.capture(move text)? } catch { e => fail picker_open_error(e.message()) }
+                remaining -= saved.text().len()
+                let undo = marrow.history.lsp_undo_size(state, disk.canonical)
+                let use_history = undo <= undo_remaining
+                if use_history { undo_remaining -= undo }
+                .Some(marrow.buffers.prepare_lsp_file(move saved, disk.observed, if use_history { state } else { .None }))
+            }
+            ready.push(BookmarkLanding { disk: move disk, live: request.live, file: move file })
+        }
+        move ready
+    }
+    BookmarkOpenReply { serial, result: move result }
+}
+
+fn Session.bookmark_read(s: Session, path: str) -> BookmarkRead {
+    BookmarkRead { path: path.clone(), live: s.follow_loaded(path) }
+}
+
+fn Session.queue_bookmark_open(mut s: Session, move paths: Vec<BookmarkRead>, mode: marrow.picker.OpenMode,
+    move h: Option<marrow.picker_ui.Handoff>) {
+    s.picker.serial += 1
+    let serial = s.picker.serial
+    s.bookmarks.open = .Some(BookmarkOpen { serial, origin: s.picker_origin(), axis: picker_open_axis(mode), picker: move h })
+    s.picker.work = .Some(.BookmarkOpen(BookmarkWork { serial, paths: move paths, state: s.navigation.root.clone() }))
+}
+
+fn Session.open_bookmark_picker(mut s: Session, move h: marrow.picker_ui.Handoff, body: marrow.layout.Area) {
+    let checked: Result<Vec<BookmarkRead>, marrow.picker.Error> = try {
+        if !s.completion.focused || !s.picker.control.can_commit(h, s.picker_origin(), picker_rows(body, s.picker.control)) {
+            fail picker_open_error("Selection no longer visible or current")
+        }
+        let .Open(plan) = h.intent else { fail picker_open_error("Not a bookmark open") }
+        let paths = Vec.with_capacity<BookmarkRead>(plan.targets().len)
+        for row in plan.targets() {
+            let .Bookmark(path) = row else { fail picker_open_error("Bookmark list changed") }
+            let text = try { path.to_str()? } catch { std.Malformed { .. } => fail picker_open_error("Invalid bookmark path") }
+            paths.push(s.bookmark_read(text))
+        }
+        move paths
+    }
+    match move checked {
+        .Ok(paths) => {
+            let .Open(plan) = h.intent else { return }
+            let mode = plan.mode
+            s.queue_bookmark_open(move paths, mode, .Some(move h))
+        },
+        .Err(error) => {
+            if s.picker.control.finish(h, .Some(error.message.clone())) {
+                s.reports.messages.remember("Bookmark picker could not open the selection")
+            }
+        },
+    }
+}
+
+fn Session.cancel_bookmark_input(mut s: Session, now: u64) {
+    if s.picker.launch is .Some(launch) && launch.action is .Bookmark(_) {
+        s.picker.launch = .None
+        s.picker.work = .None
+        s.bookmarks.terminal = .None
+        s.picker.draining = true
+        s.recall_notice("Bookmark canceled", now)
+    }
+    s.cancel_bookmark_open(now)
+}
+
+fn Session.cancel_bookmark_open(mut s: Session, now: u64) {
+    let .Some(open) = move s.bookmarks.open.take() else { return }
+    if s.picker.work is .Some(.BookmarkOpen(_)) { s.picker.work = .None }
+    s.bookmarks.ready = .None
+    if open.picker is .Some(h) { let _ = s.picker.control.finish(h, .Some("Bookmark open canceled")) }
+    s.picker.draining = true
+    s.recall_notice("Bookmark open canceled", now)
+}
+
+fn Session.finish_bookmark_open(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { std.sys.Fs } {
+    let .Some(reply) = move s.bookmarks.ready.take() else { return false }
+    let .Some(open) = move s.bookmarks.open.take() else { return false }
+    let body = document_body(t)
+    let terminal = s.bookmarks.terminal.take()
+    let shell: Option<marrow.terminals.TerminalId> = if open.picker.is_none() { terminal } else { .None }
+    let result: Result<(), marrow.picker.Error> = try {
+        if reply.serial != open.serial || s.picker_origin() != open.origin || !s.completion.focused ||
+            t.jobs.focused() != shell || s.document_mode() != .Normal ||
+            (shell.is_some() && t.jobs.mode() != .Some(.Normal)) {
+            fail picker_open_error("Bookmark destination changed")
+        }
+        if open.picker is .Some(h) && !s.picker.control.can_commit(h, open.origin, picker_rows(body, s.picker.control)) {
+            fail picker_open_error("Bookmark selection changed or is no longer visible")
+        }
+        match move reply.result {
+            .Err(e) => fail move e,
+            .Ok(ready) => s.land_bookmarks(move ready, open.axis, body)?,
+        }
+    }
+    let problem: Option<str> = if move result is .Err(e) { .Some(move e.message) } else { .None }
+    if open.picker is .Some(h) {
+        let _ = s.picker.control.finish(h, problem.clone())
+        if !s.picker.active() {
+            s.clear_picker_preview()
+            s.picker.path_from = .None
+            s.picker.ids.clear()
+        }
+    } else { s.picker.launch = .None }
+    if move problem is .Some(message) { s.report_notice("Bookmark: $message", "Bookmark operation failed", now) }
+    else {
+        if shell.is_some() { t.show_document(.Some(s.active.id)) }
+        s.notice = ""
+        s.notice_until = 0
+    }
+    true
+}
+
+fn Session.land_bookmarks(mut s: Session, move ready: Vec<BookmarkLanding>, axis: Option<marrow.layout.Axis>,
+    body: marrow.layout.Area) needs { std.sys.Fs } fails { marrow.picker.Error } {
+    let adds = ready.any(|target| !(target.live is .Some(stamp) && s.workspace.has_item(stamp.id)))
+    if !s.workspace.fits_picker_batch(axis, adds, body) { fail picker_open_error("Not enough room for the pane layout") }
+    for target in ready {
+        let disk = target.disk
+        try { disk.check()? } catch { e => fail picker_open_error(e.message()) }
+        if s.follow_loaded(disk.canonical) != target.live { fail picker_open_error("Bookmark buffer changed during open") }
+        if target.live is .Some(stamp) {
+            let .Some(buffer) = s.buffers.get(stamp.id) else { fail picker_open_error("Bookmark buffer closed") }
+            if buffer.read_only() || buffer.pi_private() || !s.workspace.reusable(stamp.id) ||
+                buffer.backing_identity() != disk.observed.file_id() {
+                fail picker_open_error("Open bookmark buffer no longer matches the file")
+            }
+        }
+    }
+    // All reads and validation precede publication; do not touch already
+    // loaded editors, even when they are dirty or visible in another pane.
+    let warning = s.buffers.take_history_warning()
+    let ids = Vec.with_capacity<marrow.buffers.Id>(ready.len())
+    let added = Vec.new<marrow.buffers.Id>()
+    for target in move ready {
+        if target.live is .Some(stamp) { ids.push(stamp.id) }
+        else if move target.file is .Some(file) {
+            let id = s.buffers.adopt_lsp_file(move file)
+            added.push(id)
+            ids.push(id)
+        } else { assert false }
+    }
+    try { s.publish_picker_batch(ids.view_of(), .None, axis, adds, body)? } catch {
+        e => {
+            for id in added { assert s.buffers.close(id, false) == .Closed }
+            s.buffers.restore_picker_history_warning(move warning)
+            fail e
+        },
+    }
+    s.buffers.keep_picker_history_warning(move warning)
+}

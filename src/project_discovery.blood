@@ -1,0 +1,175 @@
+namespace marrow.project
+
+priv const DISCOVERY_NS: u64 = 500_000_000
+priv const MAX_ENTRIES: u64 = 4096
+const PROJECT_VISITS: u64 = 256
+priv const MAX_BASES: u64 = 32
+priv const MAX_DIRECTORY_BYTES: u64 = 4096
+
+/// A canonical worktree candidate. The marker may be a directory or a
+/// worktree pointer file; Git validates it only if the user visits it.
+@derive(Eq)
+pub struct Checkout {
+    path: str,
+    priv directory_id: std.sys.FileId,
+    priv marker_id: std.sys.FileId,
+}
+
+priv fn absolute_directory(path: str) -> bool {
+    if path.len() > MAX_DIRECTORY_BYTES { return false }
+    let raw = std.path.OsPath.from_str(path)
+    raw.is_absolute() && !raw.has_nul()
+}
+
+fn project_bases(home: str, override: Option<str>) -> Vec<str> {
+    if override is .Some(value) {
+        let bases: Vec<str> = []
+        for path in value.split(":") {
+            if !absolute_directory(path) { continue }
+            bases.push(path.clone())
+            if bases.len() == MAX_BASES { break }
+        }
+        return move bases
+    }
+    if !absolute_directory(home) { return [] }
+    [std.path.join(home, "Projects"), std.path.join(home, ".config/nvim"),
+        std.path.join(home, ".dotfiles"), std.path.join(home, "vault")]
+}
+
+priv fn checkout_at(path: str) -> Option<Checkout> needs { std.sys.Fs } {
+    try {
+        let marker = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(path, ".git")))?
+        if !(marker.kind is .Dir | .File) { return .None }
+        let directory = std.sys.Fs.lstat(path)?
+        if directory.kind != .Dir { return .None }
+        let .Some(directory_id) = directory.file_id() else { return .None }
+        let .Some(marker_id) = marker.file_id() else { return .None }
+        .Some(Checkout { path: path.clone(), directory_id, marker_id })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn Checkout.current(root: Checkout) -> bool needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(root.path)).ok()
+    resolved == .Some(root.path.clone()) && checkout_at(root.path) is .Some(now) && now == root
+}
+
+/// The selected checkout, not a discovery starting point. Never fall back to
+/// an enclosing worktree or a plain filesystem listing if this target changed.
+fn Checkout.visit_scope(root: Checkout) -> Scope needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    if !root.current() { fail vanished_project() }
+    let checkout = discover_checkout(root.path)?
+    if !(checkout is .Some(path) && path.eq_bytes(root.path)) || !root.current() { fail vanished_project() }
+    Scope { directory: root.path.clone(), checkout: move checkout, explicit: true, visit: .Some(root.clone()) }
+}
+
+fn Scope.check_visit(scope: Scope) needs { std.sys.Fs } fails { Error } {
+    if scope.visit is .Some(root) && !root.current() { fail vanished_project() }
+}
+
+priv fn vanished_project() -> Error { Error { message: "Project directory is no longer available" } }
+
+priv struct ProjectScan {
+    started: u64,
+    remaining: u64 = MAX_ENTRIES,
+    seen: Set<str> = Set.new(),
+    roots: Vec<Checkout> = [],
+}
+
+priv fn ProjectScan.expired(scan: ProjectScan) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_sub(scan.started) >= DISCOVERY_NS
+}
+
+priv fn ProjectScan.add(mut scan: ProjectScan, move root: Checkout) {
+    if scan.seen.insert(root.path.clone()) { scan.roots.push(move root) }
+}
+
+priv fn ProjectScan.ancestors(mut scan: ProjectScan, start: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !absolute_directory(start) { return }
+    // Normalize explicit aliases before walking. Recent paths are already
+    // canonical but a recorded file's containing directory may be gone.
+    let path = (try std.sys.Fs.resolve(start)).ok() ?? start.clone()
+    for _ in 0..128 {
+        if scan.expired() { break }
+        if move checkout_at(path) is .Some(root) { scan.add(move root); break }
+        let .Some(parent) = (try std.path.parent(path)).ok() else { break }
+        if parent == path { break }
+        path = move parent
+    }
+}
+
+priv fn ProjectScan.collect(mut scan: ProjectScan, path: str, depth: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if scan.remaining == 0 || scan.expired() || !absolute_directory(path) { return }
+    if move checkout_at(path) is .Some(root) { scan.add(move root); return }
+    if depth == 0 { return }
+    let dir = try { std.os.DirFd.open_dir_nofollow(path)? } catch { std.os.Errno { .. } => return }
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.with_capacity(8192)
+    while scan.remaining > 0 && !scan.expired() {
+        let entry = try { cursor.next(dir, mut buffer, 8192)? } catch { std.os.Errno { .. } => break }
+        let .Some(raw) = entry else { break }
+        scan.remaining -= 1
+        if raw.name_len == 0 || raw.name_len > 255 || !(raw.dtype is 0 | 4) { continue }
+        let bytes = buffer.view_range(raw.name_off, raw.name_off + raw.name_len)
+        if bytes[0] == '.' { continue }
+        let name = try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => continue }
+        let child = std.path.join(path, name)
+        // Never follow symlink children. On a filesystem without d_type,
+        // lstat distinguishes actual directories from links and other entries.
+        if raw.dtype == 0 && !((try std.sys.Fs.lstat(child)) is .Ok(st) && st.kind == .Dir) { continue }
+        scan.collect(child, depth - 1)
+    }
+}
+
+/// Launch checkout first, then recent visits, then sorted results from a
+/// bounded two-level scan of the bases. No processes, network, or Git config.
+fn find_projects(launch: str, recent: [str], bases: [str]) -> Vec<Checkout>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let scan = ProjectScan { started: std.sys.Clock.now() }
+    scan.ancestors(launch)
+    for i in 0..std.num.min(recent.len, PROJECT_VISITS) {
+        if scan.expired() { break }
+        if (try std.path.parent(recent[i])).ok() is .Some(parent) { scan.ancestors(parent) }
+    }
+    let rows = std.mem.replace(mut scan.roots, Vec.new<Checkout>())
+    for base in bases {
+        if scan.remaining == 0 || scan.expired() { break }
+        if absolute_directory(base) && move (try std.sys.Fs.resolve(base)).ok() is .Some(path) { scan.collect(path, 2) }
+    }
+    if !scan.expired() && absolute_directory(launch) && move (try std.sys.Fs.resolve(launch)).ok() is .Some(path) {
+        scan.collect(path, 2)
+    }
+    let discovered = scan.roots
+    discovered.sort_unstable_by(|a, b| std.text.cmp(a.path, b.path))
+    for root in move discovered { rows.push(move root) }
+    move rows
+}
+
+/// Directory names only (including dotfiles other than .git), read on the
+/// worker. Never open entries, follow children, or read repository config.
+fn Checkout.preview_entries(root: Checkout, rows: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let names: Vec<str> = []
+    if !root.current() { return move names }
+    let dir = try { std.os.DirFd.open_dir_nofollow(root.path)? } catch { std.os.Errno { .. } => return move names }
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.with_capacity(8192)
+    let started = std.sys.Clock.now()
+    for _ in 0..1024 {
+        if std.sys.Clock.now().saturating_sub(started) >= 50_000_000 { break }
+        let entry = try { cursor.next(dir, mut buffer, 8192)? } catch { std.os.Errno { .. } => break }
+        let .Some(raw) = entry else { break }
+        if raw.name_len == 0 || raw.name_len > 255 { continue }
+        let bytes = buffer.view_range(raw.name_off, raw.name_off + raw.name_len)
+        if std.bytes.eq(bytes, ".") || std.bytes.eq(bytes, "..") || std.bytes.eq(bytes, ".git") { continue }
+        let name = path_label(std.path.OsPath.from_bytes(bytes))
+        if raw.dtype == 4 { name.push("/") }
+        names.push(move name)
+    }
+    if !root.current() { return [] }
+    names.sort_unstable_by(|a, b| std.text.cmp(a, b))
+    names.truncate(rows)
+    move names
+}

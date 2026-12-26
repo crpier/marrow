@@ -313,6 +313,60 @@ def changed_loaded_destination(binary, root):
     assert manifest(root) == before
 
 
+def cold_open_disk_recovery(binary, root):
+    parent = root / "backing"
+    parent.mkdir()
+    source = root / "source.txt"
+    source.write_text("backing/target.txt")
+    target = parent / "target.txt"
+    target.write_bytes(b"Saved\r\ntail")
+    with Pty(binary, root, source.name, columns=150, rows=18) as marrow:
+        caret(marrow, source.name, "1:1")
+        marrow.send(b"gf")
+        caret(marrow, target.name, "1:1")
+        points_at(marrow, "Saved")
+
+        external = b"External\r\ntail"
+        target.write_bytes(external)
+        command(marrow, "compare")
+        marrow.see("Block 1/1")
+        marrow.send(b"t")
+        marrow.see("Take disk · 0 left")
+        marrow.see("Enter Apply")
+        marrow.send(b"\r")
+        marrow.see("Matches disk")
+        caret(marrow, target.name)
+        points_at(marrow, "External")
+        assert target.read_bytes() == external
+
+        marrow.send(b"i+" + ESC)
+        caret(marrow, target.name, dirty=True)
+        target.unlink()
+        command(marrow, "recreate")
+        marrow.see("Recreated")
+        caret(marrow, target.name)
+        assert target.read_bytes() == b"+External\r\ntail"
+
+        marrow.send(b"i!" + ESC)
+        caret(marrow, target.name, dirty=True)
+        moved = root / "moved"
+        parent.rename(moved)
+        parent.mkdir()
+        target.write_bytes(b"Replacement parent")
+        command(marrow, "compare")
+        marrow.see("Cannot compare: File directory changed")
+        caret(marrow, target.name, dirty=True)
+        assert target.read_bytes() == b"Replacement parent"
+        target.unlink()
+        command(marrow, "recreate")
+        marrow.see("Recreate failed: File directory changed")
+        caret(marrow, target.name, dirty=True)
+        marrow.see("!+External")
+        assert list(parent.iterdir()) == []
+        assert (moved / target.name).read_bytes() == b"+External\r\ntail"
+        markdown.quit(marrow)
+
+
 def unsupported_platform(binary, root):
     (root / "source.txt").write_text("target.txt")
     (root / "target.txt").write_text("Must not open without a safe read")
@@ -332,7 +386,7 @@ def main():
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.absolute()
     os.environ["MARROW_LSP"] = "off"
-    suites = ((coordinates, refusal_and_cancellation, rendered, changed_loaded_destination)
+    suites = ((coordinates, refusal_and_cancellation, rendered, changed_loaded_destination, cold_open_disk_recovery)
               if sys.platform.startswith("linux") else (unsupported_platform,))
     with tempfile.TemporaryDirectory(prefix="marrow-local-follow-") as temp:
         private = Path(temp)

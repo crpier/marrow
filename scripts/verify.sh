@@ -102,7 +102,7 @@ run_isolated() {
         XDG_CONFIG_HOME="$root/config" XDG_CONFIG_DIRS="$root/config" \
         XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" XDG_DATA_DIRS="$root/data" \
         XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" TMPDIR="$root/tmp" \
-        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES="$root" \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES="$root" MARROW_SPELL=off \
         "$@"
 }
 
@@ -140,7 +140,7 @@ run_python_script refactor-pty.py .blood/marrow
 # in the launcher rather than relying on a variable surviving those harnesses.
 without_lsp="$fixture/marrow-without-lsp"
 ln -s -- "$PWD/.blood/marrow" "$without_lsp.marrow"
-printf '%s\n' '#!/bin/sh' 'export MARROW_LSP=off' 'exec "$0.marrow" "$@"' > "$without_lsp"
+printf '%s\n' '#!/bin/sh' 'export MARROW_LSP=off MARROW_SPELL="${MARROW_SPELL:-off}"' 'exec "$0.marrow" "$@"' > "$without_lsp"
 chmod +x -- "$without_lsp"
 run_python_script interactive-pty.py "$without_lsp"
 run_python_script clipboard-pty.py "$without_lsp"

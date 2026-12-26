@@ -3,14 +3,20 @@ namespace marrow.frontend
 const PI_RENDER_BYTES: u64 = 512 * 1024
 const PI_RENDER_SPANS: u64 = 32768
 
+struct PiStop { offset: u64, kind: u8 }
+struct PiEntry { offset: u64, end: u64, kind: u8, text: str, tool: str = "", output: str = "" }
+
 struct PiProjection {
+    entries: Vec<PiEntry> = [],
+    thinking: bool = false,
+    stops: Vec<PiStop> = [],
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
     marks: Vec<marrow.markdown.StyleSpan> = [],
     literal: Vec<marrow.markdown.Range> = [],
     syntax: Vec<marrow.syntax.Span> = [],
 }
 
-fn pi_message_text(message: std.json.DocNode, role: str) -> str {
+fn pi_message_text(message: std.json.DocNode, role: str, thinking: bool) -> str {
     if role == "compactionSummary" { return pi_json_text(message, "summary") }
     let out = std.bytes.Bytes.new()
     if message.get("content") is .Some(content) {
@@ -20,8 +26,8 @@ fn pi_message_text(message: std.json.DocNode, role: str) -> str {
             while parts.next(content) is .Some(part) {
                 let kind = pi_json_text(part, "type")
                 let text = if kind == "text" { pi_json_text(part, "text") }
+                    else if thinking && role == "assistant" && kind == "thinking" { "Thinking: ${pi_json_text(part, "thinking")}" }
                     else if kind == "image" { "[Image]" }
-                    else if kind == "toolCall" { "▸ Tool: ${pi_json_text(part, "name")}" }
                     else { "" }
                 if text.is_empty() { continue }
                 if !out.is_empty() { out.push_byte('\n') }
@@ -53,25 +59,49 @@ fn pi_offset(range: marrow.markdown.Range, by: u64) -> marrow.markdown.Range {
     marrow.markdown.Range { start: range.start + by, end: range.end + by }
 }
 
-fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode) -> bool {
+fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode, expanded: Vec<str>, ordinal: u64) -> bool {
     let role = pi_json_text(node, "role")
     let speaker = match role {
         "user" => "You", "assistant" => "Pi", "toolResult" => "Tool output", "compactionSummary" => "Summary",
         _ => return true,
     }
-    let raw = pi_message_text(node, role)
+    let raw = pi_message_text(node, role, p.thinking)
     let clean = safe_inspection_text(raw, true)
+    if role == "toolResult" && clean.len() > 32768 {
+        clean = "${clean[0..clean.floor_char_boundary(32768)]}\n[Tool output clipped at 32 KiB]"
+    }
     let document: Option<marrow.markdown.Snapshot> = if role == "toolResult" { .None } else { (try marrow.markdown.render(clean)).ok() }
     // Entities can decode to controls even when the Markdown input is clean.
     // In that case keep the safe literal message, not stale style offsets.
     if document is .Some(md) && !pi_safe_projection(md.text) { document = .None }
-    let text = if document is .Some(md) { md.text } else { clean }
+    let tool = if role == "toolResult" { pi_json_text(node, "toolCallId") } else { "" }
+    let identity = if tool.is_empty() { "row:$ordinal" } else { "id:$tool" }
+    let name = safe_inspection_text(pi_json_text(node, "toolName"), false)
+    let failed = node.get("isError") is .Some(flag) && flag.as_bool() == .Some(true)
+    let status = if failed { " · failed" } else if node.get("partial") is .Some(flag) && flag.as_bool() == .Some(true) { " · running" } else { "" }
+    let folded = role == "toolResult" && !expanded.contains(identity)
+    let summary = if folded { "▸ $name$status · Enter to expand" } else { "" }
+    let text = if folded { summary } else if document is .Some(md) { md.text } else { clean }
     if p.out.len() + text.len() + 80 > PI_RENDER_BYTES { return false }
     if !p.out.is_empty() { p.out.push_str("\n\n") }
     let start = p.out.len()
+    let kind: u8 = match role { "user" => 'p', "assistant" => 'a', "toolResult" => 't', _ => 0 }
+    // Index trusted message fields, never strings resembling headers in a body.
+    if role == "user" { p.stops.push(PiStop { offset: start, kind: 'p' }) }
+    if role == "assistant" { p.stops.push(PiStop { offset: start, kind: 'a' }) }
+    if role == "toolResult" { p.stops.push(PiStop { offset: start, kind: 't' }) }
+    if !pi_json_text(node, "errorMessage").is_empty() || pi_json_text(node, "stopReason") == "error" ||
+        (node.get("isError") is .Some(flag) && flag.as_bool() == .Some(true)) {
+        p.stops.push(PiStop { offset: start, kind: 'e' })
+    }
     p.out.push_str("━━ $speaker\n")
     let body = p.out.len()
     p.out.push_str(text)
+    if kind != 0 {
+        let label = if kind == 't' { "$name$status $clean" } else { text.clone() }
+        p.entries.push(PiEntry { offset: start, end: p.out.len(), kind, text: safe_inspection_text(label, false),
+            tool: if kind == 't' { identity.clone() } else { "" }, output: if kind == 't' { clean.clone() } else { "" } })
+    }
     if p.marks.len() < PI_RENDER_SPANS {
         p.marks.push(marrow.markdown.StyleSpan { range: marrow.markdown.Range { start, end: body - 1 },
             marks: marrow.markdown.Marks { strong: true, heading: role != "user" } })
@@ -96,23 +126,53 @@ fn PiProjection.message(mut p: PiProjection, node: std.json.DocNode) -> bool {
     } else if p.literal.len() < PI_RENDER_SPANS {
         p.literal.push(marrow.markdown.Range { start: body, end: p.out.len() })
     }
+    if role == "assistant" && node.get("content") is .Some(parts) && parts.is_array() {
+        let blocks = parts.elems()
+        let index = 0u64
+        while blocks.next(parts) is .Some(part) {
+            if pi_json_text(part, "type") != "toolCall" { continue }
+            let id = pi_json_text(part, "id")
+            let key = if id.is_empty() { "call:$ordinal:$index" } else { "call-id:$id" }
+            index += 1
+            let title = safe_inspection_text(pi_json_text(part, "name"), false)
+            let args = if part.get("arguments") is .Some(value) { std.text.from_utf8_lossy(value.raw_bytes()) } else { "{}" }
+            let detail = safe_inspection_text("Arguments: $args", true)
+            if detail.len() > 32768 { detail = "${detail[0..detail.floor_char_boundary(32768)]}\n[Arguments clipped]" }
+            let line = if expanded.contains(key) { "▾ Tool: $title\n$detail" } else { "▸ Tool: $title · Enter to expand" }
+            if p.out.len() + line.len() + 1 > PI_RENDER_BYTES { return false }
+            p.out.push_byte('\n')
+            let offset = p.out.len()
+            p.out.push_str(line)
+            p.stops.push(PiStop { offset, kind: 't' })
+            p.entries.push(PiEntry { offset, end: p.out.len(), kind: 't', tool: move key,
+                text: "Call $title ${safe_inspection_text(detail, false)}", output: move detail })
+            if p.literal.len() < PI_RENDER_SPANS {
+                p.literal.push(marrow.markdown.Range { start: offset, end: p.out.len() })
+            }
+        }
+    }
     true
 }
 
-fn project_pi(raw: str) -> PiProjection {
-    let p = PiProjection {}
+fn project_pi(raw: str, thinking: bool = false, expanded: Vec<str> = []) -> PiProjection {
+    let p = PiProjection { thinking }
     let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return move p }
     let root = doc.root()
     let rows = root.elems()
+    let ordinal = 0u64
     while rows.next(root) is .Some(row) {
-        if !p.message(row) { p.out.push_str("\n\n[Transcript display limit]"); break }
+        if !p.message(row, expanded, ordinal) { p.out.push_str("\n\n[Transcript display limit]"); break }
+        ordinal += 1
     }
     move p
 }
 
 fn Session.pi_transcript(mut s: Session, move view: PiProjection, reset: bool) {
     let .Some(pi) = s.pi.tab else { return }
-    let PiProjection { out, marks, literal, syntax } = move view
+    let PiProjection { out, marks, literal, syntax, stops, entries, .. } = move view
+    s.pi.entries = move entries
+    s.pi.projection += 1
+    s.pi.stops = move stops
     let text = std.bytes.Bytes.into_str_lossy(move out)
     let editor = marrow.editing.Editor.reader(text.clone(), move literal)
     if s.active.id == pi.reader { s.park_document() }
@@ -149,7 +209,10 @@ fn Session.pi_project(mut s: Session, t: TerminalUi, roam: marrow.roam.Client) -
     s.pi.refresh = false
     let .Some(snapshot) = roam.snapshot() else { return false }
     if s.pi.epoch != .Some(snapshot.epoch) || (s.pi.painted is .Some(last) && last == snapshot.messages_json) { return false }
-    let rendered = project_pi(snapshot.messages_json)
+    if !(s.pi.painted is .Some(last) && last == snapshot.messages_json) {
+        s.pi.expanded.retain(|key| key.starts_with("id:"))
+    }
+    let rendered = project_pi(snapshot.messages_json, s.pi.thinking, s.pi.expanded)
     s.pi.painted = .Some(snapshot.messages_json.clone())
     s.pi_transcript(move rendered, false)
     true
@@ -170,7 +233,7 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
         } else { roam.poll(0) }
         let previous = s.pi.phase
         s.pi.phase = roam.phase()
-        s.pi.pending = roam.delivery_pending() || roam.stop_pending() || roam.review_pending()
+        s.pi.pending = roam.delivery_pending() || roam.stop_pending() || roam.review_pending() || roam.control_pending()
         s.pi_draft_status(roam)
         s.pi.poll_at = if s.pi.phase == .Detached { 0 } else { now + PI_POLL_NS }
         redraw = s.pi_tab() && (previous != s.pi.phase || event is .Attached { .. } | .Delivered { .. } |
@@ -183,7 +246,29 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
             redraw = true
         }
         match move event {
+            .Templates { epoch, id, rows, problem } => {
+                if s.pi.epoch != .Some(epoch) { return redraw }
+                let choices = pi_command_rows(rows.view_of())
+                s.pi.templates.clear()
+                s.pi.discovered = problem.is_empty()
+                for row in choices { if row.status == "Template" { s.pi.templates.push(row.label.clone()) } }
+                if s.pi.epoch == .Some(epoch) && s.pi.commands is .Some(ticket) &&
+                    s.picker.control.picker().source() is .Some(.PiCommands(e, request)) && e == epoch && request == id {
+                    redraw = s.picker.control.install(ticket, move choices)
+                    s.picker.feedback = safe_inspection_text(problem, false)
+                } else if s.completion_owner(false) && s.pi.tab is .Some(tab) && s.active.id == tab.prompt &&
+                    !(s.completion.menu is .Some(menu) && (menu.navigated || menu.dismissed)) {
+                    s.open_completion(.Invoked, false, now, t.launch_dir)
+                    redraw = true
+                }
+            },
+            .Configured { epoch, action, options, error } => {
+                s.pi_configured(roam, epoch, action, move options, move error, now)
+                redraw = true
+            },
             .Attached { epoch } => {
+                s.pi.templates.clear()
+                s.pi.discovered = false
                 s.retire_review(!roam.review_watching())
                 if roam.attachment() is .Some(a) {
                     let changed = s.pi.identity.is_none() ||
@@ -213,6 +298,8 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                             s.cancel_search()
                         }
                         s.pi.painted = .None
+                        s.pi.expanded.clear()
+                        s.pi.thinking = false
                         s.pi_transcript(PiProjection {}, true)
                     }
                     if changed { s.pi_handoff_draft(roam, a.identity) }
@@ -282,6 +369,12 @@ fn Session.pump_pi(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
                 redraw = true
             },
             .Disconnected { reason, loss } => {
+                if s.picker.control.picker().source() is .Some(.PiOptions(_) | .PiCommands(_, _)) {
+                    s.picker.control.close()
+                    s.picker_action(.Closed, now)
+                    s.pi.choices = .None
+                    s.pi.commands = .None
+                }
                 s.retire_review(true)
                 s.pi.open_from = .None
                 s.pi.epoch = .None

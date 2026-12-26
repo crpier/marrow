@@ -1,0 +1,172 @@
+namespace marrow.editing
+
+priv fn function_motion_editor(path: str, source: str) -> Editor {
+    let e = Editor.new(source.clone())
+    e.set_file_path(path)
+    e
+}
+
+test "structural parser refuses an expired request and accepts a fresh one at the byte ceiling" {
+    let .Some(lang) = move table_language(marrow.grammars.JAVASCRIPT_TABLE_ZLIB_BASE64,
+        marrow.grammars.JAVASCRIPT_TABLE_BYTES) else { assert false; return }
+    let text = "function target() { return 1; }\n"
+    let parser = tree_sitter.parser_new()
+    assert tree_sitter.parser_set_scanner(mut parser, lang)
+    parser.deadline_ns = 1
+    let expired = tree_sitter.parse_fresh(mut parser, lang, text)
+    assert tree_sitter.tree_root(expired).is_none()
+    let prefix = "// ${"x".repeat(STRUCTURAL_MAX_BYTES - text.len() - 4)}\n"
+    let e = function_motion_editor("sample.js", "${prefix}${text}")
+    e.visual_keys("]m")
+    assert e.cursor() == prefix.len()
+}
+
+test "large structural admission bounds dense input and nesting before parsing" {
+    assert structural_admitted("x".repeat(STRUCTURAL_MAX_BYTES))
+    assert !structural_admitted(" ".repeat(STRUCTURAL_MAX_BYTES + 1))
+    assert !structural_admitted("()".repeat(4097))
+    let padding = " ".repeat(8192)
+    assert !structural_admitted("$padding${"(".repeat(129)}")
+    let prefix = "// explanatory comment for the next definition\n".repeat(260)
+    let e = function_motion_editor("sample.rs", "${prefix}fn target() { call(); }\n")
+    e.visual_keys("]m")
+    assert e.cursor() == prefix.len()
+    e.visual_keys("dif")
+    assert e.text() == "${prefix}fn target() {  }\n"
+}
+
+test "function motions sort Rust nested edges independently and include empty bodies, not prototypes" {
+    let head = "// fn decoy() {}\r\ntrait T { fn required(&self); }\r\n"
+    let outer = "/// outer 🦀\r\n#[inline]\r\nfn outer() {\r\n"
+    let inner = "    fn inner() {}"
+    let close = "\r\n}"
+    let e = function_motion_editor("sample.rs", "$head$outer$inner$close\r\nfn last() {}")
+    e.visual_keys("]m")
+    assert e.cursor() == head.len()
+    e.visual_keys("]m")
+    assert e.cursor() == head.len() + outer.len() + 4
+    e.visual_keys("2]M")
+    assert e.cursor() == head.len() + outer.len() + inner.len() + close.len() - 1
+    e.visual_keys("[M")
+    assert e.cursor() == head.len() + outer.len() + inner.len() - 1
+    e.visual_keys("2[m")
+    assert e.cursor() == head.len()
+    e.visual_keys("3]m[m")
+    assert e.cursor() == head.len() // Too few edges, then a strict backward miss.
+    e.visual_keys("]m[my]M")
+    assert_register(e, "\"", "$outer$inner".replace("\r\n", "\n"), .Characterwise)
+}
+
+test "function motions canonicalize JS and JSX wrappers and land on the last grapheme" {
+    for path in ["sample.js", "sample.jsx"] {
+        let prefix = "// decoy: function fake() {}\n"
+        let docs = "/** outer */\nexport const Outer = () => "
+        let nested = "() => café"
+        let e = function_motion_editor(path, "$prefix$docs$nested;\nfunction last() {}")
+        e.visual_keys("2]m")
+        assert e.cursor() == prefix.len() + docs.len()
+        e.visual_keys("y]M")
+        assert_register(e, "\"", nested, .Characterwise)
+        e.visual_keys("v2]M")
+        assert_span(e, "$nested;")
+        e.visual_keys("[M")
+        assert_span(e, nested)
+        e.visual_keys("\x1b[m")
+        assert e.cursor() == prefix.len() + docs.len()
+        e.visual_keys("[m")
+        assert e.cursor() == prefix.len()
+    }
+    let shared = function_motion_editor("sample.js", "use(() => () => café)\n")
+    shared.visual_keys("2]M")
+    assert shared.cursor() == 0
+    shared.visual_keys("]M")
+    assert shared.cursor() == "use(() => () => caf".len()
+}
+
+test "function motions use Blood docs and attributes and skip bodyless declarations" {
+    let prefix = "namespace demo;\nservice Remote { fn required() -> str; }\n"
+    let definition = "/// outer 🦀\n@inline\nfn run() {\n  nested()\n}"
+    let source = "$prefix$definition\nfn next() {}\n"
+    let e = function_motion_editor("sample.blood", source)
+    e.visual_keys("]m")
+    assert e.cursor() == prefix.len()
+    e.visual_keys("y]M")
+    assert_register(e, "\"", definition, .Characterwise)
+    e.visual_keys("2]M")
+    assert e.cursor() == source.len() - 2
+    e.visual_keys("2[m")
+    assert e.cursor() == prefix.len()
+}
+
+test "function motion operators multiply counts and preserve exclusive starts and inclusive backward ends" {
+    let first = "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}"
+    let source = "$first\nfn e() {}"
+    let e = function_motion_editor("sample.rs", source)
+    e.visual_keys("2y2]M")
+    assert_register(e, "\"", first, .Characterwise)
+    e.visual_keys("y]m")
+    assert_register(e, "\"", "fn a() {}\n", .Characterwise)
+    e.visual_keys("2Gy[M")
+    assert_register(e, "\"", "}\nf", .Characterwise)
+    e.visual_keys("gg\"ay]M")
+    assert_register(e, "a", "fn a() {}", .Characterwise)
+}
+
+test "function motion replay uses unsaved functions and re-resolves changes for dot and undo" {
+    let start = "fn a() {}\nfn b() {}"
+    let keys = "Go<Esc>ifn c() {}<Esc>ggc]M// gone<Esc>j0.j0."
+    let edited = "// gone\n// gone\n// gone"
+    assert marrow.replay.apply_with_path(start.clone(), keys, "/logical/sample.rs")? == edited
+    let restored = "$start\nfn c() {}"
+    assert marrow.replay.apply_with_path(start, "${keys}uuu", "/logical/sample.rs")? == restored
+}
+
+test "function motions refuse malformed, unsupported and large source without leaking a change body" {
+    let large = "// ${std.text.repeat("x", STRUCTURAL_MAX_BYTES)}\nfn valid() {}"
+    for (path, source) in [
+        ("sample.rs", "// header\nfn broken() { let x = ; }\nfn valid() {}"),
+        ("sample.js", "// header\nfunction broken() { let x = ; }\nfunction valid() {}"),
+        ("sample.blood", "// header\nfunction not_blood() {}\nfn valid() {}"),
+        ("sample.txt", "// header\nfunction valid() {}"),
+        ("sample.rs", large),
+        ("sample.rs", "// header\ntrait Only { fn no_body(); }"),
+    ] {
+        let e = function_motion_editor(path, source)
+        let before = e.text_revision()
+        e.visual_keys("]m]Mv]M")
+        assert_span(e, "/")
+        e.visual_keys("\x1byl") // Seed a register the refused Change must preserve.
+        e.visual_keys("gg0c]M:q!\ndd")
+        assert e.discarding_insert_body() && e.cursor() == 0 && e.text_revision() == before
+        e.visual_keys("\x03")
+        assert e.mode() == .Normal && e.text() == source
+        assert_register(e, "\"", "/", .Characterwise)
+    }
+}
+
+test "function motion feedback belongs only to the refused dispatch" {
+    let e = function_motion_editor("sample.rs", "fn a() {}")
+    e.visual_keys("d]m")
+    assert e.function_miss() is .Some(.Missing)
+    e.visual_keys("y]M")
+    assert e.function_miss().is_none()
+    assert_register(e, "\"", "fn a() {}", .Characterwise)
+    e.visual_keys("v[m")
+    assert e.function_miss() is .Some(.Missing)
+    e.visual_keys("\x1bc]m")
+    assert e.function_miss() is .Some(.Missing) && e.discarding_insert_body()
+    e.visual_keys("\x1b")
+    assert e.function_miss().is_none()
+}
+
+test "function bracket suffixes consume invalid keys and Escape or Ctrl-c cancels the chord" {
+    let e = function_motion_editor("sample.rs", "// header\nfn f() {}")
+    e.visual_keys("]")
+    assert !e.handle(.Text("x")) && e.pending().is_empty()
+    e.visual_keys("d]\x1bc]\x03v]")
+    assert !e.handle(.Text("d")) && e.pending().is_empty()
+    assert e.text() == "// header\nfn f() {}"
+    assert_span(e, "/")
+    e.visual_keys("]M")
+    assert_span(e, "// header\nfn f() {}")
+}

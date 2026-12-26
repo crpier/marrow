@@ -1,0 +1,54 @@
+namespace marrow.windows
+
+@derive(Copy, Eq)
+struct ClosePane {
+    pane: marrow.layout.PaneId,
+    item: marrow.buffers.Id,
+    alternate: Option<marrow.buffers.Id>,
+    before_review: Option<marrow.buffers.Id>,
+    owned_review: bool,
+}
+
+@derive(Eq)
+struct CloseTab {
+    tab: TabId,
+    active: marrow.layout.PaneId,
+    layout: marrow.layout.Layout,
+    quickfix_focused: bool,
+    explorer_sidebar: Option<marrow.layout.PaneId>,
+    panes: Vec<ClosePane>,
+    recent: Vec<marrow.buffers.Id>,
+}
+
+/// Capture ownership and fallback topology, not cursors or screen sizes.
+/// `recent` includes hidden members and both sides of Markdown pairs.
+@derive(Eq)
+struct CloseTopology { active: TabId, tabs: Vec<CloseTab> }
+
+fn Workspace.close_topology(w: Workspace) -> CloseTopology {
+    let tabs: Vec<CloseTab> = []
+    for t in w.tabs {
+        let panes: Vec<ClosePane> = []
+        for p in t.windows {
+            panes.push(ClosePane { pane: p.id, item: p.current.item,
+                alternate: if p.alternate is .Some(v) { .Some(v.item) } else { .None },
+                before_review: if p.before_review is .Some(v) { .Some(v.item) } else { .None },
+                owned_review: p.owned_review })
+        }
+        tabs.push(CloseTab { tab: t.id, active: t.active, layout: t.layout.clone(), quickfix_focused: t.quickfix.focused,
+            explorer_sidebar: t.explorer_sidebar, panes: move panes, recent: t.recent.clone() })
+    }
+    CloseTopology { active: w.active_tab(), tabs: move tabs }
+}
+
+fn Workspace.close_owner(w: Workspace, id: marrow.buffers.Id) -> Option<TabId> {
+    if w.has_item(id) { return .Some(w.active_tab()) }
+    for t in w.tabs { if t.recent.contains(id) { return .Some(t.id) } }
+    .None
+}
+
+fn Workspace.close_tab_number(w: Workspace, id: marrow.buffers.Id) -> Option<u64> {
+    let owner = w.close_owner(id)?
+    for i in 0..w.tabs.len() { if w.tabs[i].id == owner { return .Some(i + 1) } }
+    .None
+}

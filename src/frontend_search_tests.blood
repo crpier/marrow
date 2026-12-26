@@ -12,8 +12,8 @@ fn text_at(s: Session, id: marrow.buffers.Id) -> str {
 
 // Create a batch in source coordinates the same way a normal :%s submission does.
 fn plan(s: Session, origin: SearchOrigin) -> marrow.search.SubstituteBatch fails { marrow.search.SearchError } {
-    let draft = marrow.search.preview_substitute(text_at(s, origin.id), origin.revision,
-        "%s/foo/bar/g", origin.cursor, .None, s.search.repeat_state)?
+    let draft = marrow.search.scan_substitute(text_at(s, origin.id), origin.revision,
+        "%s/foo/bar/g", origin.cursor, .None, s.search.repeat_state, { => false })?
     let submitted = marrow.search.SubstitutePlan.accept(move draft, origin.revision)?
     if move submitted is .Apply(batch) { return move batch }
     fail marrow.search.SearchError { message: "expected a direct batch" }
@@ -69,8 +69,18 @@ test "frontend substitute origin cannot jump or edit in a different pane of the 
     }
 }
 
+// Drive the same request/reply seam used by the terminal worker, deterministically.
+fn submit_test_substitute(mut s: Session, t: TerminalUi, draft: str, now: u64) -> bool {
+    s.request_substitute(draft, now)
+    if s.validate_substitute_input(t) { return false }
+    let .Some(work) = move s.take_substitute_work() else { return false }
+    let generation = std.sync.Atomic.new(work.serial)
+    if !s.install_substitute(SubstituteWork.run(move work, generation)) { return false }
+    s.finish_substitute(t, now)
+}
+
 test "frontend review refuses after reload or edit plus undo at the same path" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("marrow-search-review")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("text.txt")?
@@ -78,13 +88,21 @@ test "frontend review refuses after reload or edit plus undo at the same path" {
         let s = fixture(path)?
         let .Some(origin) = s.search_origin() else { assert false; return }
         let batch = plan(s, origin)?
-        assert s.submit_substitute("%s/foo/bar/gc", 1)
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: "" }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        remember_command(mut s.commands, "noh")
+        s.begin_document_command("%s/foo/bar/gc")
+        assert submit_test_substitute(mut s, t, "%s/foo/bar/gc", 1)
         s.review_key('y', 0, 2)
         assert s.substitute_hit() == .Some(marrow.search.Span { start: 4, end: 7 })
+        assert s.review is .Some(review) && s.substitute_status(review) is .Match { count, excerpt } &&
+            count == "2/2" && excerpt == "\"foo\" → \"bar\""
         s.buffers.reload(origin.id, false)?  // same bytes, but a new generation
         assert s.substitute_hit().is_none()
+        assert s.review is .Some(review) && s.substitute_status(review) is .Stale
         s.review_key('a', 0, 3)
         assert s.review.is_none()
+        assert s.commands.last() is .Some(last) && last == "noh"
         assert s.notice == "Substitute canceled: document changed"
         assert text_at(s, origin.id) == "foo foo"
         assert !s.buffers.replace_range(origin.id, origin.revision, 0, 3, "bar", 0)
@@ -100,7 +118,7 @@ test "frontend review refuses after reload or edit plus undo at the same path" {
 }
 
 test "range substitute preserves a parked caret between independently replaced matches" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let s = fixture("")?
         let id = s.active.id
         assert s.buffers.replace_range(id, 0, 0, 0, "foo keep foo tail", 5)
@@ -108,7 +126,10 @@ test "range substitute preserves a parked caret between independently replaced m
         s.window_command(.Split(.Columns), NAV_TEST_BODY, 1)
         assert s.active.pane != parked
         let .Some(origin) = s.search_origin() else { assert false; return }
-        assert s.submit_substitute("%s/foo/extended/g", 2)
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: "" }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.begin_document_command("%s/foo/extended/g")
+        assert submit_test_substitute(mut s, t, "%s/foo/extended/g", 2)
         assert text_at(s, id) == "extended keep extended tail"
         assert_parked(s, parked, 10, 0)
         s.document_input(.Text("u"), 3)
@@ -151,6 +172,200 @@ test "pending modal search can cancel without publishing a stale scan" {
         s.install_search(SearchWork.run(move obsolete), 11)
         assert s.search.prompt.is_none() && s.search_highlights().is_empty()
         assert s.notice == "Search canceled: document changed"
+    }
+}
+
+fn search_test_keys(mut s: Session, keys: str) {
+    for c in keys.chars() { s.document_input(.Text(std.text.from_scalar(c)), 1) }
+}
+
+test "Visual search keeps literal adjacent matches and searches from the ordered selection end" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        let text = "\\Ca.b\\Ca.b aXb\r\n\\Ca.b\r\n"
+        assert s.buffers.replace_range(id, 0, 0, 0, text, 0)
+        let stamp = s.buffers.registers().stamp
+        search_test_keys(mut s, "v4lo") // Reverse the selection; the caret is back at byte zero.
+        s.search_selection(2)
+        assert s.document_cursor() == 0 && s.document_mode() == .Normal
+        assert s.search.prompt.is_none()
+        let .Some(work) = move s.take_selection_search_work() else { assert false; return }
+        s.install_search(SearchWork.run(move work), 3)
+        assert s.document_cursor() == 5 && s.keep_search_top()
+        assert s.search_highlights().len() == 3
+        assert s.search.repeat_state.query() is .Some(query) && query == marrow.search.Query.literal("\\Ca.b")
+        assert s.buffers.registers().stamp == stamp && text_at(s, id) == text
+        s.normal_search_key('N', 1, 4)
+        assert s.document_cursor() == 0
+        s.normal_search_key('n', 1, 5)
+        assert s.document_cursor() == 5
+    }
+}
+
+test "Visual search keeps CRLF from a line selection and searches a single-row block" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.replace_range(id, 0, 0, 0, "X.\r\nX.\nX.\r\n", 0)
+        search_test_keys(mut s, "V")
+        s.search_selection(2)
+        let .Some(line) = move s.take_selection_search_work() else { assert false; return }
+        s.install_search(SearchWork.run(move line), 3)
+        assert s.document_cursor() == 7
+        assert s.search.repeat_state.query() is .Some(query) && query.text() == "X.\r\n"
+        s.document_input(.BlockVisual, 4)
+        search_test_keys(mut s, "l")
+        s.search_selection(5)
+        let .Some(block) = move s.take_selection_search_work() else { assert false; return }
+        s.install_search(SearchWork.run(move block), 6)
+        assert s.document_cursor() == 0
+        assert s.search.repeat_state.query() is .Some(query) && query.text() == "X."
+    }
+}
+
+test "Visual search refuses oversized or noncontiguous selections without replacing the prior query" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.replace_range(id, 0, 0, 0, "first\nsecond\n${"a".repeat(4097)}", 0)
+        s.begin_search(.Forward, 1)
+        s.search_paste(std.bytes.of_str("first"), 1)
+        s.preview_search(1)
+        s.accept_search(2)
+        s.document_input(.BlockVisual, 3)
+        search_test_keys(mut s, "j")
+        s.search_selection(4)
+        assert s.notice == "Search needs a contiguous selection"
+        assert s.document_mode() == .Visual(.Blockwise) && s.search.direct.is_none()
+        s.document_input(.Escape, 5)
+        search_test_keys(mut s, "GV")
+        s.search_selection(6)
+        assert s.notice == "Search limited to 4 KiB patterns"
+        assert s.document_mode() == .Visual(.Linewise) && s.search.direct.is_none()
+        assert s.search.repeat_state.query() is .Some(query) && query.text() == "first"
+    }
+}
+
+test "Visual search cancels a late result and shields a stale selection until acknowledged" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.replace_range(id, 0, 0, 0, "one and one\ntwo and two", 0)
+        s.begin_search(.Backward, 1)
+        s.search_paste(std.bytes.of_str("two"), 1)
+        s.preview_search(1)
+        s.accept_search(2)
+        assert s.buffers.jump_to(id, 0)
+        search_test_keys(mut s, "viw")
+        s.search_selection(3)
+        let .Some(old) = move s.take_selection_search_work() else { assert false; return }
+        assert s.selection_search_input(.Key { code: 'x', key: 'x', mods: 0, kind: terminal.KEY_PRESS })
+        assert s.search.direct.is_some()
+        assert s.selection_search_input(.Key { code: 'c', key: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert s.search.direct.is_none() && s.navigation.fence
+        search_test_keys(mut s, "viw")
+        s.search_selection(4)
+        let .Some(current) = move s.take_selection_search_work() else { assert false; return }
+        let before = s.document_cursor()
+        s.install_search(SearchWork.run(move old), 5)
+        assert s.search.direct.is_some() && s.document_cursor() == before
+        let .Some(buffer) = s.buffers.get(id) else { assert false; return }
+        assert s.buffers.replace_range(id, buffer.revision(), 0, 3, "new", 0)
+        s.install_search(SearchWork.run(move current), 6)
+        assert s.search.direct.is_some() && s.document_cursor() == 0
+        assert s.search_highlights().is_empty()
+        assert s.search.repeat_state.query() is .Some(query) && query.text() == "two"
+        assert s.selection_search_input(.Key { code: terminal.KEY_ESCAPE, key: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS })
+        assert s.search.direct.is_none()
+        assert text_at(s, id) == "new and one\ntwo and two"
+    }
+}
+
+test "Visual substitute anchors reversed selection rows and restores Visual on review cancel" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let s = fixture("")?
+        let id = s.active.id
+        let text = "foo foo\r\nfoo bar foo\r\nfoo foo\r\nend\r\n"
+        assert s.buffers.replace_range(id, 0, 0, 0, text, 0)
+        search_test_keys(mut s, "2j$$vko")
+        let cursor = s.document_cursor()
+        s.begin_visual_command()
+        let .Some(visual) = s.substitute.target else { assert false; return }
+        assert s.command is .Some(prompt) && prompt.text() == "'<,'>"
+        assert visual.cursor == cursor
+        s.close_command()
+        assert s.document_mode() == .Visual(.Characterwise)
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: "" }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.begin_visual_command()
+        s.prompt_paste(std.bytes.of_str("s/foo/pear/gc"), 2)
+        assert submit_test_substitute(mut s, t, "'<,'>s/foo/pear/gc", 2)
+        assert s.document_mode() == .Normal
+        assert s.substitute_hit() is .Some(hit) && hit.start == 9
+        s.review_key('y', 0, 3)
+        s.review_key(terminal.KEY_ESCAPE, 0, 4)
+        assert s.document_cursor() == cursor && s.document_mode() == .Visual(.Characterwise)
+        assert s.buffers.get(id) is .Some(b) && b.editor().selection() is .Some(selected) && visual.visual == .Some(selected)
+        assert text_at(s, id) == text
+        s.begin_visual_command()
+        s.prompt_paste(std.bytes.of_str("s/foo/pear/g"), 5)
+        assert submit_test_substitute(mut s, t, "'<,'>s/foo/pear/g", 5)
+        assert text_at(s, id) == "foo foo\r\npear bar pear\r\npear pear\r\nend\r\n"
+        s.document_input(.Text("u"), 6)
+        assert text_at(s, id) == text
+        // Undo brings the bytes, but not the revision or authority, back.
+        s.begin_command("'<,'>s/foo/pear/g")
+        s.substitute.target = .Some(visual)
+        assert !submit_test_substitute(mut s, t, "'<,'>s/foo/pear/g", 7)
+        assert s.substitute_feedback() == "Substitute canceled: document changed"
+        assert text_at(s, id) == text
+    }
+}
+
+test "substitute replies cannot paint or fulfill Enter after a changed draft, pane, or source revision" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let s = fixture("")?
+        let id = s.active.id
+        assert s.buffers.replace_range(id, 0, 0, 0, "foo tail", 0)
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: "" }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+
+        s.begin_document_command("")
+        s.prompt_paste(std.bytes.of_str("%s/foo/old/g"), 1)
+        let .Some(old) = move s.take_substitute_work() else { assert false; return }
+        let old_generation = std.sync.Atomic.new(old.serial)
+        let reply = SubstituteWork.run(move old, old_generation)
+        s.close_command()
+
+        s.begin_document_command("%s/foo/new/g")
+        s.request_substitute("%s/foo/new/g", 2)
+        assert !s.install_substitute(move reply)
+        assert !s.finish_substitute(t, 3) && s.substitute_pending()
+        let .Some(work) = move s.take_substitute_work() else { assert false; return }
+        let generation = std.sync.Atomic.new(work.serial)
+        assert s.install_substitute(SubstituteWork.run(move work, generation))
+        assert s.command is .Some(prompt) && prompt.text() == "%s/foo/new/g"
+        assert text_at(s, id) == "foo tail" && s.document_cursor() == 0
+
+        s.window_command(.Split(.Columns), NAV_TEST_BODY, 4)
+        assert !s.finish_substitute(t, 5)
+        assert s.validate_substitute_input(t)
+        assert s.substitute_feedback() == "Substitute canceled: document changed"
+        assert text_at(s, id) == "foo tail"
+        s.close_command()
+
+        s.begin_document_command("%s/foo/stale/g")
+        s.request_substitute("%s/foo/stale/g", 6)
+        let .Some(stale) = move s.take_substitute_work() else { assert false; return }
+        let stale_generation = std.sync.Atomic.new(stale.serial)
+        assert s.buffers.handle(id, .Text("x")) && s.buffers.handle(id, .Text("u"))
+        assert text_at(s, id) == "foo tail"
+        assert !s.install_substitute(SubstituteWork.run(move stale, stale_generation))
+        assert s.validate_substitute_input(t)
+        assert !s.finish_substitute(t, 7)
+        assert s.commands.last().is_none()
+        assert text_at(s, id) == "foo tail" && s.document_cursor() == 0
     }
 }
 

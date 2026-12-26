@@ -1,10 +1,3 @@
-namespace marrow.files
-
-/// Adopt bytes from a bounded, identity-checked regular read.
-fn captured_file(move path: str, move text: str, disk: std.sys.Stat) -> File {
-    File { location: move path, saved_text: move text, existed: true, identity: disk.file_id() }
-}
-
 namespace marrow.history
 
 fn lsp_undo_size(state: Option<str>, path: str) -> u64 needs { std.sys.Fs } {
@@ -26,15 +19,16 @@ pub struct LspFile {
     disk: std.sys.Stat,
 }
 
-pub fn prepare_lsp_file(path: str, move text: str, disk: std.sys.Stat, state: Option<str>) -> LspFile needs { std.sys.Fs } {
+pub fn prepare_lsp_file(move file: marrow.files.File, disk: std.sys.Stat, state: Option<str>) -> LspFile needs { std.sys.Fs } {
+    let path = file.path()
+    let text = file.text()
     let digest = std.crypto.sha256(text)
     let pieces = marrow.text_store.Text.copy_open_text(text)
     let warning = Option<HistoryWarning>.None
     let history: Option<marrow.history.History> = if state is .Some(root) { restore_history(root, path, text, digest, mut warning) } else { .None }
     let editor = marrow.editing.Editor.from_disk_snapshot(text, move pieces, history ?? marrow.history.History.from_root_digest(digest))
     editor.set_file_path(path)
-    LspFile { file: marrow.files.captured_file(path.clone(), move text, disk), editor: move editor,
-        disk, warning: move warning }
+    LspFile { file: move file, editor: move editor, disk, warning: move warning }
 }
 
 /// The frontend has revalidated every target and split before publishing.

@@ -19,14 +19,21 @@ pub struct ScreenCaret { pub x: u64, pub y: u64, pub span: u64 = 1 }
 pub struct Status {
     pub mode: str,
     pub path: str = "",
+    /// A display-only project pin for an ordinary file or scratch buffer.
+    pub pin: str = "",
     pub dirty: bool = false,
     pub line: u64 = 0,
     pub column: u64 = 0,
+    pub show_document: bool = true,
     pub pending: str = "",
     pub recording: Option<str> = .None,
     pub search: Option<marrow.search.Position> = .None,
     pub trail: str = "",
+    pub terminal_failure: str = "",
+    pub substitute: Option<SubstituteStatus> = .None,
 }
+
+pub enum SubstituteStatus { Match { count: str, excerpt: str }, Stale }
 
 @derive(Copy, Eq)
 pub enum PromptPrefix { Command, SearchForward, SearchBackward, Rename }
@@ -48,6 +55,10 @@ pub struct Prompt {
 
 pub fn Prompt.from_input(p: marrow.prompt.Prompt, body: marrow.layout.Area, move badge: str,
     avoid: Option<ScreenCaret> = .None) -> Prompt from { p } {
+    if move p.local_query() is .Some((text, cursor, backward)) {
+        return Prompt { draft: move text, prefix: if backward { .SearchBackward } else { .SearchForward },
+            caret: .Some(cursor), input: .Some(InputStatus { mode: "INSERT", context: "DRAFT SEARCH" }), badge: "Draft", avoid }
+    }
     let prefix: PromptPrefix = match p.kind() {
         .Forward => .SearchForward, .Backward => .SearchBackward, .Rename => .Rename, _ => .Command,
     }
@@ -76,7 +87,21 @@ pub struct InputStatus {
 
 pub fn InputStatus.from_editor(editor: marrow.editing.Editor) -> InputStatus {
     let pending = editor.pending()
-    InputStatus { mode: mode_label(editor.mode(), pending), pending: move pending, recording: editor.recording_macro() }
+    let mode = mode_label(editor.mode(), pending)
+    if editor.awaiting_surround_delimiter() {
+        mode.push(" · delimiter")
+        if editor.surround_preview() is .Some(target) {
+            let line = editor.source().line_of(target.start)
+            if line != editor.source().line_of(editor.cursor()) { mode.push(" · line ${line + 1}") }
+        }
+    } else if editor.mode() == .Insert && editor.discarding_insert_body() {
+        mode.push(" · Insert canceled (Esc)")
+    }
+    InputStatus { mode: move mode, pending: move pending, recording: editor.recording_macro() }
+}
+
+fn editor_shape(editor: marrow.editing.Editor, pending: str) -> terminal.CursorShape {
+    if editor.awaiting_surround_delimiter() { .Underline } else { cursor_shape(editor.mode(), pending) }
 }
 
 fn bounded_area(g: terminal.Grid, a: marrow.layout.Area) -> marrow.layout.Area {
@@ -192,6 +217,63 @@ fn search_label(position: Option<marrow.search.Position>) -> str {
     ""
 }
 
+// Keep complete choices together. Below that width, keep cancellation visible
+// rather than showing a fragment of the approvals or the replacement pair.
+priv fn draw_substitute_status(mut g: terminal.Grid, x: u64, y: u64, width: u64,
+    review: SubstituteStatus, mode: str, dirty: bool, ink: terminal.Style)
+{
+    let .Match { count, excerpt } = review else {
+        let note = "Document changed; Esc cancels review"
+        let label = if note.len() <= width { note } else { "Esc" }
+        let _ = terminal.put_str_clipped(mut g, x, y, width, label, ink)
+        return
+    }
+    let compact = "$count y/n/a Esc"
+    let full = "$count y/n/a, q cancel / Esc"
+    let prefix = if dirty { " $mode [+] " } else { " $mode " }
+    let prefix = if prefix.len() + compact.len() <= width { move prefix }
+        else if dirty && 4 + compact.len() <= width { "[+] " }
+        else { "" }
+    let space = width - prefix.len()
+    let detail = visible_label(": $excerpt")
+    let detail_width = ui.tokens.str_width_with(detail, g.width_method)
+    let show_detail = compact.len() + detail_width <= space
+    let cancel = "Esc · $count"
+    let choices = if full.len() + detail_width <= space { move full }
+        else if show_detail { move compact }
+        else if full.len() <= space { move full }
+        else if compact.len() <= space { move compact }
+        else if ui.tokens.str_width_with(cancel, g.width_method) <= space { move cancel }
+        else { "Esc" }
+    let start = terminal.put_str_clipped(mut g, x, y, width, "$prefix$choices", ink)
+    if show_detail { let _ = terminal.put_str(mut g, start, y, detail, ink) }
+}
+
+priv fn paint_status_path(mut g: terminal.Grid, x: u64, y: u64, width: u64, data: Status, ink: terminal.Style) -> u64 {
+    let path = if data.path.is_empty() { "[No Name]" } else { visible_label(data.path) }
+    if !data.terminal_failure.is_empty() {
+        // Keep the failure visible; never clip an actionable command in half.
+        let reason = visible_label(data.terminal_failure)
+        let action = "$reason · :restart"
+        let full = "$path · $action"
+        let text = if ui.tokens.str_width_with(full, g.width_method) <= width { move full }
+            else if ui.tokens.str_width_with(action, g.width_method) <= width { move action }
+            else { move reason }
+        return terminal.put_str_clipped(mut g, x, y, width, text, ink)
+    }
+    let frame = "[pin: ] ".len()
+    if data.pin.is_empty() || width < frame + 4 { return terminal.put_str_fit(mut g, x, y, width, path, ink, .Middle) }
+    let pin = visible_label(data.pin)
+    let budget = width - frame
+    let method = g.width_method
+    let basename = std.path.file_name(path) ?? path.clone()
+    let file_need = ui.tokens.str_width_with(basename, method)
+    let root = ui.tokens.fit_with(pin, budget - std.num.clamp(file_need, 2, budget - 2), .Left, method)
+    let file_room = budget - ui.tokens.str_width_with(root, method)
+    let start = terminal.put_str(mut g, x, y, "[pin: $root] ", ink)
+    terminal.put_str_fit(mut g, start, y, file_room, if file_room <= file_need { basename } else { path }, ink, .Left)
+}
+
 fn draw_status(mut g: terminal.Grid, area: marrow.layout.Area, data: Status, input: InputStatus,
     feedback: str, theme: marrow.theme.Theme)
 {
@@ -205,14 +287,24 @@ fn draw_status(mut g: terminal.Grid, area: marrow.layout.Area, data: Status, inp
     let x = area.x
     let y = area.y
     let position = "${one_based(data.line)}:${one_based(data.column)}"
-    let kept = std.num.min(area.width, position.len())
+    let kept = if !data.show_document || (data.substitute.is_some() && area.width < position.len() + 4) { 0 }
+        else { std.num.min(area.width, position.len()) }
     let position_x = x + area.width - kept
-    let _ = terminal.put_str_range(mut g, position_x, y, kept, position, position.len() - kept, position.len(), ink)
+    if kept > 0 {
+        let _ = terminal.put_str_range(mut g, position_x, y, kept, position, position.len() - kept, position.len(), ink)
+    }
+    if data.substitute is .Some(review) {
+        let width = position_x - x - if kept > 0 { 1 } else { 0 }
+        draw_substitute_status(mut g, x, y, width, review, input.mode, data.dirty, ink)
+        return
+    }
     if position_x == x { return }
 
     // Reserve coordinates first, then a gap and up to ten rightmost showcmd cells.
-    let limit = position_x - 1
-    let pending = visible_label(input.pending)
+    let limit = if kept == 0 { position_x } else { position_x - 1 }
+    // A literal Space is otherwise indistinguishable from status padding,
+    // especially once project-relative labels leave more blank cells.
+    let pending = if input.pending == " " { "<20>" } else { visible_label(input.pending) }
     let (from, cells) = pending_suffix(g, pending, std.num.min(10, limit - x))
     let pending_x = limit - cells
     if cells > 0 {
@@ -226,6 +318,7 @@ fn draw_status(mut g: terminal.Grid, area: marrow.layout.Area, data: Status, inp
         visible_label(" ${input.context} · $mode")
     } else { visible_label(" $mode") }
     let mode_end = terminal.put_str_clipped(mut g, x, y, left_end - x, label, ink)
+    if !data.show_document { return }
     let start = mode_end
     if input.recording is .Some(slot) && start < left_end {
         let safe = visible_label(slot)
@@ -253,15 +346,14 @@ fn draw_status(mut g: terminal.Grid, area: marrow.layout.Area, data: Status, inp
     if !feedback.is_empty() {
         let _ = terminal.put_str_fit(mut g, start, y, space, visible_label(feedback), ink, .Right)
     } else {
-        let name = if data.path.is_empty() { "[No Name]" } else { visible_label(data.path) }
         let stop = if data.dirty && space >= 3 {
             if space < 5 { terminal.put_str(mut g, start, y, "[+]", ink) }
             else {
-                let end = terminal.put_str_fit(mut g, start, y, space - 4, name, ink, .Middle)
+                let end = paint_status_path(mut g, start, y, space - 4, data, ink)
                 terminal.put_str(mut g, end, y, " [+]", ink)
             }
         } else {
-            terminal.put_str_fit(mut g, start, y, space, name, ink, .Middle)
+            paint_status_path(mut g, start, y, space, data, ink)
         }
         // A trail never shortens the filename or eats the right-hand slots.
         if !data.trail.is_empty() && text_end > stop + 2 {
@@ -404,12 +496,8 @@ fn paint_prompt_suggestions(mut g: terminal.Grid, input: Prompt, x: u64, y: u64,
     }
 }
 
-fn toast(mut g: terminal.Grid, body: marrow.layout.Area, caret: Option<ScreenCaret>, text: str,
-    theme: marrow.theme.Theme) -> bool
-{
-    if text.is_empty() || body.width < 18 { return false }
-    let safe = visible_label(text)
-    let desired = ui.tokens.str_width_with(safe, g.width_method) + 2
+fn toast_slot(body: marrow.layout.Area, caret: Option<ScreenCaret>, desired: u64) -> Option<ui.tokens.Area> {
+    if body.height == 0 || body.width < 18 { return .None }
     let left: u64 = 0
     let right = body.width
     if caret is .Some(at) && at.y == body.y && at.x >= body.x && at.x - body.x < body.width {
@@ -418,18 +506,87 @@ fn toast(mut g: terminal.Grid, body: marrow.layout.Area, caret: Option<ScreenCar
     }
     let use_right = right >= desired || (left < desired && right >= left)
     let width = std.num.min(desired, if use_right { right } else { left })
-    if width < std.num.min(18, desired) { return false }
+    if width < std.num.min(18, desired) { return .None }
     let x = body.x + if use_right { body.width - width } else { 0 }
+    .Some(terminal.rect(x, body.y, width, 1))
+}
+
+fn toast(mut g: terminal.Grid, body: marrow.layout.Area, caret: Option<ScreenCaret>, text: str,
+    theme: marrow.theme.Theme) -> bool
+{
+    if text.is_empty() { return false }
+    let safe = visible_label(text)
+    let desired = ui.tokens.str_width_with(safe, g.width_method) + 2
+    let .Some(box) = toast_slot(body, caret, desired) else { return false }
+    paint_toast(mut g, box, safe, theme, false)
+}
+
+priv fn paint_toast(mut g: terminal.Grid, box: ui.tokens.Area, safe: str, theme: marrow.theme.Theme,
+    whole: bool) -> bool
+{
+    let y = box.y.to_u64()
     let ink = style(theme.overlay_foreground, theme.overlay_background)
-    terminal.push_clip(mut g, terminal.rect(x, body.y, width, 1))
+    terminal.push_clip(mut g, box)
     defer { terminal.pop_clip(mut g) }
-    let row = scissor_row(g, body.y)
-    if row.w == 0 { return false }
+    let row = scissor_row(g, y)
+    if row.w == 0 || (whole && row.w != box.w) { return false }
     terminal.push_clip(mut g, row)
     defer { terminal.pop_clip(mut g) }
     terminal.clear_rect(mut g, row, ink)
-    let _ = terminal.put_str_fit(mut g, x + 1, body.y, width - 2, safe, ink, .Right)
+    let _ = terminal.put_str_fit(mut g, box.x.to_u64() + 1, y, box.w.to_u64() - 2, safe, ink, .Right)
     true
+}
+
+// Keep ordinary notice placement unchanged if the complete combined toast
+// won't fit. Never cover the visible caret, paired bracket, or yank highlight.
+fn paint_coaching(mut g: terminal.Grid, content: marrow.layout.Area, caret: Option<ScreenCaret>,
+    feedback: str, tip: str, theme: marrow.theme.Theme, compact_write: bool = false) -> bool
+{
+    if tip.is_empty() { return false }
+    let body = bounded_area(g, content)
+    let safe = visible_label(if feedback.is_empty() { tip.clone() } else { "$feedback · $tip" })
+    let width = ui.tokens.str_width_with(safe, g.width_method) + 2
+    if paint_whole_coaching(mut g, body, caret, safe, width, theme) { return true }
+    if !compact_write || !feedback.starts_with("Wrote ") { return false }
+
+    // Reserve the entire tip, then shorten only the displayed path. The
+    // original save feedback is still available if the combined toast fails.
+    let .Some(slot) = toast_slot(body, caret, body.width) else { return false }
+    let room = slot.w.to_u64()
+    if width <= room { return false }
+    let ending = visible_label(" · $tip")
+    let fixed = ui.tokens.str_width_with("Wrote $ending", g.width_method) + 2
+    if fixed >= room { return false }
+    let path = feedback[6..]
+    let base = visible_label(std.path.file_name_view(path) ?? path)
+    let suffix = "…/$base"
+    let budget = room - fixed
+    let label = if ui.tokens.str_width_with(suffix, g.width_method) <= budget { move suffix }
+        else { ui.tokens.fit_with(visible_label(path), budget, .Left, g.width_method) }
+    if label.is_empty() || label == "…" { return false }
+    let compact = "Wrote $label$ending"
+    let width = ui.tokens.str_width_with(compact, g.width_method) + 2
+    paint_whole_coaching(mut g, body, caret, compact, width, theme)
+}
+
+priv fn paint_whole_coaching(mut g: terminal.Grid, body: marrow.layout.Area, caret: Option<ScreenCaret>,
+    safe: str, width: u64, theme: marrow.theme.Theme) -> bool
+{
+    if body.height == 0 || body.width < std.num.max(18, width) { return false }
+    let bracket = grid_color(theme.bracket_match)
+    let yank = grid_color(theme.picker_selection)
+    let background = grid_color(theme.background)
+    for x in [body.x + body.width - width, body.x] {
+        let area = marrow.layout.Area { x, width, height: 1, ..body }
+        let .Some(box) = toast_slot(area, caret, width) else { continue }
+        if box.w.to_u64() != width { continue }
+        let protected = for col in x..x + width {
+            let bg = terminal.cell_style(g, col, body.y).bg
+            if bg != background && (bg == bracket || bg == yank) { break true }
+        } else { false }
+        if !protected && paint_toast(mut g, box, safe, theme, true) { return true }
+    }
+    false
 }
 
 /// Paint one status row and any existing prompt/toast, then install only the supplied
@@ -453,7 +610,7 @@ pub fn draw_chrome_themed(mut g: terminal.Grid, frame: marrow.layout.Area, data:
     defer { terminal.pop_clip(mut g) }
     let body = body_area(area)
     let prompting = input.is_some()
-    let shown = !prompting && body.height > 0 && toast(mut g, body, caret, notice, theme)
+    let shown = !prompting && data.substitute.is_none() && body.height > 0 && toast(mut g, body, caret, notice, theme)
     if area.height > 0 && area.width > 0 {
         let row = marrow.layout.Area { y: area.y + body.height, height: 1, ..area }
         let active = if input is .Some(p) {
@@ -537,7 +694,7 @@ pub fn draw_themed_with_syntax(mut screen: terminal.Screen, mut viewport: Viewpo
     let body = begin_frame_themed(mut screen.grid, frame, theme)
     let caret = draw_editor_with_syntax(mut screen.grid, body, mut viewport, editor, theme, search, source)
     let active = InputStatus.from_editor(editor)
-    let shape = cursor_shape(editor.mode(), active.pending)
+    let shape = editor_shape(editor, active.pending)
     let data = Status { mode: move active.mode, path: path.clone(), dirty, pending: move active.pending,
         recording: move active.recording, line: caret.line, column: caret.column,
         search: if search is .Some(paint) { paint.position } else { .None } }

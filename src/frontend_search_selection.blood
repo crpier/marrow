@@ -1,0 +1,98 @@
+namespace marrow.frontend
+
+struct SelectionSearch {
+    origin: SearchOrigin,
+    after: u64,
+    queued: Option<marrow.search.Query>,
+}
+
+fn Session.selection_search_chord(mut s: Session, code: u32, mods: u8, kind: u8, eligible: bool, now: u64) -> bool {
+    if s.item_prefix == '/' {
+        if kind != terminal.KEY_PRESS { return true }
+        s.consumed_suffix = .Some(code)
+        s.item_prefix = 0
+        if eligible && code == '/' && no_modifier(mods) { s.hit_document(marrow.usage.chord("//")); s.search_selection(now) }
+        return true
+    }
+    if !eligible || code != '/' || !no_modifier(mods) { return false }
+    if kind == terminal.KEY_PRESS { s.item_prefix = '/' }
+    true
+}
+
+fn Session.search_selection(mut s: Session, now: u64) {
+    let .Some(origin) = s.search_origin() else { return }
+    let .Some(buffer) = s.buffers.get(origin.id) else { return }
+    let editor = buffer.editor()
+    let .Some(selection) = editor.selection() else { return }
+    let source = editor.source()
+    if source.len() > marrow.search.MAX_DOCUMENT_BYTES {
+        s.recall_notice("Search limited to 16 MiB documents", now)
+        return
+    }
+    let span = if selection.kind is .Blockwise {
+        if source.row_start(selection.anchor) != source.row_start(selection.head) {
+            s.recall_notice("Search needs a contiguous selection", now)
+            return
+        }
+        let block = selection.block(source)
+        block.row(source, block.top).span
+    } else { selection.range(source) }
+    if span.start == span.end { s.recall_notice("Search needs a nonempty selection", now); return }
+    if span.end - span.start > marrow.search.MAX_PATTERN_BYTES {
+        s.recall_notice("Search limited to 4 KiB patterns", now)
+        return
+    }
+    let query = marrow.search.Query.literal(source.slice(span.start, span.end))
+    s.document_input(.Escape, now, .None, .None, .None, false)
+    s.search.serial += 1
+    s.search.center = false
+    s.search.direct_landing = .None
+    // Searches move strictly past this byte, so adjacent occurrences at
+    // span.end are eligible, regardless of which end held the Visual caret.
+    s.search.direct = .Some(SelectionSearch { origin, after: span.end - 1, queued: .Some(move query) })
+}
+
+fn Session.take_selection_search_work(mut s: Session) -> Option<SearchWork> {
+    if s.search.direct is .Some(job) && !s.is_current(job.origin) { return .None }
+    let .Some(job) = move s.search.direct.take() else { return .None }
+    let query = job.queued.take()
+    let origin = job.origin
+    let after = job.after
+    s.search.direct = .Some(move job)
+    let .Some(pattern) = move query else { return .None }
+    let buffer = s.buffers.get(origin.id)?
+    .Some(SearchWork { serial: s.search.serial, origin, start: .Some(after), direction: .Forward,
+        count: 1, snapshot: buffer.editor().text(), query: move pattern })
+}
+
+fn Session.install_selection_search(mut s: Session, move reply: SearchReply, now: u64) {
+    let .Some(job) = s.search.direct else { return }
+    if reply.serial != s.search.serial || !s.is_current(job.origin) { return }
+    let origin = job.origin
+    s.search.direct = .None
+    match move reply.result {
+        .Err(error) => s.report_notice(move error.message, "Selection search failed", now),
+        .Ok(target) => {
+            s.search.view_state.accept_selection(move reply.preview, mut s.search.repeat_state)
+            if target.is_some() {
+                s.active.viewport = origin.viewport
+                s.search.center = true
+            }
+            s.land_search(target, origin.cursor, false, now)
+            if target.is_some() { s.search.direct_landing = s.search_origin() }
+        },
+    }
+}
+
+fn Session.selection_search_input(mut s: Session, event: terminal.Event) -> bool {
+    if s.search.direct.is_none() { return false }
+    if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
+        s.search.direct = .None
+        s.navigation.fence = true
+    }
+    true
+}
+
+fn Session.keep_search_top(s: Session) -> bool {
+    s.search.direct_landing is .Some(landed) && s.is_current(landed) && s.document_cursor() == landed.cursor
+}

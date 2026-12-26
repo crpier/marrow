@@ -12,11 +12,15 @@ struct Find {
     skip_adjacent: bool = false,
 }
 
+@derive(Copy)
+enum FunctionEdge { Start, End }
+
 enum Motion {
     Left, Right, Up, Down, Start, FirstNonblank, End, LastNonblank,
     FirstLine, LastLine, Lines, NextNonblank, PreviousNonblank, Match,
     Word { step: WordStep, big: bool },
     Paragraph { backward: bool },
+    FunctionBoundary { backward: bool, edge: FunctionEdge },
     Object(TextObject),
     Find(Find),
 }
@@ -78,6 +82,10 @@ fn Editor.navigate(mut e: Editor, motion: Motion, count: u64) {
             let .Some(found) = find_target(text, at, find, steps) else { e.fail_macro(.Refused); return }
             found
         },
+        .FunctionBoundary { backward, edge } => {
+            let .Some(found) = e.function_target(backward, edge, steps) else { e.fail_macro(.Refused); return }
+            found
+        },
         .Object(_) | .Up | .Down => return,
         _ => simple_target(text, at, start, motion, steps),
     }
@@ -117,6 +125,7 @@ fn operator_span(text: marrow.text_store.Text, at: u64, operator: Operator, moti
             })
         },
         .Object(object) => object.span(text, at, steps),
+        .FunctionBoundary { .. } => .None, // Requires the editor's live source and file kind.
         .Match => {
             let .Some(found) = percent_target(text, at, count) else { return .None }
             let span = between(at, found)
@@ -167,7 +176,7 @@ fn match_bracket(text: marrow.text_store.Text, start: u64) -> Option<u64> {
     let end = text.row_end(at)
     while at < end {
         let c = text.byte(at)
-        let pair: u8 = match c { 40 => 41, 41 => 40, 91 => 93, 93 => 91, 123 => 125, 125 => 123, _ => 0 }
+        let pair = bracket_mate(c)
         if pair != 0 && text.next(at) == at + 1 {
             let forward = c == 40 || c == 91 || c == 123
             let depth: u64 = 1

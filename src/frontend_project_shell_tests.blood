@@ -1,0 +1,109 @@
+namespace marrow.frontend
+
+test "project shell resolves the shared precedence without Git and refuses replaced directories" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-project-shell")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.sys.Fs.resolve(temp.path())?
+        let checkout = std.path.join(base, "checkout")
+        let tree = std.path.join(base, "tree")
+        let nested = std.path.join(checkout, "nested")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(tree)?
+        // A worktree marker is a file. This resolution needs no Process cap.
+        std.sys.write_text(std.path.join(checkout, ".git"), "gitdir: fixture\n")?
+        let facts = marrow.project.Facts { launch: base.clone(), source: std.path.join(nested, "note.txt") }
+        assert project_shell_root(facts, .None)?.path == checkout
+        facts.explorer = tree.clone()
+        let explored = project_shell_root(facts, .None)?
+        assert explored.path == tree
+        facts.pin = nested.clone()
+        let pin = project_shell_root(facts, .None)?
+        assert pin.path == nested
+        facts.pin = ""
+        facts.explorer = ""
+        facts.source = std.path.join(tree, "note.txt")
+        assert project_shell_root(facts, .None)?.path == tree
+        facts.source = ""
+        assert project_shell_root(facts, .None)?.path == base
+
+        facts.pin = nested.clone()
+        std.sys.Fs.rename(nested, std.path.join(checkout, "original"))?
+        std.sys.Fs.make_dir_all(nested)?
+        assert (try project_shell_root(facts, .Some(pin.identity))) is .Err(e) && e.message == "Project directory was replaced"
+        let checked = try { std.os.DirFd.close_quiet(move pin.pin()?); true }
+        assert checked is .Err(e) && e.message == "Project directory was replaced"
+        std.sys.Fs.rename(nested, std.path.join(checkout, "replacement"))?
+        std.sys.Fs.symlink(tree, nested)?
+        assert (try project_shell_root(facts, .None)) is .Err(e) && e.message == "Project directory was redirected"
+    }
+}
+
+test "project shell replies cannot publish into another pane or survive cancellation" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-project-shell-origin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let launch = std.sys.Fs.resolve(temp.path())?
+        let buffers = marrow.buffers.Store.new()
+        let doc = buffers.open("")?
+        let s = Session.new(move buffers, doc)
+        let t = TerminalUi { launch_dir: move launch, config: marrow.config.Config.load()?,
+            frame: marrow.layout.Area { width: 100, height: 24 } }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let body = document_body(t)
+        s.completion.focused = true
+        s.begin_project_shell(mut t, 1)
+        let .Some(work) = move t.projects.resolve.take() else { assert false; return }
+        t.projects.ready = .Some(work.run())
+        s.window_command(.Split(.Columns), body, 2)
+        assert s.finish_project_resolution(mut t, 3)
+        assert t.projects.spawn.is_none() && t.projects.views.is_empty() && t.projects.pending.is_none()
+        assert s.notice == "Project shell destination changed"
+
+        s.begin_project_shell(mut t, 4)
+        let .Some(canceled) = move t.projects.resolve.take() else { assert false; return }
+        s.cancel_project_shell(mut t, 5)
+        s.begin_project_shell(mut t, 6)
+        t.projects.ready = .Some(canceled.run())
+        assert s.finish_project_resolution(mut t, 7)
+        assert t.projects.spawn.is_none() && t.projects.pending.is_some()
+        let .Some(current) = move t.projects.resolve.take() else { assert false; return }
+        t.projects.ready = .Some(current.run())
+        assert s.finish_project_resolution(mut t, 8)
+        let .Some(spawn) = move t.projects.spawn.take() else { assert false; return }
+        s.cancel_project_shell(mut t, 9)
+        let child = marrow.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", spawn.size)?
+        s.finish_project_spawn(mut t, ProjectShellSpawned { serial: spawn.serial, root: move spawn.root,
+            result: .Ok(move child) }, 10)
+        assert t.projects.spawn.is_none() && t.projects.pending.is_none()
+        assert t.jobs.ids().is_empty() && t.jobs.retiring()
+        assert s.workspace.pane_count() == 2 && s.active.id == doc
+    }
+}
+
+test "project shell launch shares pane scope for LazyGit but ordinary and bottom shells use launch" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-terminal-roots")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let launch = std.sys.Fs.resolve(temp.path())?
+        let pin = std.path.join(launch, "pin")
+        std.sys.Fs.make_dir_all(pin)?
+        let buffers = marrow.buffers.Store.new()
+        let doc = buffers.open("")?
+        let s = Session.new(move buffers, doc)
+        let t = TerminalUi { launch_dir: launch.clone(), config: marrow.config.Config.load()?,
+            frame: marrow.layout.Area { width: 100, height: 24 } }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.completion.focused = true
+        s.project_command(false, pin, launch, 1)
+        for kind in [marrow.terminals.Kind.Shell, .BottomShell, .ProjectShell, .LazyGit] {
+            s.begin_project_shell(mut t, 2, kind)
+            let .Some(work) = move t.projects.resolve.take() else { assert false; return }
+            t.projects.ready = .Some(work.run())
+            assert s.finish_project_resolution(mut t, 3)
+            assert t.projects.spawn is .Some(job) && job.kind == kind &&
+                job.root.path == (if kind is .Shell | .BottomShell { launch } else { pin })
+            s.cancel_project_shell(mut t, 4)
+        }
+    }
+}

@@ -97,6 +97,45 @@ test "Visual S wraps characterwise, linewise and rectangular selections and repe
     assert block.text() == "abc\r\n\r\ndef\r\nghi\r\n\r\njkl"
 }
 
+test "Visual gs wraps a reversed grapheme selection and dot reuses its exact width" {
+    let original = "a é界tail\r\nb 👩‍💻Ωrest\r\nlast"
+    let e = Editor.new(original.clone())
+    e.visual_keys("yl3lvhgs")
+    assert e.awaiting_surround_delimiter() && e.pending() == "gs"
+    assert_span(e, "é界")
+    assert !e.is_dirty()
+    e.visual_keys("]")
+    assert e.mode() == .Normal
+    assert e.text() == "a [é界]tail\r\nb 👩‍💻Ωrest\r\nlast"
+    e.visual_keys("u")
+    assert e.text() == original && !e.is_dirty()
+    e.visual_keys("\x122G02l.")
+    assert e.text() == "a [é界]tail\r\nb [👩‍💻Ω]rest\r\nlast"
+    e.visual_keys("3G0gs)")
+    assert e.text() == "a [é界]tail\r\nb [👩‍💻Ω]rest\r\n(last)"
+    assert_register(e, "\"", "a", .Characterwise)
+}
+
+test "Visual gs cancellations and refusals do not edit or replace dot" {
+    let e = Editor.new("abc def\r\nlast")
+    e.visual_keys("rAuvlgs\x1bvlgs\x03")
+    assert e.mode() == .Normal && e.pending().is_empty()
+    e.visual_keys("0vlgsx2gs]10001gs]")
+    assert_span(e, "ab")
+    assert e.pending().is_empty() && !e.is_dirty()
+    e.visual_keys("gs")
+    e.jump_to(2)
+    assert !e.awaiting_surround_delimiter()
+    e.visual_keys("\x1b0.")
+    assert e.text() == "Abc def\r\nlast"
+
+    let snapshot = Editor.snapshot("abc def\r\nlast")
+    snapshot.visual_keys("vlgs")
+    let _ = snapshot.handle(.Text("]"))
+    assert_span(snapshot, "ab")
+    assert snapshot.pending().is_empty() && !snapshot.is_dirty()
+}
+
 test "counted ys recipes resolve the counted target and macro playback uses the same keys" {
     let count = Editor.new("one two three four\nalpha beta gamma delta")
     count.visual_keys("2ys2iw)j03.")

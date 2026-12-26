@@ -1,0 +1,86 @@
+namespace marrow.lsp
+
+priv const SEMANTIC_CAPABILITY: str = r#""semanticTokens":{"requests":{"full":true},"formats":["relative"],"tokenTypes":["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable","property","enumMember","event","function","method","macro","keyword","modifier","comment","string","number","regexp","operator","decorator","selfParameter","clsParameter","builtinConstant"],"tokenModifiers":["defaultLibrary"],"overlappingTokenSupport":false,"multilineTokenSupport":false,"augmentsSyntaxTokens":true},"#
+
+priv struct SemanticLegend {
+    roles: Vec<Option<marrow.syntax.Role>> = [],
+    builtin: u64 = 0,
+}
+
+priv fn semantic_legend(caps: std.json.Cursor, language: Language) -> SemanticLegend fails { std.json.Bad } {
+    let provider = caps.field("semanticTokensProvider")?
+    let full = provider.field("full")?
+    if full.kind()? != .Object && !full.as_bool()? { fail bad_reply() }
+    let legend = provider.field("legend")?
+    let types = legend.field("tokenTypes")?
+    let modifiers = legend.field("tokenModifiers")?
+    if types.kind()? != .Array || modifiers.kind()? != .Array { fail bad_reply() }
+    let result = SemanticLegend {}
+    while types.next_elem()? is .Some(item) {
+        if result.roles.len() >= 256 { fail bad_reply() }
+        let role: Option<marrow.syntax.Role> = match item.as_str()? {
+            "namespace" => .Some(.Module),
+            "type" | "class" | "struct" | "enum" | "interface" | "event" | "typeParameter" => .Some(.Type),
+            "selfParameter" | "clsParameter" if language == .Python => .Some(.Receiver),
+            "variable" if language == .Python => .Some(.Plain),
+            "parameter" => .Some(.Parameter), "property" => .Some(.Property), "enumMember" => .Some(.EnumMember),
+            "function" | "method" => .Some(.Function), "macro" | "keyword" | "modifier" => .Some(.Keyword),
+            "decorator" => .Some(.Attribute), "comment" => .Some(.Comment), "string" | "regexp" => .Some(.String),
+            "number" | "builtinConstant" => .Some(.Literal), "operator" => .Some(.Operator), _ => .None,
+        }
+        result.roles.push(role)
+    }
+    let bit = 1u64
+    while modifiers.next_elem()? is .Some(item) {
+        if bit > 2147483648 { fail bad_reply() }
+        if item.as_str()? is "defaultLibrary" | "builtin" { result.builtin |= bit }
+        bit *= 2
+    }
+    if result.roles.is_empty() { fail bad_reply() }
+    move result
+}
+
+priv fn semantic_number(mut data: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let .Some(n) = data.next_elem()? else { fail bad_reply() }
+    let value = n.as_u64()?
+    if value > 4294967295 { fail bad_reply() }
+    value
+}
+
+// Relative columns refer to the preceding token's start. Walk forward
+// from its end so a long line never incurs a full rescan for each token.
+priv fn semantic_spans(legend: SemanticLegend, value: std.json.Cursor, map: SourceMap)
+    -> Vec<marrow.syntax.Span> fails { std.json.Bad }
+{
+    let data = value.field("data")?
+    if data.kind()? != .Array { fail bad_reply() }
+    let spans: Vec<marrow.syntax.Span> = []
+    let line = 0u64
+    let at = 0u64
+    let previous = 0u64
+    let count = 0u64
+    while data.next_elem()? is .Some(delta) {
+        let rows = delta.as_u64()?
+        if count >= marrow.syntax.MAX_SPANS || rows >= map.lines.len() || line + rows >= map.lines.len() { fail bad_reply() }
+        count += 1
+        let column = semantic_number(mut data)?
+        let length = semantic_number(mut data)?
+        let kind = semantic_number(mut data)?
+        let modifiers = semantic_number(mut data)?
+        if rows != 0 { line += rows; at = map.lines[line]; previous = 0 }
+        if column < previous || length == 0 || kind >= legend.roles.len() { fail bad_reply() }
+        let skip = column - previous
+        let .Some(gap) = map.encoding.byte_offset(map.text[at..map.text.len()], Position { line: 0, character: skip }, false)
+            else { fail bad_reply() }
+        let start = at + gap
+        let .Some(bytes) = map.encoding.byte_offset(map.text[start..map.text.len()], Position { line: 0, character: length }, false)
+            else { fail bad_reply() }
+        at = start + bytes
+        previous = length
+        if legend.roles[kind] is .Some(role) {
+            let color: marrow.syntax.Role = if role == .Function && (modifiers & legend.builtin) != 0 { .Literal } else { role }
+            spans.push(marrow.syntax.Span { start, end: at, role: color })
+        }
+    }
+    move spans
+}

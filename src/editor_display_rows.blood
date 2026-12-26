@@ -1,5 +1,17 @@
 namespace marrow.editing
 
+@derive(Copy)
+enum ScreenPlacement { Top, Center, Bottom }
+
+fn Editor.position_screen(mut e: Editor, line: Option<u64>, first_nonblank: bool, place: ScreenPlacement) {
+    if e.macros.recording.is_some() && e.macros.stack.is_empty() {
+        e.capture_macro(e.mode, .Position { line, first_nonblank, place }, 0)
+    }
+    let row = if line is .Some(n) { std.num.clamp(n, 1, e.storage.line_count()) - 1 }
+        else { e.storage.line_of(e.cursor()) }
+    e.move_screen_row(row, first_nonblank)
+}
+
 /// The frontend supplies a window's projection for one dispatch. Replays use
 /// the same projection, but stop trusting its checkpoint on the first edit.
 @derive(Copy)
@@ -49,22 +61,132 @@ fn Editor.dispatch_display_key(mut e: Editor, key: Key) -> bool {
     answer
 }
 
-fn Editor.display_jump(mut e: Editor, at: u64) {
-    e.jump_to(at)
+// Only the pending linewise operator gets the unpadded window target. Finds,
+// text objects and surround prefixes still own their literal suffix keys.
+fn Editor.screen_operator_count(e: Editor) -> Option<u64> {
+    if e.mode != .Normal || e.command.operator.is_none() || !(e.command.prefix is .None) ||
+        e.command.surround_target || e.awaiting_surround_delimiter() { return .None }
+    .Some(count_or_one(e.command.count()))
+}
+
+/// Fulfill the pending operator with a row projected for this dispatch only.
+/// The ordinary edit recipe retains a relative line motion for dot.
+fn Editor.handle_screen_operator(mut e: Editor, row: u64, key: Key = .Text("H")) -> bool {
+    e.begin_changes()
+    e.binding = .None
+    e.apply_screen_operator(row, .Some(key.clone()))
+}
+
+fn Editor.apply_screen_operator(mut e: Editor, row: u64, input: Option<Key>) -> bool {
+    let .Some(screen_count) = e.screen_operator_count() else { return false }
+    let pending = std.mem.replace(mut e.command, Pending {})
+    let .Some(op) = pending.operator else { return false }
+    e.cancel_clipboard_paste()
+    e.display_goal = .None
+    if row >= e.storage.line_count() {
+        e.invalidate_macro_recording()
+        if op is .Change { e.mode = .Insert }
+        return false
+    }
+    let current = e.storage.line_of(e.cursor())
+    let motion: Motion = if row < current { .PreviousNonblank } else if row > current { .NextNonblank } else { .Lines }
+    let distance = std.num.max(row, current) - std.num.min(row, current)
+    if e.macros.recording.is_some() && e.macros.stack.is_empty() {
+        if screen_count > MAX_COUNT || distance > MAX_COUNT { e.invalidate_macro_recording() }
+        else { e.capture_macro(.Normal, .ScreenOperator { down: row > current, distance }, 0) }
+    }
+    let handled = e.run_edit(.Operate { operator: op, motion: move motion, register: pending.register },
+        if screen_count > MAX_COUNT { screen_count } else { distance })
+    if handled && screen_count <= MAX_COUNT && input is .Some(key) && key is .Text("H" | "M" | "L") {
+        e.binding = .Some(marrow.usage.Binding { context: .Document, mode: 'n', keys: marrow.usage.append(pending.usage_keys, key.usage_token()) })
+    }
+    handled
+}
+
+fn Editor.display_jump(mut e: Editor, rows: DisplayInput, target: marrow.display_rows.Row) {
+    if e.macros.recording.is_some() {
+        let scratch = ""
+        let text = e.storage
+        let from = marrow.display_rows.containing(text, rows.space, e.cursor(), .None, rows.hint, mut scratch, .Some(e.verbatim()))
+        let down = target.start.byte >= from.start.byte
+        let start = if down { from.start } else { target.start }
+        let end = if down { target.start } else { from.start }
+        let walk = marrow.display_rows.Walker.at(text, rows.space, start, .Some(e.verbatim()))
+        let distance = 0u64
+        while walk.next_start is .Some(next) && next.byte < end.byte && distance < MAX_COUNT {
+            let _ = walk.next(text, rows.space, .None, mut scratch, .Some(e.verbatim()))
+            distance += 1
+        }
+        if walk.next_start == .Some(end) { e.capture_macro(e.mode, .Page { down, distance, first_nonblank: true }, 0) }
+        else { e.invalidate_macro_recording() }
+    }
+    e.land_screen(target)
+}
+
+priv fn Editor.land_screen(mut e: Editor, row: marrow.display_rows.Row) {
+    e.call = .None
+    e.cancel_clipboard_paste()
+    e.command = Pending {}
+    e.display_goal = .None
+    let at = row.start.byte
+    if at == row.line.start {
+        let plain = e.storage.nonblank(at, row.end)
+        if plain < row.end || row.last { at = plain }
+    }
+    e.move_to(e.storage.caret(at, false))
+    if e.visual is .Some(selection) { e.visual = .Some(Selection { to_eol: false, ..selection }) }
+}
+
+/// Move to an indexed logical row (not a wrapped continuation). The
+/// existing logical column goal survives a short intervening line.
+fn Editor.viewport_move(mut e: Editor, row: u64, first_nonblank: bool) {
+    if e.mode == .Insert { return }
+    if e.macros.recording.is_some() && e.macros.stack.is_empty() {
+        let current = e.storage.line_of(e.cursor())
+        let distance = std.num.max(row, current) - std.num.min(row, current)
+        if distance > MAX_COUNT { e.invalidate_macro_recording() }
+        else { e.capture_macro(e.mode, .Page { down: row >= current, distance, first_nonblank }, 0) }
+    }
+    e.move_screen_row(row, first_nonblank)
+}
+
+priv fn Editor.move_screen_row(mut e: Editor, row: u64, first_nonblank: bool) {
+    let goal = e.display_goal
+    let text = e.storage
+    let current = text.line_of(e.cursor())
+    e.cancel_clipboard_paste()
+    e.command = Pending {}
+    e.display_goal = .None
+    if first_nonblank {
+        let .Some(line) = text.line(row) else { return }
+        e.move_to(text.nonblank(line.start, line.end))
+    } else if row == current {
+        // A pure scroll must also preserve the goal of the next wrapped j/k.
+        e.display_goal = goal
+        return
+    } else {
+        let count = if row > current { row - current } else { current - row }
+        e.move_vertical(row > current, count)
+    }
     if e.visual is .Some(selection) { e.visual = .Some(Selection { to_eol: false, ..selection }) }
 }
 
 fn Editor.display_page(mut e: Editor, rows: DisplayInput, down: bool, count: u64) {
-    e.cancel_pending()
+    if e.macros.recording.is_some() {
+        if count > MAX_COUNT { e.invalidate_macro_recording() }
+        else { e.capture_macro(e.mode, .Page { down, distance: count_or_one(count) }, 0) }
+    }
+    e.cancel_clipboard_paste()
+    e.command = Pending {}
     e.begin_changes()
     e.display_goal = .None
     e.step_display(rows, down, count)
     e.display_goal = .None
 }
 
-fn Editor.step_display(mut e: Editor, rows: DisplayInput, down: bool, count: u64) {
+fn Editor.step_display(mut e: Editor, rows: DisplayInput, down: bool, count: u64, screen: bool = false) {
     if count > MAX_COUNT { e.fail_macro(.Limit); return }
-    let steps = count_or_one(count)
+    let steps = if screen { count } else { count_or_one(count) }
     if !e.charge_macro_steps(steps) { return }
     let space = rows.space
     let text = e.storage
@@ -88,6 +210,7 @@ fn Editor.step_display(mut e: Editor, rows: DisplayInput, down: bool, count: u64
         checkpoint = back.checkpoint
         marrow.display_rows.forward(text, space, back.start, 0, .None, mut scratch, .Some(e.verbatim()))
     }
+    if screen { e.land_screen(to); return }
     if from.start == to.start { return }
     let goal = if prior is .Some(saved) { saved.cell }
         else {

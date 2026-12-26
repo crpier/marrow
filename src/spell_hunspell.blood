@@ -1,0 +1,226 @@
+namespace marrow.spell
+
+priv const PROCESS_NS: u64 = 2_000_000_000
+priv const IO_SLICE: u64 = 15_000_000
+priv const SUGGESTION_BYTES: u64 = 16 * 1024
+const MAX_SUGGESTIONS: u64 = 8
+
+@derive(Copy)
+enum BackendError { Missing, Unavailable, TimedOut, Invalid, Limit, Canceled }
+
+fn BackendError.message(e: BackendError) -> str {
+    match e {
+        .Missing => "Spell-check needs Hunspell on an absolute PATH entry",
+        .Unavailable => "Spell-check needs Hunspell and an available local dictionary",
+        .TimedOut => "Hunspell timed out",
+        .Invalid => "Hunspell returned an invalid response",
+        .Limit => "Hunspell exceeded its spell-check limit",
+        .Canceled => "Spell-check canceled",
+    }
+}
+
+priv fn absolute_path(path: str) -> bool {
+    path.starts_with("/") && path.len() <= 4096 && !terminal.has_term_hazard(path) &&
+        !path.split("/").contains(".") && !path.split("/").contains("..")
+}
+
+priv fn hunspell_program() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { BackendError } {
+    let path = std.sys.Env.var("PATH") ?? fail BackendError.Missing
+    let root = try { std.os.DirFd.open_dir("/")? } catch { _ => fail BackendError.Missing }
+    defer std.os.DirFd.close_quiet(move root)
+    for dir in path.split(":") {
+        if !absolute_path(dir) { continue }
+        let file = std.path.join(dir, "hunspell")
+        if root.access_bytes(file, std.os.X_OK) &&
+            (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(info) && info.kind is .File {
+            return move file
+        }
+    }
+    fail .Missing
+}
+
+priv fn hunspell_env() -> Vec<str> needs { std.sys.Env } {
+    // Do not inherit HOME, loader variables, or environment that chooses a
+    // personal word list. Preserve only locale and explicitly absolute DICPATH.
+    let env: Vec<str> = []
+    let dicpath = std.sys.Env.var("DICPATH") ?? ""
+    let safe = std.bytes.Bytes.new()
+    for dir in dicpath.split(":") {
+        if !absolute_path(dir) || safe.len() + dir.len() + 1 > 4096 { continue }
+        if safe.len() != 0 { safe.push_byte(':') }
+        safe.push_str(dir)
+    }
+    if safe.len() > 0 {
+        let paths = safe.into_str() ?? ""
+        env.push("DICPATH=$paths")
+    }
+    for name in ["LANG", "LC_ALL", "LC_MESSAGES", "LC_CTYPE"] {
+        let value = std.sys.Env.var(name) ?? continue
+        let valid = !value.is_empty() && value.len() <= 64
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b is '-' | '_' | '.' | '@') { valid = false; break }
+        }
+        if valid { env.push("$name=$value") }
+    }
+    move env
+}
+
+priv fn remaining(cancel: std.sync.Atomic<bool>, deadline: u64) -> u64 fails { BackendError } {
+    if cancel.load(.Acquire) { fail .Canceled }
+    let left = deadline.saturating_sub(std.perf.now_ns())
+    if left == 0 { fail .TimedOut }
+    std.num.min(left, IO_SLICE)
+}
+
+priv fn collect(mut child: std.sys.IoChild, mut output: std.bytes.Bytes, wait: u64, limit: u64) -> Option<u64>
+    fails { std.sys.IoError, BackendError }
+{
+    let count = try { child.read_stdout_within(mut output, wait)? } catch {
+        std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return .None,
+        _ => ?,
+    }
+    if output.len() > limit { fail BackendError.Limit }
+    .Some(count)
+}
+
+priv fn exchange(mode: str, input: str, limit: u64, cancel: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BackendError }
+{
+    let deadline = std.perf.now_ns() + PROCESS_NS
+    let cmd = std.sys.command(hunspell_program()?)
+    let _ = remaining(cancel, deadline)?
+    cmd.args = [mode.clone(), "-i", "UTF-8", "--no-default-personal"]
+    cmd.cwd = "/"
+    cmd.env = .Some(hunspell_env())
+    cmd.timeout_ns = deadline.saturating_sub(std.perf.now_ns())
+    if cmd.timeout_ns == 0 { fail .TimedOut }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let output = std.bytes.Bytes.with_capacity(4096)
+        let at = 0u64
+        let bytes: [u8] = input
+        let eof = false
+        while at < bytes.len {
+            let _ = remaining(cancel, deadline)?
+            let end = std.num.min(at + 1024, bytes.len)
+            child.write_all(bytes[at..end])?
+            at = end
+            // write_all pumps subprocess output; drain it between small writes.
+            loop {
+                let _ = remaining(cancel, deadline)?
+                let count = collect(mut child, mut output, 0, limit)?
+                if count.is_none() { break }
+                if count == .Some(0) { eof = true; break }
+            }
+        }
+        child.close_stdin()
+        while !eof {
+            if collect(mut child, mut output, remaining(cancel, deadline)?, limit)? == .Some(0) { eof = true }
+        }
+        let status = loop {
+            let wait = remaining(cancel, deadline)?
+            if child.try_wait()? is .Some(exit) { break exit }
+            std.sys.Clock.sleep(std.time.nanos(wait))
+        }
+        if !(status is .Code { code: 0 }) { fail BackendError.Unavailable }
+        try { output.into_str()? } catch { std.Malformed { .. } => fail BackendError.Invalid }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail BackendError.TimedOut,
+        std.sys.IoError { .. } => fail BackendError.Unavailable,
+        _ => ?,
+    }
+}
+
+fn check(text: str, kind: Prose, state: str, cancel: std.sync.Atomic<bool>) -> Vec<marrow.search.Span>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BackendError }
+{
+    if cancel.load(.Acquire) { fail .Canceled }
+    let ranges = spans(text, kind)
+    if cancel.load(.Acquire) { fail .Canceled }
+    // An unreadable word list cannot suppress marks. zg independently
+    // reports the storage error and refuses to replace unsafe data.
+    let personal = (try personal_words(state)).unwrap_or(Set.new())
+    let words: Set<str> = Set.new()
+    let input = std.bytes.Bytes.new()
+    for range in ranges {
+        let word = normalized(text[range.start..range.end].clone())
+        if !personal.contains(word) && words.insert(word.clone()) {
+            if input.len() + word.len() + 1 > MAX_SOURCE { fail .Limit }
+            input.push_str(word)
+            input.push_byte('\n')
+        }
+    }
+    if input.len() == 0 { return [] }
+    let payload = input.into_str() ?? fail BackendError.Invalid
+    let output = exchange("-w", payload, payload.len(), cancel)?
+    let missed: Set<str> = Set.new()
+    if !output.is_empty() {
+        if !output.ends_with("\n") { fail .Invalid }
+        let records = output[0..output.len() - 1].clone()
+        for word in records.split("\n") {
+            if !words.contains(word) || !missed.insert(word.clone()) { fail .Invalid }
+        }
+    }
+    let result: Vec<marrow.search.Span> = []
+    for range in ranges {
+        if missed.contains(normalized(text[range.start..range.end].clone())) { result.push(range) }
+    }
+    move result
+}
+
+fn suggest(word: str, cancel: std.sync.Atomic<bool>) -> Vec<str>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BackendError }
+{
+    if !valid_word(word) { fail .Invalid }
+    parse_guesses(exchange("-a", "^$word\n", SUGGESTION_BYTES, cancel)?, word)?
+}
+
+priv fn positive_number(text: str) -> bool {
+    if text.is_empty() || text.len() > 8 { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn safe_guess(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_WORD { return false }
+    for c in text.chars() {
+        if !(std.text.is_alphabetic(c) || combining(c) || apostrophe(c) || c is ' ' | '-') || terminal.is_term_hazard(c) { return false }
+    }
+    for part in text.split(" ") { if part.is_empty() { return false } }
+    std.text.is_alphabetic(std.text.decode_char(text, 0).c)
+}
+
+fn parse_guesses(reply: str, word: str) -> Vec<str> fails { BackendError } {
+    // One protected input line yields a banner and one exact-word record.
+    // Reject multi-token replies rather than guessing which range to edit.
+    let header = try { reply.split_once("\n")? } catch { _ => fail BackendError.Invalid }
+    if !header.before.starts_with("@(#)") || !header.after.ends_with("\n\n") { fail .Invalid }
+    let record = header.after[0..header.after.len() - 2].clone()
+    if record.contains("\n") { fail .Invalid }
+    if record == "*" { return [] }
+    if record == "+ $word" || record == "-" { return [] }
+    let pair = try { record.split_once(": ")? } catch {
+        _ => {
+            let fields = record.split(" ")
+            if fields.len() == 3 && fields[0] == "#" && fields[1] == word && positive_number(fields[2]) { return [] }
+            fail BackendError.Invalid
+        },
+    }
+    let fields = pair.before.split(" ")
+    if fields.len() != 4 || !(fields[0] is "&" | "?") || fields[1] != word ||
+        !positive_number(fields[2]) || !positive_number(fields[3]) { fail .Invalid }
+    let options: Vec<str> = []
+    for raw in pair.after.split(", ") {
+        let item = raw.trim_view()
+        let duplicate = for existing in options { if existing == item { break true } } else { false }
+        if item != word && safe_guess(item) && !duplicate {
+            options.push(item.to_owned())
+            if options.len() == MAX_SUGGESTIONS { break }
+        }
+    }
+    move options
+}

@@ -318,6 +318,25 @@ class ComparisonTests(unittest.TestCase):
         for label in ("p50", "p95", "Editing", "ops/s"):
             self.assertNotIn(label, result.stdout)
 
+    def test_large_file_v2_preserves_drops_and_checks_the_maximum(self):
+        data = files_report()
+        data["schema_version"] = 2
+        self.assert_invalid(data, "rss_scope")
+        data["workload"]["rss_scope"] = "maximum sampled Linux VmHWM through saved frame; null if incomplete"
+        run = data["cases"]["plain-8m"]["runs"][2]
+        run["vmhwm_samples_kib"]["after_edit"] = run["peak_rss_kib"] + 1
+        self.assert_invalid(data, "peak_rss_kib disagrees")
+        run["peak_rss_kib"] += 1
+        result = self.run_audit(data)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("decreases including warmups", result.stdout)
+        run["vmhwm_samples_kib"]["startup"] = None
+        self.assert_invalid(data, "peak_rss_kib disagrees")
+        run["peak_rss_kib"] = None
+        result = self.run_audit(data)
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIn("unavailable", self.metric(result.stdout, "Peak RSS"))
+
     def test_large_file_regression_and_incomplete_rss_prevent_pass(self):
         data = files_report(3)
         self.assert_invalid(data, "at least 5")

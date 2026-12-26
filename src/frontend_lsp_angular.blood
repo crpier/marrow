@@ -1,0 +1,87 @@
+namespace marrow.frontend
+
+// The warm ngserver may send unversioned results for any previous edit.
+// Only accept such results from a private, immutable workspace. Advance the
+// second connection without waiting for it on the navigation path.
+struct AngularWatch {
+    generation: Option<u64> = .None,
+    due: u64 = 0,
+    checks: Vec<AngularCheck> = [],
+}
+
+struct AngularCheck {
+    session: marrow.lsp.Session,
+    deadline: u64,
+    next: u64 = 0,
+    opened: bool = false,
+}
+
+fn AngularWatch.stop(mut watch: AngularWatch) needs { std.sys.Process } {
+    watch.generation = .None
+    watch.due = 0
+    match move watch.checks.try_pop() {
+        .Some(check) => AngularCheck.close(move check),
+        .None => (),
+    }
+}
+
+fn AngularCheck.close(move check: AngularCheck) needs { std.sys.Process } {
+    let AngularCheck { session, .. } = move check
+    marrow.lsp.Session.abort(move session)
+}
+
+fn LspWorker.check_angular(mut w: LspWorker, replies: std.sync.Channel<LspReply>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc }
+{
+    let .Some(i) = w.active() else { w.angular.stop(); return }
+    let server = w.servers[i]
+    let generation = server.session.angular_generation(w.path)
+    let now = std.sys.Clock.now()
+    if generation != w.angular.generation {
+        w.angular.stop()
+        w.angular.generation = generation
+        if generation.is_some() { w.angular.due = now + 650_000_000 }
+    }
+    if generation.is_none() || w.update.is_some() { return }
+    if w.angular.due != 0 && now >= w.angular.due && w.lookup.is_none() {
+        w.angular.due = 0
+        let .Ok(session) = move try marrow.lsp.Session.start(.Angular, server.session.root().to_owned()) else { return }
+        w.angular.checks.push(AngularCheck { session: move session, deadline: now + 8_000_000_000 })
+    }
+    if w.angular.checks.is_empty() { return }
+    if now >= w.angular.checks[0].deadline || !((try w.angular.checks[0].advance(server, w.path, replies)) is .Ok(false)) {
+        if move w.angular.checks.try_pop() is .Some(check) { AngularCheck.close(move check) }
+    }
+}
+
+priv fn AngularCheck.advance(mut check: AngularCheck, server: Server, path: str, replies: std.sync.Channel<LspReply>)
+    -> bool needs { std.sys.Clock } fails { std.sys.IoError }
+{
+    let events = check.session.pump()?
+    for event in move events {
+        if move event is .Diagnostics(batch) && check.opened && batch.path == path && batch.is_current(check.session) {
+            let .Some(source) = lsp_stamp(server, path) else { return true }
+            if source.revision != batch.revision { return true }
+            let workspace = [stamp.source for stamp in server.sent]
+            let _ = replies.send(.Findings { source, workspace: move workspace, focus: .Some(server.used),
+                items: marrow.lsp.Diagnostics.into_entries(move batch) })
+            return true
+        }
+    }
+    if check.session.phase() != .Ready || check.session.output_pending() || check.opened { return false }
+    // Send companions first. Opening the focused template last keeps another
+    // didOpen from superseding its diagnostic request inside ngserver.
+    while check.next < server.sent.len() {
+        let stamp = server.sent[check.next]
+        check.next += 1
+        if !stamp.path.ends_with(".ts") { continue }
+        let .Some(text) = server.session.synced_text(stamp.path) else { return true }
+        check.session.open_angular_snapshot(stamp.path, text.to_owned(), stamp.source.revision)?
+        return false
+    }
+    let .Some(source) = lsp_stamp(server, path) else { return true }
+    let .Some(text) = server.session.synced_text(path) else { return true }
+    check.session.open_angular_snapshot(path, text.to_owned(), source.revision)?
+    check.opened = true
+    false
+}

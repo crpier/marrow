@@ -63,7 +63,7 @@ fn shift_explorer_position(pos: marrow.windows.Position, splices: [marrow.histor
 }
 
 fn Session.edit_explorer(mut s: Session, i: u64, key: marrow.editing.Key, now: u64,
-    display: Option<marrow.editing.DisplayInput>)
+    display: Option<marrow.editing.DisplayInput>, audit: bool)
 {
     let id = s.active.id
     let .Some(buffer) = s.buffers.get(id) else { return }
@@ -71,6 +71,7 @@ fn Session.edit_explorer(mut s: Session, i: u64, key: marrow.editing.Key, now: u
     let generation = editor.text_revision()
     let mode = editor.mode()
     let _ = s.buffers.handle(id, key, display)
+    if audit && !(mode == .Insert && key is .Text(_)) { s.hit_editor(id) }
     s.sync_explorer_draft(i, generation)
     s.search.view_state.forget_landing()
     s.park_document()
@@ -102,7 +103,7 @@ fn Session.explorer_trash(mut s: Session, now: u64) {
     let entry = s.explorer.trees[i].list.rows[row].entry
     if entry.creation.is_some() { s.remove_explorer_draft(i, row); return }
     s.buffers.cancel_pending(s.active.id)
-    if entry.directory { s.notify("Explorer cannot Trash directories", now); return }
+    if entry.directory { s.recall_notice("Explorer cannot Trash directories", now); return }
     if s.buffers.explorer_mark_trash(s.active.id, row) {
         s.sync_explorer_draft(i, generation)
         s.park_document()
@@ -137,7 +138,7 @@ fn Session.remove_explorer_draft(mut s: Session, i: u64, row: u64) {
 fn Session.explorer_create(mut s: Session, i: u64, kind: marrow.explorer.Creation, now: u64) {
     let tree = s.explorer.trees[i]
     if tree.list.rows.len() >= marrow.explorer.ROW_LIMIT || tree.edited.len() >= marrow.explorer.PLAN_LIMIT {
-        s.notify("Explorer plan or listing at its entry limit", now)
+        s.recall_notice("Explorer plan or listing at its entry limit", now)
         return
     }
     let .Some(buffer) = s.buffers.get(tree.item) else { return }
@@ -158,7 +159,7 @@ fn Session.explorer_create(mut s: Session, i: u64, kind: marrow.explorer.Creatio
             depth = here.depth
         }
     }
-    if depth > marrow.explorer.DEPTH_LIMIT { s.notify("Explorer depth limit reached", now); return }
+    if depth > marrow.explorer.DEPTH_LIMIT { s.recall_notice("Explorer depth limit reached", now); return }
     s.explorer.serial += 1
     let suffix = "\0${s.explorer.serial}"
     let path = if folder.is_empty() { move suffix } else { "$folder/$suffix" }
@@ -174,7 +175,7 @@ fn Session.explorer_create(mut s: Session, i: u64, kind: marrow.explorer.Creatio
     s.install_explorer_projection(i, move list, edits)
     s.explorer.trees[i].naming = .Some(move path)
     s.land_explorer_row(row)
-    s.edit_explorer(i, .Text("i"), now, .None)
+    s.edit_explorer(i, .Text("i"), now, .None, false)
 }
 
 fn Session.land_explorer_row(mut s: Session, row: u64) {

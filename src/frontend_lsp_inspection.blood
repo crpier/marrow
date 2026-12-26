@@ -13,7 +13,7 @@ struct Inspection {
     top: u64 = 0,
 }
 
-enum InspectionContent { Symbol(str), Link(str), Diagnostics(Vec<marrow.view.InspectionText>) }
+enum InspectionContent { Symbol(str), Link(str), Tool(str), Diagnostics(Vec<marrow.view.InspectionText>) }
 
 fn safe_inspection_text(text: str, multiline: bool) -> str {
     let clean = std.bytes.Bytes.with_capacity(text.len())
@@ -74,7 +74,7 @@ fn Session.inspection_input(mut s: Session, event: terminal.Event) -> bool {
         if box.focused { s.lsp.inspection = .Some(move box); return true }
         return false
     }
-    let symbol = box.content is .Symbol(_) | .Link(_)
+    let symbol = box.content is .Symbol(_) | .Link(_) | .Tool(_)
     let repeat = no_modifier(mods) && ((symbol && code == 'K') || (!symbol && box.prefix && code == ';'))
     if cancel_key(code, mods) {
         if box.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
@@ -129,7 +129,7 @@ fn Inspection.wrap(mut box: Inspection, grid: terminal.Grid, width: u64) {
     box.width = width
     box.rows.clear()
     match box.content {
-        .Symbol(text) | .Link(text) => marrow.view.inspection_rows(grid, text, width, 0, mut box.rows),
+        .Symbol(text) | .Link(text) | .Tool(text) => marrow.view.inspection_rows(grid, text, width, 0, mut box.rows),
         .Diagnostics(items) => for i in 0..items.len() {
             marrow.view.inspection_rows(grid, items[i].text, width, i, mut box.rows)
         },
@@ -153,6 +153,7 @@ fn Session.paint_inspection(mut s: Session, mut grid: terminal.Grid, body: marro
             let (title, tint): (str, Option<marrow.view.DiagnosticLevel>) = match box.content {
                 .Symbol(_) => ("Symbol help", .None),
                 .Link(_) => ("Link destination", .None),
+                .Tool(_) => ("Pi tool output", .None),
                 .Diagnostics(items) => {
                     let level = marrow.view.DiagnosticLevel.Hint
                     for item in items { if item.level is .Some(color) && color.rank() < level.rank() { level = color } }
@@ -164,7 +165,7 @@ fn Session.paint_inspection(mut s: Session, mut grid: terminal.Grid, body: marro
                 let row = box.rows[i]
                 let y = area.y + 1 + i - box.top
                 match box.content {
-                    .Symbol(text) | .Link(text) => marrow.view.inspection_row(mut grid, area, y, text, row, .None, s.theme),
+                    .Symbol(text) | .Link(text) | .Tool(text) => marrow.view.inspection_row(mut grid, area, y, text, row, .None, s.theme),
                     .Diagnostics(items) => {
                         let item = items[row.section]
                         marrow.view.inspection_row(mut grid, area, y, item.text, row, item.level, s.theme)

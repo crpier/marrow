@@ -1,0 +1,82 @@
+namespace marrow.editing
+
+@derive(Copy)
+priv struct RustMetadata { start: u64, attached: bool }
+
+fn rust_definitions(syntax: StructuralSyntax, text: str) -> Option<Definitions> {
+    let .Some(query) = move syntax.query("(function_item body: (block) @body) @fn
+(function_signature_item) @prototype
+[(attribute_item) (line_comment) (block_comment)] @leading") else { return .None }
+    let cursor = syntax.cursor(0, text.len())
+    let metadata: Map<u64, RustMetadata> = Map.new()
+    let definitions = Definitions {}
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return .None }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() == 0 || captures.len() > 2 { return .None }
+        let node = captures[0].node
+        let .Some(range) = structural_checked_node(text, node) else { return .None }
+        if captures.len() == 2 {
+            let .Some(body) = structural_checked_node(text, captures[1].node) else { return .None }
+            if !structural_name(syntax, node, "function_item") || body.start <= range.start || body.end != range.end { return .None }
+            definitions.items.push(Definition { node, owner: node, outer: range, body: captures[1].node })
+        } else if structural_name(syntax, node, "function_signature_item") {
+            definitions.prototypes.push(range)
+        } else if structural_name(syntax, node, "attribute_item") {
+            let _ = metadata.insert(range.end, RustMetadata { start: range.start, attached: true })
+        } else {
+            let comment = text[range.start..range.end]
+            // Scanner-free CST comments are opaque. Classify just their
+            // prefixes on the original bytes, never on a masked comment body.
+            if comment.starts_with("//!") || comment.starts_with("/*!") { continue }
+            let outer = rust_outer_doc(comment)
+            let end = range.start + rust_trim_space_end(comment)
+            let _ = metadata.insert(end, RustMetadata { start: range.start, attached: outer })
+        }
+    }
+    if tree_sitter.query_cursor_did_exceed_match_limit(cursor) { return .None }
+    for i in 0..definitions.prototypes.len() {
+        if syntax.expired() { return .None }
+        let start = definitions.prototypes[i].start
+        definitions.prototypes[i].start = rust_attached_start(text, metadata, start)
+    }
+    for i in 0..definitions.items.len() {
+        if syntax.expired() { return .None }
+        let start = definitions.items[i].node.start_byte.to_u64()
+        definitions.items[i].outer.start = rust_attached_start(text, metadata, start)
+    }
+    .Some(move definitions)
+}
+
+priv fn rust_outer_doc(comment: str) -> bool {
+    (comment.starts_with("///") && !comment.starts_with("////")) ||
+        (comment.starts_with("/**") && !comment.starts_with("/***") && comment != "/**/")
+}
+
+priv fn rust_attached_start(text: str, metadata: Map<u64, RustMetadata>, start: u64) -> u64 {
+    // Only CST-verified comments/attributes and intervening Rust whitespace
+    // can extend the range. Ordinary comments join only between metadata and
+    // the item; code, punctuation and inner docs break the chain.
+    let attached = start
+    let edge = rust_trim_space_end(text[0..start])
+    while metadata.lookup(edge) is .Some(previous) {
+        if previous.attached { attached = previous.start }
+        edge = rust_trim_space_end(text[0..previous.start])
+    }
+    attached
+}
+
+priv fn rust_trim_space_end(text: str) -> u64 {
+    let end = text.len()
+    while end != 0 {
+        let prefix: [u8] = text[0..end]
+        end = std.bytes.trim_ascii_end(prefix).len()
+        if end == 0 || text.byte(end - 1) < 128 { break }
+        let start = end - 1
+        while !text.is_char_boundary(start) { start -= 1 }
+        let c = std.text.decode_char(text, start).c
+        if !(c is '\u{85}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}') { break }
+        end = start
+    }
+    end
+}

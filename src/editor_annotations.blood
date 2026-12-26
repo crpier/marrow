@@ -39,8 +39,8 @@ fn fold_content(text: str, notes: [marrow.annotation.Note], token: str) -> Folde
         projected.push(token)
         let block: view str = text[note.start..note.end]
         let title = next_lf(block, 0)
-        let label = block["Annotation from ".len()..title - 1].clone()
-        if note.body_start == note.body_end { label.push(" (empty)") }
+        let label = if note.image.is_some() { block.to_owned() } else { block["Annotation from ".len()..title - 1].clone() }
+        if note.image.is_none() && note.body_start == note.body_end { label.push(" (empty)") }
         quotes.push(QuoteBlock { text: block.to_owned(), label: move label, note: note.relative(note.start) })
         since = note.end
     }
@@ -108,8 +108,27 @@ fn Editor.quote_snapshot(e: Editor, at: u64) -> Option<(str, str)> {
     let .Some(d) = e.draft_state() else { return .None }
     let i = e.quote_slot(at)?
     let q = d.quotes[d.slots[i].quote]
+    if q.note.image.is_some() { return .Some((q.label.clone(), "")) }
     let title = next_lf(q.text, 0)
     .Some((q.text["Annotation from ".len()..title - 1].clone(), q.text[q.note.body_start..q.note.body_end].clone()))
+}
+
+fn Editor.image_at(e: Editor, at: u64) -> Option<u64> {
+    let d = e.draft_state()?
+    d.notes[e.quote_slot(at)?].image
+}
+
+fn Editor.image_jump(e: Editor, backward: bool, count: u64) -> Option<u64> {
+    let d = e.draft_state()?
+    let left = count
+    for i in 0..d.slots.len() {
+        let j = if backward { d.slots.len() - 1 - i } else { i }
+        let at = d.slots[j].at
+        if d.notes[j].image.is_none() || (if backward { at >= e.cursor() } else { at <= e.cursor() }) { continue }
+        if left <= 1 { return .Some(at) }
+        left -= 1
+    }
+    .None
 }
 
 fn DraftProjection.lower_slot(d: DraftProjection, at: u64) -> u64 {

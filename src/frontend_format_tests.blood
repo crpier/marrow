@@ -1,0 +1,49 @@
+namespace marrow.frontend
+
+test "Rust format: live revision, pending input, overlay and canceled replies are fenced" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-format-origin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(std.sys.Fs.resolve(temp.path())?, "fixture.rs")
+        std.sys.write_text(path, "")?
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open(path)?
+        let s = Session.new(move buffers, id)
+        let t = TerminalUi { launch_dir: "/", config: marrow.config.Config.load()? }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.completion.focused = true
+        s.document_input(.Text("i"), 1)
+        s.document_input(.Text("fn main(){}"), 1)
+        s.document_input(.Escape, 1)
+        let reply = FormatReply { result: .Ok(.Some(marrow.format.Change { start: 9, end: 9, replacement: " ", caret: 9 })) }
+        let cancel = std.sync.Atomic.new(false)
+        for fence in 0..5 {
+            s.document_input(.Text("g"), 1)
+            assert s.format_key(t, 'q', 0, terminal.KEY_PRESS, "g", 2)
+            assert s.take_format_work(t) is .Some(job) && job.text == "fn main(){}"
+            if fence == 0 { s.document_input(.Text("g"), 3) }
+            if fence == 1 { s.open_messages() }
+            if fence == 2 {
+                // Invalidate even though dispatch later returns to this exact origin.
+                s.format_activity(t, .Key { code: 'l', mods: 0, kind: terminal.KEY_PRESS }, cancel)
+                assert cancel.load(.Acquire)
+            }
+            if fence == 3 {
+                let before = s.picker_origin()
+                assert s.buffers.replace_range(id, before.revision, 0, 0, "x", before.cursor + 1)
+                s.document_input(.Text("u"), 3)
+                assert s.picker_origin().revision != before.revision
+            }
+            s.finish_format(t, reply.clone(), 4)
+            assert s.format.origin.is_none()
+            if fence < 4 {
+                assert s.buffers.get(id) is .Some(b) && b.editor().text() == "fn main(){}"
+                s.reports.close()
+                s.buffers.cancel_pending(id)
+            }
+        }
+        assert s.buffers.get(id) is .Some(applied) && applied.editor().text() == "fn main() {}"
+        s.document_input(.Text("u"), 5)
+        assert s.buffers.get(id) is .Some(undone) && undone.editor().text() == "fn main(){}"
+    }
+}

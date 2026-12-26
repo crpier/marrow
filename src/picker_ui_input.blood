@@ -29,18 +29,33 @@ pub fn key(code: u32, mods: u8) -> Option<Input> {
 
 /// `rows` comes from `marrow.picker_view.geometry(...).list.height` (or zero
 /// while painting a project-search draft). Pass the current editor stamp.
+fn Controller.binding(c: Controller) -> Option<marrow.usage.Binding> { c.binding }
+
+fn Controller.bind_key(mut c: Controller, context: marrow.usage.Context, input: Input) {
+    let token = match input {
+        .Edit(key) => key.usage_token(),
+        .Control(code) if code >= 'a' && code <= 'z' => marrow.usage.ctrl(code.to_u8()),
+        _ => 0u8,
+    }
+    if token != 0 { c.binding = .Some(marrow.usage.Binding { context, keys: token.to_u64() }) }
+}
+
 pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Origin) -> Action {
+    c.binding = .None
     let cancel = input is .Control('c') | .Edit(.Cancel)
     let escape = input is .Edit(.Escape)
     if !c.active() { return .Stay }
+    let context: marrow.usage.Context = if c.core.source() is .Some(.Keymaps(_, _)) { .Keymaps } else { .Picker }
     if c.pending.is_some() {
         if cancel || escape {
+            c.bind_key(context, input)
             c.pending = .None
             c.feedback = "Open canceled"
         }
         return .Stay
     }
     if cancel {
+        c.bind_key(context, input)
         if c.grep.is_some() && c.core.source().is_some() {
             c.grep = .None
             c.feedback = ""
@@ -64,6 +79,7 @@ pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Ori
     let normal = editor.mode() is .Normal
     let bare_normal = normal && editor.pending().is_empty()
     if (escape && bare_normal) || (bare_normal && input is .Edit(.Text("Q"))) {
+        c.bind_key(context, input)
         if c.grep.is_some() && c.core.source().is_some() {
             c.grep = .None
             return .Stay
@@ -71,54 +87,93 @@ pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Ori
         c.close()
         return .Closed
     }
-    if c.grep.is_some() { return c.grep_key(input) }
+    if c.grep.is_some() { return c.grep_key(input, rows) }
+    let bookmarks = c.core.source() is .Some(.Bookmarks(_))
+    if bookmarks && normal {
+        if editor.pending() == "d" && input is .Edit(.Text("d")) {
+            c.binding = .Some(marrow.usage.Binding { context: .Bookmark, keys: marrow.usage.chord("dd") })
+            c.editors[slot(c.core.mode())].cancel_pending()
+            return c.change_bookmark(.Remove, rows, origin)
+        }
+        if bare_normal && input is .Edit(.Text("J" | "K")) {
+            c.bind_key(.Bookmark, input)
+            return c.change_bookmark(if input is .Edit(.Text("J")) { .Down } else { .Up }, rows, origin)
+        }
+    }
     if c.core.source() is .Some(.Quickfix) && normal && input is .Edit(.Text("d")) {
         if editor.pending() == "d" {
             c.editors[slot(c.core.mode())].cancel_pending()
             if !c.core.anchor_check && c.has_visible_selection(rows) &&
                 c.core.selected() is .Some(row) && row.target is .Pinned(hit) {
                 let key = hit.key
+                c.binding = .Some(marrow.usage.Binding { context: .Quickfix, keys: marrow.usage.chord("dd") })
                 return c.handoff(.RemoveQuickfix(key), origin)
             }
             return .Stay
         }
-        if bare_normal && c.core.reviewing() { c.edit_query(.Text("d")); return .Stay }
-    } else if c.core.source() is .Some(.Quickfix) && normal && c.core.reviewing() && editor.pending() == "d" {
+    }
+    if (bookmarks || c.core.source() is .Some(.Quickfix)) && normal && bare_normal &&
+        c.core.reviewing() && input is .Edit(.Text("d")) { c.edit_query(.Text("d")); return .Stay }
+    if (bookmarks || c.core.source() is .Some(.Quickfix)) && normal && c.core.reviewing() && editor.pending() == "d" {
         c.editors[slot(c.core.mode())].cancel_pending()
     }
     if input is .Edit(.Up) | .Control('k') | .Edit(.Down) | .Control('j') {
+        c.bind_key(context, input)
         if c.has_visible_selection(rows) {
             c.core.step(input is .Edit(.Down) | .Control('j'))
             c.fit(rows)
         }
         return .Stay
     }
+    if c.core.source() is .Some(.Keymaps(_, _)) {
+        return c.keymap_input(input, rows, insert)
+    }
     if c.core.source() is .Some(source) && source.pi_choices() &&
         input is .Edit(.Enter | .Tab) | .Control('s' | 'v' | 'q' | 'g' | 'z') { return .Stay }
     if c.core.source() is .Some(.Registers) &&
         input is .Edit(.Enter | .Tab) | .Control('d' | 's' | 'q' | 'g' | 'z') { return .Stay }
     if c.core.source() is .Some(.Registers) && insert && input is .Control('v') { return .Stay }
-    if input is .Edit(.Enter) { return c.open(.Current, rows, origin) }
-    if input is .Control('s') { return c.open(.Below, rows, origin) }
-    if insert && input is .Control('v') { return c.open(.Right, rows, origin) }
+    if input is .Edit(.Enter) | .Control('s') || insert && input is .Control('v') {
+        let action = c.open(if input is .Edit(.Enter) { .Current } else if input is .Control('s') { .Below } else { .Right },
+            rows, origin)
+        if action is .Commit(_) { c.bind_key(.Picker, input) }
+        return move action
+    }
     if input is .Edit(.Tab) {
+        if !c.core.can_mark() { return .Stay }
+        if c.core.selected() is .Some(row) && row.target is .Terminal(_) {
+            c.feedback = "Terminal jobs cannot be marked"
+            return .Stay
+        }
         if c.core.selected() is .Some(row) && row.target is .Pinned(hit) && hit.review {
             c.feedback = "Pi review pins cannot open as a batch"
             return .Stay
         }
+        c.bind_key(.Picker, input)
         if c.has_visible_selection(rows) && !c.core.toggle_mark() { c.feedback = "Mark limit reached" }
         c.fit(rows)
         return .Stay
     }
-    if input is .Control('g') { let _ = c.core.toggle_review(); c.fit(rows); return .Stay }
-    if input is .Control('z') { c.core.clear_marks(); c.fit(rows); return .Stay }
-    if input is .Control('q') { return c.pin(rows, origin) }
+    if input is .Control('g') { if c.core.toggle_review() { c.bind_key(.Picker, input) }; c.fit(rows); return .Stay }
+    if input is .Control('z') {
+        if c.core.can_mark() { c.bind_key(.Picker, input) }
+        c.core.clear_marks()
+        c.fit(rows)
+        return .Stay
+    }
+    if input is .Control('q') {
+        let action = c.pin(rows, origin)
+        if action is .Commit(_) { c.bind_key(.Picker, input) }
+        return move action
+    }
     if input is .Control('t') || (insert && input is .Control('r')) {
+        c.bind_key(.Picker, input)
         c.core.cycle_filter()
         return .Stay
     }
     if input is .Control('f') {
         if c.core.use_filesystem() is .Some(ticket) {
+            c.bind_key(.Picker, input)
             c.total = 0
             let active = slot(c.core.mode())
             for i in 0..3 { if i != active { c.editors[i] = query_editor("") } }
@@ -128,10 +183,13 @@ pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Ori
         return .Stay
     }
     if c.core.source() is .Some(.Grep(request)) && input is .Control('y' | 'd' | 'o') {
+        if request.pattern is .Todo && input is .Control('o') { return .Stay }
         if c.core.mark_count() > 0 { c.feedback = "Pin or clear marks before changing project search"; return .Stay }
         let next = request.clone()
+        c.bind_key(.Picker, input)
         if input is .Control('o') {
             c.grep_input = query_editor(next.query)
+            c.search_index = .None
             c.grep = .Some(move next)
             return .Stay
         }
@@ -139,9 +197,15 @@ pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Ori
         else { next.disk_only = !next.disk_only }
         return .Discover(c.rerun_grep(move next))
     }
-    if input is .Control('o') && c.core.source() is .Some(.Buffers) { return c.open(.Existing, rows, origin) }
-    if input is .Control('y') && c.core.source() is .Some(.Files(_) | .Filesystem(_) | .Changed(_) | .Recent) {
-        return c.insert_path(rows, origin)
+    if input is .Control('o') && c.core.source() is .Some(.Buffers) {
+        let action = c.open(.Existing, rows, origin)
+        if action is .Commit(_) { c.bind_key(.Picker, input) }
+        return move action
+    }
+    if input is .Control('y') && c.core.source() is .Some(source) && source.inserts_path() {
+        let action = c.insert_path(rows, origin)
+        if action is .Commit(_) { c.bind_key(.Picker, input) }
+        return move action
     }
     // Review is a list of explicit marks, not another query draft.
     if !c.core.reviewing() || escape { c.query_key(input) }
@@ -149,8 +213,37 @@ pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Ori
     .Stay
 }
 
-priv fn Controller.grep_key(mut c: Controller, input: Input) -> Action {
+pub fn Controller.search_matches(c: Controller) -> Vec<str> {
+    let matches: Vec<str> = []
+    if c.blocked || !(c.grep is .Some(req) && req.pattern is .Word | .Literal) ||
+        !(c.grep_input.mode() is .Insert) || !c.grep_input.pending().is_empty() { return move matches }
+    let draft = c.grep_input.text()
+    for entry in c.searches.entries() {
+        if entry.contains(draft) { matches.push(entry.clone()) }
+    }
+    move matches
+}
+
+pub fn Controller.search_selection(c: Controller) -> Option<u64> { c.search_index }
+
+priv fn Controller.grep_key(mut c: Controller, input: Input, rows: u64) -> Action {
+    if input is .Edit(.Up | .Down | .Tab) && c.grep_input.mode() is .Insert && c.grep_input.pending().is_empty() {
+        let matches = c.search_matches()
+        let n = matches.len()
+        if rows == 0 || n == 0 { return .Stay }
+        c.bind_key(.GrepDraft, input)
+        if input is .Edit(.Tab) {
+            if c.search_index is .Some(i) && i < n {
+                c.grep_input.prompt_recall(matches[i])
+                c.search_index = .None
+            }
+        } else if input is .Edit(.Down) {
+            c.search_index = .Some(((c.search_index ?? (n - 1)) + 1) % n)
+        } else { c.search_index = .Some(((c.search_index ?? 0) + n - 1) % n) }
+        return .Stay
+    }
     if input is .Control('d' | 'y') {
+        c.bind_key(.GrepDraft, input)
         let taken = c.grep.take()
         if move taken is .Some(prompt) {
             if input is .Control('y') { prompt.casing = next_case(prompt.casing) }
@@ -161,7 +254,9 @@ priv fn Controller.grep_key(mut c: Controller, input: Input) -> Action {
         let .Some(prompt) = c.grep else { return .Stay }
         if c.grep_input.text().is_empty() { c.feedback = "Enter a project search pattern"; return .Stay }
         let request = prompt.clone()
+        c.bind_key(.GrepDraft, input)
         request.query = c.grep_input.text()
+        if request.pattern is .Word | .Literal { c.searches.remember(request.query) }
         return .Discover(c.rerun_grep(move request))
     } else { c.query_key(input) }
     .Stay
@@ -187,7 +282,7 @@ priv fn next_case(casing: marrow.project.GrepCase) -> marrow.project.GrepCase {
     match casing { .Sensitive => .Insensitive, .Insensitive => .Smart, .Smart => .Sensitive }
 }
 
-priv fn Controller.query_key(mut c: Controller, input: Input) {
+fn Controller.query_key(mut c: Controller, input: Input) {
     match input {
         .Edit(edit) => c.edit_query(edit),
         .Paste(text) => if c.editor().mode() is .Insert { c.edit_query(.Text(text.clone())) },
@@ -199,6 +294,7 @@ priv fn Controller.query_key(mut c: Controller, input: Input) {
 }
 
 priv fn Controller.edit_query(mut c: Controller, edit: marrow.editing.Key) {
+    c.search_index = .None
     if edit is .Text(text) && (text.len() > marrow.picker.MAX_FILTER_BYTES || terminal.has_term_hazard(text)) {
         c.feedback = "Query must be safe single-line text up to 4 KiB · Esc resets input"
         c.blocked = true
@@ -226,6 +322,7 @@ priv fn Controller.edit_query(mut c: Controller, edit: marrow.editing.Key) {
             return
         }
     }
+    c.binding = next.binding()
     if c.grep.is_some() { c.grep_input = move next }
     else {
         c.core.set_query(draft)

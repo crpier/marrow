@@ -118,14 +118,14 @@ priv fn paint_result(mut g: terminal.Grid, area: marrow.layout.Area, row: marrow
         }
         return
     }
-    if row.target is .Heading(_) {
+    if row.target is .Heading(_) | .Terminal(_) {
         let matches = filter_matches(picker, row.label)
         let _ = paint_text(mut g, marrow.layout.Area { x, width: end - x, ..area }, row.label, 0,
             TextStyle { ink: ordinary, accent: accent.fg, matches: matches.view_of(), roles: [] }, [])
         return
     }
     if end - x >= 5 {
-        let (glyph, fg) = file_icon(row.label, theme)
+        let (glyph, fg) = if row.target is .Project(_) { ("󰉋", theme.overlay_border) } else { file_icon(row.label, theme) }
         x = terminal.put_str_clipped(mut g, x, area.y, end - x, glyph, terminal.Style { fg: color(fg), ..ordinary }) + 1
     }
     if x >= end { return }
@@ -171,9 +171,14 @@ priv fn paint_path(mut g: terminal.Grid, area: marrow.layout.Area, label: str, p
             TextStyle { ink: muted, accent: accent.fg, matches: paint, roles: [] }, [])
     } else if split != 0 && name_width + 3 <= area.width {
         let full_dir = dir.to_owned()
-        let prefix = ui.tokens.fit_with(full_dir, area.width - name_width - 1, .Right, g.width_method)
-        let x1 = terminal.put_str_clipped(mut g, x, area.y, area.width - name_width - 1, prefix, muted)
-        x = terminal.put_str_clipped(mut g, x1, area.y, right - x1, "/", muted)
+        if p.source() is .Some(.Projects(_)) {
+            // Preserve the immediate parent to distinguish same-named checkouts.
+            x = terminal.put_str_fit(mut g, x, area.y, area.width - name_width, full_dir, muted, .Left)
+        } else {
+            let prefix = ui.tokens.fit_with(full_dir, area.width - name_width - 1, .Right, g.width_method)
+            let x1 = terminal.put_str_clipped(mut g, x, area.y, area.width - name_width - 1, prefix, muted)
+            x = terminal.put_str_clipped(mut g, x1, area.y, right - x1, "/", muted)
+        }
     }
     if name_width > right - x {
         return terminal.put_str_fit(mut g, x, area.y, right - x, name, ordinary, .Middle)
@@ -281,6 +286,15 @@ fn paint_preview(mut g: terminal.Grid, area: marrow.layout.Area, preview: Option
             let _ = terminal.put_str_fit(mut g, area.x, y, area.width, line,
                 ink(theme.overlay_foreground, theme.overlay_background), .Right)
             y += 1
+        }
+        return
+    }
+    if row.target is .Project(_) | .PiChoice { .. } {
+        if preview is .Some(entries) {
+            let style = ink(theme.overlay_foreground, theme.overlay_background)
+            for i in 0..std.num.min(area.height, entries.lines.len()) {
+                let _ = terminal.put_str_fit(mut g, area.x, area.y + i, area.width, entries.lines[i], style, .Right)
+            }
         }
         return
     }

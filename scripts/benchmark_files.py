@@ -159,7 +159,9 @@ def measure(marrow):
             "save_ms": (end - start) * 1000, "quit_ms": quit_ms,
             "cpu_user_ms": usage.ru_utime * 1000, "cpu_system_ms": usage.ru_stime * 1000,
             "cpu_total_ms": (usage.ru_utime + usage.ru_stime) * 1000,
-            "peak_rss_kib": rss["after_save"],  # VmHWM is cumulative within this process.
+            # Linux's sampled RSS counters are approximate. Retain the raw
+            # sequence, including drops, and use the same maximum as benchmark.py.
+            "peak_rss_kib": max(rss.values()) if None not in rss.values() else None,
             "vmhwm_samples_kib": rss, "history_warning_visible_at_save": warning}
 
 
@@ -307,7 +309,7 @@ def main():
     binaries["blood"] = args.blood_binary
     try:
         args.temp_dir.mkdir(exist_ok=True)
-        report = {"schema_version": 1, "environment": bench.environment(), "repeats": args.repeats,
+        report = {"schema_version": 2, "environment": bench.environment(), "repeats": args.repeats,
                   "timeout_s": args.timeout, "temp_dir": str(args.temp_dir), "warmups_per_case_per_binary": 1,
                   "binaries": {name: fingerprint(path) for name, path in binaries.items()},
                   "workload": {"launch": "open local ASCII .txt on argv", "fixture": "LF records repeating every 1024 rows",
@@ -315,7 +317,7 @@ def main():
                                "save": ":w to clean frame; verify every byte after :q",
                                "cache": "fresh files are generated before launch; not cold-cache I/O",
                                "cpu_scope": "editor process startup through quit (wait4 user + system)",
-                               "rss_scope": "editor Linux VmHWM through saved frame; null if unavailable",
+                               "rss_scope": "maximum sampled Linux VmHWM through saved frame; null if incomplete",
                                "undo": HISTORY_NOTE}, "cases": {}}
         print(HISTORY_NOTE, flush=True)
         print(f"{'case':<15} {'editor':<12} {'startup ms':>10} {'key ms':>10} {'save ms':>10} {'quit ms':>10} "

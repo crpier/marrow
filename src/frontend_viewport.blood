@@ -1,0 +1,201 @@
+namespace marrow.frontend
+
+// Shells and auxiliary widgets own their own keys and row projections.
+fn document_has_viewport(buffer: marrow.buffers.Buffer) -> bool {
+    !buffer.explorer() && !buffer.staged_comparison() && !buffer.pi_private()
+}
+
+fn Session.document_area(s: Session, t: TerminalUi) -> Option<marrow.layout.Area> {
+    let area = pane_area(s.workspace.geometry(document_body(t)), s.active.pane)?
+    if s.image_strip(s.active.id, area) { area.y += 3; area.height -= 3 }
+    area.width -= s.picture_width(s.active.id, area)
+    if area.width > 0 && area.height > 0 { .Some(area) } else { .None }
+}
+
+fn Session.cancel_viewport_chord(mut s: Session) {
+    s.item_prefix = 0
+    s.buffers.cancel_pending(s.active.id)
+}
+
+fn Session.viewport_chord(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: u8, pending: str,
+    document: bool, now: u64) -> bool
+{
+    if s.item_prefix == 'z' {
+        // The chord owns even non-document shortcuts, a paste cannot finish
+        // it, and auto-repeat cannot accept it or replay a swallowed suffix.
+        if kind != terminal.KEY_PRESS { return true }
+        s.consumed_suffix = .Some(code)
+        s.item_prefix = 0
+        if cancel_key(code, mods) {
+            s.buffers.cancel_pending(s.active.id)
+            return true
+        }
+        if no_modifier(mods) && (code is '=' | 'g') {
+            s.hit_key(.Document, code, mods, marrow.usage.chord("z"), s.document_mode().usage_mode())
+            s.buffers.cancel_pending(s.active.id)
+            s.begin_spell(t, code == 'g', now)
+            return true
+        }
+        let position: Option<marrow.view.Placement> = if no_modifier(mods) {
+            match code {
+                't' => .Some(.Top),
+                k if k == terminal.KEY_ENTER => .Some(.Top),
+                'z' | '.' => .Some(.Center),
+                'b' | '-' => .Some(.Bottom),
+                _ => .None,
+            }
+        } else { .None }
+        if position is .Some(place) {
+            if (optional_count(pending) ?? 1) <= 10_000 && s.active_diff().is_none() {
+                s.hit_key(.Document, code, mods, marrow.usage.chord("z"), s.document_mode().usage_mode())
+            }
+            s.position_viewport(t, place, optional_count(pending), code == terminal.KEY_ENTER || (code is '.' | '-'), now)
+        } else {
+            s.buffers.cancel_pending(s.active.id)
+            s.notify("Use zt, zz, or zb to position the caret line", now)
+        }
+        return true
+    }
+    if !document || code != 'z' || !no_modifier(mods) ||
+        s.pi.chord != .Idle || s.window_keys.pending() || s.item_prefix != 0 || s.picker.prefix != 0 || s.lsp.prefix ||
+        modal_count(pending).is_none() { return false }
+    if kind == terminal.KEY_PRESS { s.item_prefix = 'z' }
+    true
+}
+
+fn Session.position_viewport(mut s: Session, t: TerminalUi, place: marrow.view.Placement, count: Option<u64>,
+    first_nonblank: bool, now: u64, replay: Option<u64> = .None)
+{
+    if (count ?? 1) > 10_000 {
+        s.buffers.cancel_pending(s.active.id)
+        s.notify(marrow.windows.Error.CountLimit.message(), now)
+        return
+    }
+    if s.active_diff().is_some() {
+        s.buffers.cancel_pending(s.active.id)
+        s.notify("Viewport positioning is unavailable in a comparison", now)
+        return
+    }
+    let id = s.active.id
+    let .Some(area) = s.document_area(t) else { s.buffers.cancel_pending(id); return }
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    let editor = buffer.editor()
+    let text = editor.source()
+    let row = if count is .Some(n) { std.num.min(n, text.line_count()) - 1 }
+        else { text.line_of(replay ?? editor.cursor()) }
+    let wrap = document_wrap(s.workspace.wrap_setting(), buffer, false)
+    let pane = s.wrapped_pane(buffer, area)
+    let origin = s.here()
+    let normal = editor.mode() == .Normal
+    if replay.is_none() {
+        s.buffers.position_screen(id, count, first_nonblank, match place { .Top => .Top, .Center => .Center, .Bottom => .Bottom })
+    }
+    if wrap && s.buffers.get(id) is .Some(after) {
+        let landed = after.editor()
+        s.active.viewport.place_wrapped(landed.source(), replay ?? landed.cursor(), pane.input.space, pane.height, place, landed.verbatim())
+    } else { s.active.viewport.place_line(row, area.height, place) }
+    if count.is_some() && normal { s.record_jump(origin) }
+    s.finish_viewport_motion()
+}
+
+fn Session.follow_macro(mut s: Session, t: TerminalUi, now: u64) {
+    if s.active_diff().is_some() { return }
+    if s.buffers.get(s.active.id) is .Some(after) && after.editor().macro_placement() is .Some((place, anchor)) {
+        s.position_viewport(t, match place { .Top => .Top, .Center => .Center, .Bottom => .Bottom }, .None, false, now, .Some(anchor))
+    }
+    let .Some(area) = s.document_area(t) else { return }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let editor = buffer.editor()
+    let turns = editor.macro_turns()
+    if turns.len < 2 { return }
+    let text = editor.source()
+    let pane = s.display_pane(t)
+    let viewport = s.active.viewport
+    // The final caret is fitted by normal paint. Intermediate positions
+    // use exactly the same scroll context, including wrap and EOF rules.
+    for i in 0..turns.len - 1 {
+        let at = text.caret(std.num.min(turns[i], text.len()), false)
+        if pane is .Some(wrapped) {
+            viewport.follow_wrapped(text, at, wrapped.input.space, area.height, editor.verbatim())
+        } else {
+            let top = viewport.followed_line(text.line_of(at), area.height, text.line_count() - 1)
+            viewport.set_top_line(top)
+        }
+    }
+    s.active.viewport = viewport
+    s.park_document()
+}
+
+fn Session.finish_viewport_motion(mut s: Session) {
+    s.search.center = false
+    s.search.view_state.forget_landing()
+    s.navigation.jumps.end_run(s.active.pane)
+    s.park_document()
+}
+
+fn Session.viewport_navigation_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, pending: str,
+    document: bool, now: u64) -> bool
+{
+    let screen = no_modifier(mods) && (code is 'H' | 'M' | 'L')
+    let page = mods == terminal.MOD_CTRL && (code is 'd' | 'u' | 'f' | 'b')
+    if !screen && !page { return false }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
+    let .Some(area) = s.document_area(t) else { return false }
+    if s.active_diff().is_some() { return false }
+    let wrap = document_wrap(s.workspace.wrap_setting(), buffer, false)
+    if !wrap && !document { return false }
+    let editor = buffer.editor()
+    let operator: Option<u64> = if screen && document { editor.screen_operator_count() } else { .None }
+    let requested = if operator.is_some() { operator } else { modal_count(pending) }
+    let .Some(count) = requested else { return false }
+    if count > 10_000 {
+        // A refused Change still owns its attempted Insert body.
+        if operator.is_some() {
+            s.document_input(.Text(std.text.from_scalar(code)), now, .None, .Some(editor.source().line_of(editor.cursor())))
+        } else { s.buffers.cancel_pending(s.active.id) }
+        s.notify(marrow.windows.Error.CountLimit.message(), now)
+        return true
+    }
+
+    let id = s.active.id
+    if operator.is_none() { s.hit_key(.Document, code, mods, 0, editor.mode().usage_mode()) }
+    let text = editor.source()
+    let cursor = editor.cursor()
+    let height = area.height
+    if screen {
+        let position: marrow.view.Placement = match code { 'H' => .Top, 'L' => .Bottom, _ => .Center }
+        let row = if wrap {
+            let pane = s.wrapped_pane(buffer, area)
+            let part = s.active.viewport.wrapped_screen_row(text, cursor, pane.input.space, height,
+                position, count, operator.is_none(), .Some(editor.verbatim()))
+            if operator.is_none() {
+                s.buffers.display_jump(id, pane.input, part)
+                s.finish_viewport_motion()
+                return true
+            }
+            part.start.row
+        } else {
+            s.active.viewport.line_screen_target(text.line_of(cursor), text.line_count(), height,
+                position, count, operator.is_none())
+        }
+        if operator.is_some() {
+            s.document_input(.Text(std.text.from_scalar(code)), now, .None, .Some(row))
+            return true
+        }
+        s.buffers.viewport_move(id, row, true)
+    } else {
+        let half: Option<u64> = if code is 'd' | 'u' { .Some(s.workspace.half_page_distance(height, optional_count(pending))) } else { .None }
+        let down = code is 'd' | 'f'
+        if wrap {
+            let pane = s.wrapped_pane(buffer, area)
+            let distance = half ?? std.num.min(10_000, marrow.view.full_page_stride(height, height + 1) * count)
+            s.buffers.display_page(id, pane.input, down, distance)
+        } else {
+            let (top, row) = s.active.viewport.line_page(text.line_of(cursor), text.line_count(), height, down, half, count)
+            s.active.viewport.set_top_line(top)
+            s.buffers.viewport_move(id, row, false)
+        }
+    }
+    s.finish_viewport_motion()
+    true
+}

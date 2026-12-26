@@ -1,6 +1,87 @@
 namespace marrow.git
 
-struct ReviewPath { path: str, label: str }
+struct ReviewPath {
+    path: str, label: str, untracked: bool = false, counts: Option<ReviewCounts> = .None,
+    deleted: bool = false, conflict: bool = false, renamed_from: str = "",
+    depth: u64 = 0, directory: bool = false,
+}
+
+priv struct CandidateText { row: u64, source: str }
+priv struct RenameScan {
+    candidates: Vec<CandidateText> = [],
+    remaining: u64 = 16_777_216,
+    complete: bool = true,
+    started: u64,
+}
+
+priv fn RenameScan.consider(mut scan: RenameScan, row: u64, source: view str) needs { std.sys.Clock } {
+    if source.is_empty() || !scan.complete { return }
+    if source.len() > scan.remaining || scan.candidates.len() >= 64 ||
+        std.sys.Clock.now().saturating_sub(scan.started) >= 1_000_000_000 {
+        scan.complete = false
+        return
+    }
+    scan.remaining -= source.len()
+    scan.candidates.push(CandidateText { row, source: source.to_owned() })
+}
+
+// Pair only after accounting for every candidate. A truncated group could
+// make one of several identical copies look like a unique destination.
+priv fn RenameScan.pair(scan: RenameScan, mut paths: Vec<ReviewPath>) needs { std.sys.Clock } {
+    if !scan.complete { return }
+    let pairs: Vec<(u64, u64)> = []
+    for candidate in scan.candidates {
+        if !paths[candidate.row].deleted { continue }
+        if std.sys.Clock.now().saturating_sub(scan.started) >= 1_000_000_000 { return }
+        let destination: Option<u64> = .None
+        for other in scan.candidates {
+            if candidate.row == other.row || candidate.source != other.source { continue }
+            if destination.is_some() || !paths[other.row].untracked { destination = .None; break }
+            destination = .Some(other.row)
+        }
+        if destination is .Some(row) { pairs.push((candidate.row, row)) }
+    }
+    for (old, new) in pairs {
+        let path = paths[old].path.clone()
+        paths[new].renamed_from = move path
+        paths[new].counts = .Some(ReviewCounts {})
+    }
+    // Candidate indices follow discovery order, so erase backwards.
+    while !pairs.is_empty() {
+        let (old, _) = pairs.pop() ?? break
+        let _ = paths.try_remove(old)
+    }
+}
+
+@derive(Copy)
+struct ReviewCounts { added: u64 = 0, removed: u64 = 0 }
+
+fn ReviewCounts.include(mut counts: ReviewCounts, h: Hunk) {
+    counts.added += span_len(h.new_rows)
+    counts.removed += span_len(h.old_rows)
+}
+
+fn ReviewPatch.counts(p: ReviewPatch) -> ReviewCounts {
+    let counts = ReviewCounts {}
+    for block in p.blocks { counts.include(block.hunk) }
+    counts
+}
+
+// Optional annotations share the scan deadline. Leave time for validation
+// and keep listing paths after the count budget runs out.
+priv fn scan_counts(old: str, new: str, ordinal: u64, now: u64) -> Option<ReviewCounts>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    if ordinal >= 64 || std.sys.Clock.now().saturating_sub(now) >= 2_000_000_000 { return .None }
+    try {
+        let after = text(new.clone(), true)?
+        if old.is_empty() { return .Some(ReviewCounts { added: rows(after) }) }
+        let counts = ReviewCounts {}
+        let hunks = compare(text(old.clone(), true)?, after, now)?
+        for h in hunks { counts.include(h) }
+        .Some(counts)
+    } catch { Error { .. } => .None }
+}
 struct ReviewPaths {
     root: str,
     paths: Vec<ReviewPath>,
@@ -35,6 +116,7 @@ fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
     if !exited(out, 0) { fail git_error("Git Changes listing", out) }
     let raw = out.stdout.view_of()
     let result: Vec<ReviewPath> = []
+    let renames = RenameScan { started: now }
     let at = 0u64
     let budget = REVIEW_SCAN_BYTES
     while at < raw.len {
@@ -60,7 +142,7 @@ fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
             cursor += 1
         }
         at = cursor
-        if !regular || !stage0 || !name.is_valid_utf8() { continue }
+        if !regular || !name.is_valid_utf8() { continue }
         let flag_at = std.bytes.find(raw, last, cursor, "\tflags: ")
         if flag_at == cursor { fail malformed("Git index flags") }
         let pos = flag_at + 8
@@ -69,8 +151,32 @@ fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
         if (flags & (INTENT_TO_ADD | SKIP_WORKTREE | ASSUME_UNCHANGED)) != 0 { continue }
         let file = try { repo.file(name)? } catch { Error { .. } => continue }
         let path = utf8(file.full_path.view_of(), "Git file path")?
-        let disk = try { check_live_disk(file)? } catch { Error { .. } => continue }
         let buffer = live.get_view_str(path)
+        if !stage0 {
+            // Stages 1–3 are contiguous for a given name. Never treat one
+            // of them as the stage-0 baseline for an editable comparison.
+            if !result.is_empty() && result[result.len() - 1].path == path { continue }
+            if (try check_ancestors(file)).is_err() { continue }
+            if stat_optional(file.full_path)? is .Some(st) && (st.kind != .File || st.len > TEXT_LIMIT) { continue }
+            if result.len() >= REVIEW_PATH_LIMIT { fail Error { message: "Git Changes exceeds 8192 paths" } }
+            result.push(ReviewPath { path: move path, label: marrow.project.path_label(name), conflict: true })
+            continue
+        }
+        if (try check_ancestors(file)).is_err() { continue }
+        let working = stat_optional(file.full_path)?
+        if working.is_none() || (working is .Some(st) && st.kind == .Dir) {
+            if buffer.is_some() { continue }
+            let e = entry(mode, oid, flags)?
+            let base = try { blob(repo, .Some(move e), now)? } catch { Error { .. } => continue }
+            if base.len() > budget { fail Error { message: "Git Changes exceeds the 32 MiB scan budget" } }
+            budget -= base.len()
+            if result.len() >= REVIEW_PATH_LIMIT { fail Error { message: "Git Changes exceeds 8192 paths" } }
+            let counts = scan_counts(base, "", result.len(), now)
+            if working.is_none() { renames.consider(result.len(), base) }
+            result.push(ReviewPath { path: move path, label: marrow.project.path_label(name), deleted: true, counts })
+            continue
+        }
+        let disk = try { check_live_disk(file)? } catch { Error { .. } => continue }
         if buffer.is_none() && stat_cache_matches(raw, meta, flag_at, disk, before) { continue }
         // Bounded raw comparison, with no clean-filter or submodule execution.
         let saved: str = if buffer.is_some() { "" } else {
@@ -89,9 +195,43 @@ fn review_paths(start: str, expected: str, live: Map<str, str>) -> ReviewPaths
         budget -= bytes
         if source != base {
             if result.len() >= REVIEW_PATH_LIMIT { fail Error { message: "Git Changes exceeds 8192 paths" } }
-            result.push(ReviewPath { path: move path, label: marrow.project.path_label(name) })
+            let counts = scan_counts(base, source, result.len(), now)
+            result.push(ReviewPath { path: move path, label: marrow.project.path_label(name), counts })
         }
     }
+    // Enumerate additions without touching the index or running configured
+    // clean filters. Every name still goes through the regular-file checks.
+    let others = run(repo.directory, ["ls-files", "--others", "--exclude-standard", "-z"], RECORD_LIMIT, now)?
+    if !exited(others, 0) { fail git_error("Git additions listing", others) }
+    let names = others.stdout.view_of()
+    let pos = 0u64
+    while pos < names.len {
+        if std.sys.Clock.now().saturating_sub(now) >= JOB_NS { fail Error { message: "Git Changes scan timed out" } }
+        let end = std.bytes.find_byte(names, pos, names.len, 0)
+        if end == names.len { fail malformed("Git additions listing") }
+        let name = std.path.OsPath.from_bytes(names[pos..end])
+        pos = end + 1
+        if !name.is_valid_utf8() { continue }
+        let file = try { repo.file(name)? } catch { Error { .. } => continue }
+        let path = utf8(file.full_path.view_of(), "Git file path")?
+        let disk = try { check_live_disk(file)? } catch { Error { .. } => continue }
+        let buffer = live.get_view_str(path)
+        let bytes = if buffer is .Some(value) { value.len() } else { disk.len }
+        if bytes > budget { fail Error { message: "Git Changes exceeds the 32 MiB scan budget" } }
+        budget -= bytes
+        let saved_text_value = if buffer.is_some() { "" } else {
+            let .Ok(.Some(saved)) = move try read_disk(file) else { continue }
+            if saved.stat != disk { continue }
+            try { saved_text(.Some(move saved))? } catch { Error { .. } => continue }
+        }
+        let source: view str = buffer ?? saved_text_value
+        if (try require_text(source)).is_err() { continue }
+        if result.len() >= REVIEW_PATH_LIMIT { fail Error { message: "Git Changes exceeds 8192 paths" } }
+        let counts = scan_counts("", source, result.len(), now)
+        renames.consider(result.len(), source)
+        result.push(ReviewPath { path: move path, label: marrow.project.path_label(name), untracked: true, counts })
+    }
+    renames.pair(mut result)
     check_worktree(repo, now)?
     result.sort_by(|a, b| a.path.cmp(b.path))
     let review = ReviewPaths { root: repo.directory.clone(), paths: move result, index, before, marker }

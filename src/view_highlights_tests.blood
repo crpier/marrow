@@ -1,0 +1,190 @@
+namespace marrow.view
+
+priv fn highlight_key(mut editor: marrow.editing.Editor, keys: str) {
+    for key in keys.chars() { let _ = editor.handle(.Text(std.text.from_scalar(key))) }
+}
+
+priv fn draw_highlight_test(mut grid: terminal.Grid, mut viewport: Viewport, editor: marrow.editing.Editor,
+    theme: marrow.theme.Theme, source: SourcePaint, search: Option<SearchPaint> = .None)
+{
+    let body = marrow.layout.Area { width: grid.cols, height: grid.rows }
+    let _ = draw_editor_with_syntax(mut grid, body, mut viewport, editor, theme, search, source)
+}
+
+test "surround preview paints the exact target until dismissal" {
+    let editor = marrow.editing.Editor.new("  one two\nnext")
+    let theme = marrow.theme.Theme.macchiato()
+    let grid = terminal.new_grid(24, 4)
+    let viewport = Viewport.new()
+    let paint = SourcePaint { spans: [] }
+    highlight_key(mut editor, "yss")
+    assert InputStatus.from_editor(editor).mode == "NORMAL · delimiter"
+    assert editor_shape(editor, editor.pending()) == .Underline
+    draw_highlight_test(mut grid, mut viewport, editor, theme, paint)
+    for x in 2..12 {
+        assert (terminal.cell_style(grid, x, 0).bg == grid_color(theme.selection)) == (x >= 4 && x < 11)
+    }
+    let _ = editor.handle(.Escape)
+    draw_highlight_test(mut grid, mut viewport, editor, theme, paint)
+    assert terminal.cell_style(grid, 4, 0).bg != grid_color(theme.selection)
+    assert InputStatus.from_editor(editor).mode == "NORMAL" && editor_shape(editor, "") == .Block
+    assert editor.text() == "  one two\nnext"
+}
+
+test "semantic paint splits ASCII runs, follows wide glyphs and preserves search precedence" {
+    let editor = marrow.editing.Editor.new("abc界de")
+    let theme = marrow.theme.Theme.macchiato()
+    let grid = terminal.new_grid(24, 4)
+    let viewport = Viewport.new()
+    let syntax = [marrow.syntax.Span { start: 0, end: 8, role: .String }]
+    let tokens = [marrow.syntax.Span { start: 1, end: 2, role: .Parameter },
+        marrow.syntax.Span { start: 3, end: 6, role: .Module },
+        marrow.syntax.Span { start: 6, end: 7, role: .EnumMember }]
+    let paint = SourcePaint { spans: syntax[..], semantic: .Some(tokens[..]) }
+    draw_highlight_test(mut grid, mut viewport, editor, theme, paint)
+    for x in [2u64, 4u64, 8u64] { assert terminal.cell_style(grid, x, 0).fg == grid_color(theme.syntax.string) }
+    assert terminal.cell_style(grid, 3, 0).fg == grid_color(theme.syntax.parameter)
+    assert terminal.attr_has(terminal.cell_style(grid, 5, 0).attr, terminal.ATTR_ITALIC)
+    assert terminal.cell_style(grid, 7, 0).fg == grid_color(theme.syntax.enum_member)
+    let hits = [marrow.search.Span { start: 1, end: 2 }]
+    draw_highlight_test(mut grid, mut viewport, editor, theme, paint, .Some(SearchPaint { spans: hits[..] }))
+    assert terminal.cell_style(grid, 3, 0).bg == grid_color(theme.search_match)
+}
+
+test "bracket paint preserves foreground and yields to Visual and search" {
+    let editor = marrow.editing.Editor.new("(界[β]\r\n  (x)\r\n)")
+    let grid = terminal.new_grid(24, 6)
+    let viewport = Viewport.new()
+    let theme = marrow.theme.Theme { bracket_match: marrow.theme.ThemeColor.rgb(0x415263), ..marrow.theme.Theme.macchiato() }
+    let spans = [marrow.syntax.Span { start: 0, end: editor.source().len(), role: .String }]
+    let source = SourcePaint { spans: spans[..], match_brackets: true }
+    let bracket = grid_color(theme.bracket_match)
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source)
+    for y in 0..3 {
+        for x in 0..10 {
+            let ink = terminal.cell_style(grid, x, y)
+            if x == 2 && y != 1 {
+                assert ink.bg == bracket && ink.fg == grid_color(theme.syntax.string)
+                assert terminal.attr_has(ink.attr, terminal.ATTR_BOLD)
+            } else { assert ink.bg != bracket }
+        }
+    }
+    highlight_key(mut editor, "l")
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source)
+    assert terminal.cell_style(grid, 2, 0).bg != bracket && terminal.cell_style(grid, 2, 2).bg != bracket
+    highlight_key(mut editor, "0v")
+    let found = [marrow.search.Span { start: editor.source().len() - 1, end: editor.source().len() }]
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source, .Some(SearchPaint { spans: found[..] }))
+    assert terminal.cell_style(grid, 2, 0).bg == grid_color(theme.selection)
+    assert terminal.cell_style(grid, 2, 2).bg == grid_color(theme.search_match)
+}
+
+test "occurrence tint preserves syntax and yields to selection, yank, search and bracket paint" {
+    let editor = marrow.editing.Editor.new("(界w) ttt\n")
+    let theme = marrow.theme.Theme.macchiato()
+    let grid = terminal.new_grid(24, 4)
+    let viewport = Viewport.new()
+    let syntax = [marrow.syntax.Span { start: 0, end: 10, role: .String }]
+    let spans = [marrow.search.Span { start: 0, end: 6 }, marrow.search.Span { start: 7, end: 10 }]
+    let source = SourcePaint { spans: syntax[..], occurrences: .Some(spans[..]), match_brackets: true }
+    let tint = grid_color(theme.symbol_occurrence)
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source)
+    assert terminal.cell_style(grid, 2, 0).bg == grid_color(theme.bracket_match)
+    assert terminal.cell_style(grid, 3, 0).bg == tint
+    assert terminal.cell_style(grid, 3, 0).fg == grid_color(theme.syntax.string)
+    assert terminal.cell_style(grid, 7, 0).bg == grid_color(theme.background)
+    assert terminal.cell_style(grid, 8, 0).bg == tint && terminal.cell_style(grid, 11, 0).bg != tint
+    let found = [marrow.search.Span { start: 7, end: 8 }]
+    highlight_key(mut editor, "lv")
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source, .Some(SearchPaint { spans: found[..] }))
+    assert terminal.cell_style(grid, 3, 0).bg == grid_color(theme.selection)
+    assert terminal.cell_style(grid, 8, 0).bg == grid_color(theme.search_match)
+    assert terminal.cell_style(grid, 9, 0).bg == tint
+    highlight_key(mut editor, "y")
+    let .Some(yank) = move editor.take_yank_feedback() else { assert false; return }
+    draw_highlight_test(mut grid, mut viewport, editor, theme, SourcePaint { yank: .Some(yank.shape), ..source })
+    assert terminal.cell_style(grid, 3, 0).bg == grid_color(theme.picker_selection)
+    assert terminal.verify_invariants(grid)
+}
+
+test "bracket paint never draws just one end after horizontal clipping or wrapping" {
+    let editor = marrow.editing.Editor.new("[abcdefghijklmno]")
+    let theme = marrow.theme.Theme.macchiato()
+    let source = SourcePaint { spans: [], match_brackets: true }
+    let viewport = Viewport.new()
+    let grid = terminal.new_grid(10, 4)
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source)
+    assert terminal.cell_style(grid, 2, 0).bg == grid_color(theme.background)
+    let wrapped = SourcePaint { wrap: true, ..source }
+    draw_highlight_test(mut grid, mut viewport, editor, theme, wrapped)
+    assert terminal.cell_text(grid, 2, 2) == "]"
+    assert terminal.cell_style(grid, 2, 0).bg == grid_color(theme.bracket_match)
+    assert terminal.cell_style(grid, 2, 2).bg == grid_color(theme.bracket_match)
+    let short = terminal.new_grid(10, 2)
+    draw_highlight_test(mut short, mut viewport, editor, theme, wrapped)
+    assert terminal.cell_style(short, 2, 0).bg == grid_color(theme.background)
+    let wide = terminal.new_grid(24, 4)
+    draw_highlight_test(mut wide, mut viewport, editor, theme, SourcePaint { match_brackets: false, ..source })
+    assert terminal.cell_style(wide, 2, 0).bg == grid_color(theme.background)
+}
+
+test "reversed yank paints the exact wrapped graphemes without overriding Visual or search" {
+    let editor = marrow.editing.Editor.new("abcdef界e\u{301}XY\nnext")
+    highlight_key(mut editor, "7lvhhhhy")
+    let .Some(yank) = move editor.take_yank_feedback() else { assert false; return }
+    assert editor.register("\"") is .Some(value) && value.text() == "def界e\u{301}"
+    let theme = marrow.theme.Theme { picker_selection: marrow.theme.ThemeColor.rgb(0x526374), ..marrow.theme.Theme.macchiato() }
+    let spans = [marrow.syntax.Span { start: 0, end: 15, role: .String }]
+    let source = SourcePaint { spans: spans[..], wrap: true, yank: .Some(yank.shape) }
+    let grid = terminal.new_grid(10, 5)
+    let viewport = Viewport.new()
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source)
+    for x in 0..10 {
+        let ink = terminal.cell_style(grid, x, 0)
+        assert (ink.bg == grid_color(theme.picker_selection)) == (x >= 5)
+        if x >= 5 { assert ink.fg == grid_color(theme.syntax.string) }
+        assert (terminal.cell_style(grid, x, 1).bg == grid_color(theme.picker_selection)) == (x == 2)
+    }
+    highlight_key(mut editor, "v")
+    let found = [marrow.search.Span { start: 5, end: 6 }]
+    draw_highlight_test(mut grid, mut viewport, editor, theme, source, .Some(SearchPaint { spans: found[..] }))
+    assert terminal.cell_style(grid, 5, 0).bg == grid_color(theme.selection)
+    assert terminal.cell_style(grid, 6, 0).bg == grid_color(theme.picker_selection)
+    assert terminal.cell_style(grid, 7, 0).bg == grid_color(theme.search_match)
+}
+
+test "linewise yank shades exact rows including empty lines but not unused columns" {
+    let editor = marrow.editing.Editor.new("keep\r\n\r\nlast")
+    highlight_key(mut editor, "jVky")
+    let .Some(yank) = move editor.take_yank_feedback() else { assert false; return }
+    let theme = marrow.theme.Theme.macchiato()
+    let grid = terminal.new_grid(20, 6)
+    let viewport = Viewport.new()
+    draw_highlight_test(mut grid, mut viewport, editor, theme, SourcePaint { spans: [], yank: .Some(yank.shape) })
+    for y in 0..4 {
+        for x in 0..12 {
+            let expected = (y == 0 && x >= 2 && x < 6) || (y == 1 && x == 2)
+            assert (terminal.cell_style(grid, x, y).bg == grid_color(theme.picker_selection)) == expected
+        }
+    }
+}
+
+test "block yank shades entire copied tabs and wide graphemes but not virtual columns" {
+    let editor = marrow.editing.Editor.new("abcd\n\t界x\nQ\nABCD")
+    highlight_key(mut editor, "G2l")
+    let _ = editor.handle(.BlockVisual)
+    highlight_key(mut editor, "3khy")
+    let .Some(yank) = move editor.take_yank_feedback() else { assert false; return }
+    let .Block(spans) = yank.shape else { assert false; return }
+    assert spans.len() == 3 && spans[0].start == 1 && spans[1].start == 5
+    let theme = marrow.theme.Theme.macchiato()
+    let grid = terminal.new_grid(20, 6)
+    let viewport = Viewport.new()
+    draw_highlight_test(mut grid, mut viewport, editor, theme, SourcePaint { spans: [], yank: .Some(yank.shape) })
+    for x in 0..10 {
+        assert (terminal.cell_style(grid, x, 0).bg == grid_color(theme.picker_selection)) == (x == 3 || x == 4)
+        assert (terminal.cell_style(grid, x, 1).bg == grid_color(theme.picker_selection)) == (x >= 2 && x < 6)
+        assert terminal.cell_style(grid, x, 2).bg != grid_color(theme.picker_selection)
+        assert (terminal.cell_style(grid, x, 3).bg == grid_color(theme.picker_selection)) == (x == 3 || x == 4)
+    }
+}

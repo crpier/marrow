@@ -1,0 +1,205 @@
+namespace marrow.frontend
+
+// Stable session-local indices survive undo, rich registers and recipient
+// switches. Do not recycle an index while any of those could still refer to it.
+struct DraftImages {
+    items: Vec<DraftImage> = [],
+    bytes: u64 = 0,
+    origin: Option<QuoteOrigin> = .None,
+    queued: Option<str> = .None,
+    busy: bool = false,
+}
+
+struct DraftImage { name: str, original: Vec<u8>, rgb: Vec<u8> }
+struct ImageError { message: str }
+fn Session.image_strip(s: Session, id: marrow.buffers.Id, area: marrow.layout.Area) -> bool {
+    s.pi.tab is .Some(pi) && pi.prompt == id && area.height >= 5 && area.width >= 12 &&
+        s.buffers.get(id) is .Some(b) && b.editor().draft_view().notes is .Some(notes) &&
+        (for n in notes { if n.image.is_some() { break true } } else { false })
+}
+priv const IMAGE_LIMIT: u64 = 8 * 1024 * 1024
+
+fn Session.request_image(mut s: Session, launch: str, path: str, now: u64) {
+    if !(s.pi.tab is .Some(tab) && tab.prompt == s.active.id && s.pi_tab()) {
+        s.notify("Focus the Pi draft first", now)
+        return
+    }
+    let .Some(b) = s.buffers.get(s.active.id) else { return }
+    if s.images.busy || s.images.origin.is_some() || b.editor().mode() != .Normal ||
+        !(s.pi.phase is .Idle | .Running) || s.pi.epoch.is_none() {
+        s.notify("Wait for the Pi draft before attaching an image", now)
+        return
+    }
+    if path.contains("://") || path.contains("\0") { s.notify("Use a local PNG or JPEG path", now); return }
+    let file = if path.is_empty() || path.starts_with("/") { path.clone() } else { std.path.join(launch, path) }
+    s.images.origin = .Some(QuoteOrigin { draft: s.active.id, pane: s.active.pane, epoch: s.pi.epoch ?? 0,
+        revision: b.revision(), caret: b.editor().cursor() })
+    s.images.queued = .Some(move file)
+    s.notify("Reading image · Esc cancels", now)
+}
+
+fn Session.finish_image(mut s: Session, roam: marrow.roam.Client, move result: Result<DraftImage, ImageError>, now: u64) {
+    let .Some(origin) = s.images.origin.take() else { return }
+    // Worker completion runs outside the event loop's current input burst.
+    // Drain queued keys without fencing the next fresh chord.
+    s.pi.draining = true
+    if !(s.pi.tab is .Some(tab) && tab.prompt == origin.draft && s.active.id == origin.draft &&
+        s.active.pane == origin.pane && s.pi_tab() && s.pi.epoch == .Some(origin.epoch) &&
+        roam.phase() is .Idle | .Running && roam.attachment() is .Some(owner) && owner.epoch == origin.epoch &&
+        s.pi.identity is .Some(home) && owner.identity == home) {
+        s.notify("Pi recipient changed; attachment canceled", now)
+        return
+    }
+    let image = match move result { .Ok(value) => move value, .Err(error) => { s.notify(move error.message, now); return } }
+    let size = image.original.len() + image.rgb.len()
+    if s.images.items.len() >= 128 || s.images.bytes + size > 32 * 1024 * 1024 {
+        s.notify("Image storage full for this session; draft kept", now)
+        return
+    }
+    let .Some(b) = s.buffers.get(origin.draft) else { return }
+    let editor = b.editor()
+    if b.revision() != origin.revision || editor.cursor() != origin.caret || editor.mode() != .Normal {
+        s.notify("Pi draft changed; attachment canceled", now)
+        return
+    }
+    let source = editor.source()
+    let at = if editor.image_at(origin.caret).is_some() { origin.caret + 1 } else { origin.caret }
+    let left = if at > 0 && source.byte(at - 1) != 10 { "\n" } else { "" }
+    let right = if at < source.len() && source.byte(at) != 10 { "\n" } else { "" }
+    let label = "[Image: ${image.name}]"
+    let mark = marrow.annotation.Note { start: left.len(), end: left.len() + label.len(),
+        body_start: left.len(), body_end: left.len(), image: .Some(s.images.items.len()) }
+    let content = marrow.annotation.Content { text: "$left$label$right", notes: [mark] }
+    if !s.buffers.replace_quotes(origin.draft, origin.revision, at, at, content, at + left.len()) {
+        s.notify("Cannot attach image here; draft kept", now)
+        return
+    }
+    s.images.bytes += size
+    s.images.items.push(move image)
+    s.finish_viewport_motion()
+    s.notify("Image attached locally · K previews · Roam cannot send images", now)
+}
+
+fn read_draft_image(path: str) -> DraftImage needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { ImageError }
+{
+    let name = if path.is_empty() { "clipboard.png" } else {
+        let file = std.path.OsPath.from_str(path)
+        let leaf = file.file_name() ?? []
+        marrow.project.path_label(std.path.OsPath.from_bytes(leaf))
+    }
+    let original = try {
+        if path.is_empty() {
+            let .Some(program) = move trusted_path_tool("wl-paste") else { fail ImageError { message: "Image paste requires wl-paste" } }
+            let cmd = std.sys.command(program)
+            cmd.args = ["--no-newline", "--type", "image/png"]
+            cmd.timeout_ns = 2_000_000_000
+            let out = std.sys.run_bytes(cmd, IMAGE_LIMIT)?
+            if out.truncated || out.timed_out || !(out.status is .Code { code: 0 }) { fail ImageError { message: "Could not read a PNG from the clipboard" } }
+            move out.stdout
+        } else {
+            media_bytes(path, IMAGE_LIMIT)?
+        }
+    } catch { std.sys.IoError { .. } => fail ImageError { message: "Cannot read local image" }, _ => ? }
+    let codec = still_codec(original.view_of())?
+    let .Some(tool) = move trusted_path_tool("ffmpeg") else { fail ImageError { message: "Image previews require FFmpeg on an absolute PATH entry" } }
+    let rgb = decode_image(tool, codec, original.view_of(), 1, false)?
+    DraftImage { name, original: move original, rgb: move rgb }
+}
+
+fn media_bytes(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { ImageError, std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    if stat.kind != .File || stat.len > limit { fail ImageError { message: "Choose a regular image file up to 8 MiB" } }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != stat { fail ImageError { message: "Image changed during read" } }
+    let budget = limit + 1
+    let .Some(bytes) = move marrow.files.read_budget(fd, stat.len, mut budget)? else { fail ImageError { message: "Image changed during read" } }
+    if std.sys.Fs.stat_fd(fd)? != stat || std.sys.Fs.stat(path)? != stat { fail ImageError { message: "Image changed during read" } }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+fn still_codec(bytes: [u8]) -> str fails { ImageError } {
+    if bytes.len >= 8 && std.bytes.eq(bytes[0..8], [137u8, 80, 78, 71, 13, 10, 26, 10]) { return "png" }
+    if bytes.len >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 { return "mjpeg" }
+    fail ImageError { message: "Expected a PNG or JPEG image" }
+}
+
+const RGB_FRAME: u64 = 128 * 64 * 3
+
+// Supply captured bytes over a pipe, with fixed format and decoder. Never
+// expose the user's path as a protocol, option or filename to FFmpeg.
+fn decode_image(tool: str, codec: str, input: [u8], frames: u64, png: bool) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { ImageError } {
+    let cmd = std.sys.command(tool)
+    let format = if codec is "mov" | "gif" { codec.clone() } else { "image2pipe" }
+    // The MOV demuxer may need to seek back from a trailing sample index.
+    // Cache only the captured stdin stream; never enable file or URL inputs.
+    let protocols = if codec == "mov" { "cache,pipe" } else { "pipe" }
+    let source = if codec == "mov" { "cache:pipe:0" } else { "pipe:0" }
+    cmd.args = ["-nostdin", "-v", "error", "-threads", "1", "-max_pixels", "16777216", "-protocol_whitelist", protocols, "-f", format]
+    if codec == "mov" {
+        for arg in ["-read_ahead_limit", "33554432", "-enable_drefs", "0"] { cmd.args.push(arg.clone()) }
+    }
+    if !(codec is "mov" | "gif") { cmd.args.push("-c:v"); cmd.args.push(codec.clone()) }
+    for arg in ["-i", source, "-map", "0:v:0", "-an", "-threads", "1", "-frames:v", "$frames"] { cmd.args.push(arg.clone()) }
+    if png {
+        for arg in ["-c:v", "png", "-f", "image2pipe", "pipe:1"] { cmd.args.push(arg.clone()) }
+    } else {
+        let rate = if frames > 1 { "fps=10," } else { "" }
+        for arg in ["-vf", "${rate}scale=128:64:force_original_aspect_ratio=decrease,pad=128:64:(ow-iw)/2:(oh-ih)/2",
+            "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"] { cmd.args.push(arg.clone()) }
+    }
+    let limit = if png { 4 * 1024 * 1024 } else { RGB_FRAME * frames }
+    cmd.timeout_ns = 3_000_000_000
+    let deadline = std.perf.now_ns() + 3_000_000_000
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null,
+            own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move child)
+        let sent = 0u64
+        let output = std.bytes.Bytes.new()
+        let open = true
+        loop {
+            if std.perf.now_ns() >= deadline { fail ImageError { message: "Image decoding timed out" } }
+            let wrote = if !open { 0u64 } else {
+                try { child.write_some(input[sent..std.num.min(input.len, sent + 4096)])? }
+                    catch { std.sys.IoError { kind: .WouldBlock, .. } => 0u64, _ => ? }
+            }
+            sent += wrote
+            if open && sent == input.len { child.close_stdin(); open = false }
+            let n = try { child.read_stdout_within(mut output, if wrote == 0 { 8_000_000 } else { 0 })? }
+                catch { std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => continue, _ => ? }
+            if output.len() > limit { fail ImageError { message: "Invalid image preview" } }
+            if n == 0 { break }
+        }
+        let status = loop {
+            if child.try_wait()? is .Some(exit) { break exit }
+            if std.perf.now_ns() >= deadline { fail ImageError { message: "Image decoding timed out" } }
+            std.sys.Clock.sleep(std.time.nanos(1_000_000))
+        }
+        if open || !(status is .Code { code: 0 }) || output.len() == 0 || (!png && output.len() % RGB_FRAME != 0) {
+            fail ImageError { message: "Invalid image preview" }
+        }
+        std.bytes.Bytes.into_vec(move output)
+    } catch { std.sys.IoError { .. } => fail ImageError { message: "Image decoding failed" }, _ => ? }
+}
+
+fn DraftImage.paint(image: DraftImage, mut grid: terminal.Grid, area: marrow.layout.Area) {
+    paint_rgb(image.rgb.view_of(), mut grid, area)
+}
+
+fn paint_rgb(p: [u8], mut grid: terminal.Grid, area: marrow.layout.Area) {
+    let width = std.num.min(128, std.num.min(area.width, area.height * 4))
+    let height = width / 4
+    if height == 0 { return }
+    let x = area.x + (area.width - width) / 2
+    let y = area.y + (area.height - height) / 2
+    for row in 0..height {
+        for col in 0..width {
+            let a = 3 * (row * 64 / height * 128 + col * 128 / width)
+            let b = 3 * ((row * 2 + 1) * 32 / height * 128 + col * 128 / width)
+            let ink = terminal.Style { fg: terminal.rgb(p[a], p[a + 1], p[a + 2]), bg: terminal.rgb(p[b], p[b + 1], p[b + 2]), ..terminal.default_style() }
+            let _ = terminal.put_str(mut grid, x + col, y + row, "▀", ink)
+        }
+    }
+}

@@ -1,0 +1,199 @@
+namespace marrow.workspace
+
+@derive(Copy)
+enum Error { Invalid, Limit, Unsafe, Changed, Io(std.sys.IoKind) }
+
+fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid => "invalid or unsupported workspace snapshot",
+        .Limit => "workspace limit exceeded (64 files, 512 KiB of layout metadata)",
+        .Unsafe => "workspace storage is not private or crosses a symlink",
+        .Changed => "another session or process changed this workspace",
+        .Io(kind) => kind.message(),
+    }
+}
+
+@derive(Eq)
+priv struct Stamp { stat: std.sys.Stat, digest: [u8; 32] }
+
+struct Store {
+    state: str,
+    root: str,
+    root_id: std.sys.FileId,
+    leaf: str,
+    priv directory: Option<std.sys.FileId>,
+    priv original: Option<Stamp>,
+}
+
+// Marker discovery is opt-in. The .git file used by a linked worktree is
+// only a marker: never follow its contents or run Git to resolve the scope.
+fn launch_root(launch: str) -> str needs { std.sys.Fs } {
+    let path = launch.clone()
+    for _ in 0..128 {
+        let marker = try std.sys.Fs.lstat(std.path.join(path, ".git"))
+        if marker is .Ok(st) && st.kind is .Dir | .File { return move path }
+        let .Some(parent) = (try std.path.parent(path)).ok() else { break }
+        path = move parent
+    }
+    launch.clone()
+}
+
+priv fn open_base(path: str, create: bool) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    try { marrow.files.open_plain_dir(path)? } catch {
+        std.os.Errno { code } if create && code == std.os.ENOENT => {
+            let parent = std.path.parent(path) ?? fail Error.Unsafe
+            let leaf = std.path.file_name_view(path) ?? fail Error.Unsafe
+            let dir = open_base(parent, true)?
+            defer std.os.DirFd.close_quiet(move dir)
+            open_child(dir, leaf, true, false)?
+        },
+        _ => ?,
+    }
+}
+
+priv fn open_child(dir: std.os.DirFd, name: str, create: bool, private_dir: bool) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    if create {
+        let created = try { dir.mkdir_at_bytes(name, 0o700u32)?; true } catch {
+            std.os.Errno { code } if code == std.os.EEXIST => false,
+            _ => ?,
+        }
+        if created { dir.sync()? }
+    }
+    let child = dir.open_dir_at_nofollow(name)?
+    errdefer std.os.DirFd.close_quiet(move child)
+    let .Some(meta) = marrow.files.at_stat(child, ".")? else { fail Error.Unsafe }
+    if meta.kind != .Dir || (private_dir && meta.mode & 0o077u16 != 0) { fail Error.Unsafe }
+    move child
+}
+
+fn open_state_child(state: str, leaf: str, create: bool) -> Option<std.os.DirFd> from {}
+    needs { std.os.Libc } fails { Error, std.os.Errno } {
+    try {
+        let base = open_base(state, create)?
+        defer std.os.DirFd.close_quiet(move base)
+        let marrow = open_child(base, "marrow", create, false)?
+        defer std.os.DirFd.close_quiet(move marrow)
+        .Some(open_child(marrow, leaf, create, true)?)
+    } catch { std.os.Errno { code } if !create && code == std.os.ENOENT => .None, _ => ? }
+}
+
+fn require_private(st: std.sys.Stat) fails { Error } {
+    if st.kind != .File || st.mode & 0o077u16 != 0 || st.nlink != 1 { fail Error.Unsafe }
+}
+
+priv fn read_snapshot(dir: std.os.DirFd, leaf: str) -> Option<(Stamp, std.bytes.Bytes)>
+    needs { std.sys.Fs, std.os.Libc } fails { Error, std.os.Errno, std.sys.IoError } {
+    let .Some(before) = marrow.files.at_stat(dir, leaf)? else { return .None }
+    require_private(before)?
+    let fd = dir.open_at_bytes(leaf, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+    defer std.os.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != before { fail Error.Changed }
+    let limit = MAX_STATE
+    let .Some(bytes) = move marrow.files.read_budget(fd, before.len, mut limit)? else { fail Error.Limit }
+    if bytes.len() != before.len || std.sys.Fs.stat_fd(fd)? != before || marrow.files.at_stat(dir, leaf)? != .Some(before) {
+        fail Error.Changed
+    }
+    let digest = std.crypto.sha256(bytes.view_of())
+    .Some((Stamp { stat: before, digest }, move bytes))
+}
+
+fn Store.open(state_base: str, launch: str) -> (Store, Snapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let end = state_base.len()
+    while end > 1 && state_base.byte(end - 1) == '/' { end -= 1 }
+    let state = state_base[0..end].clone()
+    let root = launch_root(launch)
+    let key = std.enc.hex_32(std.crypto.sha256(root))
+    let leaf = "$key.blood-v1.bin"
+    try {
+        let checkout = marrow.files.open_plain_dir(root)?
+        defer std.os.DirFd.close_quiet(move checkout)
+        let root_id = marrow.files.dir_id(checkout)? ?? fail Error.Unsafe
+        let store = Store { state: state.clone(), root: root.clone(), root_id, leaf: leaf.clone(), directory: .None, original: .None }
+        let .Some(dir) = move open_state_child(state, "workspaces", false)? else { return (move store, Snapshot {}) }
+        defer std.os.DirFd.close_quiet(move dir)
+        store.directory = .Some(marrow.files.dir_id(dir)? ?? fail Error.Unsafe)
+        let .Some((stamp, data)) = move read_snapshot(dir, leaf)? else { return (move store, Snapshot {}) }
+        let snapshot = decode_snapshot(data.view_of())?
+        store.original = .Some(stamp)
+        (move store, move snapshot)
+    } catch {
+        std.os.Errno { code } => fail Error.Io(std.sys.io_of(code, "").kind),
+        std.sys.IoError { kind, .. } => fail Error.Io(kind),
+        _ => ?,
+    }
+}
+
+fn lock_snapshot(dir: std.os.DirFd, lock: str) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.os.Libc } fails { Error, std.os.Errno, std.sys.IoError } {
+    if marrow.files.at_stat(dir, lock)? is .Some(entry) { require_private(entry)? }
+    let fd = dir.open_at_bytes(lock, std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0o600u32)?
+    errdefer std.os.close_quiet(move fd)
+    require_private(std.sys.Fs.stat_fd(fd)?)?
+    // Do not wait on a stalled writer when the user has asked to quit.
+    std.os.flock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+fn clean_stage(dir: std.os.DirFd, name: str, fd: std.os.Fd) needs { std.sys.Fs, std.os.Libc } {
+    // Never unlink an entry that another process substituted for the stage.
+    let .Ok(opened) = try std.sys.Fs.stat_fd(fd) else { return }
+    let .Some(identity) = opened.file_id() else { return }
+    if (try marrow.files.at_stat(dir, name)) is .Ok(.Some(st)) && st.file_id() == .Some(identity) {
+        let _ = try { dir.unlink_at(name, 0)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+fn Store.save(s: Store, snap: Snapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let bytes = snap.encode()
+    if bytes.len() > MAX_STATE { fail .Limit }
+    try {
+        let root = marrow.files.open_plain_dir(s.root)?
+        defer std.os.DirFd.close_quiet(move root)
+        if marrow.files.dir_id(root)? != .Some(s.root_id) { fail Error.Changed }
+        let .Some(dir) = move open_state_child(s.state, "workspaces", s.directory.is_none())? else { fail Error.Changed }
+        defer std.os.DirFd.close_quiet(move dir)
+        let identity = marrow.files.dir_id(dir)? ?? fail Error.Unsafe
+        if s.directory.is_some() && s.directory != .Some(identity) { fail Error.Changed }
+        let lock_name = "${s.leaf}.lock"
+        let lock = lock_snapshot(dir, lock_name)?
+        defer std.os.close_quiet(move lock)
+        let (name, fd) = try { marrow.files.stage_in(dir, s.leaf, "workspace")? } catch {
+            std.os.Errno { code } => fail std.os.Errno { code },
+            _ => fail Error.Unsafe,
+        }
+        defer std.os.close_quiet(move fd)
+        defer clean_stage(dir, name, fd)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.os.sync(fd)?
+        let staged = std.sys.Fs.stat_fd(fd)?
+        require_private(staged)?
+        let current: Option<Stamp> = if move read_snapshot(dir, s.leaf)? is .Some((stamp, _)) { .Some(stamp) } else { .None }
+        if current != s.original { fail Error.Changed }
+        // Recheck the named directory and lock after the potentially slow sync
+        // and read. All publication still uses the pinned directory handle.
+        let .Some(named) = move open_state_child(s.state, "workspaces", false)? else { fail Error.Changed }
+        defer std.os.DirFd.close_quiet(move named)
+        let live_lock = std.sys.Fs.stat_fd(lock)?
+        require_private(live_lock)?
+        if marrow.files.dir_id(named)? != .Some(identity) || marrow.files.at_stat(dir, lock_name)? != .Some(live_lock)
+            || marrow.files.at_stat(dir, name)? != .Some(staged) { fail Error.Changed }
+        if s.original.is_none() {
+            dir.link_at_bytes(name, dir, s.leaf, 0)?
+            if marrow.files.at_stat(dir, name)? is .Some(st) && st.file_id() == staged.file_id() { dir.unlink_at(name, 0)? }
+        } else {
+            // Portable rename is not compare-and-swap. Cooperating writers
+            // hold the lock; a last-minute external edit is not serialized.
+            let .Some(original) = s.original else { fail Error.Changed }
+            if marrow.files.at_stat(dir, s.leaf)? != .Some(original.stat) { fail Error.Changed }
+            dir.rename_at_bytes(name, dir, s.leaf)?
+        }
+        dir.sync()?
+    } catch {
+        std.os.Errno { code } if code == std.os.EEXIST || code == std.os.EAGAIN => fail Error.Changed,
+        std.os.Errno { code } => fail Error.Io(std.sys.io_of(code, "").kind),
+        std.sys.IoError { kind, .. } => fail Error.Io(kind),
+        _ => ?,
+    }
+}

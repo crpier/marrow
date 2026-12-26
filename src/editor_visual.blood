@@ -18,7 +18,7 @@ pub struct BlockSelection {
     pub to_eol: bool,
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 struct Selection {
     kind: SelectionKind,
     anchor: u64,
@@ -32,7 +32,7 @@ struct Selection {
 struct SelectionShape { kind: SelectionKind, lines: u64, width: u64, to_eol: bool }
 
 @derive(Copy)
-enum VisualAction { Operate(Operator), Put(bool), BlockInsert(bool), Join(bool), Surround(Delimiter), Number(NumberChange) }
+enum VisualAction { Operate(Operator), Put(bool), BlockInsert(bool), Surround(Delimiter), Number(NumberChange) }
 
 @derive(Copy)
 struct ChangedVisual { kind: SelectionKind, span: SelectedSpan }
@@ -356,7 +356,7 @@ fn Editor.run_visual(mut e: Editor, action: VisualAction, shape: SelectionShape,
     let selected = e.selection()
     let scale = if selected.is_none() && !(action is .Put(_) | .Number(_)) { count } else { 1 }
     let s = selected ?? shape.selection(e.storage, e.cursor(), scale)
-    if s.kind is .Blockwise && !(action is .Join(_)) {
+    if s.kind is .Blockwise {
         // Repeat uses exactly the recorded cell width, even if an endpoint touches
         // part of a wider grapheme at the destination.
         let block = s.block(e.storage)
@@ -369,12 +369,6 @@ fn Editor.run_visual(mut e: Editor, action: VisualAction, shape: SelectionShape,
     match action {
         .Operate(op) => e.operate_selection(s.kind, span, op, register),
         .Put(preserve) => e.replace_selection(s.kind, span, preserve, register, count),
-        .Join(literal) => {
-            let rows = (std.num.max(e.storage.line_of(s.anchor), e.storage.line_of(s.head)) - std.num.min(e.storage.line_of(s.anchor), e.storage.line_of(s.head)) + 1)
-            if rows < 2 || rows > MAX_COUNT { e.fail_macro(.Refused); return false }
-            e.end_visual()
-            e.join_at(span.start, rows, literal)
-        },
         .Surround(delimiter) => e.surround_selection(s, .None, delimiter),
         .Number(change) => e.adjust_number(change, .Some(s), .None, count),
         .BlockInsert(_) => false,
@@ -393,9 +387,10 @@ fn Editor.operate_selection(mut e: Editor, kind: SelectionKind, span: SelectedSp
     } else { span.start }
     let cursor = e.cursor()
     if op is .Yank {
+        let endpoints = yank_endpoints(text, start, end, kind is .Linewise)
         e.end_visual()
         e.move_to(start)
-        e.store_yank(slot, move value)
+        e.store_yank(slot, move value, endpoints, .Linear { span, linewise: kind is .Linewise })
         return false
     }
     let wire = if slot == CLIPBOARD {
@@ -464,7 +459,7 @@ fn Editor.finish_visual(mut e: Editor, symbol: str, move pending: Pending) -> bo
     let register = pending.register
     if register == CLIPBOARD && (symbol == "p" || symbol == "P") { return e.unavailable_clipboard_read() }
     if visual_kind(symbol) is .Some(kind) { e.toggle_visual(kind, count); return true }
-    if symbol == "S" { return e.begin_surround(move pending, .Visual, symbol) }
+    if symbol == "S" { return e.begin_surround(move pending, .Visual { allow_count: true }, symbol) }
     let motion = e.motion_for(symbol, true)
     if move motion is .Some(movement) { return e.dispatch_motion(move pending, move movement, symbol) }
     let action: VisualAction = match symbol {
@@ -474,7 +469,7 @@ fn Editor.finish_visual(mut e: Editor, symbol: str, move pending: Pending) -> bo
         "c" => .Operate(.Change),
         "y" => .Operate(.Yank),
         "p" | "P" => .Put(symbol == "P"),
-        "J" => .Join(false),
+        "J" => return e.run_edit(.Join(false), count),
         "<C-a>" | "<C-x>" => .Number(NumberChange { subtract: symbol == "<C-x>" }),
         ">" | "<" => return e.run_row_selection(.Shift(symbol == ">")),
         "I" | "A" => {

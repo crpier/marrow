@@ -1,0 +1,144 @@
+namespace marrow.workspace
+
+priv fn file_relative(root: str, file: str) -> Option<str> from {} {
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    if !file.starts_with(prefix) { return .None }
+    let path = file[prefix.len()..]
+    if marrow.files.workspace_relative(path) { .Some(path.clone()) } else { .None }
+}
+
+priv fn place(b: marrow.buffers.Buffer, index: u8, cursor: u64) -> Place {
+    let text = b.editor().source()
+    let at = std.num.min(cursor, text.len())
+    let line = text.line_of(at)
+    Place { file: index, line, column: at - (text.line_start(line) ?? 0) }
+}
+
+priv fn file_index(files: [marrow.buffers.Id], id: marrow.buffers.Id) -> Option<u64> {
+    for i in 0..files.len { if files[i] == id { return .Some(i) } }
+    .None
+}
+
+fn Snapshot.capture(w: marrow.windows.Workspace, buffers: marrow.buffers.Store, root: str) -> Snapshot fails { Error } {
+    let paths: Vec<str> = []
+    let files: Vec<marrow.buffers.Id> = []
+    let tabs: Vec<SavedTab> = []
+    for id in w.tab_ids() {
+        let .Some(tab) = move w.snapshot_tab(id) else { continue }
+        let items: Vec<Place> = []
+        for visit in tab.items {
+            let .Some(buffer) = buffers.get(visit.item) else { continue }
+            if !buffer.workspace_file() { continue }
+            let index = if file_index(files.view_of(), visit.item) is .Some(i) { i } else {
+                let .Some(relative) = move file_relative(root, buffer.path().to_owned()) else { continue }
+                if files.len() == MAX_FILES { fail .Limit }
+                let i = files.len()
+                files.push(visit.item)
+                paths.push(move relative)
+                i
+            }
+            items.push(place(buffer, index.to_u8(), visit.position.cursor))
+        }
+        if items.is_empty() { continue }
+        let recent: Vec<u8> = []
+        for item in tab.recent {
+            if file_index(files.view_of(), item) is .Some(i) { recent.push(i.to_u8()) }
+        }
+        if recent.len() != items.len() { fail .Invalid }
+        let windows: Vec<Place> = []
+        let mapped: Map<marrow.layout.PaneId, marrow.layout.PaneId> = Map.new()
+        let original = tab.layout ?? fail .Invalid
+        for pane in original.ids() {
+            let visit: Option<marrow.windows.Visit> = for (id, current) in tab.windows {
+                if id == pane { break Option<marrow.windows.Visit>.Some(current) }
+            } else { .None }
+            let .Some(current) = visit else { continue }
+            let .Some(index) = file_index(files.view_of(), current.item) else { continue }
+            let .Some(buffer) = buffers.get(current.item) else { continue }
+            mapped.insert(pane, marrow.layout.PaneId { value: windows.len() })
+            windows.push(place(buffer, index.to_u8(), current.position.cursor))
+        }
+        let active: Option<marrow.layout.PaneId> = if tab.active is .Some(pane) { mapped.lookup(pane) } else { .None }
+        let layout = move original.filter_map_ids(|pane| mapped.lookup(pane)).ok() ?? fail .Invalid
+        tabs.push(SavedTab { items: move items, recent: move recent, layout: move layout, windows: move windows,
+            active, focused: tab.focused })
+    }
+    Snapshot { paths: move paths, tabs: move tabs }
+}
+
+struct Skipped { path: str, reason: str }
+struct Restored {
+    workspace: Option<marrow.windows.Workspace> = .None,
+    skipped: Vec<Skipped> = [],
+    warning: str = "",
+}
+
+priv fn Place.visit(p: Place, buffers: marrow.buffers.Store, files: [Option<marrow.buffers.Id>]) -> Option<marrow.windows.Visit> {
+    let item = files[p.file.to_u64()]?
+    let buffer = buffers.get(item)?
+    let cursor = marrow.navigation.offset_in(buffer.editor().source(), p.line, p.column)
+    .Some(marrow.windows.Visit { item, position: marrow.windows.Position { cursor } })
+}
+
+priv fn SavedTab.restore(t: SavedTab, buffers: marrow.buffers.Store, files: [Option<marrow.buffers.Id>]) -> Option<marrow.windows.TabVisits> {
+    let items = Vec.new<marrow.windows.Visit>()
+    for p in t.items { if p.visit(buffers, files) is .Some(item) { items.push(item) } }
+    if items.is_empty() { return .None }
+    let recent: Vec<marrow.buffers.Id> = []
+    for index in t.recent { if files[index.to_u64()] is .Some(item) { recent.push(item) } }
+    let windows: Vec<(marrow.layout.PaneId, marrow.windows.Visit)> = []
+    let mapped: Map<marrow.layout.PaneId, marrow.layout.PaneId> = Map.new()
+    for i in 0..t.windows.len() {
+        if t.windows[i].visit(buffers, files) is .Some(visit) {
+            let id = marrow.layout.PaneId { value: i }
+            mapped.insert(id, id)
+            windows.push((id, visit))
+        }
+    }
+    let layout: Option<marrow.layout.Layout> = if t.layout is .Some(original) {
+        match move original.filter_map_ids(|pane| mapped.lookup(pane)) {
+            .Ok(kept) => move kept,
+            .Err(_) => return .None,
+        }
+    } else { .None }
+    .Some(marrow.windows.TabVisits { layout: move layout, windows: move windows, items: move items,
+        recent: move recent, active: t.active, focused: t.focused })
+}
+
+fn Store.restore(s: Store, snap: Snapshot, mut buffers: marrow.buffers.Store) -> Restored
+    needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if snap.paths.is_empty() { return Restored {} }
+    try {
+        let root = marrow.files.open_plain_dir(s.root)?
+        defer std.os.DirFd.close_quiet(move root)
+        if marrow.files.dir_id(root)? != .Some(s.root_id) { fail Error.Changed }
+        let files: Vec<Option<marrow.buffers.Id>> = []
+        let skipped: Vec<Skipped> = []
+        let warning = ""
+        let text_budget = MAX_TEXT
+        let history_budget = marrow.history.sidecar_read_limit()
+        for relative in snap.paths {
+            let path = std.path.join(s.root, relative)
+            match move (try marrow.files.read_workspace_file(root, path, relative, mut text_budget)) {
+                .Ok((file, observed)) => {
+                    let digest = std.crypto.sha256(file.text())
+                    let storage = marrow.text_store.Text.copy_open_text(file.text())
+                    let id = buffers.insert_open_budgeted(move file, move storage, digest, .Some(observed), mut history_budget)
+                    files.push(.Some(id))
+                    if move buffers.take_history_warning() is .Some(issue) && warning.is_empty() { warning = issue.message() }
+                },
+                .Err(reason) => {
+                    skipped.push(Skipped { path: relative.clone(), reason: reason.message() })
+                    files.push(.None)
+                },
+            }
+        }
+        let tabs: Vec<marrow.windows.TabVisits> = []
+        for tab in snap.tabs { if move tab.restore(buffers, files.view_of()) is .Some(saved) { tabs.push(move saved) } }
+        let workspace = marrow.windows.Workspace.from_tab_visits(move tabs)
+        Restored { workspace: move workspace, skipped: move skipped, warning: move warning }
+    } catch {
+        std.os.Errno { code } => fail Error.Io(std.sys.io_of(code, "").kind),
+        _ => ?,
+    }
+}

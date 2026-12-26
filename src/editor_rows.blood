@@ -34,6 +34,42 @@ fn Editor.change_rows(mut e: Editor, change: RowChange, count: u64) -> bool {
     e.rewrite_rows(edits, caret)
 }
 
+fn Editor.blank_lines(mut e: Editor, above: bool, count: u64) -> bool {
+    let at = if above { e.storage.row_start(e.cursor()) } else { e.storage.row_end(e.cursor()) }
+    let caret = if above { at } else { at + e.newline.len() }
+    let inserted = std.text.repeat(e.newline, count)
+    e.splice(at, at, inserted, caret)
+}
+
+fn Editor.shift_last_change(mut e: Editor, right: bool) -> bool {
+    let .Some(span) = e.history.current_change_span() else { return false }
+    let text = e.storage
+    let first = text.row_start(span.start)
+    // Exclude the next row at a nonempty range's exclusive endpoint. If
+    // only bytes were removed, use the surviving row at the deletion point.
+    let end = if span.end > span.start && text.at_line_start(span.end) { span.end - 1 } else { span.end }
+    let last = text.row_start(end)
+    if span.leading_break && first < span.start && span.start == text.row_end(first) {
+        // A linewise put at EOF or an `o` splice can start with a separator
+        // that attaches new rows to an unchanged row; leave that row alone.
+        let next = text.row_after(first)
+        if next > span.start && next <= span.end {
+            first = next
+            last = std.num.max(last, first)
+        }
+    }
+    let extra = text.line_of(last) - text.line_of(first)
+    if extra >= MAX_COUNT { e.fail_macro(.Limit); return false }
+    if !e.charge_macro_steps(extra) { return false }
+    let edits = shift_rows(text, first, last, right, e.indent_unit())
+    if edits.is_empty() {
+        // Landing on the target doesn't create an undo node or replace dot.
+        e.move_to(first)
+        return false
+    }
+    e.rewrite_rows(edits, first)
+}
+
 priv fn shift_rows(text: marrow.text_store.Text, first: u64, last: u64, right: bool, unit: str) -> Vec<Rewrite> {
     let row = first
     let edits: Vec<Rewrite> = []

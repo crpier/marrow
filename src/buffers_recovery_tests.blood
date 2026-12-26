@@ -1,0 +1,150 @@
+namespace marrow.buffers
+
+priv fn review_file(s: Store, id: Id) -> DiskReview needs { std.sys.Fs } fails { Error } {
+    let request = s.compare_request(id)?
+    CompareRequest.read(move request)?
+}
+
+priv fn resolved(s: Store, id: Id, side: DiskChoice) -> DiskResolution needs { std.sys.Fs } fails { Error } {
+    let r = review_file(s, id)?
+    for i in 0..r.count() { r.choose(i, side) }
+    DiskReview.resolve(move r)?
+}
+
+priv fn bytes(s: Store, id: Id) -> str { if s.get(id) is .Some(b) { b.editor().text() } else { "" } }
+priv fn dirty(s: Store, id: Id) -> bool { s.get(id) is .Some(b) && b.dirty() }
+
+priv fn disk_error(mut s: Store, move accepted: DiskResolution) -> str needs { std.sys.Fs } {
+    try { let _ = s.apply_disk_review(move accepted)?; "accepted" } catch { e => e.message() }
+}
+
+test "disk refresh discards a stale read after another replacement or an intervening edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-refresh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note")?
+        std.sys.write_text(path, "old")?
+        let s = Store.new()
+        let id = s.open(path)?
+        let .Some(b) = s.get(id) else { assert false; return }
+        let stamp = b.disk_stamp()
+        std.sys.write_text(path, "changed")?
+        let first = Refresh.new(marrow.files.DiskTarget.read(b.disk_target())?, true)
+        std.sys.write_text(path, "changed again")?
+        let second = Refresh.new(marrow.files.DiskTarget.read(b.disk_target())?, true)
+        assert (try s.refresh_snapshot(stamp, move first)).is_err()
+        assert bytes(s, id) == "old" && !dirty(s, id)
+        assert s.replace_range(id, stamp.revision, 0, 3, "mine", 0)
+        assert (try s.refresh_snapshot(stamp, move second)).is_err()
+        assert bytes(s, id) == "mine" && dirty(s, id)
+        assert std.sys.Fs.read_text(path)? == "changed again"
+    }
+}
+
+test "disk comparison applies only chosen blocks as one undo and checks the accepted baseline on save" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-disk-choices")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note")?
+        let original = "old\r\nshared\r\ntail"
+        let external = "theirs\r\nshared\r\nnew tail\r\n"
+        std.sys.write_text(path, original)?
+        let s = Store.new()
+        let id = s.open(path)?
+        let rev = if s.get(id) is .Some(b) { b.revision() } else { 0u64 }
+        assert s.replace_range(id, rev, 0, 3, "mine", 0)
+        std.sys.write_text(path, external)?
+        let r = review_file(s, id)?
+        assert r.count() == 2 && r.unresolved() == 2
+        assert r.line(0, .Mine, 0) == .Some("mine\r\n") && r.line(0, .Disk, 0) == .Some("theirs\r\n")
+        assert r.line(1, .Mine, 0) == .Some("tail") && r.line(1, .Disk, 0) == .Some("new tail\r\n")
+        r.choose(0, .Mine)
+        r.choose(1, .Disk)
+        let plan = DiskReview.resolve(move r)?
+        assert !s.apply_disk_review(move plan)?
+        assert dirty(s, id) && bytes(s, id) == "mine\r\nshared\r\nnew tail\r\n"
+        assert std.sys.Fs.read_text(path)? == external
+        assert s.handle(id, .Text("u")) && dirty(s, id) && bytes(s, id) == "mine\r\nshared\r\ntail"
+        assert s.handle(id, .Text("u")) && dirty(s, id) && bytes(s, id) == original
+        assert s.handle(id, .Redo) && s.handle(id, .Redo) && dirty(s, id)
+        std.sys.write_text(path, "a third version")?
+        let refused = try { let _ = s.save(id, "")?; false } catch { e => e.message().contains("Disk changed") }
+        assert refused && dirty(s, id) && std.sys.Fs.read_text(path)? == "a third version"
+        std.sys.write_text(path, external)?
+        assert s.save(id, "")? is .Saved(_) && !dirty(s, id)
+        assert std.sys.Fs.read_text(path)? == "mine\r\nshared\r\nnew tail\r\n"
+    }
+}
+
+test "disk comparison keep mine retains unchanged saved revision and all-disk acceptance persists undo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-disk-clean")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = dir.join("state")?
+        let path = dir.join("note")?
+        std.sys.write_text(path, "before\r\nend")?
+        let s = Store.new()
+        s.set_state_root(.Some(state.clone()))
+        let id = s.open(path)?
+        assert s.handle(id, .Text("r")) && s.handle(id, .Text("B")) && dirty(s, id)
+        let keep = resolved(s, id, .Mine)?
+        assert !s.apply_disk_review(move keep)?
+        assert s.handle(id, .Text("u")) && !dirty(s, id)
+        assert s.handle(id, .Redo) && dirty(s, id)
+        std.sys.write_text(path, "before\r\nend!\n")?
+        let take = resolved(s, id, .Disk)?
+        assert s.apply_disk_review(move take)? && !dirty(s, id)
+        assert s.handle(id, .Text("u")) && dirty(s, id) && bytes(s, id) == "Before\r\nend"
+        assert s.handle(id, .Redo) && !dirty(s, id)
+        assert s.close(id, false) == .Closed
+        let reopened = s.open(path)?
+        assert bytes(s, reopened) == "before\r\nend!\n"
+        assert s.handle(reopened, .Text("u")) && dirty(s, reopened) && bytes(s, reopened) == "Before\r\nend"
+        assert s.handle(reopened, .Redo) && !dirty(s, reopened)
+        assert std.sys.Fs.read_text(path)? == "before\r\nend!\n"
+    }
+}
+
+test "disk comparison rejects a changed editor, changed baseline, and changed disk after approval" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-disk-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("note")?
+        std.sys.write_text(path, "before")?
+        let s = Store.new()
+        let id = s.open(path)?
+        let equal = resolved(s, id, .Mine)?
+        assert s.save(id, "")? is .Saved(_)
+        assert disk_error(mut s, move equal).contains("expired")
+        std.sys.write_text(path, "outside")?
+        let stale_edit = resolved(s, id, .Disk)?
+        assert s.handle(id, .Text("x")) && bytes(s, id) == "efore"
+        assert disk_error(mut s, move stale_edit).contains("expired")
+        let stale_disk = resolved(s, id, .Disk)?
+        std.sys.write_text(path, "a different outside version")?
+        assert disk_error(mut s, move stale_disk).contains("changed")
+        assert bytes(s, id) == "efore" && dirty(s, id)
+        let refused = try { let _ = s.save(id, "")?; false } catch { e => e.message().contains("Disk changed") }
+        assert refused
+    }
+}
+
+test "disk comparison distinguishes repeated rows, insertion gaps and exact EOF bytes" {
+    let a = "old\nrepeat\npre\nrepeat\nend"
+    let b = "repeat\nnew\nrepeat\nend\n"
+    let left = compare_lines(a)?
+    let right = compare_lines(b)?
+    let plan = disk_blocks(a, b, left, right)
+    assert plan.len() == 3
+    assert plan[0].mine.start == 0 && plan[0].mine.end == 1 && plan[0].disk.start == plan[0].disk.end
+    assert plan[1].mine.start == 2 && plan[1].disk.start == 1 && plan[1].rows == 1
+    assert plan[2].mine.start == 4 && plan[2].disk.start == 3 && plan[2].rows == 1
+}
+
+test "disk comparison accepts the line boundary but rejects one additional line" {
+    let sample = "\n".repeat(100_000)
+    assert compare_lines(sample)?.offsets.len() == 100_001
+    let too_many = "$sample!"
+    let error = try { let _ = compare_lines(too_many)?; "accepted" } catch { e => e.message() }
+    assert error.contains("100,000 lines")
+}

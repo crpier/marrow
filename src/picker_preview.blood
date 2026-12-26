@@ -46,7 +46,7 @@ pub struct PreviewReply { pub preview: Preview, priv stamp: Landing, priv genera
 
 pub fn Picker.preview_request(p: Picker) -> Option<PreviewRequest> {
     let .Some(row) = p.selected() else { return .None }
-    if row.target is .Pinned(hit) && hit.review { return .None }
+    if row.target is .Keymap(_) | .Terminal(_) || row.target is .Pinned(hit) && hit.review { return .None }
     .Some(PreviewRequest { target: row.target.clone(), generation: p.generation })
 }
 
@@ -115,6 +115,10 @@ fn render_preview(target: Target, snapshot: Snapshot, rows: u64) -> Preview fail
         let _ = checked_offset(loc, snapshot.text)?
         Option<u64>.Some(loc.line)
     } else { Option<u64>.None }
+    file_preview(snapshot, focus, rows)
+}
+
+priv fn file_preview(snapshot: Snapshot, focus: Option<u64>, rows: u64) -> Preview {
     let count = std.num.min(rows, MAX_PREVIEW_ROWS)
     let first = (focus ?? 0).saturating_sub(count / 2)
     let lines = Vec.with_capacity<str>(count)
@@ -165,6 +169,10 @@ pub fn Landing.is_current(landing: Landing, store: marrow.buffers.Store, ids: [m
         return landing.revision == .Some(buffer.revision()) && (exact_buffer_path(landing.target, buffer)
             || (canonical_target(landing.target) is .Some(path) && path == buffer.path()))
     }
+    if landing.target is .Bookmark(path) {
+        let text = try { path.to_str()? } catch { std.Malformed { .. } => return false }
+        return (try marrow.files.bookmark_target(text)) is .Ok(target) && landing.disk == .Some(target.observed)
+    }
     if live_id(landing.target, store, ids).is_some() { return false }
     let .Some(path) = target_path(landing.target) else { return false }
     let meta = try { std.sys.Fs.stat_follow_os(path)? } catch { std.sys.IoError { .. } => return false }
@@ -184,8 +192,9 @@ struct Snapshot {
     disk: Option<std.sys.Stat> = .None,
 }
 
-fn target_path(target: Target) -> Option<view std.path.OsPath> {
+fn target_path(target: view Target) -> Option<view std.path.OsPath> from { target } {
     if target is .File(path) { return .Some(path) }
+    if target is .Bookmark(path) { return .Some(path) }
     if target.location() is .Some(loc) { return .Some(loc.path) }
     .None
 }
@@ -206,7 +215,7 @@ fn live_id(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id]
 fn exact_buffer_path(target: Target, buffer: marrow.buffers.Buffer) -> bool {
     if target is .Buffer(_) { return true }
     let .Some(path) = target_path(target) else { return false }
-    path.eq_bytes(buffer.path())
+    buffer.matches_raw(path) || path.eq_bytes(buffer.path())
 }
 
 fn canonical_target(target: Target) -> Option<str> needs { std.sys.Fs } {
@@ -220,8 +229,14 @@ fn canonical_target(target: Target) -> Option<str> needs { std.sys.Fs } {
 
 fn snapshot(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id], limit: u64) -> Snapshot
     needs { std.sys.Fs } fails { Error } {
+    if target is .Terminal(_) { fail Error { message: "Terminal jobs are not files" } }
     if target_path(target) is .Some(path) && (!path.is_absolute() || path.has_nul()) {
         fail Error { message: "Invalid picker target path" }
+    }
+    if target is .Bookmark(path) {
+        let local = try { path.to_str()? } catch { std.Malformed { .. } => fail changed_file() }
+        let checked = try { marrow.files.bookmark_target(local)? } catch { e => fail Error { message: e.message() } }
+        return bookmark_snapshot(checked, limit)?
     }
     if live_id(target, store, ids) is .Some(id) && store.get(id) is .Some(buffer) {
         let editor = buffer.editor()
@@ -232,17 +247,33 @@ fn snapshot(target: Target, store: marrow.buffers.Store, ids: [marrow.buffers.Id
     disk_snapshot(path, limit)?
 }
 
-fn disk_snapshot(path: std.path.OsPath, limit: u64) -> Snapshot needs { std.sys.Fs } fails { Error } {
+priv fn bookmark_snapshot(target: marrow.files.FollowTarget, limit: u64) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    let saved = disk_snapshot(std.path.OsPath.from_str(target.canonical), limit, false)?
+    if saved.disk != .Some(target.observed) || (try target.check()).is_err() { fail changed_file() }
+    move saved
+}
+
+fn bookmark_preview(move text: str, rows: u64) -> Preview {
+    // The target has no captured line, so the saved preview starts at the top.
+    file_preview(Snapshot { text: move text }, .None, rows)
+}
+
+fn bookmark_text(target: marrow.files.FollowTarget, limit: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let Snapshot { text, .. } = move bookmark_snapshot(target, limit)?
+    move text
+}
+
+fn disk_snapshot(path: std.path.OsPath, limit: u64, follow: bool = true) -> Snapshot needs { std.sys.Fs } fails { Error } {
     try {
         let stat = std.sys.Fs.stat_follow_os(path)?
         if stat.kind != .File { fail Error { message: "Picker target is not a regular file" } }
         if stat.len > limit { fail snapshot_limit() }
         // If a non-regular file appeared after stat, do not hang on a FIFO.
-        let file = std.sys.Fs.open_os(path, .ReadNonBlock)?
+        let file = std.sys.Fs.open_os(path, if follow { .ReadNonBlock } else { .ReadNonBlockNoFollow })?
         defer std.sys.close_quiet(move file)
         if std.sys.Fs.stat_fd(file)? != stat { fail changed_file() }
         let contents = std.bytes.Bytes.new()
-        while std.sys.Fs.read_some(file, mut contents)? > 0 {
+        while std.sys.Fs.read_some_max(file, mut contents, limit + 1 - contents.len())? > 0 {
             if contents.len() > limit { fail snapshot_limit() }
         }
         if std.sys.Fs.stat_fd(file)? != stat || std.sys.Fs.stat_follow_os(path)? != stat { fail changed_file() }

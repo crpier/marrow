@@ -19,7 +19,7 @@ pub struct Geometry {
 @derive(Copy)
 pub enum Footprint { Preview, FullList }
 
-pub fn geometry(body: marrow.layout.Area, grep_prompt: bool, footprint: Footprint = .Preview) -> Geometry {
+pub fn geometry(body: marrow.layout.Area, grep_prompt: bool, footprint: Footprint = .Preview, history: u64 = 0) -> Geometry {
     if body.width == 0 || body.height == 0 { return Geometry { body } }
     if grep_prompt {
         let width = std.num.min(52, body.width)
@@ -28,7 +28,10 @@ pub fn geometry(body: marrow.layout.Area, grep_prompt: bool, footprint: Footprin
         let main = centered(body, width, height)
         main.y = body.y + std.num.min(body.height / 4, body.height - height)
         let input = if bordered { inset(main) } else { main }
-        return Geometry { body, main, input, bordered }
+        let rows = if bordered && width >= 10 { std.num.min(6, std.num.min(history, body.y + body.height - main.y - height)) } else { 0u64 }
+        main.height += rows
+        let list = marrow.layout.Area { y: input.y + 1, height: rows, ..input }
+        return Geometry { body, main, input, bordered, list }
     }
     let wide = body.width >= 120
     let width = if wide { std.num.max(120, body.width * 4 / 5) } else { std.num.max(80, body.width / 2) + 2 }
@@ -60,8 +63,8 @@ pub fn geometry(body: marrow.layout.Area, grep_prompt: bool, footprint: Footprin
 pub fn for_grid(g: terminal.Grid, body: marrow.layout.Area, controller: marrow.picker_ui.Controller, path_only: bool = false) -> Geometry {
     let a = terminal.rect_intersect(rect(body), terminal.clip_rect(g))
     let actual = marrow.layout.Area { x: a.x.to_u64(), y: a.y.to_u64(), width: a.w.to_u64(), height: a.h.to_u64() }
-    let full = path_only || controller.picker().source() is .Some(source) && source.pi_choices()
-    geometry(actual, controller.grep_prompt().is_some(), if full { .FullList } else { .Preview })
+    let full = path_only || controller.picker().source() is .Some(source) && source.pi_choices() && !(source is .PiFind { .. })
+    geometry(actual, controller.grep_prompt().is_some(), if full { .FullList } else { .Preview }, controller.search_matches().len())
 }
 
 priv fn empty() -> marrow.layout.Area { marrow.layout.Area { x: 0, y: 0, width: 0, height: 0 } }
@@ -99,6 +102,20 @@ pub fn draw(mut g: terminal.Grid, layout: Geometry, controller: marrow.picker_ui
     if controller.grep_prompt() is .Some(prompt) {
         if layout.bordered { title(mut g, edge(layout.main), marrow.picker_ui.grep_name(prompt.pattern),
             marrow.picker_ui.case_name(prompt.casing), theme) }
+        if layout.list.height > 0 {
+            let matches = controller.search_matches()
+            let selected = controller.search_selection()
+            let first = ((selected ?? 0) + 1).saturating_sub(layout.list.height)
+            for i in 0..layout.list.height {
+                if first + i >= matches.len() { break }
+                let active = selected == .Some(first + i)
+                let style = if active { ink(theme.overlay_foreground, theme.picker_selection) }
+                    else { ink(theme.picker_muted, theme.overlay_background) }
+                let y = layout.list.y + i
+                terminal.clear_rect(mut g, terminal.rect(layout.list.x, y, layout.list.width, 1), style)
+                let _ = terminal.put_str_fit(mut g, layout.list.x + 1, y, layout.list.width - 2, matches[first + i], style, .Right)
+            }
+        }
     } else {
         if layout.bordered { title(mut g, edge(layout.main), heading(p), marrow.picker_ui.filter_name(p.mode()), theme) }
         if layout.rule.width > 0 {
@@ -157,15 +174,21 @@ priv fn heading(p: marrow.picker.Picker) -> str {
     match p.source() {
         .Some(.Files(_)) => "Git Files", .Some(.Filesystem(_)) => "Filesystem",
         .Some(.Changed(_)) => "Changed Files", .Some(.Buffers) => "Open Buffers · Ctrl-o focus",
+        .Some(.Bookmarks(_)) => "Project bookmarks", .Some(.Projects(_)) => "Projects",
+        .Some(.Branches(_)) => "Local Branches",
+        .Some(.Explorations(page)) => match page { 1 => "Exploration files", 2 => "Exclude from exploration", _ => "Explorations" },
         .Some(.Recent) => "Recent Files", .Some(.Quickfix) => "Quickfix", .Some(.Locations) => "Locations",
         .Some(.LanguageLocations(kind)) => kind.title(), .Some(.Diagnostics) => "Diagnostics",
         .Some(.MarkdownHeadings(_)) => "Markdown headings",
         .Some(.PiSessions(all)) => if all { "Pi sessions · All local" } else { "Pi sessions · This folder" },
-        .Some(.PiAgents) => "Pi agents", .Some(.Registers) => "Registers",
+        .Some(.PiAgents) => "Pi agents", .Some(.Registers) => "Registers", .Some(.Keymaps(_, _)) => "Keymaps",
+        .Some(.PiOptions(models)) => if models { "Pi models" } else { "Pi thinking" },
+        .Some(.PiCommands(_, _)) => "Pi commands",
+        .Some(.PiFind { tools, replies, .. }) => if tools { "Pi tools" } else if replies { "Pi conversation · Prompts and replies" } else { "Pi conversation · Prompts" },
         .Some(.Grep(req)) => {
             let casing = marrow.picker_ui.case_name(req.casing)
             let scope = if req.disk_only { "Disk" } else { "Disk + edits" }
-            "Filter · $casing · $scope"
+            if req.pattern is .Todo { "TODOs · Filter · $casing · $scope" } else { "Filter · $casing · $scope" }
         },
         .None => "Picker",
     }
@@ -173,7 +196,10 @@ priv fn heading(p: marrow.picker.Picker) -> str {
 
 priv fn separator(p: marrow.picker.Picker, columns: u64) -> str {
     if p.source() is .Some(.PiSessions(_)) { return "Enter: attach · Ctrl-f: scope · Ctrl-c: cancel" }
-    if p.source() is .Some(.PiAgents) { return "Enter: select · Ctrl-c: cancel" }
+    if p.source() is .Some(.PiAgents | .PiOptions(_) | .PiCommands(_, _)) { return "Enter: select · Ctrl-c: cancel" }
+    if p.source() is .Some(.PiFind { tools, .. }) {
+        return if tools { "Enter: jump · Ctrl-c: cancel" } else { "Enter: jump · Ctrl-f: replies · Ctrl-c: cancel" }
+    }
     if p.source() is .Some(.Registers) {
         return if columns >= 46 { "Enter put · Ctrl-d clear · Esc cancel" }
             else if columns >= 28 { "Enter put · Ctrl-d clear" } else { "^D clear" }
@@ -189,12 +215,12 @@ priv fn separator(p: marrow.picker.Picker, columns: u64) -> str {
         for i in 0..p.mark_count() {
             let .Some(row) = p.pin_row(i) else { continue }
             match row.target {
-                .File(path) => { let _ = files.insert(path.clone()); pins += 1 },
+                .File(path) | .Bookmark(path) => { let _ = files.insert(path.clone()); pins += 1 },
                 .Location(loc) => { let _ = files.insert(loc.path.clone()); pins += 1 },
                 .Buffer(id) => if !buffers.contains(id) { buffers.push(id) },
                 .Pinned(hit) => { let _ = files.insert(hit.location.path.clone()) },
                 .Diagnostic(hit) => { let _ = files.insert(hit.location.path.clone()); pins += 1 },
-                .Heading(_) | .PiChoice { .. } | .Register(_) => (),
+                .Exploration(_) | .Branch(_) | .Terminal(_) | .Heading(_) | .PiChoice { .. } | .Register(_) | .Project(_) | .Keymap(_) => (),
             }
         }
         let n = files.len() + buffers.len()
@@ -204,9 +230,14 @@ priv fn separator(p: marrow.picker.Picker, columns: u64) -> str {
         return if full.len() + 2 <= columns { move full } else { move text }
     }
     match p.source() {
+        .Some(.Grep(req)) if req.pattern is .Todo => "Ctrl-y case · Ctrl-d disk",
         .Some(.Grep(_)) => "Ctrl-o query · Ctrl-y case · Ctrl-d disk",
         .Some(.Files(scope)) if scope.checkout().is_none() => "Ctrl-f filesystem",
         .Some(.Files(_) | .Filesystem(_) | .Changed(_) | .Recent) => "Insert path · Ctrl-y",
+        .Some(.Bookmarks(_)) => "Normal: dd remove · J/K reorder",
+        .Some(.Projects(_)) => "Enter: Git files",
+        .Some(.Branches(_)) => "Enter: switch branch",
+        .Some(.Explorations(page)) => if page == 0 { "Enter: start/resume · Ctrl-p: pause · Ctrl-r: reset · Ctrl-d: delete" } else { "Enter: select" },
         _ => "",
     }
 }

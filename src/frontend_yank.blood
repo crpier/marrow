@@ -1,0 +1,53 @@
+namespace marrow.frontend
+
+const YANK_NS: u64 = 150_000_000
+
+struct YankPulse {
+    pane: marrow.layout.PaneId,
+    buffer: marrow.buffers.Id,
+    revision: u64,
+    shape: marrow.editing.YankRegion,
+    request: Option<u64>,
+    until: u64,
+}
+
+fn Session.capture_yank(mut s: Session, now: u64) {
+    let id = s.active.id
+    let .Some(yank) = move s.buffers.take_yank_feedback(id) else { return }
+    let .Some(buffer) = s.buffers.get(id) else { return }
+    s.yank = .Some(YankPulse { pane: s.active.pane, buffer: id, revision: buffer.revision(),
+        request: yank.request, shape: move yank.shape, until: if yank.request.is_none() { now + YANK_NS } else { 0 } })
+}
+
+fn YankPulse.matches(yank: YankPulse, pane: marrow.layout.PaneId, buffer: marrow.buffers.Id, revision: u64) -> bool {
+    yank.pane == pane && yank.buffer == buffer && yank.revision == revision
+}
+
+fn Session.yank_current(s: Session, yank: YankPulse) -> bool {
+    s.buffers.get(s.active.id) is .Some(buffer) && yank.matches(s.active.pane, s.active.id, buffer.revision())
+}
+
+// OSC 5522 completion here is the synchronous wire write, not a terminal ACK.
+fn Session.finish_sent_yank(mut s: Session, id: u64, sent: bool, now: u64) {
+    let .Some(yank) = s.yank else { return }
+    if yank.request != .Some(id) { return }
+    let current = s.yank_current(yank)
+    let .Some(pending) = move s.yank.take() else { return }
+    if sent && current {
+        pending.request = .None
+        pending.until = now + YANK_NS
+        s.yank = .Some(move pending)
+    }
+}
+
+fn Session.yank_deadline(s: Session) -> u64 { if s.yank is .Some(yank) { yank.until } else { 0 } }
+
+fn Session.expire_yank(mut s: Session, now: u64) -> bool {
+    let .Some(yank) = s.yank else { return false }
+    let visible = yank.until != 0
+    if (!visible || now >= yank.until) || !s.yank_current(yank) {
+        s.yank = .None
+        return visible
+    }
+    false
+}

@@ -142,6 +142,169 @@ def operators(binary, root):
     assert not (root / "helper-log").exists()
 
 
+class YankFrames:
+    """Record emitted frames even when paint and idle expiry arrive in one PTY read."""
+
+    end = b"\x1b[?2026l"
+
+    def __init__(self, marrow, color):
+        self.stream = marrow.stream
+        self.screen = marrow.screen
+        self.color = color
+        self.tail = b""
+        self.frames = []
+
+    def feed(self, chunk):
+        *frames, rest = (self.tail + chunk).split(self.end)
+        for frame in frames:
+            self.stream.feed(frame + self.end)
+            self.frames.append(colored_cells(self.screen, self.color))
+        keep = next((n for n in range(len(self.end) - 1, 0, -1) if rest.endswith(self.end[:n])), 0)
+        self.tail = rest[len(rest) - keep:]
+        self.stream.feed(rest[:len(rest) - keep])
+
+
+def colored_cells(screen, bg):
+    return {(x, y): (cell.fg, cell.bold) for y, row in screen.buffer.items()
+            for x, cell in row.items() if x < screen.columns and y < screen.lines and cell.bg == bg}
+
+
+def expect_pulse(marrow, frames, keys, expected):
+    frames.frames.clear()
+    cursor = len(marrow.output)
+    marrow.send(keys)
+    marrow.wait(lambda: any(frames.frames), "copied-cell paint in PTY output")
+    pulse = next(i for i, cells in enumerate(frames.frames) if cells)
+    assert frames.frames[pulse] == expected, frames.frames
+    # No key or resize between the two frames: only the idle deadline may clear it.
+    marrow.wait(lambda: {} in frames.frames[pulse + 1:], "idle yank expiry in PTY output")
+    return cursor
+
+
+def highlights(binary, root):
+    bracket, yank = "415263", "526374"
+    first = "(abcdef界e\u0301XYZ)"
+    path = root / "marks.txt"
+    original = f"{first}\r\n [pair]\r\nunpaired {{\r\n".encode()
+    path.write_bytes(original)
+    (root / "theme.json").write_text(f'{{"bracket_match":"#{bracket}","picker_selection":"#{yank}"}}')
+    with Pty(binary, root, "--theme", "theme.json", path.name, columns=72, rows=10) as marrow:
+        marrow.status("NORMAL", dirty=False, position="1:1")
+        start = (2, 0)
+        default_fg = marrow.screen.buffer[0][3].fg
+        paired = (default_fg, True)
+        assert colored_cells(marrow.screen, bracket) == {start: paired, (15, 0): paired}
+        marrow.send(b"v")
+        marrow.status("VISUAL", dirty=False)
+        assert marrow.screen.buffer[0][2].bg == "494d64"
+        assert colored_cells(marrow.screen, bracket) == {(15, 0): paired}
+        marrow.send(b"\x1b[27u")
+        marrow.status("NORMAL", dirty=False)
+        marrow.resize(13, 10)
+        marrow.wait(lambda: not colored_cells(marrow.screen, bracket), "no half-pair on the clipped row")
+        marrow.send(b"yow")
+        marrow.wait(lambda: colored_cells(marrow.screen, bracket) == {start: paired, (4, 1): paired},
+                    "both ends of a wrapped pair")
+
+        # Negotiate synchronized output with the real terminal encoder. Delimit
+        # observations by emitted frames, not 150 ms sleeps or PTY read boundaries.
+        assert b"\x1b[?2026$p" in marrow.output
+        marrow.send(b"\x1b[?2026;2$y")
+        frames = YankFrames(marrow, yank)
+        marrow.stream = frames
+        color = (default_fg, False)
+        expected = {(x, 0): color for x in range(2, 13)} | {(x, 1): color for x in range(2, 5)}
+        offset = expect_pulse(marrow, frames, b"yy", expected)
+        assert OSC not in marrow.output[offset:]
+        assert colored_cells(marrow.screen, bracket) == {start: paired, (4, 1): paired}
+        marrow.resize(72, 10)
+        marrow.wait(lambda: colored_cells(marrow.screen, bracket) == {start: paired, (15, 0): paired},
+                    "unwrapped pair after resize")
+        marrow.send(b":vsplit\r")
+        marrow.wait(lambda: marrow.screen.cursor.x > 36, "focused right pane in a shared-buffer split")
+        x = marrow.screen.cursor.x
+        assert colored_cells(marrow.screen, bracket) == {(x, 0): paired, (x + 13, 0): paired}
+        marrow.send(b"lv3l")
+        marrow.status("VISUAL", dirty=False)
+        assert marrow.screen.buffer[0][x + 1].bg == "494d64"
+        offset = expect_pulse(marrow, frames, b" y", {(x + i, 0): color for i in range(1, 5)})
+        assert wire(b"abcd") in marrow.output[offset:]
+        marrow.send(b"\x17h")
+        marrow.wait(lambda: colored_cells(marrow.screen, bracket) == {start: paired, (15, 0): paired},
+                    "bracket paint follows split focus")
+        marrow.send(b"3G$")
+        marrow.cursor_on("{")
+        assert not colored_cells(marrow.screen, bracket)
+        finish(marrow)
+        copies(marrow, [b"abcd"])
+    assert path.read_bytes() == original
+
+
+def copy_path(binary, root):
+    path = root / "résumé file.txt"
+    original = b"local named\n"
+    path.write_bytes(original)
+    alias = root / "alias.txt"
+    alias.symlink_to(path.name)
+    other = root / "other.txt"
+    other.write_bytes(b"second\n")
+    encoded = os.fsencode(path.resolve(strict=True))
+    with Pty(binary, root, alias.name, columns=120, rows=12) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer=path.name, position="1:1")
+        before = marrow.screen.display
+        marrow.send(b'w"ayiw0yiw:copypa')  # Unnamed holds "local", a holds "named".
+        marrow.see("Built-in")
+        assert OSC not in marrow.output
+        expect_copy(marrow, b"\t\r", encoded)
+        marrow.status("NORMAL", dirty=False, buffer=path.name, position="1:1")
+        assert marrow.screen.display == before  # Silent success.
+
+        alias.unlink()
+        alias.symlink_to(other.name)  # Still copy the opened buffer's resolved path.
+        marrow.send(b"A unsaved\x1b")
+        marrow.status("NORMAL", dirty=True, buffer=path.name, position="1:19")
+        expect_copy(marrow, b":copypath\r", encoded)
+        marrow.status("NORMAL", dirty=True, buffer=path.name, position="1:19")
+        expect_copy(marrow, b":copy\r", b"local")
+        marrow.send(b'"ap')
+        marrow.see("local named unsavednamed")
+        assert path.read_bytes() == original
+
+        marrow.send(b":vsplit other.txt\r")
+        marrow.status("NORMAL", dirty=False, buffer=other.name)
+        expect_copy(marrow, b":copypath\r", os.fsencode(other.resolve(strict=True)))
+        marrow.send(b":copypath not-a-path\r")
+        marrow.see(":copypath takes no arguments")
+        marrow.send(b"\x03:enew\r")
+        marrow.status("NORMAL", dirty=False, buffer="[No Name]")
+        marrow.send(b":copypath\r")
+        marrow.see("Buffer has no file path")
+        finish(marrow)
+        copies(marrow, [encoded, encoded, b"local", os.fsencode(other.resolve(strict=True))])
+    assert path.read_bytes() == original
+
+    unsafe = root / "unsafe\x1b]5522;injected.txt"
+    unsafe.write_bytes(b"not copied")
+    with Pty(binary, root, unsafe.name, columns=120, rows=12) as marrow:
+        marrow.status("NORMAL", dirty=False)
+        marrow.send(b":copypath\r")
+        marrow.see("Unsafe file path; clipboard unchanged")
+        finish(marrow)
+        copies(marrow, [])
+
+    markdown = root / "reader.md"
+    markdown.write_bytes(b"# Reader\n")
+    with Pty(binary, root, markdown.name, columns=120, rows=12) as marrow:
+        marrow.status("NORMAL", dirty=False, buffer=markdown.name)
+        marrow.send(b"gm")
+        marrow.status("NORMAL", dirty=False, buffer="[Rendered]")
+        marrow.send(b":copypath\r")
+        marrow.see("Rendered Markdown is read-only")
+        finish(marrow)
+        copies(marrow, [])
+    assert not (root / "helper-log").exists()
+
+
 def export(binary, root):
     boundary = b"a" * 3071 + "界".encode() + b"b" * (65536 - 3074)
     large = b"y" * (65536 + 1)
@@ -223,7 +386,7 @@ def paste(binary, root):
             marrow.status("NORMAL", dirty=False, buffer="a.txt")
             assert_helper_reaped(root)
 
-        for keys in (b'"+cc', b"l0", b":e!\r", b"\x1b[O\x1b[I", b":vsplit b.txt\r", b"s "):
+        for keys in (b'"+cc', b":copypath\r", b"l0", b":e!\r", b"\x1b[O\x1b[I", b":vsplit b.txt\r", b"s "):
             mode.write_text("slow")
             gate = root / "helper-gate"
             gate.unlink(missing_ok=True)
@@ -234,6 +397,8 @@ def paste(binary, root):
             if keys == b'"+cc':
                 marrow.see("Clipboard request already in progress")
                 marrow.send(b"dd:qa!\r\x03")
+            elif keys == b":copypath\r":
+                marrow.see("Clipboard request already in progress")
             elif keys == b"s ":
                 marrow.see("Open Buffers")
                 marrow.send(b"\x03")
@@ -254,7 +419,7 @@ def paste(binary, root):
         assert_helper_reaped(root)
         copies(marrow, [b"start"])
     expected = "pbpaste" if sys.platform == "darwin" else ("wl-paste" if os.environ.get("WAYLAND_DISPLAY") else "xclip")
-    assert helper_log(root) == [expected] * 12
+    assert helper_log(root) == [expected] * 13
 
 
 def parked_caret(binary, root):
@@ -314,11 +479,12 @@ def main():
         parent = Path(temp)
         shims = parent / "bin"
         install_shims(shims)
-        cases = [("operators", operators), ("export", export), ("paste-x11", paste), ("parked-caret", parked_caret)]
+        cases = [("operators", operators), ("highlights", highlights), ("copypath", copy_path), ("export", export),
+                 ("paste-x11", paste), ("parked-caret", parked_caret)]
         if sys.platform != "darwin":
             cases.append(("paste-wayland", paste))
         for name, run in cases:
-            env = {"PATH": str(shims), "LC_ALL": "C", "PYTHONUTF8": "1"}
+            env = {"PATH": str(shims), "LC_ALL": "C", "PYTHONUTF8": "1", "MARROW_LSP": "off"}
             if name == "paste-wayland":
                 env["WAYLAND_DISPLAY"] = "marrow-hermetic-fake-wayland"
             # Do not inherit display sockets, bus or SSH endpoints, profiles,

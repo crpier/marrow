@@ -4,11 +4,16 @@ pub struct Error { pub message: str }
 
 /// The frontend captures the source on begin and runs discovery away from input.
 pub enum Source {
+    Explorations(u8),
+    PiCommands(u64, u64),
+    PiOptions(bool),
+    PiFind { projection: u64, tools: bool, replies: bool },
+    Branches(marrow.project.Scope),
     Files(marrow.project.Scope), Filesystem(marrow.project.Scope), Changed(marrow.project.Scope),
-    Buffers, Recent, Quickfix, Diagnostics, Grep(marrow.project.Grep), MarkdownHeadings(HeadingOwner),
+    Buffers, Recent, Projects(str), Bookmarks(str), Quickfix, Diagnostics, Grep(marrow.project.Grep), MarkdownHeadings(HeadingOwner),
     /// A transient location chooser (e.g. references) does not replace `sr`.
     Locations, LanguageLocations(marrow.lsp.Navigation),
-    PiSessions(bool), PiAgents, Registers,
+    PiSessions(bool), PiAgents, Registers, Keymaps(marrow.keymaps.Scope, bool),
 }
 
 /// For a location, its captured line is part of its identity. Never reopen or
@@ -24,7 +29,7 @@ pub struct Location {
 }
 
 @derive(Eq)
-struct PinnedTarget { key: marrow.quickfix.Key, location: Location, review: bool = false }
+struct PinnedTarget { key: marrow.quickfix.Key, location: Location, review: bool = false, bookmark: bool = false }
 
 @derive(Eq)
 struct DiagnosticTarget {
@@ -49,22 +54,27 @@ pub struct HeadingTarget {
 
 @derive(Eq)
 pub enum Target {
-    File(std.path.OsPath), Buffer(marrow.buffers.Id), Location(Location), Heading(HeadingTarget),
-    PiChoice { key: str, accent: bool }, Register(u8), Pinned(PinnedTarget), Diagnostic(DiagnosticTarget),
+    Exploration(u64),
+    Branch(marrow.git.Branch),
+    File(std.path.OsPath), Project(marrow.project.Checkout), Bookmark(std.path.OsPath), Buffer(marrow.buffers.Id), Location(Location), Heading(HeadingTarget),
+    Terminal(marrow.terminals.TerminalId),
+    PiChoice { key: str, accent: bool }, Register(u8), Pinned(PinnedTarget), Diagnostic(DiagnosticTarget), Keymap(u64),
 }
 
-fn Target.location(t: Target) -> Option<view Location> {
+fn Target.location(t: view Target) -> Option<view Location> from { t } {
     match t { .Location(loc) => .Some(loc), .Pinned(hit) => .Some(hit.location),
         .Diagnostic(issue) => .Some(issue.location), _ => .None }
 }
 
-pub fn Source.pi_choices(source: Source) -> bool { source is .PiSessions(_) | .PiAgents }
+pub fn Source.pi_choices(source: Source) -> bool { source is .PiSessions(_) | .PiAgents | .PiFind { .. } | .PiOptions(_) | .PiCommands(_, _) }
 
 pub struct Candidate {
     pub target: Target,
     pub label: str,
     pub detail: str = "",
     pub status: str = "",
+    // A management row can remain visible even after its file disappears.
+    anchor_missing: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -102,12 +112,19 @@ pub struct Picker {
 
 pub fn Picker.new() -> Picker { Picker {} }
 
-pub fn Picker.source(p: Picker) -> Option<view Source> {
-    match p.active { .Some(source) => .Some(source), .None => .None }
+pub fn Picker.source(p: view Picker) -> Option<view Source> from { p } {
+    let active: view Option<Source> = p.active
+    match active { .Some(source) => .Some(source), .None => .None }
 }
 
 fn Picker.pi_scope(mut p: Picker, ticket: Ticket, all: bool) {
     if p.owns_pi_sessions(ticket) { p.active = .Some(.PiSessions(all)) }
+}
+
+fn Picker.pi_replies(mut p: Picker, replies: bool, move rows: Vec<Candidate>) {
+    let .Some(.PiFind { projection, tools: false, .. }) = p.active else { return }
+    p.active = .Some(.PiFind { projection, tools: false, replies })
+    p.replace_rows(move rows)
 }
 
 pub fn Picker.pending(p: Picker) -> bool { p.loading }
@@ -143,20 +160,35 @@ pub fn Picker.begin(mut p: Picker, move source: Source) -> Ticket {
 pub fn Picker.install(mut p: Picker, ticket: Ticket, move rows: Vec<Candidate>) -> bool {
     // The local Pi inventory can be projected into either scope without
     // discarding the user's filter or querying Roam again.
-    if p.owns_pi_sessions(ticket) { p.source_problem = "" }
+    if p.owns_pi_sessions(ticket) || (p.serial == ticket.serial && p.active is .Some(.PiCommands(_, _))) { p.source_problem = "" }
     else if !p.owns(ticket) { return false }
     if rows.len() > MAX_ROWS { return p.reject(ticket, "Picker results exceed 250,000 rows") }
     p.loading = false
+    p.replace_rows(move rows)
+    p.restore_anchors()
+    if p.rows.is_empty() && p.source_problem.is_empty() {
+        if p.active is .Some(.MarkdownHeadings(_)) { p.source_problem = "No Markdown headings" }
+        else if p.active is .Some(.Projects(_)) { p.source_problem = "No Git projects found" }
+        else if p.active is .Some(.Branches(_)) { p.source_problem = "No local branches found" }
+    }
+    true
+}
+
+fn Picker.replace_rows(mut p: Picker, move rows: Vec<Candidate>) {
     p.generation += 1
     p.search_bytes = 0
     for row in rows { p.search_bytes += row.label.len() + row.detail.len() }
     p.rows = move rows
     p.refilter(false)
-    p.restore_anchors()
-    if p.rows.is_empty() && p.source_problem.is_empty() && p.active is .Some(.MarkdownHeadings(_)) {
-        p.source_problem = "No Markdown headings"
-    }
-    true
+}
+
+fn Picker.replace_bookmarks(mut p: Picker, move rows: Vec<Candidate>, keep: Option<Target>) {
+    let cursor = if p.review { p.filtered_cursor } else { p.cursor }
+    let first = if p.review { p.filtered_first } else { p.first }
+    p.clear_marks()
+    p.replace_rows(move rows)
+    p.cursor = ranked_identity(p, keep) ?? std.num.min(cursor, p.count().saturating_sub(1))
+    p.first = std.num.min(first, p.cursor)
 }
 
 pub fn Picker.reject(mut p: Picker, ticket: Ticket, message: str) -> bool {
@@ -187,7 +219,7 @@ pub fn Picker.close(mut p: Picker) {
     if p.active.is_none() { return }
     let source = std.mem.replace(mut p.active, Option<Source>.None)
     let .Some(source) = move source else { return }
-    if !(source is .Locations | .LanguageLocations(_) | .Registers) && !source.pi_choices() {
+    if !(source is .Explorations(_) | .Locations | .LanguageLocations(_) | .Registers) && !source.pi_choices() {
         let anchors = p.anchors()
         let query = p.query().to_owned()
         let mode = p.filter
@@ -275,7 +307,8 @@ pub fn Picker.scroll_to(mut p: Picker, first: u64) { p.first = std.num.min(first
 
 /// Returns false when no row exists or the bounded mark list is full.
 pub fn Picker.toggle_mark(mut p: Picker) -> bool {
-    if p.selected() is .Some(row) && row.target is .Pinned(hit) && hit.review { return false }
+    if !p.can_mark() { return false }
+    if p.selected() is .Some(row) && (row.target is .Project(_) | .Terminal(_) || row.target is .Pinned(hit) && hit.review) { return false }
     let .Some(id) = row_id(p, p.cursor) else { return false }
     p.confirm_anchor()
     if p.members.contains(id) {
@@ -329,18 +362,24 @@ pub struct OpenPlan {
     priv targets: Vec<Target>,
 }
 
+fn OpenPlan.terminal_target(plan: OpenPlan) -> Option<marrow.terminals.TerminalId> {
+    if plan.targets.len() == 1 && plan.targets[0] is .Terminal(id) { .Some(id) } else { .None }
+}
+
 pub fn OpenPlan.targets(plan: OpenPlan) -> [Target] from { plan } { plan.targets.view_of() }
 
 pub fn Picker.plan(p: Picker, mode: OpenMode) -> Option<OpenPlan> {
     if p.loading || p.anchor_check || (p.count() == 0 && p.marks.is_empty()) || !p.filter_problem.is_empty() {
         return .None
     }
-    if p.active is .Some(source) && (source.pi_choices() || source is .Registers) { return .None }
+    if p.active is .Some(source) && (source.pi_choices() || source is .Explorations(_) | .Registers | .Projects(_) | .Branches(_) | .Keymaps(_, _)) { return .None }
     if p.active is .Some(.MarkdownHeadings(_)) && (mode != .Current || p.marks.len() > 1) { return .None }
     let targets: Vec<Target> = []
     if p.marks.is_empty() {
         let .Some(row) = p.selected() else { return .None }
-        if mode == .Existing && !(row.target is .Buffer(_)) { return .None }
+        if row.target is .Terminal(_) {
+            if !(p.active is .Some(.Buffers)) || !(mode is .Current | .Existing) { return .None }
+        } else if mode == .Existing && !(row.target is .Buffer(_)) { return .None }
         targets.push(row.target.clone())
     } else {
         if mode == .Existing { return .None }
@@ -354,7 +393,7 @@ pub fn Picker.is_current(p: Picker, plan: OpenPlan) -> bool {
 }
 
 fn Picker.pinnable(p: Picker) -> bool {
-    p.active is .Some(.Files(_) | .Filesystem(_) | .Changed(_) | .Buffers | .Recent | .Grep(_) | .Diagnostics | .LanguageLocations(_))
+    p.active is .Some(source) && source.pinnable()
 }
 
 priv fn Picker.pin_order(p: Picker) -> [u64] from { p } {
@@ -384,13 +423,15 @@ fn Picker.pin_row(p: Picker, at: u64) -> Option<view Candidate> {
 /// Snapshot targets for consumers outside the frontend. The frontend borrows
 /// each row (and checks eligibility) before making its bounded list.
 pub fn Picker.pin_targets(p: Picker) -> Vec<Target> {
-    if p.loading || !p.filter_problem.is_empty() { return [] }
-    [p.rows[id].target.clone() for id in p.pin_order()]
+    if p.loading || p.active is .Some(.Projects(_) | .Branches(_)) || !p.filter_problem.is_empty() { return [] }
+    [p.rows[id].target.clone() for id in p.pin_order() if !(p.rows[id].target is .Terminal(_))]
 }
 
 fn row_id(p: Picker, index: u64) -> Option<u64> {
     if p.review { p.marks.get_cloned(index) } else { p.matches.get_cloned(index) }
 }
+
+fn Picker.resuming_buffers(p: Picker) -> bool { p.trail is .Some(trail) && trail.source is .Buffers }
 
 fn Picker.owns(p: Picker, ticket: Ticket) -> bool { p.loading && p.serial == ticket.serial }
 

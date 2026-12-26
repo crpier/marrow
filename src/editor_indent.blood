@@ -1,10 +1,12 @@
 namespace marrow.editing
 
 const MAX_AUTO_INDENT: u64 = 1024
-priv const BRACE_SCAN_BYTES: u64 = 64 * 1024
+priv const INDENT_SCAN_BYTES: u64 = 64 * 1024
 
 @derive(Copy)
-enum FileKind { Plain, Blood, Rust, JavaScript, TypeScript, Python, Slash, Hash, Dash, Semicolon }
+enum FileKind { Plain, Blood, Rust, JavaScript, TypeScript, Tsx, Python, Slash, Hash, Dash, Semicolon }
+
+fn FileKind.js_family(kind: FileKind) -> bool { kind is .JavaScript | .TypeScript | .Tsx }
 
 /// Set a buffer's file-type editing rules from its logical path. Pass an empty
 /// path for scratch. This does not open a file, change the text or create undo.
@@ -21,7 +23,8 @@ priv fn file_kind(path: str) -> FileKind {
     match name[dot + 1..name.len()] {
         "rs" => .Rust,
         "js" | "jsx" => .JavaScript,
-        "ts" | "tsx" => .TypeScript,
+        "ts" => .TypeScript,
+        "tsx" => .Tsx,
         "py" | "pyi" => .Python,
         "blood" => .Blood,
         "c" | "h" | "cpp" | "cc" | "hpp" | "go" | "java" | "swift" | "kt" | "zig" | "qml" => .Slash,
@@ -34,10 +37,12 @@ priv fn file_kind(path: str) -> FileKind {
 
 fn FileKind.comment_marker(kind: FileKind) -> str {
     match kind {
-        .Blood | .Rust | .JavaScript | .TypeScript | .Slash => "//",
+        .Blood | .Rust | .JavaScript | .TypeScript | .Tsx | .Slash => "//",
         .Python | .Hash => "#", .Dash => "--", .Semicolon => ";", .Plain => "",
     }
 }
+
+fn Editor.has_line_comment(e: Editor) -> bool { !e.file_kind.comment_marker().is_empty() }
 
 @derive(Copy)
 enum Indentation { Default, Tabs, Spaces(u64) }
@@ -105,9 +110,8 @@ fn inherited_indent(text: str, row: u64, end: u64) -> str {
 // A bounded lexical check, not a syntax tree. Start at the document beginning
 // to distinguish a brace on this row from one in a multiline literal/comment.
 fn opens_brace(kind: FileKind, text: str, row: u64, end: u64) -> bool {
-    if text.len() > BRACE_SCAN_BYTES || !text[row..end].contains("{") { return false }
     if kind is .Blood { return marrow.grammars.blood_opens_brace(text[..end], row) }
-    if !(kind is .Rust | .JavaScript | .TypeScript) { return false }
+    if !(kind is .Rust) && !kind.js_family() { return false }
     let rust = kind is .Rust
     let at: u64 = 0
     let opener = false

@@ -1,0 +1,74 @@
+namespace marrow.prompt
+
+// Keep the outer editor, search history and workspace repeat target parked.
+// The inner input can never submit the command or the document search.
+struct DraftSearch {
+    editor: marrow.editing.Editor,
+    backward: bool,
+    blocked: bool = false,
+}
+
+fn Prompt.searching_draft(p: Prompt) -> bool { p.local.is_some() }
+
+fn Prompt.local_query(p: Prompt) -> Option<(str, u64, bool)> {
+    if p.local is .Some(local) { .Some((local.editor.text(), local.editor.cursor(), local.backward)) } else { .None }
+}
+
+fn Prompt.search_draft(mut p: Prompt, key: marrow.editing.Key) -> Action {
+    p.bind_key(key.usage_token())
+    p.editor.invalidate_macro_recording()
+    if key is .Text("/" | "?") {
+        let editor = marrow.editing.Editor.new("")
+        let _ = editor.handle(.Text("i"))
+        p.local = .Some(DraftSearch { editor: move editor, backward: key is .Text("?") })
+        return .None
+    }
+    let search = marrow.search.SearchView.new()
+    let hit = try {
+        search.repeat(p.editor.text(), p.editor.text_revision(), p.editor.cursor(), 1, key is .Text("N"), p.repeat)?
+    } catch { marrow.search.SearchError { message } => return .Refused(move message) }
+    p.land_local(hit)
+}
+
+priv fn Prompt.land_local(mut p: Prompt, hit: Option<marrow.search.Target>) -> Action {
+    let .Some(target) = hit else { return .Refused("No match in draft") }
+    p.editor.jump_to(target.cursor)
+    .None
+}
+
+fn Prompt.block_local(mut p: Prompt, message: str) -> Action {
+    if move p.local.take() is .Some(local) {
+        local.blocked = true
+        p.local = .Some(move local)
+    }
+    .Refused(message.clone())
+}
+
+fn Prompt.local_key(mut p: Prompt, key: marrow.editing.Key) -> Action {
+    if key is .Escape | .Cancel { p.local = .None; return .None }
+    let .Some(local) = move p.local.take() else { return .None }
+    if local.blocked { p.local = .Some(move local); return .None }
+    if key is .Enter {
+        let search = marrow.search.SearchView.new()
+        search.begin(p.editor.cursor(), if local.backward { .Backward } else { .Forward }, 1)
+        let text = p.editor.text()
+        let rev = p.editor.text_revision()
+        let hit = try {
+            let _ = search.preview(text, rev, marrow.search.Query.typed(.Exact, local.editor.text(), .Default))?
+            search.accept(text, rev, mut p.repeat)?
+        } catch { marrow.search.SearchError { message } => {
+            p.local = .Some(move local)
+            return .Refused(move message)
+        } }
+        return p.land_local(hit)
+    }
+    if key is .Text(_) | .Left | .Right | .Home | .End | .Backspace | .Delete | .CtrlU | .CtrlW | .CtrlA | .CtrlE {
+        if local.editor.prompt_edit(key, QUERY_BYTES) is .Refused | .Clipboard {
+            local.blocked = true
+            p.local = .Some(move local)
+            return .Refused("Draft search needs one line up to 4 KiB · Esc cancels")
+        }
+    }
+    p.local = .Some(move local)
+    .None
+}

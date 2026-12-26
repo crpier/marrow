@@ -1,0 +1,203 @@
+namespace marrow.grammars
+
+// Scanner-free input for the pinned Rust CST. Raw literals and block comments
+// keep their exact extent and line breaks; only their opaque contents change.
+// This pass cannot supply a symbol or make a damaged CST usable.
+fn rust_input(source: str) -> Option<std.bytes.Bytes> {
+    let input: [u8] = source
+    for i in 0..input.len {
+        if input[i] <= 1 || (input[i] == '\r' && rust_byte(input, i + 1) != '\n') { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len)
+    out.push_str(source)
+    let at = 0u64
+    while at < input.len {
+        let ch = input[at]
+        let next = rust_byte(input, at + 1)
+        let space = rust_wide_space(source, ch, at)
+        if space != 0 {
+            for i in at..at + space { out.set(i, ' ') }
+            at += space
+            continue
+        }
+        if ch == '/' && next == '/' {
+            at = rust_line_end(input, at + 2)
+        } else if ch == '/' && next == '*' {
+            let .Some(end) = rust_comment_end(input, at) else { return .None }
+            rust_mask(mut out, input, at + 2, end - 2)
+            at = end
+        } else if at == 0 && ch == '#' && next == '!' && rust_byte(input, 2) == '/' &&
+            !(rust_byte(input, 3) is '*' | '/') {
+            out.set(0, 1)
+            at = rust_line_end(input, 3)
+        } else if ch == '\'' || (ch == 'b' && next == '\'') {
+            let .Some(end) = rust_tick_end(source, input, at, ch == 'b') else { return .None }
+            at = end
+        } else if ch == '"' || (ch is 'b' | 'c' && next == '"') {
+            let prefix: u8 = if ch == '"' { 0 } else { ch }
+            let quote = if prefix == 0 { at } else { at + 1 }
+            let .Some(end) = rust_string_end(source, input, quote, prefix) else { return .None }
+            at = end
+        } else if rust_name_start(ch) {
+            let r = if ch is 'b' | 'c' { at + 1 } else { at }
+            if rust_byte(input, r) == 'r' && rust_byte(input, r + 1) is '#' | '"' {
+                let quote = rust_hash_end(input, r + 1)
+                let hashes = quote - (r + 1)
+                if rust_byte(input, quote) == '"' {
+                    if hashes > 255 { return .None }
+                    let .Some(end) = rust_raw_end(input, quote, hashes, ch) else { return .None }
+                    rust_mask(mut out, input, r + 1, end)
+                    out.set(r + 1, '"')
+                    out.set(end - 1, '"')
+                    at = end
+                } else {
+                    if r != at || hashes != 1 || !rust_name_start(rust_byte(input, quote)) { return .None }
+                    let end = rust_name_end(source, input, quote)
+                    if end == quote { return .None }
+                    at = end
+                }
+            } else { at = rust_name_end(source, input, at) }
+        } else if std.text.is_ascii_digit(ch) {
+            let end = rust_name_end(source, input, at)
+            if input[at..end].all(|c| std.text.is_ascii_digit(c) || c == '_') && rust_byte(input, end) == '.' {
+                let after = rust_byte(input, end + 1)
+                // A decimal `1.` cannot be lexed as an integer followed by a
+                // field dot (possibly with spaces before the field name).
+                // Leave member/range dots intact. The CST handles fractions.
+                if after != '.' && (!(rust_name_start(after) || std.text.is_ascii_digit(after)) ||
+                    rust_wide_space(source, after, end + 1) != 0) { return .None }
+            }
+            at = end
+        } else {
+            if ch == '#' && next == '"' { return .None }
+            at += 1
+        }
+    }
+    .Some(move out)
+}
+
+priv fn rust_byte(input: [u8], at: u64) -> u8 { if at < input.len { input[at] } else { 0u8 } }
+
+priv fn rust_name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' || c >= 128 }
+
+priv fn rust_wide_space(source: str, byte: u8, at: u64) -> u64 {
+    if byte < 128 { return 0 }
+    let scalar = std.text.decode_char(source, at)
+    if scalar.c is '\u{85}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' { scalar.len } else { 0u64 }
+}
+
+priv fn rust_name_end(source: str, input: [u8], start: u64) -> u64 {
+    let at = start
+    while at < input.len {
+        let ch = input[at]
+        if ch >= 128 {
+            if rust_wide_space(source, ch, at) != 0 { break }
+            at += std.text.decode_char(source, at).len
+        } else if rust_name_start(ch) || std.text.is_ascii_digit(ch) { at += 1 }
+        else { break }
+    }
+    at
+}
+
+priv fn rust_hash_end(input: [u8], start: u64) -> u64 {
+    let at = start
+    while rust_byte(input, at) == '#' { at += 1 }
+    at
+}
+
+priv fn rust_line_end(input: [u8], start: u64) -> u64 {
+    let at = start
+    while at < input.len && input[at] != '\n' { at += 1 }
+    at
+}
+
+priv fn rust_comment_end(input: [u8], start: u64) -> Option<u64> {
+    let at = start + 2
+    let depth = 1u64
+    while at + 1 < input.len {
+        if input[at] == '/' && input[at + 1] == '*' { depth += 1; at += 2 }
+        else if input[at] == '*' && input[at + 1] == '/' {
+            at += 2
+            depth -= 1
+            if depth == 0 { return .Some(at) }
+        } else { at += 1 }
+    }
+    .None
+}
+
+priv fn rust_raw_end(input: [u8], quote: u64, hashes: u64, prefix: u8) -> Option<u64> {
+    let at = quote + 1
+    while at < input.len {
+        if prefix == 'b' && input[at] >= 128 { return .None }
+        if input[at] == '"' {
+            let end = rust_hash_end(input, at + 1)
+            if end - (at + 1) >= hashes { return .Some(at + 1 + hashes) }
+            at = end
+        } else { at += 1 }
+    }
+    .None
+}
+
+priv fn rust_mask(mut out: std.bytes.Bytes, input: [u8], start: u64, end: u64) {
+    for i in start..end { if !(input[i] is '\r' | '\n') { out.set(i, '~') } }
+}
+
+priv fn rust_tick_end(source: str, input: [u8], at: u64, bytes: bool) -> Option<u64> {
+    let start = at + (if bytes { 2u64 } else { 1u64 })
+    let ch = rust_byte(input, start)
+    if ch is 0 | '\'' | '\r' | '\n' | '\t' || (bytes && ch >= 128) { return .None }
+    let end = if ch == '\\' {
+        let .Some(end) = rust_escape_end(input, start, if bytes { 'b' } else { 0 }) else { return .None }
+        end
+    } else { start + std.text.decode_char(source, start).len }
+    if rust_byte(input, end) == '\'' { return .Some(end + 1) }
+    if bytes || !rust_name_start(ch) { return .None }
+    // A lifetime or label is not a character literal. Skip the name without
+    // swallowing its next punctuation or treating a raw lifetime as a string.
+    let name = if ch == 'r' && rust_byte(input, start + 1) == '#' { start + 2 } else { start }
+    if !rust_name_start(rust_byte(input, name)) { return .None }
+    let end = rust_name_end(source, input, name)
+    if end == name || rust_byte(input, end) == '\'' { .None } else { .Some(end) }
+}
+
+priv fn rust_string_end(source: str, input: [u8], quote: u64, prefix: u8) -> Option<u64> {
+    let at = quote + 1
+    while at < input.len {
+        let ch = input[at]
+        if ch == '"' { return .Some(at + 1) }
+        if prefix == 'b' && ch >= 128 { return .None }
+        if ch != '\\' { at += std.text.decode_char(source, at).len; continue }
+        let next = rust_byte(input, at + 1)
+        if next is '\r' | '\n' { at += if next == '\r' { 3u64 } else { 2u64 }; continue }
+        let .Some(end) = rust_escape_end(input, at, prefix) else { return .None }
+        at = end
+    }
+    .None
+}
+
+priv fn rust_escape_end(input: [u8], at: u64, prefix: u8) -> Option<u64> {
+    let ch = rust_byte(input, at + 1)
+    if ch is 'n' | 'r' | 't' | '\\' | '\'' | '"' { return .Some(at + 2) }
+    if ch == '0' && prefix != 'c' { return .Some(at + 2) }
+    if ch == 'x' {
+        let a = std.num.digit_value(rust_byte(input, at + 2))
+        let b = std.num.digit_value(rust_byte(input, at + 3))
+        if a >= 16 || b >= 16 || (prefix == 0 && a >= 8) || (prefix == 'c' && a == 0 && b == 0) { return .None }
+        return .Some(at + 4)
+    }
+    if ch != 'u' || prefix == 'b' || rust_byte(input, at + 2) != '{' { return .None }
+    let pos = at + 3
+    let digits = 0u64
+    let value = 0u64
+    while pos < input.len && input[pos] != '}' {
+        if input[pos] == '_' && digits != 0 { pos += 1; continue }
+        let d = std.num.digit_value(input[pos]).to_u64()
+        if d >= 16 || digits == 6 { return .None }
+        value = value * 16 + d
+        digits += 1
+        pos += 1
+    }
+    if pos == input.len || digits == 0 || value > 0x10FFFF || (0xD800 <= value && value <= 0xDFFF) ||
+        (prefix == 'c' && value == 0) { return .None }
+    .Some(pos + 1)
+}

@@ -1,0 +1,113 @@
+namespace marrow.frontend
+
+priv fn report_row(grid: terminal.Grid, y: u64) -> str {
+    let text = ""
+    for x in 0..grid.cols { text.push(terminal.cell_text(grid, x, y)) }
+    text
+}
+
+priv fn paint_report(mut s: Session, mut grid: terminal.Grid) {
+    let frame = marrow.layout.Area { width: grid.cols, height: grid.rows }
+    let body = marrow.view.begin_frame_themed(mut grid, frame, s.theme)
+    let _ = s.draw_report(mut grid, frame, body)
+}
+
+test "messages recall only admitted feedback newest first, with bounded sanitized entries" {
+    provide { std.sys.SystemFs } {
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        s.notify("A transient prompt contains PRIVATE_DRAFT", 1)
+        s.open_messages()
+        let grid = terminal.new_grid(40, 6)
+        paint_report(mut s, mut grid)
+        assert report_row(grid, 0).trim() == "No messages yet"
+        assert report_row(grid, 5).trim() == "MESSAGES"
+        s.reports.close()
+        for i in 0..67 { s.recall_notice("Result $i", 2) }
+        s.report_notice("Could not open PRIVATE_PATH", "Open failed", 3)
+        s.recall_notice("e\u{301}界\n\x1b\u{009b}\u{202e}!", 4)
+        s.recall_notice("e\u{301}界    !", 5) // Duplicate after sanitizing controls.
+        s.open_messages()
+        let .Some(report) = s.reports.open else { assert false; return }
+        assert report.source.len() == 64
+        assert report.source[0] == "e\u{301}界    !" && report.source[1] == "Open failed"
+        assert report.source[2] == "Result 66" && report.source[63] == "Result 5"
+        s.reports.messages.remember("界".repeat(900))
+        let last = s.reports.messages.entries[63]
+        assert last.len() <= 1024 && last.ends_with("…") && last.starts_with("界")
+    }
+}
+
+test "read-only reports wrap complete graphemes and consume scroll and close independently of the document" {
+    provide { std.sys.SystemFs } {
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        s.recall_notice("bottom", 1)
+        s.recall_notice("e\u{301}👩‍💻界Z", 2)
+        s.open_messages()
+        let grid = terminal.new_grid(2, 4)
+        paint_report(mut s, mut grid)
+        assert terminal.cell_text(grid, 0, 0) == "e\u{301}"
+        assert terminal.cell_text(grid, 0, 1) == "👩‍💻"
+        assert terminal.cell_text(grid, 0, 2) == "界"
+        assert terminal.verify_invariants(grid)
+        let body = marrow.layout.Area { width: 2, height: 3 }
+        assert s.report_input(.Key { code: 'G', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }, body)
+        paint_report(mut s, mut grid)
+        assert report_row(grid, 2) == "om"
+        let wider = terminal.new_grid(24, 4)
+        paint_report(mut s, mut wider)
+        assert report_row(wider, 0).contains("界Z") && report_row(wider, 1).trim() == "bottom"
+        assert s.report_input(.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }, body)
+        assert s.report_input(.Key { code: 'q', mods: 0, kind: terminal.KEY_REPEAT }, body)
+        assert s.reports.open.is_some()
+        assert s.report_input(.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }, body)
+        assert s.navigation.fence && s.reports.open.is_none()
+        assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text().is_empty() && !buffer.dirty()
+    }
+}
+
+test "a canceled health request cannot publish into another report or a later request" {
+    provide { std.sys.SystemFs } {
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        s.open_health("rg")
+        let .Some(first) = s.reports.queued.take() else { assert false; return }
+        assert s.report_input(.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, marrow.layout.Area { width: 72, height: 7 })
+        s.open_messages()
+        assert !s.reports.finish_health(HealthReply { serial: first.serial, rows: ["Late result"] })
+        assert s.reports.open is .Some(report) && report.source[0] == "No messages yet"
+        s.reports.close()
+        s.open_health("blood")
+        let .Some(next) = s.reports.queued.take() else { assert false; return }
+        assert !s.reports.finish_health(HealthReply { serial: first.serial, rows: ["Wrong result"] })
+        assert s.reports.finish_health(HealthReply { serial: next.serial, rows: ["Current result"] })
+        assert s.reports.open is .Some(report) && report.source[0] == "Current result"
+    }
+}
+
+test "health reports only known tools and cancels before an obsolete lookup" {
+    assert health_filter("./rg").is_none()
+    assert health_filter("/bin/rg").is_none()
+    assert health_filter("rg --version").is_none()
+    assert health_filter("lazygit") is .Some(.One(_))
+    assert health_filter("hunspell") is .Some(.One(_))
+    let paths = HealthPaths.parse(":./bin:../bin:/absolute/../elsewhere:/real/bin:/real/bin:/other/bin:")
+    assert paths.dirs.view_of() == ["/real/bin", "/other/bin"] && !paths.limited
+    assert HealthPaths.parse("/short:".repeat(65)).limited
+    assert HealthPaths.parse("/lol:".repeat(8000)).limited
+    provide { std.sys.SystemFs, std.sys.Env.Empty, std.sys.Clock.Live, std.os.Libc } {
+        let generation = std.sync.Atomic.new(12u64)
+        let stale = HealthJob { serial: 11, filter: .All, lsp: true, spell: true }.run(generation)
+        assert stale.rows.is_empty()
+        let .Some(filter) = health_filter("hunspell") else { assert false; return }
+        let active = HealthJob { serial: 12, filter, lsp: true, spell: true }.run(generation)
+        assert active.rows[0].starts_with("Missing hunspell")
+        assert active.rows[1].contains("needs a local dictionary")
+        assert active.rows[2] == "Prose editing and wrapping still work."
+        assert !active.rows.view_of().any(|row| row.contains("rust-analyzer"))
+    }
+}

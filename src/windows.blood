@@ -16,6 +16,7 @@ pub struct Window {
     pub current: Visit,
     pub alternate: Option<Visit> = .None,
     wrap: Option<bool> = .None,
+    spell: Option<bool> = .None,
     half_page: HalfPage = HalfPage {},
     priv before_review: Option<Visit> = .None,
     priv owned_review: bool = false,
@@ -44,6 +45,8 @@ pub struct Workspace {
     priv active_index: u64 = 0,
     priv pane_ids: marrow.layout.PaneIds,
     priv next_tab: u64 = 1,
+    // Presentation only; never recorded in the document layout snapshot.
+    priv auxiliary_item_row: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -69,7 +72,7 @@ pub fn Error.message(e: Error) -> str {
     }
 }
 
-priv fn Tab.single(id: TabId, pane: marrow.layout.PaneId, visit: Visit) -> Tab {
+fn Tab.single(id: TabId, pane: marrow.layout.PaneId, visit: Visit) -> Tab {
     Tab { id, layout: marrow.layout.Layout.new(pane), active: pane,
         windows: [Window { id: pane, current: visit }], items: [visit], recent: [visit.item] }
 }
@@ -79,7 +82,7 @@ pub fn Workspace.new(first: Visit) -> Workspace {
     Workspace { tabs: [Tab.single(TabId { serial: 0 }, id, first)], pane_ids: marrow.layout.PaneIds.starting_at(1) }
 }
 
-priv fn Workspace.tab_index(w: Workspace, id: TabId) -> Option<u64> {
+fn Workspace.tab_index(w: Workspace, id: TabId) -> Option<u64> {
     for i in 0..w.tabs.len() { if w.tabs[i].id == id { return .Some(i) } }
     .None
 }
@@ -125,16 +128,28 @@ fn Workspace.set_wrap(mut w: Workspace, enabled: bool) {
     w.tabs[t].windows[i].wrap = .Some(enabled)
 }
 
+fn Workspace.set_spell(mut w: Workspace, enabled: bool) {
+    let t = w.active_index
+    let i = w.tabs[t].active_window_index()
+    w.tabs[t].windows[i].spell = .Some(enabled)
+}
+
 @derive(Copy)
 struct HalfPage { height: u64 = 0, count: u64 = 0 }
 
-fn Workspace.wrap_half_page(mut w: Workspace, height: u64, count: Option<u64>) -> u64 {
+fn Workspace.half_page_distance(mut w: Workspace, height: u64, count: Option<u64>) -> u64 {
     let t = w.active_index
     let i = w.tabs[t].active_window_index()
     let old = w.tabs[t].windows[i].half_page
     let distance = std.num.clamp(count ?? if old.height == height { old.count } else { height / 2 }, 1, height)
     w.tabs[t].windows[i].half_page = HalfPage { height, count: distance }
     distance
+}
+
+fn Workspace.fit_half_page(mut w: Workspace, window: Window, height: u64) {
+    if window.half_page.height == 0 || window.half_page.height == height { return }
+    let t = w.active_index
+    if w.tabs[t].window_index(window.id) is .Some(i) { w.tabs[t].windows[i].half_page = HalfPage {} }
 }
 
 pub fn Workspace.active_tab(w: Workspace) -> TabId { w.tabs[w.active_index].id }
@@ -177,6 +192,12 @@ pub fn Workspace.open_items(w: Workspace, id: TabId) -> Vec<marrow.buffers.Id> {
     ids
 }
 
+// Ownership includes the hidden half of a Markdown source/reader pair.
+fn Workspace.owned_items(w: Workspace, id: TabId) -> Option<[Visit]> from { w } {
+    let i = w.tab_index(id)?
+    .Some(w.tabs[i].items.view_of())
+}
+
 pub fn Workspace.has_item(w: Workspace, id: marrow.buffers.Id) -> bool {
     w.tabs[w.active_index].item_index(id) is .Some(_)
 }
@@ -193,7 +214,10 @@ pub fn Workspace.open_elsewhere(w: Workspace, id: marrow.buffers.Id) -> bool {
     false
 }
 
+fn Workspace.reserve_auxiliary_item_row(mut w: Workspace, show: bool) { w.auxiliary_item_row = show }
+
 pub fn Workspace.show_item_row(w: Workspace) -> bool {
+    if w.auxiliary_item_row { return true }
     let tab = w.tabs[w.active_index]
     if w.tabs.len() > 1 { return true }
     if tab.items.len() != 2 || tab.markdown.is_empty() { return tab.items.len() > 1 }
@@ -211,9 +235,9 @@ pub fn Workspace.pane_body(w: Workspace, body: marrow.layout.Area) -> marrow.lay
     w.editor_area(body, w.show_item_row())
 }
 
-pub fn Workspace.geometry(w: Workspace, body: marrow.layout.Area) -> marrow.layout.Geometry {
+pub fn Workspace.geometry(w: Workspace, body: marrow.layout.Area, extra_row: bool = false) -> marrow.layout.Geometry {
     let t = w.tabs[w.active_index]
-    t.layout.geometry(w.pane_body(body), t.active)
+    t.layout.geometry(w.editor_area(body, w.show_item_row() || extra_row), t.active)
 }
 
 priv fn Tab.focus(mut t: Tab, id: marrow.layout.PaneId) -> bool {
@@ -306,7 +330,7 @@ pub fn Workspace.select(mut w: Workspace, visit: Visit) {
     let i = t.active_window_index()
     let alternate = if old.owned_review { old.before_review ?? old.alternate ?? next } else { old.current }
     w.tabs[w.active_index].windows[i] = Window { id: old.id, current: next,
-        alternate: if alternate.item != next.item { .Some(alternate) } else { .None }, wrap: old.wrap }
+        alternate: if alternate.item != next.item { .Some(alternate) } else { .None }, wrap: old.wrap, spell: old.spell }
     w.tabs[w.active_index].touch(old.current)
     w.tabs[w.active_index].touch(next)
     w.tabs[w.active_index].prefer_markdown(next.item)
@@ -367,7 +391,7 @@ fn Workspace.review_visit(mut w: Workspace, visit: Visit, remember: bool) {
     let old = t.active_window()
     let i = t.active_window_index()
     let before_review: Option<Visit> = if remember { .Some(old.current) } else { old.before_review }
-    w.tabs[w.active_index].windows[i] = Window { current: visit, before_review, ..old }
+    w.tabs[w.active_index].windows[i] = Window { current: visit, before_review, owned_review: false, ..old }
     w.tabs[w.active_index].touch(visit)
 }
 
@@ -400,10 +424,14 @@ pub fn Workspace.alternate(mut w: Workspace) -> Result<(), Error> {
     .Ok(())
 }
 
-pub fn Workspace.cycle_item(mut w: Workspace, backward: bool, count: u64) {
+fn Workspace.cycle_visits(w: Workspace) -> Vec<Visit> {
     let t = w.tabs[w.active_index]
-    let ids = [visit for visit in t.listed_visits() if !t.owns_review(visit.item)]
-    let current = t.active_window().current.item
+    [visit for visit in t.listed_visits() if !t.owns_review(visit.item)]
+}
+
+pub fn Workspace.cycle_item(mut w: Workspace, backward: bool, count: u64) {
+    let ids = w.cycle_visits()
+    let current = w.active().current.item
     let at = for i in 0..ids.len() { if ids[i].item == current { break i } } else { return }
     let n = ids.len()
     let steps = count % n
@@ -434,7 +462,7 @@ pub fn Workspace.split(mut w: Workspace, axis: marrow.layout.Axis, side: marrow.
     let alternate: Option<Visit> = if old.owned_review { old.before_review }
         else if next.item == old.current.item { old.alternate } else { .Some(old.current) }
     if w.tabs[w.active_index].layout.split(old.id, id, axis, side, area) is .Err(e) { return .Err(.Layout(e)) }
-    w.tabs[w.active_index].windows.push(Window { id, current: next, alternate, wrap: old.wrap })
+    w.tabs[w.active_index].windows.push(Window { id, current: next, alternate, wrap: old.wrap, spell: old.spell })
     w.tabs[w.active_index].inherit_markdown(old.id, id, next.item)
     w.tabs[w.active_index].prefer_markdown(next.item)
     let _ = w.focus(id)
@@ -503,7 +531,9 @@ pub fn Workspace.only(mut w: Workspace) {
     }
 }
 
-pub fn Workspace.can_add_tab(w: Workspace) -> bool { w.tabs.len() < 64 && w.next_tab < std.u64.MAX }
+priv const MAX_TABS: u64 = 64
+
+pub fn Workspace.can_add_tab(w: Workspace) -> bool { w.tabs.len() < MAX_TABS && w.next_tab < std.u64.MAX }
 
 pub fn Workspace.new_tab(mut w: Workspace, visit: Visit) -> Result<TabId, Error> {
     if !w.can_add_tab() { return .Err(.TabLimit) }

@@ -1,0 +1,122 @@
+namespace marrow.terminal_inspection
+
+/// Terminal queries are exact, local to the job, and never enter document or
+/// persisted prompt history. Scan physical rows from the caret in short,
+/// cancellable turns; don't maintain a second index of the live output.
+struct Search {
+    priv query: str = "",
+    priv backward: bool = false,
+    priv scan: Option<Scan> = .None,
+    priv hit: Option<PinnedHit> = .None,
+}
+
+@derive(Copy)
+priv struct Scan {
+    first: u64,
+    last: u64,
+    next: u64,
+    origin: u64,
+    col: u64,
+    left: u64,
+    backward: bool,
+    wrapped: bool = false,
+}
+
+@derive(Copy)
+struct Hit { row: u64, start: u64, end: u64 }
+
+@derive(Copy)
+priv struct PinnedHit { serial: u64, key: vt.RowKey, start: u64, end: u64 }
+
+@derive(Copy)
+enum Progress { Continue, Match(Hit), Missing }
+
+fn Search.running(s: Search) -> bool { s.scan.is_some() }
+fn Search.cancel(mut s: Search) { s.scan = .None }
+fn Search.clear_hit(mut s: Search) { s.hit = .None }
+
+fn Search.begin(mut search: Search, s: vt.Screen, p: vt.AbsPoint, move text: str, backward: bool, count: u64) -> bool {
+    if !text.is_empty() { search.query = move text }
+    if !search.query.is_empty() { search.backward = backward }
+    search.start(s, p, backward, count)
+}
+
+fn Search.again(mut search: Search, s: vt.Screen, p: vt.AbsPoint, reverse: bool, count: u64) -> bool {
+    search.start(s, p, search.backward != reverse, count)
+}
+
+priv fn Search.start(mut search: Search, s: vt.Screen, p: vt.AbsPoint, backward: bool, count: u64) -> bool {
+    if search.query.is_empty() { return false }
+    let first = s.evicted_rows
+    let origin = first + p.abs_row
+    search.scan = .Some(Scan { first, last: first + s.pages.total_rows - 1,
+        origin, col: p.col, next: origin, left: count, backward })
+    true
+}
+
+fn Search.current(search: Search, s: vt.Screen) -> Option<Hit> {
+    let hit = search.hit?
+    if hit.serial < s.evicted_rows { return .None }
+    let row = hit.serial - s.evicted_rows
+    if row >= s.pages.total_rows || s.row_meta(row).key() != hit.key { return .None }
+    .Some(Hit { row, start: hit.start, end: hit.end })
+}
+
+fn Search.step(mut search: Search, s: vt.Screen) -> Progress {
+    let .Some(scan) = search.scan else { return .Missing }
+    search.scan = .None
+    let more = scan
+    let budget = std.num.max(1, 8192 / s.cols)
+    for _ in 0..budget {
+        let first = std.num.max(more.first, s.evicted_rows)
+        let last = std.num.min(more.last, s.evicted_rows + s.pages.total_rows - 1)
+        if first > last { return .Missing }
+        if !more.backward && more.next < first { more.next = first }
+        if more.backward && more.next > last { more.next = last }
+        if more.next < first || more.next > last {
+            if more.wrapped { return .Missing }
+            more.wrapped = true
+            more.next = if more.backward { last } else { first }
+        }
+        if more.wrapped && (if more.backward { more.next < more.origin } else { more.next > more.origin }) {
+            return .Missing
+        }
+        let row = more.next - s.evicted_rows
+        let content = Row.read(s, row)
+        let matches = row_matches(content, search.query, more)
+        if more.left <= matches.len() {
+            let index = if more.backward { matches.len() - more.left } else { more.left - 1 }
+            let hit = matches[index]
+            search.hit = .Some(PinnedHit { serial: more.next, key: s.row_meta(row).key(), start: hit.start, end: hit.end })
+            return .Match(Hit { row, start: hit.start, end: hit.end })
+        }
+        more.left -= matches.len()
+        if more.wrapped && more.next == more.origin { return .Missing }
+        if (more.backward && more.next == first) || (!more.backward && more.next == last) {
+            if more.wrapped { return .Missing }
+            more.wrapped = true
+            more.next = if more.backward { last } else { first }
+        } else { more.next = if more.backward { more.next - 1 } else { more.next + 1 } }
+    }
+    search.scan = .Some(more)
+    .Continue
+}
+
+priv fn row_matches(row: Row, needle: str, scan: Scan) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let bytes = row.text
+    let at = 0u64
+    while at < bytes.len() {
+        let found = std.bytes.find(bytes, at, bytes.len(), needle)
+        if found == bytes.len() { break }
+        let start = row.col_at(found)
+        let end = row.end_col(found + needle.len() - 1)
+        if scan.next != scan.origin || scan.wrapped != (if scan.backward { start < scan.col } else { start > scan.col }) {
+            hits.push(Hit { row: 0, start, end })
+        }
+        // Valid UTF-8 makes matches scalar-aligned. Avoid returning the same
+        // starting cell again (e.g. two combining marks in one glyph).
+        at = std.num.max(found + 1, row.byte_at(end))
+    }
+    move hits
+}

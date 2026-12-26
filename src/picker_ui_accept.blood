@@ -1,10 +1,13 @@
 namespace marrow.picker_ui;
 
 pub enum Intent {
+    SwitchBranch(marrow.git.Branch),
     Open(marrow.picker.OpenPlan),
+    VisitProject(marrow.project.Checkout),
     InsertPath(std.path.OsPath),
     Pin(marrow.picker.PinPlan),
     RemoveQuickfix(marrow.quickfix.Key),
+    EditBookmark(std.path.OsPath, marrow.navigation.BookmarkEdit),
 }
 
 /// One acceptance, owned by its originating controller. Do not retain it
@@ -40,10 +43,8 @@ pub fn Handoff.prepare_open(h: Handoff, store: marrow.buffers.Store, ids: [marro
         if landing.buffer is .Some(id) {
             if visited.contains(id) { continue }
             visited.push(id)
-        } else if landing.target is .File(path) {
-            if !paths.insert(path.clone()) { continue }
-        } else if landing.target is .Location(loc) {
-            if !paths.insert(loc.path.clone()) { continue }
+        } else if marrow.picker.target_path(landing.target) is .Some(path) {
+            if !paths.insert(path.to_owned()) { continue }
         }
         order.push(i)
     }
@@ -59,9 +60,14 @@ pub fn Controller.can_commit(c: Controller, h: Handoff, origin: Origin, rows: u6
     }
     match h.intent {
         .Open(plan) => c.core.is_current(plan),
+        .SwitchBranch(branch) => c.core.source() is .Some(.Branches(_)) && c.has_visible_selection(rows) &&
+            !c.core.anchor_check && c.core.filter_problem.is_empty() && c.core.selected() is .Some(row) &&
+            row.target is .Branch(selected) && selected == branch,
+        .VisitProject(root) => c.project_selection(rows) is .Some(selected) && selected == root,
         .InsertPath(path) => !c.core.reviewing() && c.core.mark_count() == 0 && c.has_visible_selection(rows) &&
             c.core.selected() is .Some(row) && row.target is .File(selected) && selected == path,
         .Pin(plan) => c.core.pin_is_current(plan),
+        .EditBookmark(path, _) => c.bookmark_selection(rows) is .Some(current) && current == path,
         .RemoveQuickfix(key) => !c.core.anchor_check && c.has_visible_selection(rows) && c.core.selected() is .Some(row)
             && row.target is .Pinned(hit) && hit.key == key,
     }
@@ -106,6 +112,18 @@ fn Controller.handoff(mut c: Controller, move intent: Intent, origin: Origin) ->
 
 fn Controller.open(mut c: Controller, mode: marrow.picker.OpenMode, rows: u64, origin: Origin) -> Action {
     if !c.can_use_results(rows) { return .Stay }
+    if c.core.source() is .Some(.Branches(_)) {
+        if mode != .Current { c.feedback = "Use Enter to switch branches"; return .Stay }
+        let .Some(row) = c.core.selected() else { return .Stay }
+        let .Branch(branch) = row.target else { return .Stay }
+        let choice = branch.clone()
+        return c.handoff(.SwitchBranch(move choice), origin)
+    }
+    if c.core.source() is .Some(.Projects(_)) {
+        if mode != .Current { c.feedback = "Use Enter to visit a project"; return .Stay }
+        let .Some(root) = c.project_selection(rows) else { return .Stay }
+        return c.handoff(.VisitProject(move root), origin)
+    }
     if c.core.source() is .Some(.MarkdownHeadings(_)) {
         if mode != .Current { c.feedback = "Headings open in this window only"; return .Stay }
         if c.core.mark_count() > 1 { c.feedback = "Choose one heading · Ctrl-z clears marks"; return .Stay }
@@ -115,8 +133,19 @@ fn Controller.open(mut c: Controller, mode: marrow.picker.OpenMode, rows: u64, o
         c.feedback = "Clear marks before focusing a window"
         return .Stay
     }
+    if c.core.mark_count() == 0 && c.core.selected() is .Some(row) && row.target is .Terminal(_) &&
+        !(mode is .Current | .Existing) {
+        c.feedback = "Use Enter to show a terminal here or Ctrl-o to focus its window"
+        return .Stay
+    }
     let .Some(plan) = c.core.plan(mode) else { return .Stay }
     c.handoff(.Open(move plan), origin)
+}
+
+priv fn Controller.project_selection(c: Controller, rows: u64) -> Option<marrow.project.Checkout> {
+    if !c.has_visible_selection(rows) || c.core.anchor_check || !c.core.filter_problem.is_empty() ||
+        !(c.core.source() is .Some(.Projects(_))) { return .None }
+    if c.core.selected() is .Some(row) && row.target is .Project(root) { .Some(root.clone()) } else { .None }
 }
 
 fn Controller.insert_path(mut c: Controller, rows: u64, origin: Origin) -> Action {
@@ -126,6 +155,25 @@ fn Controller.insert_path(mut c: Controller, rows: u64, origin: Origin) -> Actio
     let .File(path) = row.target else { return .Stay }
     let target = path.clone()
     c.handoff(.InsertPath(move target), origin)
+}
+
+fn Controller.bookmark_selection(c: Controller, rows: u64) -> Option<std.path.OsPath> {
+    if !c.has_visible_selection(rows) || c.core.anchor_check ||
+        !(c.core.source() is .Some(.Bookmarks(_))) { return .None }
+    if c.core.selected() is .Some(row) && row.target is .Bookmark(path) { .Some(path.clone()) } else { .None }
+}
+
+fn Controller.change_bookmark(mut c: Controller, edit: marrow.navigation.BookmarkEdit, rows: u64, origin: Origin) -> Action {
+    if rows == 0 { c.feedback = "Resize to view results"; return .Stay }
+    let .Some(path) = move c.bookmark_selection(rows) else { return .Stay }
+    c.handoff(.EditBookmark(move path, edit), origin)
+}
+
+fn Controller.replace_bookmarks(mut c: Controller, move rows: Vec<marrow.picker.Candidate>,
+    keep: Option<marrow.picker.Target>, height: u64) {
+    c.total = rows.len()
+    c.core.replace_bookmarks(move rows, keep)
+    c.fit(height)
 }
 
 fn Controller.pin(mut c: Controller, rows: u64, origin: Origin) -> Action {

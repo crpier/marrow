@@ -1,0 +1,47 @@
+namespace marrow.usage
+
+priv fn id(inv: Inventory, label: str) -> Binding {
+    let .Some(binding) = inv.by_label.lookup_str(label) else { assert false; return Binding { context: .Ex, keys: 0 } }
+    binding
+}
+
+test "usage state is canonical, bounded, and merges only known aggregates" {
+    let inv = inventory()
+    let old = decode_counts(inv, "MARROW-USAGE-1\n2\t:e\n18446744073709551615\tNormal j\n")?
+    let delta = Counts.new()
+    delta.add(id(inv, ":edit"))
+    delta.add(id(inv, "Normal j"), 4)
+    old.merge(delta)
+    assert old.get(id(inv, ":e")) == 2
+    assert old.get(id(inv, "Normal j")) == u64.MAX
+    let bytes = encode_counts(inv, old)?
+    assert bytes.into_str()? == "MARROW-USAGE-1\n2\t:e\n1\t:edit\n18446744073709551615\tNormal j\n"
+    for input in ["MARROW-USAGE-2\n", "MARROW-USAGE-1\n1\tNormal j", "MARROW-USAGE-1\n1\tNormal j\n2\tNormal j\n",
+        "MARROW-USAGE-1\n1\tNormal j\n1\t:e\n", "MARROW-USAGE-1\n00\tNormal j\n", "MARROW-USAGE-1\n+1\tNormal j\n",
+        "MARROW-USAGE-1\n18446744073709551616\tNormal j\n", "MARROW-USAGE-1\n1\tNormal gj\n",
+        "MARROW-USAGE-1\n1\t:e SECRET\n", "MARROW-USAGE-1\n1\tNormal \x1b[A\n"] {
+        assert (try decode_counts(inv, input)) is .Err(.Invalid)
+    }
+    let text = std.bytes.Bytes.with_capacity(MAX_BYTES + 1)
+    for _ in 0..MAX_BYTES + 1 { text.push_byte('x') }
+    assert (try decode_counts(inv, text.into_str()?)) is .Err(.Invalid)
+}
+
+test "usage inventory excludes retired and incomplete commands and keeps aliases distinct" {
+    let inv = inventory()
+    for label in ["Normal g", "Normal s", "Normal 2", "Normal gj", "Normal gjk", "Normal S{pair}",
+        "Quickfix Insert <Tab>", "Prompt Normal dd", "Explorer Normal i", "Terminal Input mg"] {
+        assert inv.by_label.lookup_str(label).is_none()
+    }
+    for label in ["Visual <C-s>", "Normal <Space>yH", "Normal <Space>yM", "Normal <Space>yL",
+        "Quickfix Normal dd", "Explorer Normal dd", "Pi Normal <Esc>", "Normal mg", "Terminal Normal ma",
+        "Terminal Normal mg", "Terminal Normal gt", "Terminal Input <C-h>", ":restart", ":copylink",
+        ":gitblame", ":Git blame", ":blame", "Normal gL", "Pi Normal ]a", ":pimodel", ":pithinking", ":picompact"] {
+        assert id(inv, label).label() == label
+    }
+    assert id(inv, "Normal j") != id(inv, "Normal <Down>")
+    assert id(inv, "Normal j") != id(inv, "Visual j")
+    assert id(inv, ":e") != id(inv, ":edit")
+    assert id(inv, "Completion open <C-Space>") != id(inv, "Completion docs <C-Space>")
+    assert id(inv, "Insert <Tab>") != id(inv, "Call next argument <Tab>")
+}

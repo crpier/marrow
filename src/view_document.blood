@@ -5,6 +5,7 @@ pub struct Viewport {
     priv top: u64 = 0,
     priv left: u64 = 0,
     priv width: u64 = 0,
+    priv line_height: u64 = 0,
     priv wrap: Option<WrapMemory> = .None,
 }
 
@@ -29,6 +30,9 @@ pub struct SearchPaint {
 /// the active guide still depends on this window's caret and viewport.
 @derive(Copy)
 pub struct SourcePaint {
+    visits: Option<[u8]> = .None,
+    review_visits: Option<view marrow.navigation.ExploredFile> = .None,
+    semantic: Option<[marrow.syntax.Span]> = .None,
     pub spans: [marrow.syntax.Span],
     pub language: marrow.syntax.Language = .Plain,
     pub guides: GuideMode = .Unfocused,
@@ -36,15 +40,22 @@ pub struct SourcePaint {
     pub guide_unit: Option<GuideUnit> = .None,
     pub diagnostics: Option<view DiagnosticPaint> = .None,
     pub git: Option<[marrow.git.Hunk]> = .None,
+    reader_signs: Option<[Option<marrow.git.Sign>]> = .None,
+    spelling: Option<[marrow.search.Span]> = .None,
+    occurrences: Option<[marrow.search.Span]> = .None,
     diff: Option<DiffPaint> = .None,
     staged: Option<StagedPaint> = .None,
     wrap: bool = false,
     wrap_center: bool = false,
+    keep_visible_top: bool = false,
+    scroll_context: bool = false,
     flow: marrow.display_rows.Flow = .Source,
-    verbatim: Option<[marrow.markdown.Range]> = .None,
+    verbatim: Option<marrow.display_rows.Blocks> = .None,
     markdown: Option<[marrow.markdown.StyleSpan]> = .None,
     marked_row: Option<u64> = .None,
     tint_caret_row: bool = false,
+    match_brackets: bool = false,
+    yank: Option<view marrow.editing.YankRegion> = .None,
     quote_editor: Option<view marrow.editing.Editor> = .None,
 }
 
@@ -106,13 +117,17 @@ fn column(g: terminal.Grid, text: str, from: u64, to: u64) -> u64 {
 struct Row { x: u64, y: u64, width: u64, left: u64 }
 
 @derive(Copy)
-struct DocumentInk { plain: terminal.Style, selected: terminal.Style, found: terminal.Style }
+struct DocumentInk {
+    plain: terminal.Style, selected: terminal.Style, found: terminal.Style,
+    yank_bg: terminal.Color = .Default, occurrence_bg: terminal.Color = .Default,
+}
 
 fn document_ink(theme: marrow.theme.Theme) -> DocumentInk {
     let selected = style(theme.foreground, theme.selection)
     DocumentInk { plain: style(theme.foreground, theme.background),
         selected: terminal.Style { attr: terminal.ATTR_BOLD, ..selected },
-        found: style(theme.foreground, theme.search_match) }
+        found: style(theme.foreground, theme.search_match), yank_bg: grid_color(theme.picker_selection),
+        occurrence_bg: grid_color(theme.symbol_occurrence) }
 }
 
 @derive(Copy)
@@ -199,19 +214,23 @@ fn fill_columns(mut g: terminal.Grid, row: Row, from: u64, to: u64, ink: termina
 // A printable ASCII run consists of independent one-cell graphemes. Only
 // overlay or token boundaries can change the style within it. Search and
 // syntax cursors advance monotonically, catching up when clipped text is skipped.
-@derive(Copy)
 struct RowHighlights {
+    semantic: [marrow.syntax.Span],
     search: [marrow.search.Span],
+    spelling: [marrow.search.Span],
+    occurrences: [marrow.search.Span],
     syntax: [marrow.syntax.Span],
     selection: view SelectionPaint,
     has_block: bool,
     preview: Option<u64>,
+    yank: Option<marrow.editing.SelectedSpan>,
 }
 
 fn paint_ascii(mut g: terminal.Grid, row: Row, text: str, origin: u64, from: u64, to: u64, column: u64,
-    ink: DocumentInk, marks: RowHighlights, errors: [marrow.search.Span], mut hit: u64, mut error: u64, mut token: u64,
+    ink: DocumentInk, marks: RowHighlights, errors: [marrow.search.Span], mut hit: u64, mut error: u64, mut token: u64, mut semantic: u64,
     syntax: marrow.theme.SyntaxTheme,
-    visible_left: u64, visible_right: u64, markdown: [marrow.markdown.StyleSpan], mut prose: u64)
+    visible_left: u64, visible_right: u64, mut spell: u64, markdown: [marrow.markdown.StyleSpan], mut prose: u64,
+    mut occurrence: u64, mut brackets: BracketPaint)
 {
     let at = origin + from + std.num.min(to - from, if column < visible_left { visible_left - column } else { 0 })
     let end = if visible_right <= column { from } else { from + std.num.min(to - from, visible_right - column) }
@@ -219,7 +238,9 @@ fn paint_ascii(mut g: terminal.Grid, row: Row, text: str, origin: u64, from: u64
     while at < end {
         let col = column + (at - origin - from)
         let found = search_hit(marks.search, mut hit, at, at + 1)
-        let role = syntax_role(marks.syntax, mut token, at)
+        let base = syntax_role(marks.syntax, mut token, at)
+        let overlay = syntax_role(marks.semantic, mut semantic, at)
+        let role = semantic_role(base, overlay)
         let underline = errors.len != 0 && search_hit(errors, mut error, at, at + 1)
         let next = end
         let style = markdown_marks(markdown, mut prose, at)
@@ -231,14 +252,28 @@ fn paint_ascii(mut g: terminal.Grid, row: Row, text: str, origin: u64, from: u64
             let span = errors[error]
             next = std.num.min(next, if underline { span.end } else { span.start })
         }
+        let misspelled = marks.spelling.len != 0 && search_hit(marks.spelling, mut spell, at, at + 1)
+        if spell < marks.spelling.len {
+            let span = marks.spelling[spell]
+            next = std.num.min(next, if misspelled { span.end } else { span.start })
+        }
         if hit < marks.search.len {
             let match_span = marks.search[hit]
             let edge = if found { std.num.max(at + 1, match_span.end) } else { match_span.start }
             next = std.num.min(next, edge)
         }
+        let occurring = marks.occurrences.len != 0 && search_hit(marks.occurrences, mut occurrence, at, at + 1)
+        if occurrence < marks.occurrences.len {
+            let span = marks.occurrences[occurrence]
+            next = std.num.min(next, if occurring { span.end } else { span.start })
+        }
         if token < marks.syntax.len {
             let tag = marks.syntax[token]
-            next = std.num.min(next, if role.is_some() { tag.end } else { tag.start })
+            next = std.num.min(next, if base.is_some() { tag.end } else { tag.start })
+        }
+        if semantic < marks.semantic.len {
+            let tag = marks.semantic[semantic]
+            next = std.num.min(next, if overlay.is_some() { tag.end } else { tag.start })
         }
         let selected = visual_hit(marks.selection.span, at, at + 1)
         if marks.selection.span is .Some(s) && s.start < s.end && s.end > at {
@@ -256,12 +291,25 @@ fn paint_ascii(mut g: terminal.Grid, row: Row, text: str, origin: u64, from: u64
         if marks.preview is .Some(byte) && byte >= at {
             next = std.num.min(next, if reversed { at + 1 } else { byte })
         }
+        let yanked = visual_hit(marks.yank, at, at + 1)
+        if marks.yank is .Some(s) && s.end > at {
+            next = std.num.min(next, if yanked { s.end } else { s.start })
+        }
         let visual = selected || block
-        let base = if visual { ink.selected } else if found { ink.found } else { ink.plain }
-        let tint = with_error(with_preview(syntax_ink(base, role, syntax, found && !visual, style), reversed), underline)
-        let _ = terminal.put_str_range(mut g, row.x + col - row.left, row.y, next - at, text, at - origin, next - origin, tint)
+        let base = overlay_ink(ink, visual, found, yanked, occurring && !reversed)
+        let tint = with_error(with_preview(syntax_ink(base, role, syntax, found && !visual, style), reversed), underline || misspelled)
+        let x = row.x + col - row.left
+        let _ = terminal.put_str_range(mut g, x, row.y, next - at, text, at - origin, next - origin, tint)
+        if brackets.pair.is_some() { brackets.observe(at, next, x, row.y, visual || found || yanked || reversed) }
         at = next
     }
+}
+
+@inline
+priv fn overlay_ink(ink: DocumentInk, visual: bool, found: bool, yanked: bool, occurring: bool = false) -> terminal.Style {
+    if visual { ink.selected } else if found { ink.found }
+    else if yanked { terminal.Style { bg: ink.yank_bg, ..ink.plain } }
+    else if occurring { terminal.Style { bg: ink.occurrence_bg, ..ink.plain } } else { ink.plain }
 }
 
 fn with_error(ink: terminal.Style, underline: bool) -> terminal.Style {
@@ -275,10 +323,15 @@ struct RowFragment {
     wrapped: bool = false,
 }
 
+priv fn semantic_role(base: Option<marrow.syntax.Role>, overlay: Option<marrow.syntax.Role>) -> Option<marrow.syntax.Role> {
+    if overlay.is_none() || base is .Some(.Todo | .Interpolation) ||
+        (base is .Some(.Conditional) && overlay is .Some(.Keyword)) { base } else { overlay }
+}
+
 // Shared paint for flat text and indexed fragments; overlays stay in global byte coordinates.
 fn paint_fragment(mut g: terminal.Grid, row: Row, text: str, fragment: RowFragment,
     ink: DocumentInk, selection: SelectionPaint, search: Option<SearchPaint>, preview: Option<u64>,
-    source: Option<SourcePaint>, syntax: marrow.theme.SyntaxTheme) -> u64
+    source: Option<SourcePaint>, syntax: marrow.theme.SyntaxTheme, yank: YankRow, mut brackets: BracketPaint) -> u64
 {
     let RowFragment { origin, from, to, next, row_start, column, last, wrapped } = fragment
     let empty_search: [marrow.search.Span; 0] = []
@@ -287,6 +340,8 @@ fn paint_fragment(mut g: terminal.Grid, row: Row, text: str, fragment: RowFragme
     let empty_syntax: [marrow.syntax.Span; 0] = []
     let styled = if source is .Some(paint) { paint.spans } else { empty_syntax[..] }
     let token = syntax_floor(styled, origin + from)
+    let colors = if source is .Some(paint) && paint.semantic is .Some(tags) { tags } else { empty_syntax[..] }
+    let semantic = syntax_floor(colors, origin + from)
     let block: Option<marrow.editing.BlockSelection> = if selection.block is .Some(b) && b.top <= row_start && row_start <= b.bottom { .Some(b) } else { .None }
     let right = row.left + row.width
     let clip = terminal.clip_rect(g)
@@ -298,18 +353,23 @@ fn paint_fragment(mut g: terminal.Grid, row: Row, text: str, fragment: RowFragme
     let diagnostics: Option<view DiagnosticPaint> = if source is .Some(paint) { paint.diagnostics } else { .None }
     let errors = if diagnostics is .Some(paint) { paint.errors } else { empty_search[..] }
     let error = match_floor(errors, origin + from)
+    let spelling = if source is .Some(paint) && paint.spelling is .Some(ranges) { ranges } else { empty_search[..] }
+    let spell = match_floor(spelling, origin + from)
     let empty_markdown: [marrow.markdown.StyleSpan; 0] = []
     let markdown = if source is .Some(paint) && paint.markdown is .Some(spans) { spans } else { empty_markdown[..] }
     let prose = markdown_floor(markdown, origin + from)
-    let marks = RowHighlights { search: spans, syntax: styled, selection, has_block: block.is_some(), preview }
+    let occurrences = if source is .Some(paint) && paint.occurrences is .Some(ranges) { ranges } else { empty_search[..] }
+    let occurrence = match_floor(occurrences, origin + from)
+    let marks = RowHighlights { search: spans, spelling, occurrences, syntax: styled, semantic: colors, selection,
+        has_block: block.is_some(), preview, yank: yank.span }
     let bytes: [u8] = text
     let at = from
     let col = column
     while at < to && col < visible_right {
         let ascii = ascii_end(bytes, at, at + std.num.min(to - at, visible_right - col), to)
         if ascii > at {
-            paint_ascii(mut g, row, text, origin, at, ascii, col, ink, marks, errors, mut hit, mut error, mut token,
-                syntax, visible_left, visible_right, markdown, mut prose)
+            paint_ascii(mut g, row, text, origin, at, ascii, col, ink, marks, errors, mut hit, mut error, mut token, mut semantic,
+                syntax, visible_left, visible_right, mut spell, markdown, mut prose, mut occurrence, mut brackets)
             col += ascii - at
             at = ascii
             continue
@@ -317,17 +377,20 @@ fn paint_fragment(mut g: terminal.Grid, row: Row, text: str, fragment: RowFragme
         let item = piece(g, text, at, to, col)
         let end_col = col + item.width
         let selected = visual_hit(selection.span, origin + at, origin + item.end)
+        let yanked = visual_hit(yank.span, origin + at, origin + item.end)
         let (lo, hi) = if block is .Some(b) {
             (std.num.max(col, b.left), if b.to_eol { end_col } else { std.num.min(end_col, b.right) })
         } else { (col, col) }
         let reversed = preview is .Some(byte) && origin + at <= byte && byte < origin + item.end
         let found = search_hit(spans, mut hit, origin + at, origin + item.end)
-        let role = syntax_role(styled, mut token, origin + at)
+        let occurring = occurrences.len != 0 && search_hit(occurrences, mut occurrence, origin + at, origin + item.end) && !reversed
+        let role = semantic_role(syntax_role(styled, mut token, origin + at), syntax_role(colors, mut semantic, origin + at))
         let style = markdown_marks(markdown, mut prose, origin + at)
-        let underline = errors.len != 0 && search_hit(errors, mut error, origin + at, origin + item.end)
+        let diagnostic = errors.len != 0 && search_hit(errors, mut error, origin + at, origin + item.end)
+        let underline = (spelling.len != 0 && search_hit(spelling, mut spell, origin + at, origin + item.end)) || diagnostic
         if item.tab {
-            if selected || found || reversed || role.is_some() || style != (marrow.markdown.Marks {}) || underline {
-                let base = if selected { ink.selected } else if found { ink.found } else { ink.plain }
+            if selected || found || yanked || reversed || role.is_some() || style != (marrow.markdown.Marks {}) || underline {
+                let base = overlay_ink(ink, selected, found, yanked)
                 let tint = with_error(with_preview(syntax_ink(base, role, syntax, found && !selected, style), reversed), underline)
                 fill_columns(mut g, row, col, end_col, tint)
             }
@@ -336,7 +399,7 @@ fn paint_fragment(mut g: terminal.Grid, row: Row, text: str, fragment: RowFragme
                 fill_columns(mut g, row, lo, hi, tint)
             }
         } else if wrapped && col == row.left && item.width > row.width && row.x >= clip_left {
-            let base = if selected || lo < hi { ink.selected } else if found { ink.found } else { ink.plain }
+            let base = overlay_ink(ink, selected || lo < hi, found, yanked, occurring)
             let tint = with_error(with_preview(syntax_ink(base, role, syntax, found && !selected && lo == hi, style), reversed), underline)
             terminal.put_char(mut g, row.x, row.y, std.text.Char(0xfffd), tint)
         } else if col >= row.left && end_col <= right {
@@ -345,8 +408,11 @@ fn paint_fragment(mut g: terminal.Grid, row: Row, text: str, fragment: RowFragme
             // Leave that space unshaded rather than painting half a selection.
             if x >= clip_left && x + item.width <= clip_right {
                 let visual = selected || lo < hi
-                let base = if visual { ink.selected } else if found { ink.found } else { ink.plain }
+                let base = overlay_ink(ink, visual, found, yanked, occurring)
                 let tint = with_error(with_preview(syntax_ink(base, role, syntax, found && !visual, style), reversed), underline)
+                if brackets.pair.is_some() && item.end == at + 1 {
+                    brackets.observe(origin + at, origin + item.end, x, row.y, visual || found || yanked || reversed)
+                }
                 if item.scalar is .Some(cp) { terminal.put_char(mut g, x, row.y, std.text.Char(cp), tint) }
                 else { let _ = terminal.put_str_range(mut g, x, row.y, item.width, text, at, item.end, tint) }
             }
@@ -368,9 +434,8 @@ fn paint_fragment(mut g: terminal.Grid, row: Row, text: str, fragment: RowFragme
         if b.left <= col && col < b.right { selected = true }
     }
     let reversed = preview is .Some(byte) && end <= byte && byte < stop
-    if selected || found || reversed {
-        fill_columns(mut g, row, col, col + 1,
-            with_preview(if selected { ink.selected } else if found { ink.found } else { ink.plain }, reversed))
+    if selected || found || yank.empty || reversed {
+        fill_columns(mut g, row, col, col + 1, with_preview(overlay_ink(ink, selected, found, yank.empty), reversed))
     }
     if diagnostics is .Some(paint) && paint.lines.len != 0 {
         paint_diagnostic_line(mut g, paint, row, fragment, col, visible_right)
@@ -383,7 +448,8 @@ fn paint_row(mut g: terminal.Grid, row: Row, text: str, from: u64, to: u64, next
     source: Option<SourcePaint>, syntax: marrow.theme.SyntaxTheme)
 {
     let fragment = RowFragment { origin: 0, from, to, next, row_start: from, last: true }
-    let _ = paint_fragment(mut g, row, text, fragment, ink, selection, search, preview, source, syntax)
+    let brackets = BracketPaint {}
+    let _ = paint_fragment(mut g, row, text, fragment, ink, selection, search, preview, source, syntax, YankRow {}, mut brackets)
 }
 
 fn paint_line(mut g: terminal.Grid, row: Row, text: str, from: u64, to: u64, ink: terminal.Style) {
@@ -423,13 +489,16 @@ fn caret_metrics(g: terminal.Grid, text: str, start: u64, end: u64, cursor: u64,
 }
 
 fn gutter_number(mut g: terminal.Grid, x: u64, y: u64, numbers: u64, line: u64, active: u64,
-    theme: marrow.theme.Theme)
+    theme: marrow.theme.Theme, visits: Option<[u8]> = .None)
 {
     let number = if line == active { line + 1 }
         else if line < active { active - line } else { line - active }
     let tint = if line == active { theme.current_line_number } else { theme.line_number }
     let len = std.text.decimal_len(number)
-    let ink = style(tint, theme.background)
+    let bg = if visits is .Some(flags) && line < flags.len {
+        if flags[line] == 0 { theme.exploration.unexplored_background } else { theme.exploration.explored_background }
+    } else { theme.background }
+    let ink = style(tint, bg)
     if len > numbers {
         let label = "${number}"
         let _ = terminal.put_str_range(mut g, x, y, numbers, label, len - numbers, len, ink)
@@ -494,7 +563,7 @@ fn paint_editor(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: Vi
     } else if editor.mode() is .Insert {
         selected.span = editor.call_selection()
         caret.insert = .Some(cursor)
-    }
+    } else { selected.span = editor.surround_preview() }
     let doc = DocumentText { flat: "", storage: editor.source(), indexed: true }
     paint_document(mut g, pane, mut viewport, doc, cursor, theme, selected, search, source, caret)
 }
@@ -511,6 +580,7 @@ fn paint_document(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: 
     let cursor = preview ?? std.num.min(cursor_byte, doc.len())
     if source is .Some(paint) {
         if doc.indexed && paint.wrap && paint.diff.is_none() && paint.staged.is_none() {
+            viewport.line_height = 0
             return paint_wrapped(mut g, area, mut viewport, doc.storage, cursor, preview, theme, selection, search, paint, caret)
         }
     }
@@ -541,11 +611,17 @@ fn paint_document(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: 
     let caret_row = info.row
     let top = viewport.top
     let count = info.count
+    let scroll_context = diff.is_none() && source is .Some(paint) && paint.scroll_context
     if diff is .Some(p) {
         caret_row = p.patch.working_row(info.row, split)
         top = p.display_top(top, info.row, info.count, area.height)
         count = p.patch.working_row(info.count, split)
+    } else if source is .Some(paint) && paint.keep_visible_top && caret_row >= top && caret_row - top < area.height {
+        // A direct selection hit already on screen need not obey scroll margins.
+    } else if scroll_context {
+        top = viewport.followed_line(caret_row, area.height, count - 1)
     } else { top = std.num.min(keep_visible(top, area.height, caret_row, 1), count.saturating_sub(area.height)) }
+    viewport.line_height = if scroll_context { area.height } else { 0 }
     viewport.top = if diff is .Some(p) { p.patch.display_row(top, split, info.count).anchor } else { top }
     if width > viewport.width { viewport.left -= std.num.min(viewport.left, width - viewport.width) }
     viewport.width = width
@@ -557,6 +633,17 @@ fn paint_document(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: 
     defer { terminal.pop_clip(mut g) }
     let clip = terminal.clip_rect(g)
     let start = doc.start_of(viewport.top, info, lines)
+    let brackets = BracketPaint {}
+    if doc.indexed && source is .Some(paint) && paint.match_brackets && preview.is_none() && width > 0 {
+        let first = if diff is .Some(p) { p.patch.display_row(top, split, info.count).anchor } else { top }
+        let end = if diff is .Some(p) {
+            let last = p.patch.display_row(std.num.min(count - 1, top + area.height - 1), split, info.count)
+            if last.work.is_some() { last.anchor + 1 } else { last.anchor }
+        } else { top + area.height }
+        let bounds = marrow.editing.SelectedSpan { start: doc.storage.line_start(first) ?? doc.len(),
+            end: doc.storage.line_start(end) ?? doc.len() }
+        brackets.pair = marrow.editing.visible_brackets(doc.storage, cursor, bounds, caret.insert.is_some())
+    }
     let ink = document_ink(theme)
     let guides = if source is .Some(paint) && diff.is_none() && staged.is_none() {
         document_guides(doc, start, std.num.min(area.height, info.count - viewport.top), info.row - viewport.top,
@@ -569,13 +656,13 @@ fn paint_document(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: 
             else { marrow.git.ReviewRow { work: if top + i < count { .Some(top + i) } else { .None } } }
         if diff is .Some(p) && top + i < count {
             if split {
-                paint_index_row(mut g, index, y, viewport.left, numbers, p.patch, projected, theme)
+                paint_index_row(mut g, index, y, viewport.left, numbers, p.patch, projected, theme, source)
                 let rule = marrow.layout.Area { x: area.x + divider, width: 1, ..area }
                 if diff_scissor(mut g, rule, y).w != 0 {
                     let _ = terminal.put_str(mut g, rule.x, y, "│", style(theme.indent_guide, theme.background))
                 }
             } else if projected.work.is_none() {
-                paint_index_row(mut g, area, y, viewport.left, numbers, p.patch, projected, theme)
+                paint_index_row(mut g, area, y, viewport.left, numbers, p.patch, projected, theme, source)
                 continue
             }
         }
@@ -624,13 +711,15 @@ fn paint_document(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: 
                     if gutter > 0 {
                         if diff.is_some() || staged.is_some() {
                             let fg = if line == info.row { theme.current_line_number } else { theme.line_number }
-                            diff_number(mut g, side.x, y, numbers, line + 1, style(fg, bg))
+                            let at = if diff is .Some(p) { p.patch.working_row(line, false) } else { line }
+                            diff_number(mut g, side.x, y, numbers, line + 1, style(fg, review_background(source, at, theme, bg)))
                         } else if source is .Some(paint) && (paint.marked_row == .Some(line) || paint.tint_caret_row && line == info.row) {
                             let fg = if line == info.row { theme.current_line_number } else { theme.line_number }
                             let number = if line >= info.row { line - info.row } else { info.row - line }
                             diff_number(mut g, side.x, y, numbers, if line == info.row { line + 1 } else { number }, style(fg, bg))
-                        } else { gutter_number(mut g, side.x, y, numbers, line, info.row, theme) }
-                        if source is .Some(paint) && paint.git is .Some(hunks) && marrow.git.sign_at(hunks, line) is .Some(sign) {
+                        } else { gutter_number(mut g, side.x, y, numbers, line, info.row, theme,
+                            if source is .Some(paint) { paint.visits } else { .None }) }
+                        if source is .Some(paint) && paint.row_sign(line) is .Some(sign) {
                             git_sign(mut g, working.x + numbers, y, sign, theme)
                         } else if projected.changed || kind == '+' || kind == '-' {
                             let glyph = if kind == '-' { "-" } else { "+" }
@@ -646,8 +735,8 @@ fn paint_document(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: 
                     let visible = Row { x: side.x + gutter, y, width, left: viewport.left }
                     let reversed: Option<u64> = if y == caret_y { preview } else { .None }
                     if doc.indexed {
-                        paint_storage_row(mut g, visible, doc.storage, content, ink, marks, search, reversed, source, theme.syntax,
-                            mut scratch)
+                        paint_storage_fragment(mut g, visible, doc.storage, content, content.start, content.end, true, false,
+                            ink, marks, search, reversed, source, theme.syntax, mut scratch, mut brackets)
                     } else {
                         paint_row(mut g, visible, doc.flat, start, content.end, content.next, ink, marks, search,
                             reversed, source, theme.syntax)
@@ -662,5 +751,6 @@ fn paint_document(mut g: terminal.Grid, pane: marrow.layout.Area, mut viewport: 
         }
         start = content.next
     }
+    brackets.finish(mut g, doc.storage, grid_color(theme.bracket_match))
     result
 }

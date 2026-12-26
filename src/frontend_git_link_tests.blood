@@ -1,0 +1,35 @@
+namespace marrow.frontend
+
+test "copylink captures whole lines and revalidates the original Visual selection before OSC delivery" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-frontend-copylink")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("sample.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("one\r\nα界 keep\r\nlast row"))?
+        let s = fixture(path)?
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: temp.path().clone() }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        search_test_keys(mut s, "Gvkh")
+        s.begin_visual_command()
+        let .Some(target) = s.substitute.target else { assert false; return }
+        assert link_command_draft("'<,'>copylink", true) == "copylink"
+        assert link_command_draft("'<,'>s/a/b/", true) == "'<,'>s/a/b/"
+        assert link_command_draft("'<,'>copylink", false) == "'<,'>copylink"
+        let .Some(prompt) = move s.command.take() else { assert false; return }
+        s.detach_prompt(mut prompt)
+        s.start_git_link(t, 1)
+        let .Some(request) = move s.git_link.queued.take() else { assert false; return }
+        assert request.target == target
+        assert request.lines is .Some(lines) && lines.first == 1 && lines.last == 2 && lines.text == "α界 keep\r\nlast row"
+        s.close_command()
+        let url = "https://github.com/team/marrow/blob/main/sample.txt#L2-L3"
+        s.git_link.ready = .Some(GitLinkReply { serial: request.serial, target, path: request.path.clone(), result: .Ok(url.clone()) })
+        assert s.finish_git_link(t, 2)
+        let packet = s.direct_copy_packet.take()
+        assert packet == .Some(marrow.clipboard.osc5522_text(url)?)
+        assert s.document_mode() == .Visual(.Characterwise)
+        search_test_keys(mut s, "l")
+        s.git_link.ready = .Some(GitLinkReply { serial: request.serial, target, path: request.path.clone(), result: .Ok(url.clone()) })
+        assert !s.finish_git_link(t, 3) && s.direct_copy_packet.is_none()
+    }
+}

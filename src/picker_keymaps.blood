@@ -1,0 +1,109 @@
+namespace marrow.picker
+
+pub fn Source.pinnable(s: Source) -> bool {
+    s is .Files(_) | .Filesystem(_) | .Changed(_) | .Buffers | .Recent | .Bookmarks(_) | .Grep(_) | .Diagnostics | .LanguageLocations(_)
+}
+
+pub fn Source.inserts_path(s: Source) -> bool { s is .Files(_) | .Filesystem(_) | .Changed(_) | .Recent }
+
+pub fn Source.marks(s: Source) -> bool { !(s is .Explorations(_) | .Branches(_) | .Projects(_) | .Registers | .Keymaps(_, _)) && !s.pi_choices() }
+
+fn Picker.can_mark(p: Picker) -> bool { p.active is .Some(source) && source.marks() }
+
+pub fn Source.keymap_scope(s: Source, live: bool = false, path_only: bool = false, path_origin: bool = false) -> marrow.keymaps.Scope {
+    let context: marrow.keymaps.Context = if path_only { .PathPicker } else {
+        match s {
+            .Branches(_) => .Branches,
+            .Explorations(page) => match page { 1 => .ExplorationFiles, 2 => .Exclusions, _ => .Explorations },
+            .PiFind { tools, .. } => if tools { .PiTools } else { .PiFind },
+            .PiOptions(_) => .PiOptions,
+            .PiCommands(_, _) => .PiCommands,
+            .Files(_) => .GitFiles, .Filesystem(_) => .Filesystem, .Changed(_) => .Changed, .Recent => .Recent,
+            .Buffers => .Buffers, .Projects(_) => .Projects, .Bookmarks(_) => .Bookmarks, .Quickfix => .Quickfix,
+            .Diagnostics => .Diagnostics, .Locations | .LanguageLocations(_) => .Locations, .MarkdownHeadings(_) => .Outline,
+            .Grep(req) => if req.pattern == .Todo { .Todo } else if live { .LiveGrep } else { .Grep },
+            .Registers => .Registers, .PiSessions(_) => .PiSessions, .PiAgents => .PiAgents, .Keymaps(_, _) => .Keymaps,
+        }
+    }
+    let specialized = s.pi_choices() || s is .Explorations(_) | .Branches(_) | .Projects(_) | .Quickfix | .Registers | .MarkdownHeadings(_) | .Keymaps(_, _)
+    marrow.keymaps.Scope { context, picker: true,
+        modal_escape: !(s is .Registers), filter: !live,
+        open_row: !path_only && !specialized,
+        split: !path_only && (!specialized || s is .Quickfix),
+        marks: s.marks(), pin: !path_only && s.pinnable(), path: path_origin && s.inserts_path(),
+        fallback: s is .Files(scope) && scope.checkout().is_none() }
+}
+
+pub fn keymap_rows(scope: marrow.keymaps.Scope, all: bool) -> Vec<Candidate> {
+    let rows: Vec<Candidate> = []
+    for id in 0..marrow.keymaps.count() {
+        let b = marrow.keymaps.binding(id)
+        if !all && !scope.includes(b) { continue }
+        let alias = if b.alias.is_empty() { "" } else { " · ${b.alias}" }
+        let context = if all { " · ${b.context.label()}" } else { "" }
+        rows.push(Candidate { target: .Keymap(id), label: b.mapping.clone(), detail: "${b.description}$alias$context" })
+    }
+    move rows
+}
+
+fn Picker.toggle_keymap_scope(mut p: Picker, mut total: u64) {
+    let .Some(.Keymaps(scope, all)) = p.active else { return }
+    let rows = keymap_rows(scope, !all)
+    total = rows.len()
+    p.active = .Some(.Keymaps(scope, !all))
+    p.confirm_anchor()
+    p.replace_rows(move rows)
+}
+
+// Keep the ordinary filter's membership and ranking, except that a literal
+// mapping or action beats longer descriptions. Regex and empty order stay
+// untouched. Stable buckets keep the filter engine's tie order.
+fn Picker.rank_keymap_actions(mut p: Picker, query: str) {
+    let action = query.trim_view()
+    let exact: view str = match p.filter {
+        .Exact => if action.starts_with("\\C") { action[2..action.len()] } else { action },
+        .Fuzzy => action,
+        .Regex => return,
+    }
+    if exact.is_empty() { return }
+    let fold = !action.starts_with("\\C") && fuzzy.fold_of(.Smart, exact) is .Fold
+    let mappings: Vec<u64> = []
+    let actions: Vec<u64> = []
+    let others: Vec<u64> = []
+    for id in p.matches {
+        let .Keymap(key) = p.rows[id].target else { continue }
+        let b = marrow.keymaps.binding(key)
+        if literal_keymap_match(exact, b.mapping, fold) { mappings.push(id) }
+        else if literal_keymap_match(exact, b.action, fold) { actions.push(id) }
+        else { others.push(id) }
+    }
+    p.matches.clear()
+    for id in mappings { p.matches.push(id) }
+    for id in actions { p.matches.push(id) }
+    for id in others { p.matches.push(id) }
+}
+
+priv fn literal_keymap_match(query: str, field: str, fold: bool) -> bool {
+    if fold { query.eq_ignore_ascii_case(field) } else { query == field }
+}
+
+namespace marrow.picker_ui
+
+pub fn Controller.keymap_example(c: Controller) -> bool { c.keymap_example }
+
+fn Controller.keymap_input(mut c: Controller, input: Input, rows: u64, insert: bool) -> Action {
+    if input is .Edit(.Enter) {
+        // No plan or handoff. Even a hidden Match can never be executed.
+        if c.has_visible_selection(rows) { c.bind_key(.Keymaps, input); c.keymap_example = !c.keymap_example }
+    } else if input is .Control('g') {
+        c.bind_key(.Keymaps, input)
+        c.core.toggle_keymap_scope(mut c.total)
+    } else if input is .Control('t') || insert && input is .Control('r') {
+        c.bind_key(.Keymaps, input)
+        c.core.cycle_filter()
+    } else if !(input is .Edit(.Tab) | .Control('s' | 'v' | 'q' | 'z' | 'y' | 'o' | 'f')) {
+        c.query_key(input)
+    } else if !insert && input is .Control('v') { c.query_key(input) }
+    c.fit(rows)
+    .Stay
+}

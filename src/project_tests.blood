@@ -188,6 +188,36 @@ test "project grep substitutes pipe snapshots, respects ignores and can switch t
     }
 }
 
+test "project TODO search finds whole tags in text, including eligible hidden edits outside Git" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-project-todo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all(std.path.join(root, "nested/.git"))?
+        put(root, "nested/.git/private", "TODO metadata\n")?
+        put(root, ".gitignore", "ignored.txt\n")?
+        put(root, "ignored.txt", "NOTE ignored on disk\n")?
+        put(root, ".hidden.txt", "BUG hidden on disk\n")?
+        put(root, "text.txt", "TODO_LATER PREFIXTODO TODO世界 éTODO fixme\r\n\"XXX\" FIXME\r\nHACK\r\nTODO\r\n")?
+        let scope = Facts { launch: root.clone() }.resolve()?
+        assert scope.checkout().is_none() && !scope.explicit()
+        let req = Grep { scope, query: "", pattern: .Todo }
+        let overlays: Vec<Overlay> = [
+            Overlay { path: std.path.OsPath.from_str(std.path.join(root, ".hidden.txt")), text: "é (NOTE) live\n" },
+            Overlay { path: std.path.OsPath.from_str(std.path.join(root, "ignored.txt")), text: "TODO ignored in memory\n" },
+        ]
+        let hits = req.run(overlays)?
+        assert hits.len() == 4 && hits[0].relative.eq_bytes(".hidden.txt") && hits[0].modified
+        assert hits[0].text == "é (NOTE) live" && hits[0].column == 4
+        assert hits[1].relative.eq_bytes("text.txt") && hits[1].line == 1 && hits[1].column == 1
+        assert hits[2].text == "HACK" && hits[3].text == "TODO"
+        req.disk_only = true
+        let disk = req.run(overlays)?
+        assert disk.len() == 4 && disk[0].text == "BUG hidden on disk" && !disk[0].modified
+        assert std.sys.Fs.read_text(std.path.join(root, ".hidden.txt"))? == "BUG hidden on disk\n"
+    }
+}
+
 test "project filesystem fallback is explicit and bounded process rejects timeout and truncation" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("marrow-project-limits")?

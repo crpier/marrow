@@ -10,6 +10,7 @@ struct QuoteOrigin {
 }
 
 struct QuoteOverlay {
+    image: Option<u64> = .None,
     origin: QuoteOrigin,
     label: str,
     editor: marrow.editing.Editor,
@@ -33,7 +34,7 @@ fn Session.open_quote(mut s: Session, roam: marrow.roam.Client, now: u64) {
     let origin = QuoteOrigin { epoch: owner.epoch, pane: s.active.pane, draft: s.active.id,
         revision: draft.revision(), caret: editor.cursor() }
     let preview = marrow.editing.Editor.quote_preview(move text, marrow.roam.MAX_DRAFT_BYTES)
-    s.pi.quote = .Some(QuoteOverlay { origin, label: move label, editor: move preview })
+    s.pi.quote = .Some(QuoteOverlay { origin, image: editor.image_at(origin.caret), label: move label, editor: move preview })
     s.pi.quote_repeat_guard = true
     s.pi.quote_fresh = .None
     s.pi_fence()
@@ -75,6 +76,8 @@ fn Session.quote_input(mut s: Session, roam: marrow.roam.Client, event: terminal
                 else if box.visible.is_none() { box.problem = "Resize to review the quote, or Ctrl-c cancels" }
                 else { box.commit = true; s.pi_fence() }
             }
+        } else if box.image.is_some() {
+            if no_modifier(mods) && code == 'q' { s.pi_fence(); return }
         } else if box.visible.is_some() && !box.commit {
             if !box.editing && no_modifier(mods) && code == 'K' && box.editor.mode() == .Normal && box.editor.pending().is_empty() {
                 if kind == terminal.KEY_PRESS {
@@ -185,6 +188,15 @@ fn Session.paint_quote(mut s: Session, mut grid: terminal.Grid, body: marrow.lay
     status.trail = ""
     let caret: Option<marrow.view.ScreenCaret> = .None
     box.visible = .None
+    if box.image is .Some(id) && id < s.images.items.len() {
+        status.mode = "PI IMAGE"
+        status.path = "${box.label} · Esc closes"
+        terminal.clear_rect(mut grid, terminal.rect(body.x, body.y, body.width, body.height),
+            marrow.view.style(s.theme.overlay_foreground, s.theme.overlay_background))
+        s.images.items[id].paint(mut grid, body)
+        s.pi.quote = .Some(move box)
+        return .None
+    }
     if parent is .Some(at) {
         let want = std.num.max(5, body.height / 2)
         if marrow.view.inspection_box(body, at, want) is .Some(bounds) {

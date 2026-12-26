@@ -10,55 +10,67 @@ struct PasteConfirmation {
 struct TerminalUi {
     config: marrow.config.Config,
     launch_dir: str,
+    home: str = "",
     jobs: marrow.terminals.Terminals = marrow.terminals.Terminals.new(),
-    fulls: Vec<marrow.terminals.TerminalId> = [],
-    last_full: Option<marrow.terminals.TerminalId> = .None,
+    projects: ProjectShells = ProjectShells {},
     frame: marrow.layout.Area = marrow.layout.Area { width: 0, height: 0 },
     deadline: u64 = 0,
     confirm: Option<PasteConfirmation> = .None,
+    search: Option<TerminalSearchPrompt> = .None,
+    search_due: u64 = 0,
 }
 
 @derive(Copy, Eq)
 struct TerminalOwner {
     id: Option<marrow.terminals.TerminalId>,
     input: bool,
+    pane: Option<marrow.layout.PaneId> = .None,
 }
 
 fn TerminalUi.owner(t: TerminalUi) -> TerminalOwner {
-    TerminalOwner { id: t.jobs.focused(), input: t.jobs.mode() == .Some(.Input) }
+    TerminalOwner { id: t.jobs.focused(), input: t.jobs.mode() == .Some(.Input),
+        pane: if t.projects.focused is .Some(view) { .Some(view.pane) } else { .None } }
 }
 
-fn TerminalUi.show_document(mut t: TerminalUi) {
-    let _ = t.jobs.hide(.Full)
+fn TerminalUi.show_document(mut t: TerminalUi, target: Option<marrow.buffers.Id> = .None) {
+    if t.projects.focused is .Some(v) && t.jobs.focused() == .Some(v.job) {
+        t.projects.hide(v.pane, target)
+        t.projects.focused = .None
+        t.projects.prefix = 0
+    }
     let _ = t.jobs.focus(.None)
 }
 
-fn TerminalUi.show_last_full(mut t: TerminalUi) -> bool {
-    if t.last_full is .Some(id) { t.jobs.show(id) } else { false }
+fn Session.show_terminal_alternate(mut s: Session, mut t: TerminalUi, now: u64) -> bool {
+    let .Some(id) = t.projects.alternate(s.active.pane) else { return false }
+    if t.jobs.state(id).is_none() { return false }
+    s.show_project_shell(mut t, id, now)
+    true
 }
 
-fn TerminalUi.forget(mut t: TerminalUi, id: marrow.terminals.TerminalId) {
-    for i in 0u64..t.fulls.len() {
-        if t.fulls[i] == id { let _ = t.fulls.try_remove(i); break }
-    }
-    if t.last_full == .Some(id) {
-        t.last_full = if t.fulls.is_empty() { .None } else { .Some(t.fulls[t.fulls.len() - 1]) }
-    }
-}
-
-fn TerminalUi.cycle_full(mut t: TerminalUi, current: marrow.terminals.TerminalId, forward: bool) {
-    for i in 0u64..t.fulls.len() {
-        if t.fulls[i] != current { continue }
-        if (forward && i + 1 == t.fulls.len()) || (!forward && i == 0) {
-            t.show_document()
-        } else {
-            let id = t.fulls[if forward { i + 1 } else { i - 1 }]
-            if t.jobs.show(id) { t.last_full = .Some(id) }
-        }
-        return
-    }
-    // The bottom shell is not part of the top window's buffer cycle.
-    let _ = t.jobs.hide(.Bottom)
+// Append in-pane jobs to the tab's existing document cycle. A terminal's
+// parked visit is not changed until the user actually cycles to a document.
+fn Session.cycle_terminal_items(mut s: Session, mut t: TerminalUi, backward: bool, count: u64, now: u64) -> bool
+    needs { std.sys.Fs } {
+    let tab = s.workspace.active_tab()
+    let jobs = t.projects.tab_jobs(tab)
+    if jobs.is_empty() { return false }
+    let visits = s.workspace.cycle_visits()
+    let docs = [visit.item for visit in visits if !s.covered_placeholder(t.projects, tab, visit.item)]
+    let at = if t.projects.focused is .Some(v) {
+        for i in 0..jobs.len() { if jobs[i] == v.job { break docs.len() + i } } else { return false }
+    } else { for i in 0..docs.len() { if docs[i] == s.active.id { break i } } else { return false } }
+    let n = docs.len() + jobs.len()
+    let next = if backward { (at + n - count % n) % n } else { (at + count % n) % n }
+    if next == at { return true }
+    if next < docs.len() {
+        let from = for i in 0..visits.len() { if visits[i].item == s.active.id { break i } } else { return false }
+        let to = for i in 0..visits.len() { if visits[i].item == docs[next] { break i } } else { return false }
+        t.show_document(.Some(docs[next]))
+        let offset = (to + visits.len() - from) % visits.len()
+        if offset != 0 { s.window_command(.CycleItem { backward: false, count: offset }, document_body(t), now) }
+    } else { s.show_project_shell(mut t, jobs[next - docs.len()], now) }
+    true
 }
 
 fn alternate_key(code: u32, mods: u8) -> bool {
@@ -82,12 +94,17 @@ fn Session.tick(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { pty
     }
     if t.deadline != 0 && now >= t.deadline {
         let before = t.owner()
-        let turn = t.jobs.pump(now)
+        let bottom = t.jobs.bottom()
+        let panes = s.project_shell_views(t, document_body(t)).map(|v| v.job)
+        let turn = t.jobs.pump(now, panes.view_of())
         t.deadline = turn.deadline
         if before.id != t.jobs.focused() && before.id.is_some() {
             // A prompt opened from terminal inspection never becomes a
             // document command when that terminal exits in the background.
+            s.cancel_close(now)
             s.close_command()
+            t.cancel_terminal_search()
+            s.picker.draining = true
         }
         if t.confirm is .Some(pending) &&
             (t.jobs.focused() != .Some(pending.id) || t.jobs.mode() != .Some(.Input)) {
@@ -95,19 +112,23 @@ fn Session.tick(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { pty
             redraw = true
         }
         for notice in turn.notices {
-            match notice {
-                .ClosedCleanly(id) | .TransportFailed(id, _) => t.forget(id),
-                .Failed(_, _) => {},
+            let id = match notice { .ClosedCleanly(job) | .Exited(job) | .TransportFailed(job, _) | .Failed(job, _) => job }
+            if notice is .ClosedCleanly(_) | .TransportFailed(_, _) { t.projects.forget(id) }
+            // Background pane jobs never replace the active document feedback.
+            // Retained output and status are visible on the next visit.
+            if bottom == .Some(id) || before.id == .Some(id) {
+                s.notify(notice.message(), now)
+                redraw = true
             }
-            s.notify(notice.message(), now)
-            redraw = true
         }
+        t.sync_project(mut s)
         redraw = redraw || turn.redraw
     }
+    if s.tick_terminal_search(mut t, now) { redraw = true }
     // Open/save succeeded independently of undo persistence. Keep the
     // warning pending while a prompt or confirmation owns the feedback.
-    if s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() && t.confirm.is_none()
-        && s.refactor.phase.is_none() && !s.picker.active() {
+    if s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() && s.close_ui.review.is_none() && !s.compare.active() && t.confirm.is_none()
+        && t.search.is_none() && s.refactor.phase.is_none() && !s.picker.active() {
         if move s.buffers.take_history_warning() is .Some(warning) {
             s.notify(warning.message(), now)
             redraw = true
@@ -116,84 +137,129 @@ fn Session.tick(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { pty
     redraw
 }
 
-fn Session.open_terminal(mut s: Session, mut t: TerminalUi, now: u64)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
-{
-    let body = marrow.view.body_area(t.frame)
-    let layout = terminal_geometry(t.frame, t.jobs.visible(.Bottom).is_some(), TOP_PANE)
-    let area = pane_area(layout, TOP_PANE) ?? body
-    if area.width == 0 || area.height == 0 { s.notify("No room for a terminal", now); return }
-    let id = try {
-        t.jobs.open_shell(t.config, t.launch_dir, t.launch_dir,
-            grid_size(area), .Full)?
-    } catch { e => { s.notify(e.message(), now); return } }
-    t.fulls.push(id)
-    t.last_full = .Some(id)
-    t.deadline = now
-}
-
-fn Session.toggle_bottom(mut s: Session, mut t: TerminalUi, now: u64)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
-{
-    if t.jobs.hide(.Bottom) { return }
-    let layout = terminal_geometry(t.frame, true, TOP_PANE)
-    let .Some(area) = pane_area(layout, BOTTOM_PANE) else {
-        s.notify("No room for the bottom terminal", now)
+fn Session.toggle_bottom(mut s: Session, mut t: TerminalUi, now: u64) {
+    if t.jobs.hide_bottom() { return }
+    if pane_area(terminal_geometry(t.frame, true, TOP_PANE), BOTTOM_PANE).is_none() {
+        s.recall_notice("No room for the bottom terminal", now)
         return
     }
-    try {
-        let _ = t.jobs.toggle_bottom(t.config, t.launch_dir, grid_size(area))?
-        t.deadline = now
-    } catch { e => s.notify(e.message(), now) }
+    if t.jobs.bottom() is .Some(id) { s.show_project_shell(mut t, id, now) }
+    else { s.begin_project_shell(mut t, now, .BottomShell) }
 }
 
-// :term is always a new shell in the top window; shell text is never an Ex argument.
+// Shell text is never an Ex argument.
 fn Session.submit_terminal(mut s: Session, mut t: TerminalUi, name: str, arg: str, now: u64) -> Option<bool>
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
-{
+    needs { std.sys.Fs } {
     if name == "term" || name == "terminal" {
         if !arg.is_empty() {
-            s.notify(":term takes no arguments; set shell in config.toml", now)
+            s.recall_notice(":term takes no arguments; set shell in config.toml", now)
             return .Some(false)
         }
-        s.open_terminal(mut t, now)
+        s.begin_project_shell(mut t, now, .Shell)
         return .Some(true)
     }
+    if arg.is_empty() && name is "bn" | "bnext" | "bp" | "bprevious" &&
+        (t.projects.focused.is_some() || t.jobs.focused().is_none() && !s.read_only() && !s.pi_tab()) &&
+        s.cycle_terminal_items(mut t, name is "bp" | "bprevious", 1, now) { return .Some(true) }
     let .Some(id) = t.jobs.focused() else { return .None }
+    let .Some(kind) = t.jobs.kind(id) else { return .None }
+    let in_pane = kind != .BottomShell
+    if in_pane && move marrow.windows.parse_command(if arg.is_empty() { name.clone() } else { "$name $arg" }) is .Some(command) &&
+        command is .Close | .CloseTab | .NewTab(_) | .Quit { all: false, .. } {
+        s.ex_window(command, document_body(t), now, false)
+        return .Some(true)
+    }
     match name {
         "" => {},
         "qa" | "qall" | "q" | "quit" | "qa!" | "qall!" | "q!" | "quit!" | "wa" | "wall" => return .None,
         "hide" if arg.is_empty() => {
-            let _ = t.jobs.hide(if t.jobs.visible(.Bottom) == .Some(id) { .Bottom } else { .Full })
+            if in_pane { t.show_document() }
+            else { let _ = t.jobs.hide_bottom() }
+        },
+        "restart" if arg.is_empty() => {
+            if !(t.jobs.state(id) is .Some(.Failed(_))) {
+                s.recall_notice(if t.jobs.state(id) == .Some(.Exited) { "LazyGit exited cleanly · Space lg starts a new job" }
+                    else { "Terminal is still running; :restart requires a failed job" }, now)
+                return .Some(false)
+            }
+            s.begin_project_shell(mut t, now, kind, .Some(id))
         },
         "stop" | "bd" | "bdelete" | "bd!" | "bdelete!" if arg.is_empty() => {
-            let _ = t.jobs.close(id)
-            t.forget(id)
-            s.notify("Terminal closed", now)
+            if in_pane && name != "stop" && t.projects.close_in_tab(id, s.workspace) {
+                t.sync_project(mut s)
+                s.recall_notice("Terminal closed in this tab", now)
+                return .Some(true)
+            }
+            t.retire_job(id)
+            if in_pane && name == "stop" && s.show_terminal_alternate(mut t, now) { return .Some(true) }
+            s.recall_notice("Terminal closed", now)
         },
         "bn" | "bnext" | "bp" | "bprevious" if arg.is_empty() => {
-            t.cycle_full(id, name == "bn" || name == "bnext")
+            // The bottom shell is independent of the tab's item cycle.
+            if in_pane { t.show_document() } else { let _ = t.jobs.hide_bottom() }
         },
         "e" | "edit" if !arg.is_empty() => {
             if !s.open(arg, now) { return .Some(false) }
-            t.show_document()
+            t.show_document(.Some(s.active.id))
         },
         "enew" if arg.is_empty() => {
             if !s.open("", now) { return .Some(false) }
-            t.show_document()
+            t.show_document(.Some(s.active.id))
         },
         "w" | "write" | "wq" | "e" | "edit" | "e!" | "edit!" => {
-            s.notify("Terminal buffers are read-only", now)
+            s.recall_notice("Terminal buffers are read-only", now)
             return .Some(false)
         },
-        _ => { s.notify("Unknown terminal command", now); return .Some(false) },
+        _ => { s.recall_notice("Unknown terminal command", now); return .Some(false) },
     }
     .Some(true)
 }
 
-fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, event: terminal.Event, input: [u8], now: u64)
+fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, event: terminal.Event, input: [u8], now: u64,
+    previous: Option<BackwardWatch> = .None)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
+    if s.images.origin.is_some() {
+        if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+            if cancel_key(code, mods) {
+                s.images.origin = .None
+                s.images.queued = .None
+                s.pi_fence()
+                s.notify("Image attachment canceled", now)
+            } else { s.notify("Wait for the image attachment or press Escape", now) }
+        }
+        return
+    }
+    if t.projects.pending.is_some() {
+        if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
+            s.cancel_project_shell(mut t, now)
+        }
+        return
+    }
+    if t.search.is_some() { s.terminal_search_input(mut t, event, input, now); return }
+    if s.spell_input(t, event, now) { return }
+    if s.compare.guard_repeat(event) { return }
+    if s.compare.active() || s.compare.draining { s.compare_input(t, event, now); return }
+    if s.history.is_some() { s.history_input(t, event, now); return }
+    if s.close_input(t, event, input, now) { return }
+    if event is .Key { code, kind, .. } && s.consumed_suffix == .Some(code) {
+        if kind == terminal.KEY_REPEAT { return }
+        if kind == terminal.KEY_PRESS { s.consumed_suffix = .None }
+    }
+    if s.substitute_pending() {
+        // A submitted draft owns the input until checked or canceled. Do
+        // not let a queued choice, paste, or global shortcut pass through.
+        if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
+            s.close_command()
+            s.navigation.fence = true
+        }
+        return
+    }
+    if s.picker.keymaps_active() {
+        s.keymap_event(event, input, marrow.view.body_area(t.frame), now)
+        return
+    }
+    if s.selection_search_input(event) { return }
     if s.explorer_review_input(t, event, now) { return }
     if s.inbox.report.is_some() { s.review_report_input(event); return }
     if s.pi.quote.is_some() { s.quote_input(roam, event, input, now); return }
@@ -242,16 +308,17 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
     // paste and global shortcuts. Only the editor can end it.
     if s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().discarding_insert_body() {
         if event is .Key { code, mods, .. } && cancel_key(code, mods) {
-            s.document_input(.Cancel, now)
+            s.document_input(if code == terminal.KEY_ESCAPE { .Escape } else { .Cancel }, now)
         }
         return
     }
     // An explicit index transaction pins the saved buffer through publication.
     // Do not admit edits, reloads or pane switches behind an in-flight write.
     if s.git.writing || s.diff_pending_input(event, now) { return }
-    if t.jobs.focused().is_none() && s.diff_list_input(event, document_body(t), t.launch_dir, now) { return }
+    if s.diff.hunk.is_some() && s.hunk_input(event) { return }
+    if t.jobs.focused().is_none() && s.diff_list_input(event, input, document_body(t), t.launch_dir, now) { return }
     if s.refactor_input(event, input, now) { return }
-    if s.git.preview.is_some() && s.git_preview_input(event) { return }
+    if s.git.preview.is_some() && s.git_preview_input(event, now, t.launch_dir) { return }
     if s.lsp.inspection.is_some() && s.inspection_input(event) { return }
     if s.navigation.list.is_some() {
         if event is .Key { code, mods, .. } { s.jump_list_key(code, mods, document_body(t).height) }
@@ -260,10 +327,11 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
     if s.pi.chord != .Idle || s.picker.prefix != 0 || s.window_keys.pending() || s.item_prefix != 0 || s.lsp.prefix {
         // A pending chord owns the suffix even if it's a terminal shortcut.
         // Paste cannot supply the suffix.
-        if event is .Key { code, mods, kind, .. } { s.key(mut t, mut roam, code, mods, kind, now) }
+        if event is .Key { code, mods, kind, .. } { s.key(mut t, mut roam, code, mods, kind, now, previous) }
         return
     }
     if s.picker.active() {
+        if s.help_chord(t, event, now) { return }
         if s.pi_picker_event(mut t, mut roam, event, now) { return }
         s.picker_event(event, input, document_body(t), now)
         return
@@ -276,13 +344,32 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
         s.confirm_terminal_paste(mut t, event, now)
         return
     }
+    if s.command.is_none() && t.projects.prefix != 0 && s.project_shell_key(mut t, event, now) { return }
+    if t.jobs.focused().is_none() && s.command.is_none() && s.review.is_none() && s.search.prompt.is_none() &&
+        s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().awaiting_structural_suffix() {
+        // A structural chord owns one pressed suffix. Paste and key repeats
+        // cannot complete it or fall through to a workspace shortcut.
+        if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS {
+            s.consumed_suffix = .Some(code)
+            if document_key(code, mods, buffer.editor().mode()) is .Some(key) {
+                s.document_input(key, now)
+            } else { s.buffers.cancel_pending(s.active.id) }
+            s.track_prefix(t, now)
+        }
+        return
+    }
+    if s.review.is_none() && s.help_chord(t, event, now) { return }
     if s.command.is_none() && s.review.is_none() && s.search.prompt.is_none() {
         if t.jobs.focused().is_some() {
-            if t.jobs.mode() == .Some(.Normal) &&
+            if t.jobs.can_open_keymaps() &&
                 event is .Key { code, mods, kind, .. } && alternate_key(code, mods) {
-                if kind == terminal.KEY_PRESS { t.show_document() }
+                if kind == terminal.KEY_PRESS {
+                    s.hit(.Terminal, (if code == '6' { marrow.usage.CTRL_SIX } else { marrow.usage.CTRL_CARET }).to_u64(), 'n')
+                    if t.projects.focused.is_none() || !s.show_terminal_alternate(mut t, now) { t.show_document() }
+                }
                 return
             }
+            if s.project_shell_key(mut t, event, now) { return }
             if event is .Paste { span } {
                 if t.jobs.mode() != .Some(.Input) || s.check_terminal_paste(mut t, input, span, now) { return }
             }
@@ -293,7 +380,7 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
             buffer.editor().pending().is_empty() && s.route_terminal(mut t, event, input, now) { return }
     }
     match event {
-        .Key { code, mods, kind, .. } => s.key(mut t, mut roam, code, mods, kind, now),
+        .Key { code, mods, kind, .. } => s.key(mut t, mut roam, code, mods, kind, now, previous),
         .Paste { span } => {
             let start = span.off.to_u64()
             let end = start + span.len.to_u64()
@@ -304,15 +391,45 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
 }
 
 fn Session.route_terminal(mut s: Session, mut t: TerminalUi, event: terminal.Event, input: [u8], now: u64) -> bool
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+    needs { std.sys.Fs }
 {
     let route = try { t.jobs.handle(event, input)? } catch {
-        std.sys.IoError { kind, .. } => { s.notify("Terminal input: ${kind.message()}", now); return true },
+        std.sys.IoError { kind, .. } => { s.recall_notice("Terminal input: ${kind.message()}", now); return true },
     }
+    if t.jobs.binding() is .Some(binding) { s.usage.delta.add(binding) }
     match route {
         .ToggleBottom => s.toggle_bottom(mut t, now),
-        .GuardedQuit => s.quit_clean(now),
+        .GuardedQuit => s.request_close(.Session, false, now),
+        .Focus(direction) => {
+            let pane = s.active.pane
+            s.window_command(.Focus { direction, count: 1 }, document_body(t), now, t.jobs.focus_caret())
+            if s.active.pane != pane || s.workspace.quickfix().focused { s.navigation.fence = true }
+        },
+        .CycleTab(backward) => s.window_command(.CycleTab { backward, number: .None }, document_body(t), now),
+        .LazyGit => {
+            s.consumed_suffix = .Some('g')
+            s.hit(.Terminal, marrow.usage.chord(" lg"), 'n')
+            s.begin_project_shell(mut t, now, .LazyGit)
+        },
         .Redraw | .Handled => {},
+        .Cancelled => { t.search_due = 0; s.navigation.fence = true },
+        .Rejected(issue) => {
+            s.notify(issue.message(), now)
+            if issue is .Lost | .ReadOnly { s.navigation.fence = true }
+        },
+        .SearchPrompt(backward, count) => {
+            if t.jobs.focused() is .Some(id) {
+                t.search = .Some(TerminalSearchPrompt { id, backward, count,
+                    input: marrow.prompt.Prompt.new(if backward { .Backward } else { .Forward }, "") })
+            }
+        },
+        .SearchStarted => t.search_due = now,
+        .Yank => {
+            match move t.jobs.take_yank() {
+                .Ok((slot, value)) => s.buffers.yank_external(slot, move value),
+                .Err(issue) => s.notify(issue.message(), now),
+            }
+        },
         .Pass => {
             if t.jobs.focused().is_none() { return false }
             if event is .Key { code: ':', kind, .. } && kind == terminal.KEY_PRESS {
@@ -331,18 +448,18 @@ fn Session.check_terminal_paste(mut s: Session, mut t: TerminalUi, input: [u8], 
     let len = span.len.to_u64()
     if len == 0 { return true }
     if len > TERMINAL_PASTE_BYTES || first + len > input.len() {
-        s.notify("Terminal paste limited to 64 KiB", now)
+        s.recall_notice("Terminal paste limited to 64 KiB", now)
         return true
     }
     let bytes = input[first..first + len]
     let text = try { std.bytes.to_str(bytes)? } catch {
-        std.Malformed { .. } => { s.notify("Paste is not UTF-8", now); return true },
+        std.Malformed { .. } => { s.recall_notice("Paste is not UTF-8", now); return true },
     }
     let multiline = false
     for ch in text.chars() {
         if ch == '\r' || ch == '\n' { multiline = true }
         else if ch != '\t' && terminal.is_term_hazard(ch) {
-            s.notify("Terminal paste contains control characters", now)
+            s.recall_notice("Terminal paste contains control characters", now)
             return true
         }
     }
@@ -354,7 +471,7 @@ fn Session.check_terminal_paste(mut s: Session, mut t: TerminalUi, input: [u8], 
 }
 
 fn Session.confirm_terminal_paste(mut s: Session, mut t: TerminalUi, event: terminal.Event, now: u64)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys }
+    needs { std.sys.Fs }
 {
     let .Key { code, mods, kind, .. } = event else { return }
     if kind != terminal.KEY_PRESS { return }
@@ -362,10 +479,10 @@ fn Session.confirm_terminal_paste(mut s: Session, mut t: TerminalUi, event: term
     if !accepts && !cancel_key(code, mods) { return }
     let pending = t.confirm.take()
     if move pending is .Some(paste) {
-        if !accepts { s.notify("Terminal paste canceled", now); return }
+        if !accepts { s.recall_notice("Terminal paste canceled", now); return }
         if t.jobs.focused() != .Some(paste.id) || t.jobs.mode() != .Some(.Input) ||
             t.jobs.state(paste.id) != .Some(.Running) {
-            s.notify("Terminal no longer accepts paste", now)
+            s.recall_notice("Terminal no longer accepts paste", now)
             return
         }
         let bytes = paste.bytes.view_of()

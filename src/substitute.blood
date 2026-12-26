@@ -144,8 +144,11 @@ pub struct SubstitutePlan {
 
 /// Parse and plan `:s`, `:%s`, or `:'<,'>s`. Pass the Visual anchor only for an active
 /// selection. Cursor and anchor select whole rows. RepeatSearch supplies an empty pattern.
-pub fn preview_substitute(text: str, revision: u64, command: str, cursor: u64,
-    visual_anchor: Option<u64>, repeat: RepeatSearch) -> SubstitutePlan fails { SearchError } {
+pub fn scan_substitute(text: str, revision: u64, command: str, cursor: u64,
+    visual_anchor: Option<u64>, repeat: RepeatSearch, canceled: () -> bool)
+    -> SubstitutePlan fails { SearchError }
+{
+    if canceled() { fail SearchError { message: "Substitute scan superseded" } }
     if text.len() > MAX_DOCUMENT_BYTES {
         fail SearchError { message: "Substitute limited to 16 MiB documents" }
     }
@@ -183,6 +186,7 @@ pub fn preview_substitute(text: str, revision: u64, command: str, cursor: u64,
         let line: view str = text[base..row.end]
         let at = 0u64
         while at <= line.len() {
+            if canceled() { fail SearchError { message: "Substitute scan superseded" } }
             let .Some(hit) = pattern.find(line, at)? else { break }
             if candidates.len() >= MAX_REPLACEMENTS {
                 fail SearchError { message: "Substitute limited to 4096 matches; narrow the range or pattern" }
@@ -206,6 +210,11 @@ pub fn preview_substitute(text: str, revision: u64, command: str, cursor: u64,
 
 pub fn SubstitutePlan.matched(plan: SubstitutePlan) -> u64 { plan.candidates.len() }
 
+pub fn SubstitutePlan.has_changes(plan: SubstitutePlan) -> bool {
+    for candidate in plan.candidates { if candidate.changed { return true } }
+    false
+}
+
 /// Temporary render output; painted ranges use coordinates in `text`, not the source.
 /// Deletions can produce zero-width highlights. Unchanged matches are never highlighted.
 pub struct SubstituteProjection { pub text: str, pub highlights: Vec<Span> }
@@ -214,7 +223,7 @@ pub fn SubstitutePlan.project(plan: SubstitutePlan, text: str, revision: u64)
     -> SubstituteProjection fails { SearchError } {
     same_revision(plan.revision, revision)?
     let projected = std.text.Builder.with_capacity(text.len())
-    let highlights: Vec<Span> = []
+    let highlights: Vec<Span> = Vec.with_capacity(plan.matched())
     let at = 0u64
     for candidate in plan.candidates {
         let span = candidate.edit.span

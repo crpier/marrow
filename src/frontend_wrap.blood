@@ -14,18 +14,21 @@ struct DisplayPane { input: marrow.editing.DisplayInput, height: u64 }
 fn Session.display_pane(s: Session, t: TerminalUi) -> Option<DisplayPane> {
     let buffer = s.buffers.get(s.active.id)?
     if !document_wrap(s.workspace.wrap_setting(), buffer, s.active_diff().is_some()) { return .None }
-    let area = pane_area(s.workspace.geometry(document_body(t)), s.active.pane)?
-    if area.width == 0 || area.height == 0 { return .None }
+    let area = s.document_area(t)?
+    .Some(s.wrapped_pane(buffer, area))
+}
+
+fn Session.wrapped_pane(s: Session, buffer: marrow.buffers.Buffer, area: marrow.layout.Area) -> DisplayPane {
     let gutter = marrow.view.document_gutter(buffer.editor().source().line_count(), area.width)
     let space = marrow.display_rows.Space { width: area.width - gutter, method: s.width_method, flow: document_flow(buffer) }
-    .Some(DisplayPane { height: area.height, input: marrow.editing.DisplayInput { space, hint: s.active.viewport.wrap_hint(space) } })
+    DisplayPane { height: area.height, input: marrow.editing.DisplayInput { space, hint: s.active.viewport.wrap_hint(space) } }
 }
 
 fn Session.set_document_wrap(mut s: Session, prefix: u8, now: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    if buffer.explorer() { s.notify("Explorer filenames do not soft wrap", now); return }
+    if buffer.explorer() { s.recall_notice("Explorer filenames do not soft wrap", now); return }
     if buffer.staged_comparison() || s.active_diff().is_some() {
-        s.notify("Soft wrap is unavailable in a comparison", now)
+        s.recall_notice("Soft wrap is unavailable in a comparison", now)
         return
     }
     let enabled = match prefix {
@@ -35,31 +38,4 @@ fn Session.set_document_wrap(mut s: Session, prefix: u8, now: u64) {
     s.workspace.set_wrap(enabled)
     s.active.viewport.set_top_line(s.active.viewport.top_line())
     s.park_document()
-}
-
-fn Session.wrap_navigation_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, pending: str, now: u64) -> bool {
-    let screen = no_modifier(mods) && (code is 'H' | 'M' | 'L')
-    let page = mods == terminal.MOD_CTRL && (code is 'd' | 'u' | 'f' | 'b')
-    if !screen && !page { return false }
-    let .Some(count) = modal_count(pending) else { return false }
-    let .Some(pane) = s.display_pane(t) else { return false }
-    if count > 10_000 { s.buffers.cancel_pending(s.active.id); s.notify(marrow.windows.Error.CountLimit.message(), now); return true }
-    let height = pane.height
-    if screen {
-        let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
-        let editor = buffer.editor()
-        let at = s.active.viewport.wrapped_screen_target(editor.source(), editor.cursor(), pane.input.space, height, code, count, .Some(editor.verbatim()))
-        s.buffers.display_jump(s.active.id, at)
-    } else {
-        let distance = if code is 'd' | 'u' { s.workspace.wrap_half_page(height, optional_count(pending)) }
-            else {
-                let size = if height >= 5 { height - 2 } else if height == 4 { 3u64 } else { height }
-                std.num.min(10_000, size * count)
-            }
-        s.buffers.display_page(s.active.id, pane.input, code is 'd' | 'f', distance)
-    }
-    s.search.view_state.forget_landing()
-    s.navigation.jumps.end_run(s.active.pane)
-    s.park_document()
-    true
 }

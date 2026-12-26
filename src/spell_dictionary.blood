@@ -1,0 +1,123 @@
+namespace marrow.spell
+
+priv const LEAF: str = "words.txt"
+priv const LOCK: str = "words.lock"
+priv const DICTIONARY_LIMIT: u64 = 128 * 1024
+
+@derive(Copy)
+enum DictionaryError { Invalid, Full, Unsafe, Busy, Unavailable }
+
+fn DictionaryError.message(e: DictionaryError) -> str {
+    match e {
+        .Invalid => "Marrow dictionary is invalid; existing words were kept",
+        .Full => "Marrow dictionary exceeds 128 KiB",
+        .Unsafe => "Cannot use Marrow dictionary: unsafe, changed, or not writable",
+        .Busy => "Marrow dictionary is busy; retry zg",
+        .Unavailable => "No private Marrow state directory for zg",
+    }
+}
+
+priv struct WordFile { stamp: Option<std.sys.Stat> = .None, text: str = "" }
+
+priv fn read_words(dir: std.os.DirFd) -> WordFile
+    needs { std.sys.Fs, std.os.Libc } fails { DictionaryError, std.os.Errno, std.sys.IoError, marrow.workspace.Error }
+{
+    let .Some(before) = marrow.files.at_stat(dir, LEAF)? else { return WordFile {} }
+    marrow.workspace.require_private(before)?
+    if before.len > DICTIONARY_LIMIT { fail DictionaryError.Full }
+    let fd = dir.open_at_bytes(LEAF, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+    defer std.os.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != before { fail DictionaryError.Unsafe }
+    let remaining = DICTIONARY_LIMIT
+    let .Some(data) = move marrow.files.read_budget(fd, before.len, mut remaining)? else { fail DictionaryError.Unsafe }
+    if std.sys.Fs.stat_fd(fd)? != before || marrow.files.at_stat(dir, LEAF)? != .Some(before) { fail DictionaryError.Unsafe }
+    let text = try { data.into_str()? } catch { std.Malformed { .. } => fail DictionaryError.Invalid }
+    if !text.is_empty() {
+        if !text.ends_with("\n") { fail DictionaryError.Invalid }
+        let body = text[0..text.len() - 1].clone()
+        for word in body.split("\n") {
+            if !valid_word(word) { fail DictionaryError.Invalid }
+        }
+    }
+    WordFile { stamp: .Some(before), text: move text }
+}
+
+fn personal_words(state: str) -> Set<str> needs { std.sys.Fs, std.os.Libc } fails { DictionaryError } {
+    let words: Set<str> = Set.new()
+    if state.is_empty() { return move words }
+    try {
+        if move marrow.workspace.open_state_child(state, "spell", false)? is .Some(dir) {
+            defer std.os.DirFd.close_quiet(move dir)
+            let data = read_words(dir)?
+            if !data.text.is_empty() {
+                let body = data.text[0..data.text.len() - 1].clone()
+                for word in body.split("\n") { let _ = words.insert(normalized(word)) }
+            }
+        }
+    } catch {
+        DictionaryError.Invalid => fail DictionaryError.Invalid,
+        DictionaryError.Full => fail DictionaryError.Full,
+        _ => fail DictionaryError.Unsafe,
+    }
+    move words
+}
+
+priv fn lock_words(dir: std.os.DirFd) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { DictionaryError, std.os.Errno, std.sys.IoError, marrow.workspace.Error }
+{
+    let deadline = std.sys.Clock.now() + 500_000_000
+    loop {
+        try { return marrow.workspace.lock_snapshot(dir, LOCK)? } catch {
+            std.os.Errno { code } if code == std.os.EAGAIN => {
+                if std.sys.Clock.now() >= deadline { fail DictionaryError.Busy }
+                std.sys.Clock.sleep(std.time.nanos(10_000_000))
+            },
+            _ => ?,
+        }
+    }
+}
+
+fn add_word(state: str, word: str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { DictionaryError } {
+    if state.is_empty() { fail .Unavailable }
+    if !valid_word(word) { fail .Invalid }
+    try {
+        let .Some(dir) = move marrow.workspace.open_state_child(state, "spell", true)? else { fail DictionaryError.Unsafe }
+        defer std.os.DirFd.close_quiet(move dir)
+        let identity = marrow.files.dir_id(dir)? ?? fail DictionaryError.Unsafe
+        let lock = lock_words(dir)?
+        defer std.os.close_quiet(move lock)
+        let original = read_words(dir)?
+        for have in original.text.split("\n") { if normalized(have) == word { return } }
+        if original.text.len() + word.len() + 1 > DICTIONARY_LIMIT { fail DictionaryError.Full }
+        let (temp, fd) = marrow.files.stage_in(dir, LEAF, "spell")?
+        defer std.os.close_quiet(move fd)
+        defer marrow.workspace.clean_stage(dir, temp, fd)
+        std.sys.Fs.write_all(fd, original.text)?
+        std.sys.Fs.write_all(fd, word)?
+        std.sys.Fs.write_all(fd, "\n")?
+        std.os.sync(fd)?
+        let staged = std.sys.Fs.stat_fd(fd)?
+        marrow.workspace.require_private(staged)?
+        let .Some(named) = move marrow.workspace.open_state_child(state, "spell", false)? else { fail DictionaryError.Unsafe }
+        defer std.os.DirFd.close_quiet(move named)
+        let live_lock = std.sys.Fs.stat_fd(lock)?
+        marrow.workspace.require_private(live_lock)?
+        if marrow.files.dir_id(named)? != .Some(identity) || marrow.files.at_stat(dir, LOCK)? != .Some(live_lock) ||
+            marrow.files.at_stat(dir, temp)? != .Some(staged) || marrow.files.at_stat(dir, LEAF)? != original.stamp {
+            fail DictionaryError.Unsafe
+        }
+        if original.stamp.is_none() {
+            dir.link_at_bytes(temp, dir, LEAF, 0)?
+            dir.unlink_at(temp, 0)?
+        } else {
+            // Cooperating sessions merge while holding the same named lock.
+            dir.rename_at_bytes(temp, dir, LEAF)?
+        }
+        dir.sync()?
+    } catch {
+        DictionaryError.Invalid => fail DictionaryError.Invalid,
+        DictionaryError.Full => fail DictionaryError.Full,
+        DictionaryError.Busy => fail DictionaryError.Busy,
+        _ => fail DictionaryError.Unsafe,
+    }
+}

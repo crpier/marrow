@@ -4,6 +4,8 @@ const MARKDOWN_SETTLE_NS: u64 = 120_000_000
 const MARKDOWN_POLL_NS: u64 = 8_000_000
 
 struct MarkdownReader {
+    git_version: Option<u64> = .None,
+    signs: Vec<Option<marrow.git.Sign>> = [],
     reader: marrow.buffers.Id,
     source: marrow.buffers.Id,
     path: str,
@@ -11,6 +13,7 @@ struct MarkdownReader {
     seen: u64,
     refresh_at: u64 = 0,
     metadata: marrow.markdown.ReaderMetadata,
+    pictures: ReaderPictures = ReaderPictures {},
 }
 
 @derive(Copy)
@@ -39,6 +42,7 @@ struct MarkdownWatch { source: MarkdownSource, at: u64 }
 struct MarkdownPick { origin: marrow.picker_ui.Origin, ticket: marrow.picker.Ticket }
 
 struct MarkdownUi {
+    graphics: Graphics = Graphics {},
     readers: Vec<MarkdownReader> = [],
     pending: Option<MarkdownIntent> = .None,
     outline: Option<MarkdownOutline> = .None,
@@ -81,7 +85,7 @@ fn Session.reader_status(s: Session, id: marrow.buffers.Id) -> str {
 fn Session.cancel_markdown(mut s: Session, now: u64) {
     if s.markdown.pending.is_some() {
         s.markdown.pending = .None
-        s.notify("Markdown operation canceled", now)
+        s.recall_notice("Markdown operation canceled", now)
     }
 }
 
@@ -121,7 +125,7 @@ fn Session.toggle_markdown(mut s: Session, now: u64) needs { std.sys.Fs } {
             }
             let path = s.markdown.readers[i].path.clone()
             let .Some(reopened) = open_saved(mut s.buffers, s.navigation, path) else {
-                s.notify("Markdown source is no longer available as a regular file", now)
+                s.recall_notice("Markdown source is no longer available as a regular file", now)
                 return
             }
             source = reopened
@@ -133,7 +137,7 @@ fn Session.toggle_markdown(mut s: Session, now: u64) needs { std.sys.Fs } {
     }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     if !buffer.markdown_source() || s.active_diff().is_some() {
-        s.notify("Render requires a Markdown source", now)
+        s.recall_notice("Render requires a Markdown source", now)
         return
     }
     if s.markdown.by_source(s.active.id) is .Some(i) && s.markdown.readers[i].revision == buffer.revision() {
@@ -178,12 +182,23 @@ fn Session.visit_reader(mut s: Session, i: u64) {
 }
 
 fn Session.heading_key(mut s: Session, prefix: u8, code: u32, count: u64, now: u64) -> bool {
+    if prefix is '[' | ']' && code is 'i' | 'v' && s.markdown.by_reader(s.active.id) is .Some(i) {
+        if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now); return true }
+        let direction: marrow.markdown.Direction = if prefix == '[' { .Backward } else { .Forward }
+        let kind: marrow.markdown.MediaKind = if code == 'i' { .Image } else { .Video }
+        let target = s.markdown.readers[i].metadata.media_jump(s.document_cursor(), direction, count, kind)
+        s.hit_document(marrow.usage.append(prefix.to_u64(), code.to_u8()))
+        if target.is_some() { s.land_heading(target, now) }
+        else { s.recall_notice(if code == 'i' { "No further image" } else { "No further video" }, now) }
+        return true
+    }
     if !(prefix is '[' | ']') || !(code == prefix.to_u32() || (code >= '1' && code <= '6')) { return false }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
     if !buffer.markdown_reader() && (!buffer.markdown_source() || s.active_diff().is_some()) { return false }
     let motion = HeadingMotion { direction: if prefix == '[' { .Backward } else { .Forward }, count,
         level: if code == prefix.to_u32() { .None } else { .Some((code - '0').to_u8()) } }
     if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now); return true }
+    s.hit_document(marrow.usage.append(prefix.to_u64(), code.to_u8()))
     let space: marrow.markdown.Space = if buffer.markdown_reader() { .Rendered } else { .Source }
     if s.current_headings(space) is .Some(headings) {
         let at = buffer.editor().cursor()
@@ -217,20 +232,23 @@ fn Session.land_heading(mut s: Session, target: Option<u64>, now: u64) {
         let origin = s.here()
         s.land_navigation(marrow.windows.Visit { item: s.active.id, position: marrow.windows.Position { cursor: at } })
         s.record_jump(origin)
-    } else { s.notify("No further Markdown heading", now) }
+    } else { s.recall_notice("No further Markdown heading", now) }
 }
 
 fn Session.markdown_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, now: u64) -> bool
     needs { std.sys.Fs }
 {
     if !no_modifier(mods) { return false }
+    if code == terminal.KEY_ENTER && pending.is_empty() && s.markdown_active() {
+        return s.toggle_video(kind, now)
+    }
     let toggle = code == 'm' && pending == "g"
     let inspect = code == 'K' && pending.is_empty()
     if !toggle && (!inspect || !s.markdown_active()) { return false }
     if kind == terminal.KEY_PRESS {
         s.buffers.cancel_pending(s.active.id)
-        if toggle { s.toggle_markdown(now) }
-        else { s.inspect_markdown_link(now) }
+        if toggle { s.hit_document(marrow.usage.chord("gm")); s.toggle_markdown(now) }
+        else { s.hit_document(marrow.usage.chord("K")); s.inspect_markdown_link(now) }
     }
     true
 }
@@ -241,20 +259,23 @@ fn reader_recall(draft: str) -> bool {
 }
 
 fn Session.reader_command(mut s: Session, mut t: TerminalUi, draft: str, name: str, arg: str,
-    body: marrow.layout.Area, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    body: marrow.layout.Area, now: u64, source: ExSource) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 {
+    let coach = source.coached()
+    let interactive = source.audited()
     if arg.is_empty() {
-        if name == "render" { s.toggle_markdown(now); return }
-        if name == "buffers" { s.launch_picker(.Buffers, t.launch_dir, now); return }
-        if name == "copy" { s.clipboard_command(draft, now); return }
-        if name == "noh" || name == "nohlsearch" { s.search.view_state.hide(); return }
+        if name == "render" { s.hit_ex(name, interactive); s.ex_render(now, coach); return }
+        if name == "buffers" { s.hit_ex(name, interactive); s.ex_picker(.Buffers, t, now, coach); return }
+        if name == "copy" { s.hit_ex(name, interactive); s.clipboard_command(draft, now); return }
+        if name == "noh" || name == "nohlsearch" { s.hit_ex(name, interactive); s.ex_clear_search(now, coach); return }
         if name.is_empty() { return }
-        if line_address(name) is .Some(line) { s.address_jump(line); return }
+        if line_address(name) is .Some(line) { s.hit_ex("#address", interactive); s.address_jump(line); return }
     }
     if move marrow.windows.parse_command(draft) is .Some(command) && command is .Close | .CloseTab | .CloseItem(_) |
         .Quit { .. } | .Only | .Split(_) | .CycleItem { .. } {
-        s.window_command(command, body, now)
-    } else { s.notify("Rendered Markdown is read-only · gm returns to source", now) }
+        s.hit_ex(name, interactive)
+        s.ex_window(command, body, now, coach && !name.ends_with("!"))
+    } else { s.recall_notice("Rendered Markdown is read-only · gm returns to source", now) }
 }
 
 fn Session.close_reader(mut s: Session, now: u64) -> bool needs { std.sys.Fs } {
@@ -269,7 +290,7 @@ fn Session.close_reader(mut s: Session, now: u64) -> bool needs { std.sys.Fs } {
 fn Session.inspect_markdown_link(mut s: Session, now: u64) {
     let .Some(i) = s.markdown.by_reader(s.active.id) else { return }
     let snap = s.markdown.readers[i].metadata
-    let .Some(destination) = snap.link_at(s.document_cursor()) else { s.notify("No link under the caret", now); return }
+    let .Some(destination) = snap.link_at(s.document_cursor()) else { s.recall_notice("No link under the caret", now); return }
     let target = safe_inspection_text(destination, false)
     s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Link(move target) })
 }

@@ -1,0 +1,174 @@
+namespace marrow.format
+
+const MAX_BYTES: u64 = 1024 * 1024
+const TIME_NS: u64 = 5_000_000_000
+
+struct Error { message: str }
+
+struct Change { start: u64, end: u64, replacement: str, caret: u64 }
+
+@derive(Copy, Eq)
+enum Tool { Rustfmt, Ruff, Prettier }
+
+fn Tool.for_path(path: str) -> Option<Tool> {
+    if !path.starts_with("/") { return .None }
+    if path.ends_with(".rs") { .Some(.Rustfmt) }
+    else if path.ends_with(".py") || path.ends_with(".pyi") { .Some(.Ruff) }
+    else if path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".ts") || path.ends_with(".tsx") ||
+        path.ends_with(".component.html") { .Some(.Prettier) }
+    else { .None }
+}
+
+fn Tool.program(tool: Tool) -> str {
+    match tool { .Rustfmt => "rustfmt", .Ruff => "ruff", .Prettier => "prettier" }
+}
+
+// A virtual workspace manifest is not a package. Only the exact nearest
+// manifest may supply the edition; never guess from another workspace member.
+fn package_edition(metadata: str, manifest: str) -> str fails { Error } {
+    try {
+        let doc = std.json.Doc.parse(metadata)?
+        let root = doc.root()
+        let packages = root.get("packages") ?? fail bad_metadata()
+        let version = root.get("version") ?? fail bad_metadata()
+        if !packages.is_array() || version.as_u64() != .Some(1) { fail bad_metadata() }
+        let edition = ""
+        let entries = packages.elems()
+        while entries.next(packages) is .Some(package) {
+            let name = package.get("manifest_path") ?? fail bad_metadata()
+            let path = name.as_str() ?? fail bad_metadata()
+            if path != manifest { continue }
+            if !edition.is_empty() { fail bad_metadata() }
+            let value = package.get("edition") ?? fail bad_metadata()
+            edition = value.as_str() ?? fail bad_metadata()
+            if !(edition is "2015" | "2018" | "2021" | "2024") { fail bad_metadata() }
+        }
+        if edition.is_empty() { fail bad_metadata() }
+        move edition
+    } catch { std.json.Bad { .. } => fail bad_metadata(), _ => ? }
+}
+
+priv fn bad_metadata() -> Error { Error { message: "Cannot determine Rust package edition" } }
+
+fn nearest_manifest(directory: str, budget: Budget, cancel: std.sync.Atomic<bool>) -> Option<str>
+    needs { std.sys.Fs } fails { Error }
+{
+    let at = directory.clone()
+    loop {
+        let _ = budget.remaining(cancel)?
+        let manifest = std.path.join(at, "Cargo.toml")
+        // An existing but unusable nearer manifest is not a standalone file
+        // and must not silently fall back to a higher workspace.
+        let present: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(manifest)?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            _ => fail bad_metadata(),
+        }
+        if present.is_some() {
+            if !(try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(manifest))?.kind == .File }
+                catch { std.sys.IoError { .. } => false }) { fail bad_metadata() }
+            return .Some(move manifest)
+        }
+        let parent = std.path.parent_in(std.path.host_flavor(), at) ?? ""
+        if parent.is_empty() || parent == at { break }
+        at = move parent
+    }
+    .None
+}
+
+// An empty stdout is indistinguishable from a broken tool. Ruff can
+// legitimately delete all unused imports, but don't let that exception
+// swallow other statements. Accept only simple import-only drafts here;
+// this guard never decides which imports to remove.
+priv fn imports_only(input: str) -> bool {
+    let start = 0u64
+    let grouped = false
+    while start < input.len() {
+        let end = start
+        while end < input.len() && input.byte(end) != '\n' { end += 1 }
+        let line = input[start..end].trim_view()
+        start = end + 1
+        if line.is_empty() { continue }
+        let from = line.starts_with("from ") || line.starts_with("from\t")
+        if !grouped && !from && !line.starts_with("import ") && !line.starts_with("import\t") { return false }
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b == '(' && from && !grouped { grouped = true }
+            else if b == ')' && grouped && i + 1 == line.len() { grouped = false }
+            else if !(std.text.is_ascii_alnum(b) || b >= 128 || b is '_' | '.' | ',' | ' ' | '\t') { return false }
+        }
+    }
+    !grouped
+}
+fn validate_output(label: str, input: str, output: str, may_remove_source: bool) fails { Error } {
+    if output.contains("\0") || (output.trim_view().is_empty() && !input.trim_view().is_empty() &&
+        !(may_remove_source && imports_only(input))) {
+        fail Error { message: "$label returned no valid source text" }
+    }
+    if output.contains("\r") && output.replace("\r\n", "\n").contains("\r") {
+        fail Error { message: "$label returned invalid line endings" }
+    }
+}
+
+// The worker has validated the final stage. Normalize for this document and
+// produce one grapheme-aligned edit, without replacing the unchanged edges.
+fn plan(original: str, output: str, newline: str, cursor: u64) -> Option<Change> fails { Error } {
+    let lf = output.replace("\r\n", "\n")
+    let end = lf.len()
+    let final_lf = original.ends_with("\n")
+    if !final_lf { while end > 0 && lf.byte(end - 1) == 10 { end -= 1 } }
+    let add_final = final_lf && !lf.ends_with("\n")
+    let body = if end == lf.len() { move lf } else { lf[0..end].clone() }
+    let normalized = if newline == "\n" { move body } else { body.replace("\n", newline) }
+    if add_final { normalized.push(newline) }
+    if normalized.len() > MAX_BYTES { fail Error { message: "Formatted buffer exceeds 1 MiB" } }
+    if original == normalized { return .None }
+
+    let start = 0u64
+    while start < original.len() && start < normalized.len() {
+        let old_stop = original.next_grapheme(start)
+        let new_stop = normalized.next_grapheme(start)
+        if old_stop != new_stop || original[start..old_stop] != normalized[start..new_stop] { break }
+        start = old_stop
+    }
+    // Find the shared suffix by bytes, then advance both starts until neither
+    // cuts a cluster. Scan forward from a known row boundary (also for RI
+    // sequences): repeated reverse grapheme scans can be quadratic.
+    let suffix = 0u64
+    while suffix < original.len() - start && suffix < normalized.len() - start &&
+        original.byte(original.len() - suffix - 1) == normalized.byte(normalized.len() - suffix - 1) { suffix += 1 }
+    let old_end = original.len() - suffix
+    let new_end = normalized.len() - suffix
+    let old_edge = forward_edge(original, old_end)
+    let new_edge = forward_edge(normalized, new_end)
+    while old_edge != old_end || new_edge != new_end {
+        let skip = std.num.max(old_edge - old_end, new_edge - new_end)
+        old_end += skip
+        new_end += skip
+        while old_edge < old_end { old_edge = original.next_grapheme(old_edge) }
+        while new_edge < new_end { new_edge = normalized.next_grapheme(new_edge) }
+    }
+    let caret = if cursor <= start { cursor } else if cursor >= old_end {
+        new_end + (cursor - old_end)
+    } else { same_row_column(original, normalized, cursor) }
+    .Some(Change { start, end: old_end, replacement: normalized[start..new_end].clone(), caret })
+}
+
+priv fn forward_edge(text: str, at: u64) -> u64 {
+    if at == 0 || at == text.len() { return at }
+    if text.byte(at - 1) < 128 && text.byte(at) < 128 && !(text.byte(at - 1) == 13 && text.byte(at) == 10) { return at }
+    let edge = marrow.editing.line_start(text, at)
+    while edge < at { edge = text.next_grapheme(edge) }
+    edge
+}
+
+priv fn same_row_column(original: str, updated: str, cursor: u64) -> u64 {
+    let row = marrow.editing.line_start(original, cursor)
+    let target = 0u64
+    let from = 0u64
+    while from < row && target < updated.len() {
+        from = marrow.editing.line_after(original, from)
+        target = marrow.editing.line_after(updated, target)
+    }
+    let column = std.num.min(target + cursor - row, marrow.editing.line_end(updated, target))
+    marrow.editing.floor_boundary(updated, column)
+}

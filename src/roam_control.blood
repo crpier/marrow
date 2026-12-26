@@ -1,0 +1,80 @@
+namespace marrow.roam
+
+const COMPACT_NS: u64 = 300_000_000_000
+
+fn compact_line(id: u64, instructions: str) -> std.bytes.Bytes {
+    let out = command_line("compact")
+    out.push_str(",\"id\":")
+    out.push_u64(id)
+    if !instructions.is_empty() { line_field(mut out, "instructions", instructions) }
+    out.push_str("}\n")
+    move out
+}
+
+struct ControlRequest { action: str, id: u64, deadline: u64 }
+enum Choice { Model(Model), Level(str) }
+enum Control { Models, Thinking, CycleModel, CycleThinking, Select(Choice), Rename(str), Compact(str) }
+
+fn Client.control_pending(c: Client) -> bool { c.control.is_some() }
+
+fn Client.configure(mut c: Client, epoch: u64, command: Control) needs { std.sys.Clock } fails { Error } {
+    c.check_switch(epoch)?
+    if c.attached is .Some(a) && !c.agents.is_empty() && !c.agent_is_local(a.identity.conversation) {
+        fail Error { message: "Choose an active local agent first" }
+    }
+    let action = match command {
+        .Models => "models", .Thinking => "thinking", .CycleModel => "cycleModel", .CycleThinking => "cycleThinking",
+        .Select(.Model(_)) => "setModel", .Select(.Level(_)) => "setThinking", .Rename(_) => "rename", .Compact(_) => "compact",
+    }
+    let id = c.next_id()?
+    let out = command_line(action)
+    out.push_str(",\"id\":")
+    out.push_u64(id)
+    match command {
+        .Rename(name) => {
+            if !token_ok(name) { fail Error { message: "Give :piname a short session name" } }
+            line_field(mut out, "name", name)
+        },
+        .Compact(text) => {
+            if text.len() > MAX_SEND_BYTES { fail Error { message: "Compaction instructions exceed 8 KiB" } }
+            if !text.is_empty() { line_field(mut out, "instructions", text) }
+        },
+        .Select(.Model(model)) => {
+            line_field(mut out, "provider", model.provider)
+            line_field(mut out, "model", model.id)
+        },
+        .Select(.Level(level)) => line_field(mut out, "level", level),
+        _ => (),
+    }
+    out.push_str("}\n")
+    let now = std.sys.Clock.now()
+    c.enqueue(move out, now)?
+    c.sequence = id
+    c.control = .Some(ControlRequest { action, id, deadline: now.saturating_add(if command is .Compact(_) { COMPACT_NS } else { RECEIPT_NS }) })
+}
+
+fn Client.configured(mut c: Client, root: std.json.DocNode, action: str, move error: Option<str>) -> Update fails { Error } {
+    let .Some(request) = c.control else { return .Ignored }
+    if request.action != action || request.id != receipt_id(root)? { return .Ignored }
+    let options: Vec<Choice> = []
+    if error.is_none() && action != "compact" {
+        if action is "models" | "thinking" {
+            let items = field(root, if action == "models" { "models" } else { "levels" })?
+            if !items.is_array() { fail invalid("settings choices") }
+            let rows = items.elems()
+            while rows.next(items) is .Some(row) {
+                if options.len() >= 4096 { fail invalid("settings choice count") }
+                if action == "models" {
+                    options.push(.Model(Model { provider: token(row, "provider")?, id: token(row, "id")? }))
+                } else {
+                    let .Some(level) = row.as_str() else { fail invalid("thinking level") }
+                    if !token_ok(level) { fail invalid("thinking level") }
+                    options.push(.Level(move level))
+                }
+            }
+        }
+        c.settings = .Some(decode_settings(root)?)
+    }
+    c.control = .None
+    .Configured { epoch: c.epoch, action: action.clone(), options: move options, error: move error }
+}

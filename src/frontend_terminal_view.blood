@@ -34,22 +34,23 @@ fn grid_size(area: marrow.layout.Area) -> vt.GridSize {
 fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, now: u64) -> terminal.CursorShape
     needs { pty.PtySys, std.sys.Fs }
 {
+    s.substitute.cell = .None
     let frame = frame_area(screen)
     t.frame = frame
+    t.sync_project(mut s)
     s.width_method = screen.grid.width_method
-    let top = t.jobs.visible(.Full)
-    let bottom = t.jobs.visible(.Bottom)
+    let body = marrow.view.begin_frame_themed(mut screen.grid, frame, s.theme)
+    if s.reports.open.is_some() { return s.draw_report(mut screen.grid, frame, body) }
+    let bottom = t.jobs.visible_bottom()
     let focus = t.jobs.focused()
     let bottom_focused = bottom.is_some() && bottom == focus
     let geometry = terminal_geometry(frame, bottom.is_some(), if bottom_focused { BOTTOM_PANE } else { TOP_PANE })
-    let body = marrow.view.begin_frame_themed(mut screen.grid, frame, s.theme)
     let caret: Option<marrow.view.ScreenCaret> = .None
     let shape: terminal.CursorShape = .Default
     let line = 0u64
     let column = 0u64
     for pane in geometry.panes {
-        let id = if pane.id == TOP_PANE { top } else { bottom }
-        if id is .Some(job) {
+        if pane.id == BOTTOM_PANE && bottom is .Some(job) {
             let at = s.paint_terminal(mut t, mut screen, job, pane.area, now)
             if at is .Some(cursor) {
                 caret = .Some(marrow.view.ScreenCaret { x: cursor.col, y: cursor.row })
@@ -58,20 +59,61 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
                 column = cursor.col - pane.area.x
             }
         } else if pane.id == TOP_PANE {
-            let at = s.paint_workspace(mut screen.grid, pane.area, focus.is_none())
+            let preview = s.substitute_owner(t)
+            let views = s.project_shell_views(t, pane.area)
+            let at = s.paint_workspace(t, mut screen.grid, pane.area, focus.is_none(), preview, views.view_of())
             if focus.is_none() {
                 caret = at.cell
                 line = at.line
                 column = at.column
             }
+            if !views.is_empty() {
+                let documents = s.workspace.geometry(pane.area)
+                let sized: Vec<marrow.terminals.TerminalId> = []
+                // The input owner sets the PTY geometry before any mirror
+                // paints. When idle, the first visible pane supplies the size.
+                if t.projects.focused is .Some(v) && pane_area(documents, v.pane) is .Some(area) {
+                    let cursor = s.paint_terminal(mut t, mut screen, v.job, area, now)
+                    sized.push(v.job)
+                    if cursor is .Some(pos) {
+                        caret = .Some(marrow.view.ScreenCaret { x: pos.col, y: pos.row })
+                        shape = pos.shape
+                        line = pos.row - area.y
+                        column = pos.col - area.x
+                    }
+                }
+                for shown in views {
+                    if t.projects.focused == .Some(shown) { continue }
+                    if pane_area(documents, shown.pane) is .Some(area) {
+                        let resize = !sized.contains(shown.job)
+                        let _ = s.paint_terminal(mut t, mut screen, shown.job, area, now, resize)
+                        if resize { sized.push(shown.job) }
+                    }
+                }
+            }
         }
     }
     marrow.view.draw_separators_themed(mut screen.grid, body, geometry, s.theme)
 
+    if s.compare.active() {
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, s.compare_status(frame.width),
+            .None, .Default, .None, "", s.theme)
+    }
+    if s.history.is_some() {
+        let controls = if frame.width >= 66 { "j/k ↑/↓ · Home/End · Enter visit · q/Esc/Ctrl-c cancel" }
+            else if frame.width >= 45 { "j/k · Home/End · Enter · q/Esc" }
+            else { "Enter visit · q/Esc" }
+        let status = marrow.view.Status { mode: "HISTORY", path: controls }
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, .None, .Default, .None, "", s.theme)
+    }
+    if s.picker.keymaps_active() {
+        return s.draw_keymap_frame(mut screen.grid, frame, body, focus.is_some(), line, column)
+    }
     let status = if s.picker.control.active() {
         let area = pane_area(geometry, TOP_PANE) ?? body
         let layout = marrow.picker_view.for_grid(screen.grid, area, s.picker.control, s.picker.path_only())
         s.picker.control.fit(layout.list.height)
+        s.picker.set_buffer_results_visible(layout.list.height > 0)
         if s.picker.registers is .Some(regs) && regs.input is .Unpainted {
             let displayed = regs
             displayed.input = .Painted
@@ -98,53 +140,46 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         caret = .None
         marrow.view.Status { mode: "PROJECT" }
     } else if focus is .Some(job) {
-        let entering = t.jobs.mode() == .Some(.Input)
-        let name = if bottom_focused { "bottom shell" } else { "shell" }
-        let label = terminal_status_label(name, t.jobs.state(job))
-        let mode = if t.confirm.is_some() { "PASTE" } else if entering { "TERMINAL INPUT" } else { "NORMAL" }
-        marrow.view.Status { mode, path: move label, line, column }
+        terminal_status(t, job, line, column)
     } else if s.workspace.quickfix().focused && s.workspace.quickfix().list is .Some(list) {
         let active = marrow.view.InputStatus.from_editor(list.editor)
         shape = marrow.view.cursor_shape(list.editor.mode(), active.pending)
         let pending = if list.prefix != 0 {
             if list.prefix == 'w' { "Ctrl-w" } else { std.text.from_scalar(list.prefix.to_u32()) }
         } else { move active.pending }
-        marrow.view.Status { mode: move active.mode, pending, path: "[Quickfix List] [-]", line, column }
+        marrow.view.Status { mode: marrow.view.mode_label(list.editor.mode(), pending), pending, path: "[Quickfix List] [-]", line, column }
     } else if s.diff_list_focused() {
-        marrow.view.Status { mode: "CHANGES", pending: if s.explorer.changes_leader { " " } else { "" },
-            path: if s.staged_active() { "Ctrl-l Staged patch · Enter Open · Space E Explorer" }
+        let pending = if s.explorer.changes_leader { " " } else { "" }
+        let mode = "CHANGES"
+        if s.active_diff() is .Some(i) && s.diff.views[i].list is .Some(list) && list.reader is .Some(reader) {
+            let active = marrow.view.InputStatus.from_editor(reader)
+            shape = marrow.view.cursor_shape(reader.mode(), active.pending)
+            if !s.explorer.changes_leader { pending = move active.pending }
+            if reader.mode() is .Visual(_) { mode = "CHANGES ${active.mode}" }
+        }
+        marrow.view.Status { mode, pending,
+            path: if s.staged_active() { "Ctrl-l Git snapshot · Enter Open · Space E Explorer" }
             else { "Ctrl-l Working buffer · Enter Open · Space E Explorer" } }
     } else if s.buffers.get(s.active.id) is .Some(buffer) {
         let active = marrow.view.InputStatus.from_editor(buffer.editor())
-        shape = marrow.view.cursor_shape(buffer.editor().mode(), active.pending)
-        let pending = if s.pi.chord != .Idle { "Space Space" }
-            else if s.window_keys.pending() { s.window_keys.label() }
-            else if s.picker.prefix == PI_CHANGED_PREFIX { "sg" }
-            else if s.picker.prefix != 0 { if s.picker.prefix == 's' || s.picker.prefix == PI_PICKER_PREFIX { "s" }
-                else { "s${std.text.from_scalar(s.picker.prefix.to_u32())}" } }
-            else if s.wrap_prefix != 0 { "${std.text.from_scalar(s.wrap_prefix.to_u32())}o" }
-            else if s.item_prefix != 0 { std.text.from_scalar(s.item_prefix.to_u32()) }
-            else if s.lsp.prefix { "gr" }
-            else { active.pending.clone() }
-        let path = if buffer.pi_private() { s.pi_status(buffer.snapshot_label(), frame.width) }
-            else if buffer.markdown_reader() { "${buffer.snapshot_label()}${s.reader_status(s.active.id)}" }
-            else if buffer.explorer() && buffer.dirty() { "${buffer.snapshot_label()} · :w review · u undo" }
-            else if buffer.read_only() { buffer.snapshot_label().to_owned() }
-            else if s.picker.pin.is_empty() {
-                if s.project_explorer() is .Some(i) && marrow.explorer.relative(s.explorer.trees[i].root.path(), buffer.path()) is .Some(path) {
-                    path.to_owned()
-                } else { buffer.path().to_owned() }
+        shape = marrow.view.editor_shape(buffer.editor(), active.pending)
+        let pending = s.document_pending(move active.pending)
+        let (path, pin) = if buffer.pi_private() { (s.pi_status(buffer.snapshot_label(), frame.width), "") }
+            else if buffer.markdown_reader() { ("${buffer.snapshot_label()}${s.reader_status(s.active.id)}", "") }
+            else if buffer.explorer() && buffer.dirty() { ("${buffer.snapshot_label()} · :w review · u undo", "") }
+            else if buffer.staged_comparison() && !s.explore.paused && s.explore.current is .Some(i) {
+                ("${buffer.snapshot_label()} · Seen ${s.explore.book.sets[i].status()}", "")
             }
-            else {
-                let pin = std.path.file_name(s.picker.pin) ?? s.picker.pin.clone()
-                "${buffer.path()} [pin: $pin]"
-            }
-        marrow.view.Status { mode: move active.mode, path: move path, dirty: buffer.dirty(),
+            else if buffer.read_only() || buffer.raw_name() { (buffer.snapshot_label().to_owned(), "") }
+            else { s.local_status_path(t) }
+        marrow.view.Status { mode: move active.mode, path: move path, pin: move pin, dirty: buffer.dirty(),
             line, column, pending: move pending, recording: move active.recording, search: s.search_position(),
-            trail: if buffer.pi_private() { s.pi.agent_activity() } else { s.markdown_trail(buffer.editor().cursor()) } }
+            trail: if buffer.pi_private() { s.pi.agent_activity() } else if s.lsp.outline.is_some() { s.code_trail() }
+                else { s.markdown_trail(buffer.editor().cursor()) } }
     } else {
         marrow.view.Status { mode: "NORMAL" }
     }
+    if s.picker.help_prefix.is_some() { status.pending = "s" }
     if s.pi.annotation.is_some() {
         status.mode = "PI QUOTE"
         status.pending = ""
@@ -162,9 +197,13 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
     let feedback = if s.pi.annotation is .Some(choice) {
         if choice.shown { "Nothing will be sent" } else { "Resize to see Pi quote choices; Esc cancels" }
     } else if s.explorer.applying() { "Applying Explorer plan…" }
+    else if s.git.switching { "Switching Git branch…" }
     else if s.git.writing { "Staging saved Git hunks…" }
     else if s.diff.pending { "Loading Git diff… · Esc cancel" }
     else if s.quickfix.visit.is_some() { "Opening Quickfix entry… · Esc / Ctrl-c cancel" }
+    else if t.projects.pending is .Some(wanted) { terminal_opening(wanted.kind) }
+    else if s.bookmarks.open.is_some() { "Opening bookmark… · Esc cancels" }
+    else if s.picker.launch is .Some(launch) && launch.action is .Bookmark(_) { "Loading bookmarks… · Esc cancels" }
     else if s.follow.pending.is_some() { "Following local file… · Esc / Ctrl-c cancel" }
     else if s.web.intent is .Some(intent) {
         if intent.action is .Refresh { "Refreshing web snapshot… · Esc / Ctrl-c cancel" }
@@ -184,23 +223,58 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         else if !s.picker.control.problem().is_empty() { s.picker.control.problem().to_owned() }
         else if s.picker.live is .Some(live) && !live.draft.problem().is_empty() { live.draft.problem().to_owned() }
         else { s.notice.clone() }
-    } else { s.feedback() }
+    } else if !t.jobs.feedback().is_empty() { t.jobs.feedback() }
+    else { s.feedback() }
+    if t.search is .Some(terminal_search) {
+        let panel = marrow.view.Prompt.from_input(terminal_search.input, body, "Exact")
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
+    }
     if s.refactor.phase is .Some(.Naming { prompt, .. }) {
         let panel = marrow.view.Prompt.from_input(prompt, body, "")
         return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
+    if s.active_diff() is .Some(i) && s.diff.views[i].list is .Some(list) && list.focused && list.prompt is .Some(search) {
+        let panel = marrow.view.Prompt.from_input(search, body, "Changes · Exact")
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
+    }
     if s.quickfix.search is .Some(search) {
         let panel = marrow.view.Prompt.from_input(search, body, "Exact")
+        s.paint_prompt_help_prefix(mut panel)
         return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
     if s.search.prompt is .Some(search) {
         let avoid: Option<marrow.view.ScreenCaret> = if status.search.is_some() { caret } else { .None }
         s.search.preview_cell = avoid
         let panel = marrow.view.Prompt.from_input(search.draft.input, body, mode_label(search.mode), avoid)
+        s.paint_prompt_help_prefix(mut panel)
         return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
+    if s.close_ui.review.is_some() { status.terminal_failure = "" }
+    if s.close_ui.review.is_some() && !s.close_ui.naming() {
+        status.mode = "CLOSE REVIEW"
+        status.pending = ""
+        status.path = "Unsaved changes"
+        status.pin = ""
+        status.trail = ""
+        status.dirty = false
+        let _ = marrow.view.draw_chrome_themed(mut screen.grid, frame, status, .None, .Default, .None, "", s.theme)
+        s.paint_close_review(mut screen.grid, body)
+        return .Default
+    }
+    if s.close_ui.naming() && s.command is .Some(command) {
+        status.path = "Enter Save · Esc Cancel"
+        status.pin = ""
+        status.dirty = false
+        status.trail = ""
+        status.search = .None
+        let panel = marrow.view.Prompt.from_input(command, body, "", close_name_avoid(body))
+        let cursor = marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
+        s.paint_close_name(mut screen.grid, body)
+        return cursor
+    }
     if s.command is .Some(command) {
-        let panel = marrow.view.Prompt.from_input(command, body, "")
+        let panel = marrow.view.Prompt.from_input(command, body, "", s.substitute.cell)
+        s.paint_prompt_help_prefix(mut panel)
         return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .Some(move panel), feedback, s.theme)
     }
     if !s.picker.active() && focus.is_none() && s.navigation.list.is_none() && s.review.is_none()
@@ -224,7 +298,31 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
         s.paint_refactor(mut screen.grid, pane_area(geometry, TOP_PANE) ?? body)
         return .Default
     }
-    let cursor = marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .None, feedback, s.theme)
+    if s.review is .Some(review) {
+        status.substitute = .Some(s.substitute_status(review))
+        return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .None, "", s.theme)
+    }
+    if s.spell.menu.is_some() {
+        let shown = s.paint_spelling(t, mut screen.grid, caret)
+        if s.spell.menu.is_some() {
+            return marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .None,
+                if shown { "↑/↓ or j/k · Enter corrects · Esc cancels" } else { "Resize for spelling suggestions · Esc cancels" }, s.theme)
+        }
+    }
+    if feedback.is_empty() && s.completion.menu.is_none() && s.completion.signature.is_empty() {
+        s.paint_discovery(t, mut screen.grid, caret)
+    }
+    let coached = if s.coaching_shortcut(t, feedback) is .Some(shortcut) {
+        marrow.view.paint_coaching(mut screen.grid, s.workspace.pane_body(document_body(t)), caret,
+            feedback, shortcut.label(), s.theme, shortcut == .Save)
+    } else { false }
+    let alongside = if !coached && !s.lsp.tasks.is_empty() && s.lsp.workspace is .Some(space) &&
+        s.discovery_owner(t) && s.completion.menu.is_none() && s.completion.signature.is_empty() && s.prefix_help.is_none() {
+        marrow.view.paint_progress(mut screen.grid, s.workspace.pane_body(document_body(t)), caret,
+            space.language.program_name(), s.lsp.tasks.view_of(), feedback, s.theme)
+    } else { false }
+    let cursor = marrow.view.draw_chrome_themed(mut screen.grid, frame, status, caret, shape, .None,
+        if coached || alongside { "" } else { move feedback }, s.theme)
     if s.completion.menu.is_some() || !s.completion.signature.is_empty() {
         let area = pane_area(geometry, TOP_PANE) ?? body
         s.paint_insert_completion(mut screen.grid, area, caret, focus.is_some())
@@ -232,24 +330,52 @@ fn Session.draw_frame(mut s: Session, mut t: TerminalUi, mut screen: terminal.Sc
     cursor
 }
 
-priv fn terminal_status_label(name: str, state: Option<marrow.terminals.State>) -> str {
-    match state {
-        .Some(.Failed(.Exited(code))) => "$name · exit $code",
-        .Some(.Failed(.Signaled(signal))) => "$name · signal $signal",
-        .Some(.Failed(.Unknown)) => "$name · exit unknown",
-        .Some(.Draining) => "$name · draining",
-        _ => name.clone(),
+priv fn terminal_status(t: TerminalUi, job: marrow.terminals.TerminalId, line: u64, column: u64) -> marrow.view.Status {
+    let entering = t.jobs.mode() == .Some(.Input)
+    let kind = t.jobs.kind(job) ?? marrow.terminals.Kind.Shell
+    let state = t.jobs.state(job)
+    let failure = if state is .Some(.Failed(exit)) { terminal_failure(exit) } else { "" }
+    let name = kind.label()
+    let label = if state is .Some(.Draining) { "$name · draining" }
+        else if state is .Some(.Exited) { "$name · exited" } else { name.clone() }
+    let trail = ""
+    if kind is .ProjectShell | .LazyGit && t.projects.root_for(job) is .Some(root) {
+        let path = marrow.project.path_label(std.path.OsPath.from_str(root.path))
+        if failure.is_empty() { label.push(" · "); label.push(path) }
+        else { trail = move path }
+    }
+    let mode = if t.confirm.is_some() { "PASTE" } else if entering { "TERMINAL INPUT" } else {
+        match t.jobs.mode() {
+            .Some(.Visual(.Line)) => "VISUAL LINE",
+            .Some(.Visual(.Block)) => "VISUAL BLOCK",
+            .Some(.Visual(_)) => "VISUAL",
+            _ => "NORMAL",
+        }
+    }
+    let pending = match t.projects.prefix {
+        'w' => "Ctrl-w", 0 => t.jobs.pending(), code => std.text.from_scalar(code.to_u32()),
+    }
+    marrow.view.Status { mode, path: move label, pending, line, column, terminal_failure: move failure, trail: move trail }
+}
+
+priv fn terminal_failure(exit: pty.ExitStatus) -> str {
+    match exit {
+        .Exited(code) => "exit $code",
+        .Signaled(signal) => "signal $signal",
+        .Unknown => "exit unknown",
     }
 }
 
 fn Session.paint_terminal(mut s: Session, mut t: TerminalUi, mut screen: terminal.Screen, id: marrow.terminals.TerminalId,
-    area: marrow.layout.Area, now: u64) -> Option<marrow.terminal_view.ScreenCaret> needs { pty.PtySys }
+    area: marrow.layout.Area, now: u64, resize: bool = true) -> Option<marrow.terminal_view.ScreenCaret> needs { pty.PtySys }
 {
-    try { let _ = t.jobs.resize(id, grid_size(area))? } catch {
-        e => s.notify("Terminal resize: ${e.message()}", now),
+    if resize {
+        try { let _ = t.jobs.resize(id, grid_size(area))? } catch {
+            e => s.notify("Terminal resize: ${e.message()}", now),
+        }
     }
     let rect = terminal.rect(area.x, area.y, area.width, area.height)
-    t.jobs.paint(id, mut screen, rect, marrow.terminal_view.Colors {})
+    t.jobs.paint(id, mut screen, rect, marrow.terminal_view.Colors {}, s.theme)
 }
 
 struct SyntaxEntry {
@@ -262,11 +388,11 @@ struct SyntaxEntry {
     guide_unit: Option<marrow.view.GuideUnit> = .None,
 }
 
-fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer) {
+fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer, first_rows: Option<u64> = .None) {
     let revision = buffer.revision()
     let path = buffer.syntax_path()
     let changed_path = entry.path != path
-    if entry.revision == .Some(revision) && !changed_path { return }
+    if entry.revision == .Some(revision) && !changed_path && !entry.cache.partial { return }
     let editor = buffer.editor()
     let text = editor.source()
     let known: marrow.syntax.Language = if buffer.pi_prompt { .Markdown } else { marrow.syntax.Language.for_path(path) }
@@ -278,7 +404,7 @@ fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer) {
     } else { known }
     let base = revision - editor.text_revision()
     if entry.base != base || changed_path { entry.cache = marrow.syntax.StorageSyntax {} }
-    entry.cache.refresh(editor, language)
+    entry.cache.refresh(editor, language, first_rows)
     if language is .Plain { entry.guide_unit = .None }
     else if changed_path || language != entry.language || entry.base != base || entry.guide_unit.is_none() ||
         marrow.view.guide_sample_changed(editor, (entry.revision ?? base) - base) {
@@ -290,7 +416,7 @@ fn SyntaxEntry.refresh(mut entry: SyntaxEntry, buffer: marrow.buffers.Buffer) {
     entry.base = base
 }
 
-fn Session.syntax_index(mut s: Session, id: marrow.buffers.Id) -> Option<u64> {
+fn Session.syntax_index(mut s: Session, id: marrow.buffers.Id, first_rows: Option<u64> = .None) -> Option<u64> {
     let buffer = s.buffers.get(id)?
     for i in 0..s.syntax.len() {
         if s.syntax[i].id != id { continue }
@@ -299,7 +425,7 @@ fn Session.syntax_index(mut s: Session, id: marrow.buffers.Id) -> Option<u64> {
     }
     let index = s.syntax.len()
     let entry = SyntaxEntry { id }
-    entry.refresh(buffer)
+    entry.refresh(buffer, first_rows)
     s.syntax.push(move entry)
     .Some(index)
 }
@@ -318,21 +444,30 @@ fn Session.prune_syntax(mut s: Session, geometry: marrow.layout.Geometry) {
     }
 }
 
-fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area,
-    focused: bool) -> marrow.view.DocumentCaret
+priv fn Session.paint_workspace(mut s: Session, t: TerminalUi, mut grid: terminal.Grid, body: marrow.layout.Area,
+    focused: bool, substitute: bool, shells: [ProjectShellView]) -> marrow.view.DocumentCaret
 {
     let content = s.workspace.pane_body(body)
-    if content.y != body.y && content.height > 0 { s.paint_open_items(mut grid, body) }
+    if content.y != body.y && content.height > 0 { s.paint_open_items(t, mut grid, body) }
     let geometry = s.workspace.geometry(body)
     s.prune_syntax(geometry)
     let caret = marrow.view.DocumentCaret { line: 0, column: 0, cell: .None }
     let quickfix = s.workspace.quickfix_area(body)
-    let reader = s.workspace.quickfix().focused
-    if quickfix == .Some(body) { return s.paint_quickfix(mut grid, body, body, focused && reader) }
+    let reader_focused = s.workspace.quickfix().focused
+    if quickfix == .Some(body) { return s.paint_quickfix(mut grid, body, body, focused && reader_focused) }
     for pane in geometry.panes {
+        if shells.any(|shown| shown.pane == pane.id) { continue }
         let .Some(window) = s.workspace.window(pane.id) else { continue }
         let .Some(buffer) = s.buffers.get(window.current.item) else { continue }
         let active = pane.id == s.active.pane
+        if active && focused && s.compare.active() {
+            s.paint_disk_compare(mut grid, pane.area)
+            continue
+        }
+        if active && focused && s.history.is_some() {
+            s.paint_history(mut grid, pane.area)
+            continue
+        }
         if buffer.explorer() && s.explorer.index(window.current.item) is .Some(i) {
             let tree = s.explorer.trees[i]
             let parked = window.current.position
@@ -347,10 +482,12 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: marrow
             if active && focused { caret = result; s.active.viewport = viewport }
             continue
         }
-        let .Some(index) = s.syntax_index(window.current.item) else { continue }
         // A temporary viewport beside a focused shell must not scroll a parked
         // document just because the shell temporarily changed the outer geometry.
         let viewport = if active { s.active.viewport } else { window.current.position.viewport }
+        let first_rows: Option<u64> = if active && buffer.editor().cursor() == 0 && viewport.top_line() == 0 &&
+            s.search.prompt.is_none() && s.diff.views.is_empty() { .Some(pane.area.height + 1) } else { .None }
+        let .Some(index) = s.syntax_index(window.current.item, first_rows) else { continue }
         let syntax = s.syntax[index]
         let guides: marrow.view.GuideMode = if syntax.language == .Plain { .Off }
             else if active && focused { .Focused } else { .Unfocused }
@@ -362,6 +499,20 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: marrow
                 errors: if batch.source.revision == buffer.revision() { batch.errors.view_of() } else { empty[..] } })
         } else { .None }
         let area = pane.area
+        let picture_width = s.picture_width(window.current.item, area)
+        area.width -= picture_width
+        if s.image_strip(window.current.item, area) &&
+            buffer.editor().draft_view().notes is .Some(notes) {
+            let x = 0u64
+            for note in notes {
+                if x + 12 > area.width { break }
+                if note.image is .Some(id) && id < s.images.items.len() {
+                    s.images.items[id].paint(mut grid, marrow.layout.Area { x: area.x + x, y: area.y, width: 12, height: 3 })
+                    x += 13
+                }
+            }
+            if x > 0 { area.y += 3; area.height -= 3 }
+        }
         let list_focused = false
         let list_caret: Option<marrow.view.ScreenCaret> = .None
         let diff: Option<marrow.view.DiffPaint> = .None
@@ -383,38 +534,72 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: marrow
             if s.diff.views[i].staged_rows is .Some(rows) {
                 let split_review = split && !(s.diff.views[i].layout is .Auto && rows.replacement)
                 staged = .Some(marrow.view.StagedPaint { kinds: rows.kinds.view_of(), split: split_review })
-                paint_staged_header(mut grid, area, split_review, s.diff.views[i].staged_outdated, s.theme)
+                paint_staged_header(mut grid, area, split_review, s.diff.views[i].staged_outdated, s.theme, s.diff.views[i].list, rows.inspection)
             } else {
-                diff = s.diff.paint(window.current.item, buffer.revision(), split)
-                paint_diff_header(mut grid, area, diff, s.theme)
+                diff = s.diff.paint(window.current.item, buffer.revision(), split, s.diff.views[i].rename_source())
+                paint_diff_header(mut grid, area, diff, s.theme, s.diff.views[i])
             }
             if area.height > 0 { area.y += 1; area.height -= 1 }
         }
         let wrap = document_wrap(window.wrap, buffer, comparison.is_some())
+        let contextual = document_has_viewport(buffer) && comparison.is_none()
+        s.workspace.fit_half_page(window, area.height)
+        if active && substitute && !list_focused &&
+            s.substitute.target is .Some(target) && s.valid_document_command_target(target) &&
+            s.substitute.draft is .Some(draft) && draft.ready is .Some(ready) && ready.projection is .Some(preview) {
+            let editor = buffer.editor()
+            let (line, column) = marrow.view.source_position(grid, editor.source(), editor.cursor())
+            let painted = marrow.view.draw_substitute(mut grid, area, mut viewport, preview.text,
+                preview.highlights.view_of(), s.theme, wrap, document_flow(buffer))
+            caret = marrow.view.DocumentCaret { line, column, cell: painted.cell }
+            // Avoid the row rather than just the first cell of a potentially
+            // wide match. This does not move the real caret or viewport.
+            if painted.cell is .Some(at) {
+                s.substitute.cell = .Some(marrow.view.ScreenCaret { x: area.x, y: at.y, span: area.width })
+            }
+            continue
+        }
         let center = active && focused && s.search.center && area.height > 0
+        let keep_search_top = active && focused && s.keep_search_top()
+        if active && focused && !keep_search_top { s.search.direct_landing = .None }
+        let row = if center && !wrap { buffer.editor().source().line_of(buffer.editor().cursor()) } else { 0u64 }
+        let top = viewport.top_line()
+        let offscreen = center && !wrap && (row < top || row - top >= area.height)
+        if center {
+            if offscreen { viewport.set_top_line(row - std.num.min(row, area.height / 2)) }
+            s.search.center = false
+        }
         let reader = s.markdown.by_reader(window.current.item)
         let spans = if buffer.pi_transcript() { s.pi.syntax.view_of() }
             else if reader is .Some(i) { s.markdown.readers[i].metadata.syntax.view_of() } else { syntax.cache.spans() }
         let markdown: Option<[marrow.markdown.StyleSpan]> = if reader is .Some(i) {
             .Some(s.markdown.readers[i].metadata.spans.view_of())
         } else if buffer.pi_transcript() { .Some(s.pi.marks.view_of()) } else { .None }
-        let source = marrow.view.SourcePaint { spans, language: syntax.language, guides,
+        let highlight_focus = active && focused && !reader_focused && !list_focused && s.completion.focused &&
+            s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() && !s.picker.active() &&
+            s.navigation.list.is_none() && s.refactor.phase.is_none() &&
+            !(s.lsp.inspection is .Some(inspection) && inspection.focused) &&
+            s.pi.annotation.is_none() && s.pi.quote.is_none() && s.inbox.report.is_none()
+        let yank: Option<view marrow.editing.YankRegion> = if highlight_focus && s.yank is .Some(pulse) &&
+            pulse.until != 0 && pulse.matches(pane.id, window.current.item, buffer.revision()) {
+            .Some(pulse.shape)
+        } else { .None }
+        let source = marrow.view.SourcePaint { spans, language: syntax.language, guides, match_brackets: highlight_focus, yank,
+            visits: if comparison.is_none() { s.exploration_colors(window.current.item, buffer.revision()) } else { .None },
+            review_visits: if comparison is .Some(v) { s.review_colors(v, buffer.revision()) } else { .None },
+            semantic: s.lsp.colors(window.current.item, buffer.revision(), buffer.path()),
+            occurrences: if highlight_focus { s.occurrence_paint(t) } else { .None },
             guide_unit: syntax.guide_unit, git: s.git.hunks(window.current.item, buffer.revision()), diff, staged,
-            diagnostics: if diagnostics is .Some(paint) { .Some(paint) } else { .None }, wrap, wrap_center: center,
+            reader_signs: if reader is .Some(i) && s.git.map is .Some(map) && s.markdown.readers[i].git_version == .Some(map.version) {
+                .Some(s.markdown.readers[i].signs.view_of())
+            } else { .None },
+            diagnostics: if diagnostics is .Some(paint) { .Some(paint) } else { .None }, wrap, wrap_center: center, scroll_context: contextual,
+            keep_visible_top: keep_search_top && !offscreen,
+            spelling: if contextual { s.spell.marks(window, buffer) } else { .None },
             flow: document_flow(buffer), markdown,
             quote_editor: if buffer.pi_prompt { .Some(buffer.editor()) } else { .None },
             verbatim: if reader.is_some() || buffer.pi_transcript() { .Some(buffer.editor().verbatim()) } else { .None } }
         if active {
-            if center {
-                if !wrap {
-                    let row = buffer.editor().source().line_of(buffer.editor().cursor())
-                    let top = viewport.top_line()
-                    if row < top || row - top >= area.height {
-                        viewport.set_top_line(row - std.num.min(row, area.height / 2))
-                    }
-                }
-                s.search.center = false
-            }
             let hit = s.substitute_hit()
             let spans = [hit.unwrap_or(marrow.search.Span { start: 0, end: 0 })]
             let highlights = if hit.is_some() { spans[0..1] } else { s.search_highlights() }
@@ -423,7 +608,14 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: marrow
             } else { .None }
             caret = marrow.view.draw_editor_with_syntax(mut grid, area, mut viewport, buffer.editor(),
                 s.theme, .Some(marrow.view.SearchPaint { spans: highlights, preview_cursor }), source)
-            if focused { s.active.viewport = viewport }
+            if focused && !(s.diff.hunk is .Some(hunk) && hunk.focused) { s.active.viewport = viewport }
+            if comparison.is_some() && move s.diff.hunk.take() is .Some(hunk) {
+                if hunk.origin.revision != buffer.revision() { hunk.stale = true }
+                let bounds = if hunk.focused { marrow.layout.Area { y: pane.area.y, height: pane.area.height, ..area } } else { area }
+                let cursor = hunk.paint(mut grid, bounds, caret.cell, s.theme)
+                if hunk.focused { caret.cell = cursor }
+                s.diff.hunk = .Some(move hunk)
+            }
             if list_focused { caret.cell = list_caret }
         } else {
             let saved = window.current.position
@@ -431,11 +623,15 @@ fn Session.paint_workspace(mut s: Session, mut grid: terminal.Grid, body: marrow
                 buffer.editor().source(), saved.cursor, s.theme, source)
             if focused { let _ = s.workspace.set_position(pane.id, marrow.windows.Position { viewport, ..saved }) }
         }
+        if reader is .Some(i) {
+            s.markdown.readers[i].paint_pictures(mut grid, marrow.layout.Area { x: area.x + area.width,
+                width: picture_width, ..area }, viewport, buffer.editor().source(), wrap, buffer.editor().verbatim())
+        }
     }
     marrow.view.draw_separators_themed(mut grid, content, geometry, s.theme)
     if quickfix is .Some(area) {
-        let at = s.paint_quickfix(mut grid, body, area, focused && reader)
-        if reader { return at }
+        let at = s.paint_quickfix(mut grid, body, area, focused && reader_focused)
+        if reader_focused { return at }
     }
     caret
 }

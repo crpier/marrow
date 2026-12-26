@@ -4,10 +4,18 @@ fn Session.explorer_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind
     explorer: bool, now: u64) -> bool
 {
     if explorer && s.explorer_screen_key(t, code, mods, pending, now) { return true }
+    if explorer && pending.is_empty() && mods == terminal.MOD_CTRL && code == 's' {
+        if kind == terminal.KEY_PRESS {
+            s.hit(.Explorer, marrow.usage.ctrl('s').to_u64(), 'n')
+            s.review_explorer(t, now)
+        }
+        return true
+    }
     if !no_modifier(mods) { return false }
     if pending == " " && (code == 'e' || code == 'E') {
         if kind != terminal.KEY_PRESS { return true }
         let body = document_body(t)
+        s.hit(if explorer { .Explorer } else { .Document }, marrow.usage.append(marrow.usage.chord(" "), code.to_u8()), 'n')
         s.buffers.cancel_pending(s.active.id)
         if explorer && code == 'e' && s.explorer_to_changes(body) { return true }
         let alongside = code == 'E' && s.active_diff() is .Some(i) && s.diff.views[i].list.is_some()
@@ -16,22 +24,25 @@ fn Session.explorer_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind
     }
     if !explorer { return false }
     if no_modifier(mods) && pending == "d" && code == 'd' {
-        if kind == terminal.KEY_PRESS { s.explorer_trash(now) }
+        if kind == terminal.KEY_PRESS { s.hit(.Explorer, marrow.usage.chord("dd"), 'n'); s.explorer_trash(now) }
         return true
     }
     if no_modifier(mods) && pending.is_empty() && s.explorer.index(s.active.id) is .Some(i) {
         if code is 'o' | 'O' {
-            if kind == terminal.KEY_PRESS { s.explorer_create(i, if code == 'o' { .File } else { .Directory }, now) }
+            if kind == terminal.KEY_PRESS {
+                s.hit(.Explorer, code.to_u64(), 'n')
+                s.explorer_create(i, if code == 'o' { .File } else { .Directory }, now)
+            }
             return true
         }
-        if code == 'u' && s.explorer_undo_base(i) { return true }
+        if code == 'u' && s.explorer_undo_base(i) { s.hit(.Explorer, code.to_u64(), 'n'); return true }
     }
     if pending == "g" && code == 'f' {
-        if kind == terminal.KEY_PRESS { s.buffers.cancel_pending(s.active.id); s.explorer_gf(now) }
+        if kind == terminal.KEY_PRESS { s.hit(.Explorer, marrow.usage.chord("gf"), 'n'); s.buffers.cancel_pending(s.active.id); s.explorer_gf(now) }
         return true
     }
     if code == terminal.KEY_ENTER && pending.is_empty() {
-        if kind == terminal.KEY_PRESS { s.explorer_enter(document_body(t), now) }
+        if kind == terminal.KEY_PRESS { s.hit(.Explorer, marrow.usage.ENTER.to_u64(), 'n'); s.explorer_enter(document_body(t), now) }
         return true
     }
     false
@@ -63,6 +74,7 @@ fn Session.explorer_screen_key(mut s: Session, t: TerminalUi, code: u32, mods: u
         if code is 'd' | 'f' { std.num.min(last, row + distance) } else { row.saturating_sub(distance) }
     }
     let start = text.line_start(next) ?? 0
+    s.hit_key(.Explorer, code, mods, 0, 'n')
     s.land_navigation(marrow.windows.Visit { item: s.active.id, position: marrow.windows.Position { cursor: start } })
     true
 }

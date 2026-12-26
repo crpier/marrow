@@ -1,0 +1,39 @@
+namespace marrow.frontend
+
+test "Ruff columns use Unicode scalars, expand clusters, and reject invalid ranges" {
+    let findings = ruff_findings("é e\u{301} x\r\n", r#"[
+        {"code":"F821","message":"Undefined","location":{"row":1,"column":4},"end_location":{"row":1,"column":6}},
+        {"code":"F401","message":"Unused","location":{"row":1,"column":3},"end_location":{"row":1,"column":4}},
+        {"code":null,"severity":"error","message":"EOF","location":{"row":2,"column":1},"end_location":{"row":2,"column":1}},
+        {"code":"X","message":"invalid","location":{"row":1,"column":8},"end_location":{"row":2,"column":1}}
+    ]"#)?
+    assert findings.len() == 3
+    assert findings[0].span.start == 3 && findings[0].span.end == 7 && findings[0].level == .Error
+    assert findings[1].span.start == 3 && findings[1].span.end == 6 && findings[1].level == .Warning
+    assert findings[2].span.start == 10 && findings[2].level == .Error
+}
+
+test "Ruff and server findings replace independently on the same revision" {
+    provide { std.sys.Host } {
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        assert s.buffers.replace_range(id, 0, 0, 0, "abc\ndef", 0)
+        let .Some(buffer) = s.buffers.get(id) else { assert false; return }
+        let source = LspRevision { id, revision: buffer.revision() }
+        let lint = Finding { span: marrow.lsp.ByteSpan { start: 4, end: 7 }, level: .Warning,
+            source: "ruff", message: "Unused", ruff: true }
+        let server = Finding { span: marrow.lsp.ByteSpan { start: 0, end: 3 }, level: .Error,
+            source: "ty", message: "Type" }
+        assert s.publish_findings(source, [lint.clone()], true)
+        assert s.publish_findings(source, [server.clone()], false)
+        assert s.lsp.diagnostics[0].entries.len() == 2 && s.lsp.diagnostics[0].lines[1].label == "ruff: Unused"
+        assert s.publish_findings(source, [], true)
+        assert s.lsp.diagnostics[0].entries.len() == 1 && s.lsp.diagnostics[0].lines[0].label == "Type"
+        assert s.publish_findings(source, [lint.clone()], true)
+        assert s.install_diagnostics(source, [])
+        assert s.lsp.diagnostics[0].entries.len() == 1 && s.lsp.diagnostics[0].lines[0].label == "Unused"
+        assert s.buffers.replace_range(id, source.revision, 0, 3, "new", 0)
+        assert !s.publish_findings(source, [server.clone()], false)
+    }
+}

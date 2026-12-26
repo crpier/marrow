@@ -1,0 +1,101 @@
+namespace marrow.frontend
+
+const CLOSE_BASIC: str = "Esc Cancel · s Save · d Discard"
+const CLOSE_MULTI: str = "a Save all · Enter Visit · j/k Select"
+
+fn Session.paint_close_review(mut s: Session, mut g: terminal.Grid, body: marrow.layout.Area) {
+    let .Some(r) = move s.close_ui.review.take() else { return }
+    let width = std.num.min(body.width, 84)
+    let x = body.x + (body.width - width) / 2
+    let multi = r.scope is .Tab | .Session
+    let controls = if multi { 2u64 } else { 1u64 }
+    let room = width.saturating_sub(4)
+    let fits = room >= ui.tokens.str_width_with(if multi { CLOSE_MULTI } else { CLOSE_BASIC }, g.width_method) &&
+        body.height >= controls + 3
+    let title = match r.scope { .Buffer(_) => "Close buffer: unsaved changes", .Tab => "Close tab: unsaved changes", .Session => "Quit Marrow: unsaved changes" }
+    let ink = marrow.view.style(s.theme.overlay_foreground, s.theme.overlay_background)
+    if !fits {
+        if r.phase is .Shown { r.phase = .Paint }
+        close_resize_hint(mut g, body.x, body.y, body.width, "Esc Cancel · Resize to review unsaved changes", s.theme)
+    } else {
+        let pending = r.phase is .SaveRemaining | .Finish
+        let listed = std.num.min(r.rows.len(), std.num.min(6, body.height - controls - 2))
+        let box = marrow.layout.Area { x, y: body.y + (body.height - controls - listed - 2) / 5,
+            width, height: listed + controls + 2 }
+        marrow.view.inspection_border(mut g, box, title, .None, false, s.theme)
+        let progress = close_progress(r)
+        if !progress.is_empty() {
+            let border = marrow.view.style(s.theme.overlay_border, s.theme.overlay_background)
+            let _ = terminal.put_str_clipped(mut g, x + 2, box.y + box.height - 1, width - 3, " $progress ", border)
+        }
+        if listed > 0 {
+            let from = std.num.min(r.selected.saturating_sub(listed - 1), r.rows.len() - listed)
+            for i in from..from + listed {
+                let selected = i == r.selected
+                close_identity(mut g, box.x + 2, box.y + 1 + i - from, room, r.rows[i], i, r.rows.len(), selected, s.theme)
+            }
+        }
+        let y = box.y + listed + 1
+        if pending {
+            let _ = terminal.put_str_clipped(mut g, x + 2, y, room, "Finishing close… · Esc Cancel", ink)
+        } else if r.phase is .Paint | .Shown {
+            let _ = terminal.put_str_clipped(mut g, x + 2, y, room, CLOSE_BASIC, ink)
+            if multi { let _ = terminal.put_str_clipped(mut g, x + 2, y + 1, room, CLOSE_MULTI, ink) }
+            r.phase = .Shown
+        }
+    }
+    s.close_ui.review = .Some(move r)
+}
+
+fn close_progress(r: CloseReview) -> str {
+    if r.resolved.is_empty() { return "" }
+    let discards = 0u64
+    for entry in r.resolved { if entry.discard { discards += 1 } }
+    "Discard on close: $discards · Saved: ${r.resolved.len() - discards}"
+}
+
+fn close_identity(mut g: terminal.Grid, x: u64, y: u64, width: u64, row: CloseRow, index: u64, total: u64,
+    selected: bool, theme: marrow.theme.Theme, detail: str = "")
+{
+    let ink = marrow.view.style(theme.overlay_foreground, if selected { theme.picker_selection } else { theme.overlay_background })
+    terminal.clear_rect(mut g, terminal.rect(x, y, width, 1), ink)
+    let place = if row.tab is .Some(tab) { "Tab $tab · " } else { "" }
+    let badge = "$place${index + 1}/$total "
+    let start = terminal.put_str_clipped(mut g, x, y, width, badge, ink)
+    let left = (x + width).saturating_sub(start)
+    let end = terminal.put_str_fit(mut g, start, y, left, row.title, ink, if row.named { .Left } else { .Right })
+    if !detail.is_empty() {
+        let cells = ui.tokens.str_width_with(detail, g.width_method)
+        // Progress uses spare space; it never shortens the selected identity.
+        if (x + width).saturating_sub(end) >= cells + 3 {
+            let _ = terminal.put_str(mut g, x + width - cells - 1, y, detail, ink)
+        }
+    }
+}
+
+fn close_resize_hint(mut g: terminal.Grid, x: u64, y: u64, width: u64, message: str, theme: marrow.theme.Theme) {
+    let ink = marrow.view.style(theme.overlay_foreground, theme.overlay_background)
+    terminal.clear_rect(mut g, terminal.rect(x, y, width, 1), ink)
+    let _ = terminal.put_str_clipped(mut g, x, y, width, message, ink)
+}
+
+fn close_name_avoid(body: marrow.layout.Area) -> Option<marrow.view.ScreenCaret> {
+    .Some(marrow.view.ScreenCaret { x: body.x, y: body.y, span: body.width })
+}
+
+fn Session.paint_close_name(mut s: Session, mut g: terminal.Grid, body: marrow.layout.Area) {
+    let .Some(r) = move s.close_ui.review.take() else { return }
+    if body.height >= 4 && body.width >= 46 {
+        // Replace the entire reserved row, whether it held a buffer line or document text.
+        close_identity(mut g, body.x, body.y, body.width, r.rows[r.selected], r.selected, r.rows.len(), true, s.theme,
+            close_progress(r))
+        if r.phase is .NamePaint { r.phase = .NameShown }
+    } else {
+        // When the prompt is using the only body row, put the resize hint in the status row.
+        let y = if body.height == 1 { body.y + 1 } else { body.y }
+        close_resize_hint(mut g, body.x, y, body.width, "Esc Cancel · Resize to name scratch", s.theme)
+        if body.height == 0 { terminal.set_cursor(mut g, 0, 0, false) }
+        if r.phase is .NameShown { r.phase = .NamePaint }
+    }
+    s.close_ui.review = .Some(move r)
+}

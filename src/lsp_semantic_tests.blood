@@ -1,0 +1,14 @@
+namespace marrow.lsp
+
+test "semantic token legends respect relative UTF-16 columns and reject malformed batches" {
+    let legend = semantic_legend(std.json.Cursor.new(r#"{"semanticTokensProvider":{"full":{"delta":true},
+        "legend":{"tokenTypes":["selfParameter","unknown","method","enumMember"],"tokenModifiers":["unused","defaultLibrary"]}}}"#), .Python)?
+    let map = source_map("😀self.f()\r\nRed", .Utf16)
+    let spans = semantic_spans(legend, std.json.Cursor.new(r#"{"data":[0,2,4,0,0,0,4,1,1,0,0,1,1,2,2,1,0,3,3,0]}"#), map)?
+    assert spans.len() == 3 && spans[0].start == 4 && spans[0].end == 8 && spans[0].role == .Receiver
+    assert spans[1].start == 9 && spans[1].role == .Literal
+    assert spans[2].start == 14 && spans[2].end == 17 && spans[2].role == .EnumMember
+    for data in ["0,1,1,0,0", "0,2,4,0,0,0,1,1,0,0", "1,0,4,0,0", "0,2,4,0", "0,2,1,4,0", "0,2,0,0,0"] {
+        assert (try semantic_spans(legend, std.json.Cursor.new("{\"data\":[$data]}"), map)).is_err()
+    }
+}

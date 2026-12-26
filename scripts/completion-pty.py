@@ -216,6 +216,10 @@ def local(h, binary, root):
         marrow.send(NORMAL)
         marrow.status("NORMAL", dirty=False)
         wire.finish(marrow)
+    counts = h.pty.usage_counts(h.pty.usage_path())
+    for label in ("Completion open <C-Space>", "Completion accept <Tab>", "Completion accept <Down>",
+                  "Completion accept <C-n>", "Completion accept <C-p>", "Insert <Tab>"):
+        assert counts[label] == 1, (label, counts)
 
 
 def language(h, binary, root):
@@ -321,6 +325,13 @@ def language(h, binary, root):
         assert path.read_bytes() == SOURCE.encode()
         wire.finish(marrow)
     assert wire.events(root, "exit"), "fake server did not shut down"
+    counts = h.pty.usage_counts(h.pty.usage_path())
+    expected = {"Completion accept <Tab>": 2, "Completion docs <C-Space>": 3, "Import accept <Tab>": 1,
+                "Call accept <Tab>": 1, "Call next argument <Tab>": 1, "Call exit <Tab>": 1}
+    assert {label: counts.get(label) for label in expected} == expected, counts
+    assert "Insert <Tab>" not in counts, counts
+    for private in (".Ha", "HashMap", "thing", "stock", "main.py"):
+        assert not any(private in label for label in counts), counts
 
 
 def main():

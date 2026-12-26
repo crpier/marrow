@@ -1,0 +1,48 @@
+namespace marrow.frontend
+
+// Startup and orderly exit only. The session remains the sole owner of the
+// active editor, Store, and window positions; nothing runs on the input path.
+fn Session.restore_layout(mut s: Session, state: str, launch: str, mut warning: str) -> Option<marrow.workspace.Store>
+    needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let (store, snapshot) = marrow.workspace.Store.open(state, launch)?
+        let restored = store.restore(snapshot, mut s.buffers)?
+        if move restored.workspace is .Some(workspace) {
+            let closed = s.buffers.close(s.active.id, false)
+            assert closed == .Closed
+            s.workspace = move workspace
+            let window = s.workspace.active()
+            s.active = active_document(window)
+            let _ = s.buffers.jump_to(s.active.id, window.current.position.cursor)
+        }
+        if !restored.skipped.is_empty() { warning = skipped_layout_notice(restored.skipped.view_of()) }
+        else if !restored.warning.is_empty() {
+            warning = safe_inspection_text(restored.warning, false)
+        }
+        .Some(move store)
+    } catch { e => { warning = "Cannot restore workspace: ${e.message()}"; .None } }
+}
+
+priv fn skipped_layout_notice(skipped: [marrow.workspace.Skipped]) -> str {
+    // The existing one-line toast clips to the terminal. Put the count first
+    // and keep the path suffixes that help distinguish deeply nested files.
+    let notice = "Workspace skipped ${skipped.len}: "
+    let show = std.num.min(3, skipped.len)
+    for i in 0..show {
+        let entry = skipped[i]
+        if i != 0 { notice.push(", ") }
+        let start = entry.path.floor_char_boundary(entry.path.len().saturating_sub(60))
+        if start > 0 { notice.push("…") }
+        notice.push("${entry.path[start..]} (${entry.reason})")
+    }
+    if show < skipped.len { notice.push(", ${skipped.len - show} more") }
+    move notice
+}
+
+fn Session.persist_layout(mut s: Session, store: marrow.workspace.Store) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    s.park_document()
+    try {
+        let snapshot = marrow.workspace.Snapshot.capture(s.workspace, s.buffers, store.root)?
+        store.save(snapshot)?
+    } catch { e => std.sys.Stdio.eprintln("marrow: cannot save workspace: ${e.message()}") }
+}

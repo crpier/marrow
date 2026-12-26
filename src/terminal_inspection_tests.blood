@@ -1,0 +1,201 @@
+namespace marrow.terminal_inspection
+
+priv fn key(mut i: Inspection, mut t: vt.Terminal, code: u32, mods: u8 = 0) -> Action {
+    let action = i.key(t, code, mods, false)
+    if action is .Draw(delta) && delta != 0 { t.scroll(.Delta(delta)) }
+    action
+}
+
+priv fn keys(mut i: Inspection, mut t: vt.Terminal, sequence: str) {
+    for at in 0..sequence.len() { let _ = key(mut i, mut t, sequence.byte(at).to_u32()) }
+}
+
+priv fn output(mut i: Inspection, mut t: vt.Terminal, text: str) {
+    t.feed(text)
+    let delta = i.refresh(t)
+    if delta != 0 { t.scroll(.Delta(delta)) }
+}
+
+priv fn capture(mut i: Inspection, t: vt.Terminal) -> marrow.editing.Register fails { std.sys.IoError } {
+    let .Some(yank) = i.capture.take() else { fail std.sys.io(.Invalid, "missing terminal yank") }
+    match move yank.read(t) {
+        .Ok(value) => move value,
+        .Err(_) => fail std.sys.io(.Invalid, "refused terminal yank"),
+    }
+}
+
+test "terminal inspection: retained styled row and Visual word survive live full-screen scroll" {
+    let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(3, 30), scrollback: .Bytes(65536) })
+    let i = Inspection.new()
+    t.feed("header\r\n\x1b[31mneedle\x1b[0m first\r\nready")
+    i.begin(t)
+    keys(mut i, mut t, "gg0jviw")
+    let id = active(t).row_meta(1).row_id()
+    assert i.range(t).is_some()
+    output(mut i, mut t, "\r\nextra 1\r\nextra 2\r\nextra 3\r\nextra 4")
+    assert active(t).row_meta(i.point(t).abs_row).row_id() == id
+    let marks = i.highlights(t, terminal.rgb(20, 30, 40), .Default)
+    assert marks.len() == 1 && marks[0].row == 1 && marks[0].start_col == 0 && marks[0].end_col == 6
+    assert t.style_at(1, 0).fg() is .Indexed(1)
+    assert key(mut i, mut t, 'y') is .Yank
+    let value = capture(mut i, t)?
+    assert value.text() == "needle" && value.kind() is .Characterwise
+    assert key(mut i, mut t, 'G') is .Draw(_)
+    output(mut i, mut t, "\r\nlast")
+    assert i.point(t).abs_row == t.total_rows() - 1 && t.viewport_offset() == 0
+    assert t.row_text(i.viewport_caret(t).abs_row) == "last"
+}
+
+test "terminal inspection: counted line and rectangular yanks preserve register shape and VT glyphs" {
+    let t = vt.Terminal.new(8, 24)
+    t.feed("one\r\nA界B\r\nC界D\r\nlast")
+    let i = Inspection.new()
+    i.begin(t)
+    keys(mut i, mut t, "2G2yy")
+    let lines = capture(mut i, t)?
+    assert lines.text() == "A界B\nC界D\n" && lines.kind() is .Linewise
+    let _ = key(mut i, mut t, 'l')
+    let _ = key(mut i, mut t, 'v', terminal.MOD_CTRL)
+    let _ = key(mut i, mut t, 'j')
+    assert key(mut i, mut t, 'y') is .Yank
+    let rectangle = capture(mut i, t)?
+    assert rectangle.text() == "界\n界" && rectangle.kind() is .Blockwise
+    keys(mut i, mut t, "gg\"+yiw")
+    assert i.capture.is_none() && !i.command.pending()
+    keys(mut i, mut t, "yiw")
+    assert capture(mut i, t)?.text() == "one"
+    keys(mut i, mut t, "2G0yfB")
+    assert capture(mut i, t)?.text() == "A界B"
+    keys(mut i, mut t, "2G0fB")
+    assert i.point(t).col == 3
+}
+
+test "terminal inspection: refuses stale selection on front eviction, width changes, and screen reset" {
+    let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(3, 80), scrollback: .Bytes(64 * 1024) })
+    t.feed("not replacement\r\nready")
+    let i = Inspection.new()
+    i.begin(t)
+    keys(mut i, mut t, "ggviw")
+    let data = ""
+    for _ in 0..700 { data.push("new replacement row\r\n") }
+    output(mut i, mut t, data)
+    assert active(t).evicted_rows > 0 && i.range(t).is_none()
+    assert key(mut i, mut t, 'y') is .Reject(.Lost) && i.capture.is_none()
+    keys(mut i, mut t, "ggviw")
+    assert i.range(t).is_some()
+    t.resize(3, 79)
+    output(mut i, mut t, "")
+    assert key(mut i, mut t, 'y') is .Reject(.Lost) && i.capture.is_none()
+    keys(mut i, mut t, "ggviw")
+    output(mut i, mut t, "\x1bcnew screen")
+    assert key(mut i, mut t, 'y') is .Reject(.Lost) && i.capture.is_none()
+    keys(mut i, mut t, "viw")
+    output(mut i, mut t, "\x1b[?1049halternate")
+    assert key(mut i, mut t, 'y') is .Reject(.Lost) && i.capture.is_none()
+}
+
+test "terminal inspection: refused operators own their remaining keys" {
+    let t = vt.Terminal.new(4, 24)
+    t.feed("no keys to child")
+    let i = Inspection.new()
+    i.begin(t)
+    keys(mut i, mut t, "df")
+    assert key(mut i, mut t, 'i') is .Reject(.ReadOnly) && !i.refused
+    keys(mut i, mut t, "ci")
+    assert key(mut i, mut t, 'w') is .Reject(.ReadOnly) && i.refused
+    assert key(mut i, mut t, 'i') is .Handled
+    assert key(mut i, mut t, '/') is .Handled
+    assert key(mut i, mut t, 'c', terminal.MOD_CTRL) is .Draw(_) && !i.refused
+    assert key(mut i, mut t, 'i') is .Input
+}
+
+test "terminal inspection: a retained pin survives front eviction and same-row output outside the selection" {
+    let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(4, 80), scrollback: .Bytes(64 * 1024) })
+    let overflow = ""
+    for _ in 0..400 { overflow.push("unrelated line\r\n") }
+    t.feed(overflow)
+    t.feed("keep")
+    let i = Inspection.new()
+    i.begin(t)
+    keys(mut i, mut t, "0viw")
+    let before = active(t).evicted_rows
+    output(mut i, mut t, " tail")
+    assert i.range(t).is_some()
+    let turns = 0u64
+    while active(t).evicted_rows == before && turns < 200 {
+        output(mut i, mut t, "\r\nafter")
+        turns += 1
+    }
+    assert active(t).evicted_rows > before
+    assert key(mut i, mut t, 'y') is .Yank
+    assert capture(mut i, t)?.text() == "keep"
+}
+
+test "terminal inspection: repainting an endpoint cannot retarget its pending yank" {
+    let t = vt.Terminal.new(4, 24)
+    t.feed("old live row")
+    let i = Inspection.new()
+    i.begin(t)
+    keys(mut i, mut t, "0viw")
+    output(mut i, mut t, "\x1b[2J\x1b[Hnew live row")
+    assert key(mut i, mut t, 'y') is .Reject(.Lost) && i.capture.is_none()
+    keys(mut i, mut t, "ggVj")
+    assert key(mut i, mut t, 'y') is .Yank
+    assert capture(mut i, t)?.text() == "new live row\n\n"
+}
+
+test "terminal inspection: concealed cells never become searchable or enter a yank" {
+    let t = vt.Terminal.new(4, 30)
+    t.feed("left \x1b[8msecret\x1b[0m right")
+    let i = Inspection.new()
+    i.begin(t)
+    keys(mut i, mut t, "ggyy")
+    let .Some(c) = i.capture.take() else { assert false; return }
+    assert c.read(t) is .Err(.Concealed)
+    assert i.search.begin(active(t), i.point(t), "secret", false, 1)
+    assert i.search.step(active(t)) is .Missing
+    keys(mut i, mut t, "yiw")
+    assert capture(mut i, t)?.text() == "left"
+}
+
+test "terminal inspection: mutable rows inside a block cannot be silently replaced" {
+    let t = vt.Terminal.new(5, 32)
+    t.feed("top\r\nmid\r\nend")
+    let i = Inspection.new()
+    i.begin(t)
+    keys(mut i, mut t, "gg")
+    let _ = key(mut i, mut t, 'v', terminal.MOD_CTRL)
+    keys(mut i, mut t, "2j2l")
+    output(mut i, mut t, "\x1b[2;4Hrest")
+    assert i.range(t).is_some()
+    output(mut i, mut t, "\x1b[2;1Hnew")
+    assert key(mut i, mut t, 'y') is .Reject(.Lost) && i.capture.is_none()
+    keys(mut i, mut t, "2Gy")
+    output(mut i, mut t, "\x1b[2;1Hbad")
+    assert key(mut i, mut t, 'i') is .Reject(.Lost) && i.capture.is_none()
+    keys(mut i, mut t, "2Gy")
+    output(mut i, mut t, "\x1bcreset")
+    assert key(mut i, mut t, 'i') is .Reject(.Lost) && i.capture.is_none()
+}
+
+test "terminal inspection: searches retained rows in both directions and rejects stale hit tint" {
+    let t = vt.Terminal.new(3, 32)
+    t.feed("origin\r\n界needle first\r\nblank\r\nneedle last")
+    let i = Inspection.new()
+    i.begin(t)
+    let _ = key(mut i, mut t, 'g')
+    let _ = key(mut i, mut t, 'g')
+    assert i.search.begin(active(t), i.point(t), "needle", false, 1)
+    assert i.search.step(active(t)) is .Match(a) && a.row == 1 && a.start == 2 && a.end == 8
+    let _ = i.go(t, vt.AbsPoint.new(1, 2))
+    assert i.search.again(active(t), i.point(t), false, 1)
+    assert i.search.step(active(t)) is .Match(b) && b.row == 3 && b.start == 0
+    assert i.search.again(active(t), vt.AbsPoint.new(3, 0), true, 1)
+    assert i.search.step(active(t)) is .Match(c) && c.row == 1 && c.start == 2
+    assert i.search.again(active(t), vt.AbsPoint.new(1, 2), true, 1)
+    assert i.search.step(active(t)) is .Match(d) && d.row == 3
+    output(mut i, mut t, "\roverwrite")
+    assert i.search.current(active(t)).is_none()
+    assert i.search.again(active(t), i.point(t), false, 1)
+    assert key(mut i, mut t, 'c', terminal.MOD_CTRL) is .Draw(_) && !i.search.running()
+}

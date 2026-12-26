@@ -1,0 +1,58 @@
+namespace marrow.editing
+
+fn bracket_mate(c: u8) -> u8 {
+    match c { '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', '}' => '{', _ => 0 }
+}
+
+const BRACKET_SCAN_BYTES: u64 = 64 * 1024
+
+// A bracket must be its own grapheme, as for %. A one-scalar look on each
+// side settles the boundary of ordinary ASCII punctuation, even next to an
+// arbitrarily long cluster. Most candidates do not need any scratch bytes.
+priv fn plain_bracket(text: marrow.text_store.Text, at: u64, mut scratch: str) -> bool {
+    let before = if at > 0 { text.byte_at(at - 1) ?? 0 } else { 0u8 }
+    let after = text.byte_at(at + 1) ?? 0
+    if before < 128 && after < 128 { return true }
+    let start = if before >= 128 { text.scalar_before(at) } else { at }
+    let end = at + 1 + if after >= 128 { std.text.scalar_len(after) } else { 0u64 }
+    if !text.read_into(marrow.text_store.Span { start, end }, mut scratch) { return false }
+    (start == at || scratch.next_grapheme(0) == at - start) && scratch.next_grapheme(at - start) == at + 1 - start
+}
+
+// Unlike %, never seek ahead from a non-bracket. Preserve the Insert-only
+// check immediately left of the caret, but never cross a visible boundary.
+fn visible_brackets(text: marrow.text_store.Text, caret: u64, bounds: SelectedSpan, insert: bool) -> Option<(u64, u64)> {
+    if caret < bounds.start || caret > bounds.end { return .None }
+    let start = caret
+    let scratch = ""
+    let origin = text.byte_at(start) ?? 0
+    let mate = bracket_mate(origin)
+    if start == bounds.end || mate == 0 || !plain_bracket(text, start, mut scratch) {
+        if !insert || start == bounds.start { return .None }
+        start -= 1
+        origin = text.byte_at(start) ?? 0
+        mate = bracket_mate(origin)
+        if mate == 0 || !plain_bracket(text, start, mut scratch) { return .None }
+    }
+    let forward = origin == '(' || origin == '[' || origin == '{'
+    let at = if forward { start + 1 } else { start }
+    let edge = if forward { std.num.min(bounds.end, start + BRACKET_SCAN_BYTES) }
+        else { std.num.max(bounds.start, start.saturating_sub(BRACKET_SCAN_BYTES - 1)) }
+    while !text.is_boundary(edge) { edge = if forward { edge - 1 } else { edge + 1 } }
+    let depth = 1u64
+    while at != edge {
+        let chunk = if forward { text.chunk(at, edge) } else { text.chunk_before(edge, at) }
+        let base = if forward { at } else { at - chunk.len() }
+        for step in 0..chunk.len() {
+            let offset = if forward { step } else { chunk.len() - 1 - step }
+            let byte = chunk.byte(offset)
+            if byte != origin && byte != mate { continue }
+            let ascii = offset > 0 && offset + 1 < chunk.len() && chunk.byte(offset - 1) < 128 && chunk.byte(offset + 1) < 128
+            if !ascii && !plain_bracket(text, base + offset, mut scratch) { continue }
+            if byte == origin { depth += 1 }
+            else { depth -= 1; if depth == 0 { return .Some((start, base + offset)) } }
+        }
+        at = if forward { at + chunk.len() } else { base }
+    }
+    .None
+}

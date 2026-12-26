@@ -42,6 +42,20 @@ fn Key.symbol(key: Key) -> view str {
     }
 }
 
+@derive(Copy)
+struct YankEndpoints { first: u64, last: u64 }
+
+enum YankRegion {
+    Linear { span: SelectedSpan, linewise: bool },
+    // Store only nonempty spans from the copying pass: a block copies whole
+    // graphemes (including tabs), not its virtual columns on short rows.
+    Block(Vec<SelectedSpan>),
+}
+
+struct YankFeedback { shape: YankRegion, request: Option<u64> }
+
+struct KeyYank { endpoints: YankEndpoints, generation: u64, feedback: Option<YankFeedback> }
+
 pub struct Editor {
     priv storage: marrow.text_store.Text,
     priv quote_capable: bool = false,
@@ -51,9 +65,13 @@ pub struct Editor {
     priv explorer_rows: Vec<ExplorerNames> = [],
     priv byte_limit: u64 = u64.MAX,
     priv literal_ranges: Vec<marrow.markdown.Range> = [],
+    priv tables: Vec<marrow.markdown.Table> = [],
     priv cursor: u64 = 0,
     priv changes: Vec<marrow.history.LiveSplice> = [],
     priv change_base: u64 = 0,
+    priv key_yank: Option<KeyYank> = .None,
+    priv function_miss: Option<FunctionMiss> = .None,
+    priv swap_miss: Option<SwapMiss> = .None,
     priv rollback: Option<Vec<InverseSplice>> = .None,
     priv text_revision: u64 = 0,
     priv insert_span: Option<EditSpan> = .None,
@@ -65,6 +83,7 @@ pub struct Editor {
     priv file_kind: FileKind = .Plain,
     priv mode: Mode = .Normal,
     priv command: Pending = Pending {},
+    priv binding: Option<marrow.usage.Binding> = .None,
     priv insert: Option<InsertGroup> = .None,
     priv last_edit: Option<Recipe> = .None,
     priv registers: Registers = Registers {},
@@ -106,12 +125,14 @@ fn Editor.web_snapshot(move text: str) -> Editor {
     move editor
 }
 
-fn Editor.reader(move text: str, move literal_ranges: Vec<marrow.markdown.Range>) -> Editor {
-    Editor { storage: marrow.text_store.Text.new(move text), read_only: true, literal_ranges: move literal_ranges,
+fn Editor.reader(move text: str, move literal_ranges: Vec<marrow.markdown.Range>, move tables: Vec<marrow.markdown.Table> = []) -> Editor {
+    Editor { storage: marrow.text_store.Text.new(move text), read_only: true, literal_ranges: move literal_ranges, tables: move tables,
         newline: "\n", indentation: .Default, history: marrow.history.History.new("") }
 }
 
-fn Editor.verbatim(e: Editor) -> [marrow.markdown.Range] { e.literal_ranges.view_of() }
+fn Editor.verbatim(e: Editor) -> marrow.display_rows.Blocks from { e } {
+    marrow.display_rows.Blocks { literal: e.literal_ranges.view_of(), tables: e.tables.view_of() }
+}
 
 // Only for construction with a tree built or restored from these very bytes.
 // Adoption of arbitrary trees into existing editors uses install_history.
@@ -171,6 +192,7 @@ pub fn Editor.swap_bank(mut e: Editor, move bank: Bank) -> Bank {
 
 /// The unfinished Normal or Visual command; empty on completion, cancellation or in Insert.
 pub fn Editor.pending(e: Editor) -> str { e.command.echo.clone() }
+fn Editor.line_ending(e: Editor) -> view str { e.newline }
 
 /// Returns false for an unsupported key or suffix. An accepted prefix or a recognized
 /// command that cannot act is a no-op (apart from keeping or clearing pending input).
@@ -180,14 +202,39 @@ pub fn Editor.handle(mut e: Editor, key: Key) -> bool {
 }
 
 fn Editor.dispatch(mut e: Editor, key: Key) -> bool {
+    e.macros.search = .None
+    e.macros.placement = .None
+    e.macros.turns.clear()
     e.cancel_clipboard_paste()
     e.begin_changes()
-    e.handle_recorded(key)
+    let input = e.usage_input(key)
+    let answer = e.handle_recorded(key)
+    e.binding = .None
+    if answer && input is .Some(recognized) { e.finish_usage(recognized) }
+    answer
 }
 
 fn Editor.begin_changes(mut e: Editor) {
+    e.key_yank = .None
+    e.function_miss = .None
+    e.swap_miss = .None
     e.changes.clear()
     e.change_base = e.text_revision
+}
+
+/// Inclusive source endpoints of a successful yank in the last dispatch.
+/// An edit after a yank in a macro supersedes it.
+fn Editor.key_yank(e: Editor) -> Option<YankEndpoints> {
+    let yank = e.key_yank?
+    if yank.generation == e.text_revision { .Some(yank.endpoints) } else { .None }
+}
+
+fn Editor.take_yank_feedback(mut e: Editor) -> Option<YankFeedback> {
+    let .Some(yank) = move e.key_yank.take() else { return .None }
+    if yank.generation != e.text_revision { return .None }
+    let feedback = yank.feedback.take()
+    e.key_yank = .Some(move yank)
+    move feedback
 }
 
 /// Clear a pending chord without leaving Visual mode. The frontend can use

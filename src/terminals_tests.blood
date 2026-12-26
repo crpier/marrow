@@ -1,9 +1,32 @@
 namespace marrow.terminals
 
-priv fn sh(mut terms: Terminals, script: str, size: vt.GridSize, placement: Placement) -> TerminalId
+priv fn Terminals.open_program(mut t: Terminals, program: str, args: [str], cwd: str,
+    size: vt.GridSize, kind: Kind) -> TerminalId
+    needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { Error } {
+    t.check_room(kind)?
+    let session = try { marrow.shell.Session.spawn(program, args, cwd, size)? }
+        catch { e => fail .Io(move e) }
+    match move t.attach(kind, move session) {
+        .Ok(id) => id,
+        .Err((error, rejected)) => {
+            let _ = marrow.shell.Session.shutdown(move rejected)
+            fail move error
+        },
+    }
+}
+
+priv fn Terminals.close(mut t: Terminals, id: TerminalId) -> bool needs { pty.PtySys, std.os.Libc } {
+    let old = t.detach(id)
+    if move old is .Some(session) {
+        let _ = marrow.shell.Session.shutdown(move session)
+        true
+    } else { false }
+}
+
+priv fn sh(mut terms: Terminals, script: str, size: vt.GridSize, kind: Kind) -> TerminalId
     needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { Error } {
     let args: [str; 2] = ["-c", script.clone()]
-    terms.open_program("/bin/sh", args[0..2], "", size, placement)?
+    terms.open_program("/bin/sh", args[0..2], "", size, kind)?
 }
 
 priv fn key(code: u32, mods: u8 = 0u8) -> terminal.Event {
@@ -19,7 +42,7 @@ priv fn wait_row(mut terms: Terminals, id: TerminalId, row: u64, text: str)
         if now >= deadline || terms.state(id).is_none() {
             fail std.sys.io(.TimedOut, text)
         }
-        let _ = terms.pump(now)
+        let _ = terms.pump(now, [])
         let _ = std.sys.SleepSys.usleep(2000)
     }
 }
@@ -29,7 +52,7 @@ priv fn wait_notice(mut terms: Terminals) -> Turn
     let deadline = std.perf.now_ns() + 5_000_000_000u64
     loop {
         let now = std.perf.now_ns()
-        let turn = terms.pump(now)
+        let turn = terms.pump(now, [])
         if turn.notices.len() > 0 { return turn }
         if now >= deadline || turn.deadline == 0 { fail std.sys.io(.TimedOut, "terminal notice") }
         let _ = std.sys.SleepSys.usleep(2000)
@@ -52,20 +75,19 @@ test "terminals: configured bottom shell, hide/reopen, retained state and clean 
         defer Terminals.shutdown(move terms)
         let ctrl_slash = key('_', terminal.MOD_CTRL)
         assert terms.handle(ctrl_slash, "")? == .ToggleBottom
-        let .Some(id) = terms.toggle_bottom(config, cwd, size)? else {
-            fail std.sys.io(.Invalid, "expected bottom shell")
-        }
+        let program = config.resolve_shell(cwd)?
+        let id = terms.open_program(program, [], cwd, size, .BottomShell)?
         assert terms.mode() == .Some(.Input)
         wait_row(mut terms, id, 0, "MARROW-READY>")?
         let command = r#"VAR=preserved; printf 'cwd=%s\n' "$PWD""#
         assert terms.handle(.Paste { span: std.bytes.Span { off: 2, len: command.len().to_u32() } }, "!!$command")? == .Handled
         assert terms.handle(key(terminal.KEY_ENTER), "")? == .Handled
         assert terms.handle(ctrl_slash, "")? == .ToggleBottom
-        assert terms.toggle_bottom(config, cwd, size)? == .None
-        assert terms.focused().is_none() && terms.visible(.Bottom).is_none()
+        assert terms.hide_bottom()
+        assert terms.focused().is_none() && terms.visible_bottom().is_none()
         wait_row(mut terms, id, 1, "cwd=$cwd")?
         assert terms.handle(key('/', terminal.MOD_CTRL), "")? == .ToggleBottom
-        assert terms.toggle_bottom(config, cwd, size)? == .Some(id)
+        assert terms.show(id)
         assert terms.mode() == .Some(.Input)
         let quit = r#"[ "$VAR" = preserved ] || exit 91; exit 0"#
         let _ = terms.handle(.Paste { span: std.bytes.Span { off: 0, len: quit.len().to_u32() } }, quit)?
@@ -74,8 +96,8 @@ test "terminals: configured bottom shell, hide/reopen, retained state and clean 
         assert turn.notices.len() == 1
         assert (turn.notices[0] is .ClosedCleanly(ended) && ended == id)
         assert turn.redraw && turn.deadline == 0
-        assert terms.ids().is_empty() && terms.visible(.Bottom).is_none() && terms.mode().is_none()
-        assert terms.pump(std.perf.now_ns()).notices.len() == 0
+        assert terms.ids().is_empty() && terms.visible_bottom().is_none() && terms.mode().is_none()
+        assert terms.pump(std.perf.now_ns(), []).notices.len() == 0
     }
 }
 
@@ -92,7 +114,7 @@ test "terminals: inspection and guarded quit reserve keys without losing ordinar
             exit 7
         "#
         let size = vt.GridSize.new(4, 30)
-        let id = sh(mut terms, program, size, .Full)?
+        let id = sh(mut terms, program, size, .Shell)?
         wait_row(mut terms, id, 0, "ready")?
         let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 40, 10)
         let area = terminal.rect(3, 5, size.cols, size.rows)
@@ -112,10 +134,10 @@ test "terminals: inspection and guarded quit reserve keys without losing ordinar
         assert terms.handle(key('q', ctrl), "")? == .GuardedQuit
         // The frontend refuses the quit (e.g. unsaved edits); the terminal stays inspectable.
         assert terms.mode() == .Some(.Normal)
-        assert terms.handle(key('x'), "")? == .Handled
+        assert terms.handle(key('x'), "")? == .Rejected(.ReadOnly)
         assert terms.handle(key('a'), "")? == .Redraw
         assert terms.handle(key('/', ctrl), "")? == .Redraw
-        assert terms.mode() == .Some(.Normal) && terms.visible(.Full) == .Some(id)
+        assert terms.mode() == .Some(.Normal) && terms.focused() == .Some(id)
         assert terms.handle(key('a'), "")? == .Redraw
         assert terms.handle(prefix, "")? == .Handled
         assert terms.handle(key('x'), "")? == .Handled
@@ -138,21 +160,20 @@ test "terminals: hidden flood and quiet child both progress; only the visible pa
         let terms = Terminals.new()
         defer Terminals.shutdown(move terms)
         let size = vt.GridSize.new(4, 30)
-        let loud = sh(mut terms, "while :; do printf 'flood\\n'; done", size, .Full)?
-        let quiet = sh(mut terms, "printf 'quiet\\n'; exec /bin/sleep 30", size, .Bottom)?
-        assert terms.hide(.Full)
-        assert terms.visible(.Bottom) == .Some(quiet)
+        let loud = sh(mut terms, "while :; do printf 'flood\\n'; done", size, .Shell)?
+        let quiet = sh(mut terms, "printf 'quiet\\n'; exec /bin/sleep 30", size, .BottomShell)?
+        assert terms.visible_bottom() == .Some(quiet)
         wait_row(mut terms, quiet, 0, "quiet")?
         wait_row(mut terms, loud, 0, "flood")?
-        assert terms.hide(.Bottom)
-        let turn = terms.pump(std.perf.now_ns())
+        assert terms.hide_bottom()
+        let turn = terms.pump(std.perf.now_ns(), [])
         assert !turn.redraw && turn.deadline > 0
         assert terms.show(loud) && terms.mode() == .Some(.Input)
         assert terms.focus(.None) && terms.mode().is_none()
         assert terms.focus(.Some(loud)) && terms.mode() == .Some(.Input)
         assert terms.close(loud)
         assert terms.close(quiet)
-        assert terms.pump(std.perf.now_ns()).deadline == 0
+        assert terms.pump(std.perf.now_ns(), []).deadline == 0
     }
 }
 
@@ -172,7 +193,7 @@ test "terminals: resize reaches child and scrollback retains failed output and s
             done
             exit 9
         "#
-        let id = sh(mut terms, program, vt.GridSize.new(3, 25), .Full)?
+        let id = sh(mut terms, program, vt.GridSize.new(3, 25), .Shell)?
         wait_row(mut terms, id, 0, "ready")?
         assert terms.resize(id, vt.GridSize.new(4, 32))?
         assert !terms.resize(id, vt.GridSize.new(4, 32))?
@@ -196,19 +217,77 @@ test "terminals: resize reaches child and scrollback retains failed output and s
     }
 }
 
+test "terminals: project views do not take a global slot and reserve only unprefixed focus keys" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let terms = Terminals.new()
+        defer Terminals.shutdown(move terms)
+        let size = vt.GridSize.new(4, 24)
+        let program = r#"stty raw -echo; printf READY; got=$(dd bs=1 count=2 2>/dev/null); test "$got" = "$(printf '\034\010')" || exit 91; exit 7"#
+        let id = sh(mut terms, program, size, .ProjectShell)?
+        assert terms.visible_bottom().is_none()
+        wait_row(mut terms, id, 0, "READY")?
+        let left: terminal.Event = .Key { code: 'h', key: 'h', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+        assert terms.handle(left, "")? == .Focus(.Left)
+        assert terms.handle(key('\\', terminal.MOD_CTRL), "")? == .Handled
+        assert terms.handle(left, "")? == .Handled
+        let failed = wait_notice(mut terms)?
+        assert failed.notices[0] is .Failed(ended, .Exited(7u32)) && ended == id
+        assert terms.mode() == .Some(.Normal) && terms.show(id)
+        assert terms.mode() == .Some(.Normal)
+        let fresh = marrow.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
+        match move terms.replace_failed(id, move fresh) {
+            .Ok(restarted) => assert restarted == id && terms.show(id) && terms.mode() == .Some(.Input),
+            .Err((error, rejected)) => {
+                let _ = marrow.shell.Session.shutdown(move rejected)
+                fail move error
+            },
+        }
+        assert terms.ids().len() == 1 && terms.visible_bottom().is_none()
+    }
+}
+
+test "terminals: LazyGit retains a clean exit and forwards the four focus keys" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let terms = Terminals.new()
+        defer Terminals.shutdown(move terms)
+        let size = vt.GridSize.new(4, 24)
+        let program = r#"stty raw -echo; printf READY; got=$(dd bs=1 count=4 2>/dev/null); test "$got" = "$(printf '\010\012\013\014')" || exit 91; printf '\r\nLG DONE'; exit 0"#
+        let id = sh(mut terms, program, size, .LazyGit)?
+        wait_row(mut terms, id, 0, "READY")?
+        let fresh = marrow.shell.Session.spawn("/bin/sh", ["-c", "exit"], "", size)?
+        match move terms.replace_failed(id, move fresh) {
+            .Ok(_) => fail std.sys.io(.Invalid, "replaced a live child"),
+            .Err((error, rejected)) => {
+                let _ = marrow.shell.Session.shutdown(move rejected)
+                assert error is .NotRestartable
+            },
+        }
+        let keys: [u32; 4] = ['h', 'j', 'k', 'l']
+        for code in keys {
+            assert terms.handle(.Key { code, key: code, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "")? == .Handled
+        }
+        let turn = wait_notice(mut terms)?
+        assert turn.notices[0] is .Exited(ended) && ended == id
+        assert terms.state(id) == .Some(.Exited) && terms.mode() == .Some(.Normal)
+        assert terms.row_text(id, 1) == .Some("LG DONE")
+        assert terms.handle(key('i'), "")? == .Handled
+        assert terms.show(id) && terms.mode() == .Some(.Normal)
+    }
+}
+
 test "terminals: capacity, rejected spawn, stale IDs, and explicit ownership transfer" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let terms = Terminals.new()
         defer Terminals.shutdown(move terms)
         let size = vt.GridSize.new(2, 20)
-        let first = sh(mut terms, "exec /bin/sleep 30", size, .Bottom)?
+        let first = sh(mut terms, "exec /bin/sleep 30", size, .BottomShell)?
         let spawn_failed = try {
-            let _ = terms.open_program("/no-marrow-terminal-fixture", [], "", size, .Full)?
+            let _ = terms.open_program("/no-marrow-terminal-fixture", [], "", size, .Shell)?
             false
         } catch { e => e is .Io(_) }
         assert spawn_failed && terms.focused() == .Some(first) && terms.ids().len() == 1
         let duplicate = marrow.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
-        let attempted = terms.attach(.Bottom, move duplicate)
+        let attempted = terms.attach(.BottomShell, move duplicate)
         match move attempted {
             .Ok(_) => fail std.sys.io(.Invalid, "accepted a second bottom terminal"),
             .Err((error, rejected)) => {
@@ -217,13 +296,13 @@ test "terminals: capacity, rejected spawn, stale IDs, and explicit ownership tra
                 assert error is .BottomExists
             },
         }
-        assert terms.visible(.Bottom) == .Some(first)
-        for _ in 1u64..MAX_TERMINALS { let _ = sh(mut terms, "exec /bin/sleep 30", size, .Full)? }
-        let hit_limit = try { let _ = sh(mut terms, "exit 0", size, .Full)?; false } catch { e => e is .Limit }
+        assert terms.visible_bottom() == .Some(first)
+        for _ in 1u64..MAX_TERMINALS { let _ = sh(mut terms, "exec /bin/sleep 30", size, .Shell)? }
+        let hit_limit = try { terms.check_room(.ProjectShell)?; false } catch { e => e is .Limit }
         assert hit_limit && terms.ids().len() == MAX_TERMINALS
-        assert terms.close(first) && terms.visible(.Bottom).is_none()
+        assert terms.close(first) && terms.visible_bottom().is_none()
         let session = marrow.shell.Session.spawn("/bin/sh", ["-c", "exec /bin/sleep 30"], "", size)?
-        let result = terms.attach(.Bottom, move session)
+        let result = terms.attach(.BottomShell, move session)
         let id = match move result {
             .Ok(id) => id,
             .Err((error, rejected)) => {
@@ -231,7 +310,7 @@ test "terminals: capacity, rejected spawn, stale IDs, and explicit ownership tra
                 fail move error
             },
         }
-        assert id != first && !terms.close(first) && terms.visible(.Bottom) == .Some(id)
+        assert id != first && !terms.close(first) && terms.visible_bottom() == .Some(id)
         let detached = terms.detach(id)
         let .Some(session) = move detached else { fail std.sys.io(.Invalid, "expected detached session") }
         assert marrow.shell.Session.shutdown(move session) == .Signaled(std.sys.SIGKILL.to_u32())

@@ -1,0 +1,82 @@
+namespace marrow.frontend
+
+fn item_row_text(g: terminal.Grid, y: u64) -> str {
+    let line = ""
+    for x in 0..g.cols { line.push(terminal.cell_text(g, x, y)) }
+    move line
+}
+
+test "item row separates open buffers from right aligned tabs and reports a hidden dirty source" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: "" }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let buffers = marrow.buffers.Store.new()
+        let source = buffers.open("")?
+        let reader = buffers.open_snapshot("Guide [Rendered] [-]", marrow.editing.Editor.new("rendered"), .Markdown)?
+        let s = Session.new(move buffers, source)
+        s.document_input(.Text("i"), 1)
+        s.document_input(.Text("private source body"), 2)
+        s.document_input(.Escape, 3)
+        s.workspace.enroll_reader(marrow.windows.Visit { item: source }, reader)
+        s.select(reader)
+        s.new_tab("", 4)
+        let body = marrow.layout.Area { width: 88, height: 4 }
+        let grid = terminal.new_grid(88, 4)
+        s.paint_open_items(t, mut grid, body)
+        let row = item_row_text(grid, 0)
+        assert row.starts_with(" [No Name 1]")
+        assert row.ends_with(" [1] Guide [Rendered] + -  [2*] [No Name 1] ")
+        assert !row.contains("private source body")
+        assert terminal.cell_style(grid, 1, 0) == terminal.cell_style(grid, 85, 0)
+        assert terminal.cell_style(grid, 1, 0) != terminal.cell_style(grid, 44, 0)
+        assert s.workspace.pane_body(body).y == 1
+        assert s.workspace.pane_body(marrow.layout.Area { height: 1, ..body }).y == 0
+
+        let compact = terminal.new_grid(24, 4)
+        s.paint_open_items(t, mut compact, marrow.layout.Area { width: 24, ..body })
+        assert item_row_text(compact, 0).ends_with(" [1]+  [2*] ")
+        for width in [15u64, 5] {
+            let resized = terminal.new_grid(width, 4)
+            s.paint_open_items(t, mut resized, marrow.layout.Area { width, ..body })
+            let narrow = item_row_text(resized, 0)
+            assert narrow.contains("…") && !narrow.contains("[1]")
+            assert narrow.contains("[2*]") == (width == 15)
+        }
+    }
+}
+
+test "item row never includes parked Pi draft or prompt contents" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: "" }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let buffers = marrow.buffers.Store.new()
+        let draft = buffers.insert_pi_prompt()
+        buffers.replace_pi_prompt(draft, "private Pi draft body", [])
+        let s = Session.new(move buffers, draft)
+        s.new_tab("", 1)
+        s.command = .Some(marrow.prompt.Prompt.new(.Command, "private command body"))
+        let grid = terminal.new_grid(100, 4)
+        s.paint_open_items(t, mut grid, marrow.layout.Area { width: 100, height: 4 })
+        let row = item_row_text(grid, 0)
+        assert row.ends_with(" [1] Pi prompt  [2*] [No Name 1] ") && !row.contains("private")
+    }
+}
+
+test "item row clipping keeps a wide and combining filename suffix intact and distinct" {
+    let grid = terminal.new_grid(12, 2)
+    let ink = terminal.style_fg_bg(terminal.rgb(0, 0, 0), terminal.rgb(255, 255, 255))
+    let labels: [ItemLabel; 2] = [ItemLabel { name: "left-long-界e\u{301}.md", dirty: true },
+        ItemLabel { name: "right-long-界e\u{301}.md" }]
+    paint_item_label(mut grid, labels, 0, 0, 0, 12, ink)
+    assert item_row_text(grid, 0).trim_view() == "#1 …e\u{301}.md +"
+    assert terminal.cell_text(grid, 5, 0) == "e\u{301}"
+    paint_item_label(mut grid, labels[0..1], 0, 0, 1, 12, ink)
+    assert terminal.cell_text(grid, 3, 1) == "界" && terminal.cell_width(grid, 4, 1) == 0
+}
+
+test "item row range favors neighboring tabs while preserving active tab and order" {
+    let range = label_range([5, 6, 6, 5, 5], 3, 17)
+    assert range.first == 1 && range.end == 4 && range.width == 17
+    let range = label_range([5, 6, 6, 5, 5], 0, 16)
+    assert range.first == 0 && range.end == 2 && range.width == 11
+}

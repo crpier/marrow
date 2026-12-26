@@ -1,0 +1,65 @@
+namespace marrow.lsp
+
+struct Task {
+    token: str,
+    title: str,
+    message: str,
+    percent: Option<u64>,
+    until: u64 = 0,
+}
+
+struct Progress {
+    tasks: Vec<Task> = [],
+    changed: bool = false,
+}
+
+priv fn progress_text(value: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(text) = field_text(value, key) else { return .None }
+    let end = text.floor_char_boundary(std.num.min(text.len(), 256))
+    .Some(text[0..end].trim())
+}
+
+fn Progress.update(mut p: Progress, params: std.json.Cursor, now: u64) {
+    let .Some(id) = field_cursor(params, "token") else { return }
+    let token = if field_text(params, "token") is .Some(value) { "s$value" }
+        else if (try id.as_i64()) is .Ok(n) { "n$n" } else { return }
+    if token.len() > 257 { return }
+    let .Some(value) = field_cursor(params, "value") else { return }
+    let .Some(kind) = field_text(value, "kind") else { return }
+    let index = for i in 0..p.tasks.len() { if p.tasks[i].token == token { break i } } else { p.tasks.len() }
+    let detail = progress_text(value, "message")
+    let percent = field_count(value, "percentage")
+    if percent is .Some(n) && n > 100 { percent = .None }
+    if kind == "begin" {
+        let .Some(title) = progress_text(value, "title") else { return }
+        if title.is_empty() { return }
+        let task = Task { token: move token, title: move title, message: detail ?? "", percent }
+        if index < p.tasks.len() { p.tasks[index] = move task }
+        else {
+            if p.tasks.len() >= 32 {
+                let oldest = for i in 0..p.tasks.len() { if p.tasks[i].until != 0 { break i } } else { return }
+                let _ = p.tasks.try_remove(oldest)
+            }
+            p.tasks.push(move task)
+        }
+    } else {
+        if !(kind is "end" | "report") || index == p.tasks.len() || p.tasks[index].until != 0 { return }
+        if move detail is .Some(message) { p.tasks[index].message = move message }
+        if percent.is_some() { p.tasks[index].percent = percent }
+        if kind == "end" {
+            p.tasks[index].until = now + 1_500_000_000
+            if !p.tasks.any(|task| task.until == 0) {
+                for i in 0..p.tasks.len() { p.tasks[i].until = std.num.min(p.tasks[i].until, now + 750_000_000) }
+            }
+        }
+    }
+    p.changed = true
+}
+
+fn Session.progress(mut s: Session, now: u64, fresh: bool) -> Option<Vec<Task>> {
+    let count = s.progress.tasks.len()
+    s.progress.tasks.retain(|task| task.until == 0 || task.until > now)
+    if !s.progress.changed && count == s.progress.tasks.len() && !(fresh && count > 0) { return .None }
+    s.progress.changed = false
+    .Some(s.progress.tasks.clone())
+}

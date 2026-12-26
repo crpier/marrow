@@ -1,0 +1,149 @@
+namespace marrow.workspace
+
+const MAX_FILES: u64 = 64
+const MAX_TEXT: u64 = 64 * 1024 * 1024
+const MAX_STATE: u64 = 512 * 1024
+priv const MAGIC: str = "MARROWL1"
+priv const NO_FOCUS: u8 = 255
+
+@derive(Copy)
+struct Place { file: u8, line: u64, column: u64 }
+
+struct SavedTab {
+    items: Vec<Place>,
+    recent: Vec<u8>,
+    layout: Option<marrow.layout.Layout>,
+    windows: Vec<Place>,
+    active: Option<marrow.layout.PaneId>,
+    focused: bool,
+}
+
+struct Snapshot { paths: Vec<str> = [], tabs: Vec<SavedTab> = [] }
+
+// A bounded file table and tabs in UI order. Each tab records stable item
+// order plus MRU indices for the hidden-only fallback. The tree is preorder;
+// a leaf consumes its next window record and gets the corresponding ordinal.
+priv fn write_place(mut bytes: std.bytes.Bytes, p: Place) {
+    bytes.push_byte(p.file)
+    bytes.push_u64_le(p.line)
+    bytes.push_u64_le(p.column)
+}
+
+fn Snapshot.encode(s: Snapshot) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(MAGIC)
+    bytes.push_byte(s.paths.len().to_u8())
+    for path in s.paths {
+        bytes.push_u16_le(path.len().to_u16())
+        bytes.push_str(path)
+    }
+    bytes.push_byte(s.tabs.len().to_u8())
+    for tab in s.tabs {
+        bytes.push_byte(if tab.focused { 1 } else { 0 })
+        bytes.push_byte(tab.items.len().to_u8())
+        for item in tab.items { write_place(mut bytes, item) }
+        for index in tab.recent { bytes.push_byte(index) }
+        bytes.push_byte(if tab.active is .Some(pane) { pane.value.to_u8() } else { NO_FOCUS })
+        let shape = if tab.layout is .Some(layout) { layout.shape() } else { [] }
+        bytes.push_byte(shape.len().to_u8())
+        let leaf = 0u64
+        for node in shape {
+            match node {
+                .Leaf => {
+                    bytes.push_byte(0)
+                    write_place(mut bytes, tab.windows[leaf])
+                    leaf += 1
+                },
+                .Branch { axis, share } => {
+                    bytes.push_byte(if axis == .Rows { 1 } else { 2 })
+                    bytes.push_u16_le(share.to_u16())
+                },
+            }
+        }
+    }
+    bytes
+}
+
+priv fn read_place(mut reader: std.bytes.Reader, members: u64) -> Place fails { Error } {
+    let file = reader.u8() ?? fail .Invalid
+    if file.to_u64() >= MAX_FILES || members & (1u64 << file.to_u64()) == 0 { fail .Invalid }
+    let line = reader.u64_le() ?? fail .Invalid
+    let column = reader.u64_le() ?? fail .Invalid
+    Place { file, line, column }
+}
+
+priv fn decode_tab(mut reader: std.bytes.Reader, declared: u64, mut used: u64) -> SavedTab fails { Error } {
+    let focused = reader.u8() ?? fail .Invalid
+    if focused > 1 { fail .Invalid }
+    let count = (reader.u8() ?? fail .Invalid).to_u64()
+    if count == 0 || count > MAX_FILES { fail .Invalid }
+    let items = Vec.with_capacity<Place>(count)
+    let members = 0u64
+    for _ in 0..count {
+        let visit = read_place(mut reader, declared & ~members)?
+        members |= 1u64 << visit.file.to_u64()
+        items.push(visit)
+    }
+    used |= members
+    let recent = Vec.with_capacity<u8>(count)
+    let unseen = members
+    for _ in 0..count {
+        let index = reader.u8() ?? fail .Invalid
+        if index.to_u64() >= MAX_FILES || unseen & (1u64 << index.to_u64()) == 0 { fail .Invalid }
+        unseen ^= 1u64 << index.to_u64()
+        recent.push(index)
+    }
+    let focus = reader.u8() ?? fail .Invalid
+    let size = (reader.u8() ?? fail .Invalid).to_u64()
+    if size > marrow.layout.snapshot_pane_limit() * 2 - 1 { fail .Invalid }
+    let shape: Vec<marrow.layout.Shape> = Vec.with_capacity(size)
+    let windows: Vec<Place> = []
+    for _ in 0..size {
+        match reader.u8() {
+            .Some(0) => { shape.push(.Leaf); windows.push(read_place(mut reader, members)?) },
+            .Some(axis) if axis == 1 || axis == 2 => {
+                let share = (reader.u16_le() ?? fail .Invalid).to_u64()
+                shape.push(.Branch { axis: if axis == 1 { .Rows } else { .Columns }, share })
+            },
+            _ => fail .Invalid,
+        }
+    }
+    let layout: Option<marrow.layout.Layout> = if size == 0 { .None } else { .Some(marrow.layout.Layout.from_shape(shape.view_of()) ?? fail .Invalid) }
+    let active: Option<marrow.layout.PaneId> = if focus == NO_FOCUS { .None } else {
+        if focus.to_u64() >= windows.len() { fail .Invalid }
+        .Some(marrow.layout.PaneId { value: focus.to_u64() })
+    }
+    SavedTab { items: move items, recent: move recent, layout: move layout, windows: move windows, active, focused: focused == 1 }
+}
+
+fn decode_snapshot(data: [u8]) -> Snapshot fails { Error } {
+    if data.len > MAX_STATE { fail .Limit }
+    let reader = std.bytes.Reader.new(data)
+    let magic = reader.take(MAGIC.len()) ?? fail .Invalid
+    if !std.bytes.eq(magic, MAGIC) { fail .Invalid }
+    let files = (reader.u8() ?? fail .Invalid).to_u64()
+    if files > MAX_FILES { fail .Limit }
+    let paths = Vec.with_capacity<str>(files)
+    for _ in 0..files {
+        let size = (reader.u16_le() ?? fail .Invalid).to_u64()
+        if size > marrow.files.WORKSPACE_PATH_BYTES { fail .Limit }
+        let raw = reader.take(size) ?? fail .Invalid
+        let path = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail .Invalid }
+        if !marrow.files.workspace_relative(path) || paths.contains(path) { fail .Invalid }
+        paths.push(move path)
+    }
+    let count = (reader.u8() ?? fail .Invalid).to_u64()
+    if count > marrow.windows.snapshot_tab_limit() { fail .Limit }
+    let tabs = Vec.with_capacity<SavedTab>(count)
+    let declared = if files == MAX_FILES { std.u64.MAX } else { (1u64 << files) - 1 }
+    let used = 0u64
+    let focus = false
+    for _ in 0..count {
+        let tab = decode_tab(mut reader, declared, mut used)?
+        if focus && tab.focused { fail .Invalid }
+        focus = focus || tab.focused
+        tabs.push(move tab)
+    }
+    if reader.remaining() != 0 || used != declared { fail .Invalid }
+    Snapshot { paths: move paths, tabs: move tabs }
+}

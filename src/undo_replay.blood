@@ -21,11 +21,15 @@ priv struct ReplayInput {
     text: [u8],
 }
 
+fn ReplayPiece.patch_text(piece: ReplayPiece, nodes: [Revision]) -> view str from nodes {
+    let c = nodes[piece.source.revision].changes[piece.source.change]
+    if piece.source.inserted { c.inserted } else { c.removed }
+}
+
 priv fn ReplayInput.bytes(src: ReplayInput, piece: ReplayPiece) -> [u8] {
     let end = piece.start + piece.len
     if piece.source.revision == 0 { return src.text[piece.start..end] }
-    let c = src.nodes[piece.source.revision].changes[piece.source.change]
-    let bytes: [u8] = if piece.source.inserted { c.inserted } else { c.removed }
+    let bytes: [u8] = piece.patch_text(src.nodes)
     bytes[piece.start..end]
 }
 
@@ -139,6 +143,19 @@ priv fn UndoReplay.splice(mut r: UndoReplay, src: ReplayInput, start: u64, old: 
     r.len = kept + new.len
 }
 
+fn UndoReplay.project_splice(mut r: UndoReplay, start: u64, old: u64, new: ReplayPiece) fails { Error } {
+    if start > r.len || old > r.len - start || new.len > u64.MAX - (r.len - old) { fail Error.Invalid }
+    r.seek(start)?
+    let left = old
+    while left != 0 {
+        r.budget.piece()?
+        left -= cut_piece(mut r.right, left, true).len
+    }
+    if new.len != 0 { push_piece(mut r.left, new, true) }
+    r.at += new.len
+    r.len = r.len - old + new.len
+}
+
 fn UndoReplay.apply(mut r: UndoReplay, src: ReplayInput, id: u64, forward: bool) fails { Error } {
     let node = src.nodes[id]
     r.seek(if forward { node.before } else { node.after })?
@@ -164,7 +181,7 @@ fn UndoReplay.rewind(mut r: UndoReplay, src: ReplayInput, current: u64) fails { 
 }
 
 // Use one ordered walk for hashing, comparison and the final owned landing.
-priv fn UndoReplay.piece_at(r: UndoReplay, i: u64) -> ReplayPiece {
+fn UndoReplay.piece_at(r: UndoReplay, i: u64) -> ReplayPiece {
     if i < r.left.len() { r.left[i] } else { r.right[r.left.len() + r.right.len() - 1 - i] }
 }
 

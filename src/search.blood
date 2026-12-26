@@ -18,6 +18,37 @@ pub struct RepeatSearch { priv accepted: Option<Accepted> = .None }
 
 pub fn RepeatSearch.new() -> RepeatSearch { RepeatSearch {} }
 
+struct RecordedSearch { query: Query, direction: Direction, count: u64, reverse: bool, reuse: bool }
+
+fn RepeatSearch.recorded(repeat: RepeatSearch, count: u64, reverse: bool, reuse: bool) -> Option<RecordedSearch> {
+    let saved = repeat.accepted?
+    .Some(RecordedSearch { query: saved.query.clone(), direction: saved.direction, count, reverse, reuse })
+}
+
+struct PlaybackSearch { state: SearchView, repeat: RepeatSearch }
+
+fn RecordedSearch.cached(search: RecordedSearch, prior: Option<PlaybackSearch>, revision: u64) -> bool {
+    prior is .Some(previous) && cache_is_current(previous.state.accepted, search.query, revision)
+}
+
+fn RecordedSearch.play(search: RecordedSearch, text: marrow.text_store.Text, revision: u64, cursor: u64, move prior: Option<PlaybackSearch>)
+    -> (PlaybackSearch, Option<Target>) fails { SearchError }
+{
+    let state = if move prior is .Some(previous) { move previous.state } else { SearchView.new() }
+    let repeat = RepeatSearch { accepted: .Some(Accepted { query: search.query.clone(), direction: search.direction }) }
+    let direction: Direction = if !search.reverse { search.direction }
+        else if search.direction == .Forward { .Backward } else { .Forward }
+    let hit = state.navigate_store(search.query, text, revision, cursor, direction, search.count, search.reuse)?
+    (PlaybackSearch { state: move state, repeat: move repeat }, hit)
+}
+
+fn PlaybackSearch.rebase(mut result: PlaybackSearch, base: u64) {
+    if result.state.accepted.take() is .Some(matches) {
+        matches.revision += base
+        result.state.accepted = .Some(move matches)
+    }
+}
+
 pub fn RepeatSearch.query(repeat: RepeatSearch) -> Option<view Query> {
     match repeat.accepted { .Some(saved) => .Some(saved.query), .None => .None }
 }
@@ -145,11 +176,16 @@ fn SearchView.repeat_in(mut view_state: SearchView, text: marrow.text_store.Text
     cursor: u64, count: u64, reverse: bool, repeat: RepeatSearch) -> Option<Target> fails { SearchError } {
     if view_state.draft.is_some() { return .None }
     let .Some(saved) = repeat.accepted else { fail SearchError { message: "No previous search" } }
-    if !cache_is_current(view_state.accepted, saved.query, revision) {
-        enforce_limits(text.len(), saved.query.text)?
-        view_state.accepted = .Some(scan_query(saved.query, text.slice(0, text.len()), revision)?)
+    view_state.navigate_store(saved.query, text, revision, cursor, saved.direction_for(reverse), count, true)?
+}
+
+fn SearchView.navigate_store(mut view_state: SearchView, query: Query, text: marrow.text_store.Text,
+    revision: u64, cursor: u64, direction: Direction, count: u64, reuse: bool) -> Option<Target> fails { SearchError } {
+    if !cache_is_current(view_state.accepted, query, revision) {
+        enforce_limits(text.len(), query.text)?
+        view_state.accepted = .Some(scan_query(query, text.slice(0, text.len()), revision)?)
     }
-    view_state.jump(cursor, saved.direction_for(reverse), count, true, { offset =>
+    view_state.jump(cursor, direction, count, reuse, { offset =>
         let at = text.caret(offset, false)
         if text.at_line_end(at) && !text.at_line_start(at) { text.prev(at) } else { at }
     })

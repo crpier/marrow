@@ -1,0 +1,87 @@
+namespace marrow.view
+
+test "viewport ordinary context follows the caret near each edge, including narrow heights and EOF" {
+    let top = 0u64
+    for (row, want) in [(7u64, 0u64), (8, 1), (10, 3), (9, 3), (5, 1), (4, 0), (39, 28), (38, 28), (0, 0)] {
+        top = follow_line(top, row, 12, 39)
+        assert top == want
+    }
+    assert follow_line(30, 39, 12, 39) == 30
+    assert follow_line(0, 4, 1, 39) == 4
+    assert follow_line(3, 5, 2, 39) == 5
+    assert follow_line(0, 2, 12, 3) == 0
+}
+
+test "viewport growth near EOF reveals earlier logical rows again" {
+    let v = Viewport.new()
+    let text = "a\nb\nc\nd\ne\nf"
+    let cursor = text.len() - 1
+    let source = SourcePaint { spans: [], scroll_context: true }
+    let theme = marrow.theme.Theme.macchiato()
+    let g = terminal.new_grid(58, 7)
+    let narrow = marrow.layout.Area { width: 14, height: 3 }
+    let wide = marrow.layout.Area { width: 58, height: 7 }
+    let small = draw_document_with_syntax(mut g, narrow, mut v, text, cursor, theme, source)
+    assert small.cell is .Some(ScreenCaret { y: 2, .. })
+
+    let storage = marrow.text_store.Text.new(text.clone())
+    assert v.storage_caret(storage, cursor, wide, true).row == 5
+    let grown = draw_document_with_syntax(mut g, wide, mut v, text, cursor, theme, source)
+    assert grown.cell is .Some(ScreenCaret { y: 5, .. })
+    assert terminal.cell_text(g, 2, 0) == "a"
+}
+
+test "screen motions clamp counted logical rows to context but operators use the visible edges" {
+    let v = Viewport.new()
+    v.place_line(14, 12, .Center)
+    for (place, count, contextual, edge) in [
+        (Placement.Top, 1u64, 13u64, 9u64), (.Center, 7, 14, 14), (.Bottom, 1, 16, 20),
+        (.Top, 7, 15, 15), (.Bottom, 7, 14, 14), (.Top, 99, 16, 20), (.Bottom, 99, 13, 9),
+    ] {
+        assert v.line_screen_target(14, 30, 12, place, count, true) == contextual
+        assert v.line_screen_target(14, 30, 12, place, count, false) == edge
+        assert v.top_line() == 9
+    }
+    v.set_top_line(0)
+    assert v.line_screen_target(0, 3, 12, .Center, 1, true) == 1
+    assert v.line_screen_target(0, 3, 12, .Bottom, 1, true) == 2
+    v.set_top_line(26)
+    assert v.line_screen_target(29, 30, 12, .Top, 1, true) == 29
+    assert v.line_screen_target(29, 30, 12, .Top, 1, false) == 26
+    assert v.line_screen_target(14, 30, 1, .Bottom, 1, true) == 14
+    assert v.top_line() == 14
+}
+
+test "screen operator offset counts wrapped continuations without a context margin" {
+    let text = marrow.text_store.Text.new("abcdefghi\njklmnopqr\nstuvwxyz!\n012345678\nABCDE")
+    let v = Viewport.new()
+    let space = marrow.display_rows.Space { width: 3 }
+    let at = 10u64
+    let row = v.wrapped_screen_row(text, at, space, 7, .Bottom, 1, true, .None)
+    assert row.start.row == 1 && row.start.byte == 10
+    let last = v.wrapped_screen_row(text, at, space, 7, .Bottom, 1, false, .None)
+    assert last.start.row == 2 && last.start.byte == 20
+    let second = v.wrapped_screen_row(text, at, space, 7, .Top, 2, false, .None)
+    assert second.start.row == 0 && second.start.byte == 3
+}
+
+test "viewport logical paging distinguishes half-page travel from full-page cursor placement" {
+    let v = Viewport.new()
+    let row = 0u64
+    for (down, top, next) in [(true, 8u64, 12u64), (true, 16, 20), (false, 8, 13), (false, 0, 5)] {
+        let (first, target) = v.line_page(row, 40, 10, down, .None, 1)
+        assert (first, target) == (top, next)
+        v.set_top_line(first)
+        row = target
+    }
+    assert v.line_page(0, 40, 10, true, .Some(5), 1) == (5, 9)
+    assert v.line_page(0, 40, 10, true, .None, 2) == (16, 20)
+    v.set_top_line(35)
+    assert v.line_page(39, 40, 10, true, .Some(5), 1) == (35, 39)
+    assert v.line_page(39, 40, 10, true, .None, 1) == (39, 39)
+    for (height, stride) in [(1u64, 1u64), (2, 2), (3, 3), (4, 3), (5, 3)] {
+        v.set_top_line(0)
+        let (top, _) = v.line_page(0, 40, height, true, .None, 1)
+        assert top == stride
+    }
+}

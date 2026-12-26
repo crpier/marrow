@@ -1,0 +1,430 @@
+namespace marrow.frontend
+
+struct ReviewScan {
+    discover: bool = false,
+    live: Map<str, str> = Map.new<str, str>(),
+    root: str,
+    name: str,
+    stamp: Option<marrow.git.StagedStamp> = .None,
+    files: Vec<ReviewInput> = [],
+    excluded: Vec<str> = [],
+}
+
+struct ReviewInput {
+    path: str,
+    rename: str = "",
+    live: Option<str> = .None,
+}
+
+fn DiffView.review_name(v: DiffView) -> str {
+    if v.list is .Some(list) && list.staged is .Some(stamp) {
+        if !stamp.range.is_empty() { return "Range ${stamp.range}" }
+        if stamp.historical is .Some(id) { return "Commit $id" }
+        return "Staged"
+    }
+    "Unstaged"
+}
+
+priv fn review_file_rows(path: str, source: str, kinds: [u8]) -> marrow.navigation.ExploredFile from {} {
+    let file = marrow.navigation.ExploredFile { path: path.clone(), digest: std.crypto.sha256(source), lines: [] }
+    let start = 0u64
+    for i in 0..kinds.len {
+        let end = std.bytes.find_byte(source, start, source.len(), 10)
+        if kinds[i] is '+' | '-' {
+            file.rows.push(marrow.navigation.ReviewVisit { display: i, removed: kinds[i] == '-', digest: std.crypto.sha256(source[start..end]) })
+            file.lines.push(0)
+        }
+        start = std.num.min(source.len(), end + 1)
+    }
+    move file
+}
+
+priv fn working_file_rows(path: str, source: str, patch: marrow.git.ReviewPatch) -> Option<marrow.navigation.ExploredFile> from {} {
+    let file = marrow.navigation.ExploredFile { path: path.clone(), digest: std.crypto.sha256(source), lines: [] }
+    let start = 0u64
+    let line = 0u64
+    for block in patch.blocks {
+        let h = block.hunk
+        let display = block.unified
+        for i in h.old_rows.start..h.old_rows.end {
+            if display >= 300000 { return .None }
+            file.rows.push(marrow.navigation.ReviewVisit { display, removed: true, digest: std.crypto.sha256(patch.index_row(i)) })
+            file.lines.push(0)
+            display += 1
+        }
+        while line < h.new_rows.end {
+            if start >= source.len() || display >= 300000 { return .None }
+            let end = std.bytes.find_byte(source, start, source.len(), 10)
+            if line >= h.new_rows.start {
+                file.rows.push(marrow.navigation.ReviewVisit { display, removed: false, digest: std.crypto.sha256(source[start..end]) })
+                file.lines.push(0)
+                display += 1
+            }
+            start = end + 1
+            line += 1
+        }
+    }
+    .Some(move file)
+}
+
+fn ReviewScan.run(move scan: ReviewScan) -> marrow.navigation.Exploration
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { marrow.project.Error }
+{
+    let set = marrow.navigation.Exploration { root: scan.root.clone(), review: scan.name.clone(), excluded: scan.excluded.clone() }
+    let rows = 0u64
+    let bytes = 0u64
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let working: Option<marrow.git.ReviewPaths> = .None
+    if scan.discover {
+        if scan.name == "Unstaged" {
+            let .Ok(paths) = move (try marrow.git.review_paths(scan.root, scan.root, scan.live)) else {
+                fail marrow.project.Error { message: "Working exploration scan failed" }
+            }
+            for entry in paths.paths {
+                if entry.conflict { continue }
+                let file = ReviewInput { path: entry.path.clone(), rename: entry.renamed_from.clone() }
+                if (try scan.live.get(entry.path)) is .Ok(text) { file.live = .Some(text.clone()) }
+                scan.files.push(move file)
+            }
+            set.index_stamp = .Some(paths.before)
+            working = .Some(move paths)
+        } else {
+            let rev: view str = if scan.name.starts_with("Range ") { scan.name[6..scan.name.len()] }
+                else if scan.name.starts_with("Commit ") { scan.name[7..scan.name.len()] } else { "" }
+            let .Ok(paths) = move (try marrow.git.staged_paths(scan.root, scan.root, "", rev.to_owned())) else {
+                fail marrow.project.Error { message: "Git exploration scan failed" }
+            }
+            scan.files = [ReviewInput { path: p.path.clone() } for p in paths.paths]
+            scan.stamp = .Some(move paths.stamp)
+        }
+    }
+    if scan.name == "Staged" && scan.stamp is .Some(stamp) && !stamp.watched.is_empty() {
+        set.index_stamp = stamp.watched[0].stamp
+    }
+    for input in scan.files {
+        if std.sys.Clock.now() >= deadline { fail marrow.project.Error { message: "Git exploration scan timed out" } }
+        let path = input.path
+        if set.excludes(path) { continue }
+        let snapshot: Option<marrow.git.StagedPatch> = .None
+        if scan.stamp is .Some(stamp) {
+            let .Ok(p) = move (try marrow.git.open_staged_patch(stamp, path)) else {
+                fail marrow.project.Error { message: "Staged comparison changed; refresh first" }
+            }
+            snapshot = .Some(move p)
+        } else {
+            let source = input.live.clone()
+            if source.is_none() && move (try marrow.files.bookmark_target(path)) is .Ok(target) {
+                if move (try target.read(marrow.git.LIVE_LIMIT)) is .Ok(text) { source = .Some(move text) }
+            }
+            let .Ok(open) = move (try marrow.git.review_file(path, scan.root, source, 0, input.rename)) else {
+                fail marrow.project.Error { message: "Working comparison changed; refresh first" }
+            }
+            match move open {
+                .Snapshot(info, p) => { if info.stage == 0 { snapshot = .Some(move p) } },
+                .Working(work) => {
+                    if set.index_stamp.is_none() { set.index_stamp = .Some(work.stamp.index) }
+                    let .Some(text) = source else { continue }
+                    bytes += text.len() + work.patch.old.source.len()
+                    rows += explored_lines(text) + work.patch.index_count()
+                    let .Some(file) = move working_file_rows(path, text, work.patch) else {
+                        fail marrow.project.Error { message: "Git exploration exceeds row limit" }
+                    }
+                    if !file.rows.is_empty() { set.files.push(move file) }
+                },
+            }
+        }
+        if snapshot is .Some(p) {
+            bytes += p.text.len()
+            rows += p.kinds.len()
+            if rows <= 300000 {
+                let file = review_file_rows(path, p.text, p.kinds.view_of())
+                if !file.rows.is_empty() { set.files.push(move file) }
+            }
+        }
+        if rows > 300000 || bytes > 32 * 1024 * 1024 {
+            fail marrow.project.Error { message: "Git exploration exceeds 300000 rows or 32 MiB" }
+        }
+    }
+    if working is .Some(list) && (try list.validate()).is_err() ||
+        scan.stamp is .Some(stamp) && (try stamp.validate()).is_err() {
+        fail marrow.project.Error { message: "Git exploration changed during scan" }
+    }
+    move set
+}
+
+fn Session.live_review_scan(s: Session, root: str, name: str) -> Option<ReviewScan> from {} {
+    let scan = ReviewScan { root: root.clone(), name: name.clone(), discover: true }
+    if name == "Unstaged" {
+        let prefix = repo_prefix(root)
+        let bytes = 0u64
+        for id in s.buffers.open_ids() {
+            let .Some(b) = s.buffers.get(id) else { continue }
+            if b.read_only() || !b.path().starts_with(prefix) { continue }
+            bytes += b.editor().source().len()
+            if bytes > 32 * 1024 * 1024 || scan.live.len() >= 256 { return .None }
+            let _ = scan.live.insert(b.path().to_owned(), b.editor().text())
+        }
+    }
+    .Some(move scan)
+}
+
+fn Session.scan_review_visits(mut s: Session, refresh: Option<u64>, now: u64) {
+    let .Some(v) = s.active_diff() else { s.notify("Open a Git comparison first", now); return }
+    let view = s.diff.views[v]
+    let scan = ReviewScan { root: view.root.clone(), name: view.review_name() }
+    if refresh is .Some(i) {
+        let set = s.explore.book.sets[i]
+        if set.root != scan.root || set.review != scan.name { s.notify("Return to the matching comparison", now); return }
+        scan.excluded = set.excluded.clone()
+    }
+    if view.list is .Some(list) {
+        scan.stamp = list.staged.clone()
+        for entry in list.files() {
+            if !entry.conflict { scan.files.push(ReviewInput { path: entry.path.clone(), rename: entry.renamed_from.clone() }) }
+        }
+    } else { scan.files.push(ReviewInput { path: view.path.clone() }) }
+    let bytes = 0u64
+    if scan.stamp.is_none() {
+        for file in mut scan.files {
+            if s.buffers.by_path(file.path) is .Some(id) && s.buffers.get(id) is .Some(b) {
+                bytes += b.editor().source().len()
+                if bytes > 32 * 1024 * 1024 { s.notify("Git exploration exceeds buffer budget", now); return }
+                file.live = .Some(b.editor().text())
+            }
+        }
+    }
+    s.explore.queued = .Some(ExploreScan { comparison: .Some(move scan) })
+    s.explore.pending = true
+    s.explore.refreshing = refresh
+    s.notify("Scanning comparison rows", now)
+}
+
+fn Session.review_file_index(mut s: Session, index: u64) -> Option<u64> {
+    let v = s.active_diff()?
+    let view = s.diff.views[v]
+    let set = s.explore.book.sets[index]
+    if view.staged_outdated || view.root != set.root || view.review_name() != set.review { return .None }
+    let j = set.index(view.path)?
+    let b = s.buffers.get(s.active.id)?
+    let live = (s.active.id, b.revision())
+    if set.files[j].live == .Some(live) { return .Some(j) }
+    let file = if view.staged_rows is .Some(rows) {
+        if rows.kinds.len() > 300000 { return .None }
+        review_file_rows(view.path.clone(), b.editor().text(), rows.kinds.view_of())
+    } else {
+        let paint = s.diff.paint(s.active.id, b.revision(), false, view.rename_source())?
+        working_file_rows(view.path.clone(), b.editor().text(), paint.patch)?
+    }
+    if view.staged_rows.is_some() && file.rows != set.files[j].rows { return .None }
+    file.inherit(set.files[j])
+    file.live = .Some(live)
+    s.explore.book.sets[index].files[j] = move file
+    s.explore.book.dirty = true
+    .Some(j)
+}
+
+fn Session.review_display(s: Session, row: u64) -> Option<u64> {
+    let view = s.diff.views[s.active_diff()?]
+    if view.staged_rows.is_some() { return .Some(row) }
+    let b = s.buffers.get(s.active.id)?
+    let paint = s.diff.paint(s.active.id, b.revision(), false, view.rename_source())?
+    .Some(paint.patch.working_row(row, false))
+}
+
+fn Session.review_colors(s: Session, v: u64, revision: u64) -> Option<view marrow.navigation.ExploredFile> from { s } {
+    if s.explore.paused || !s.explore.show { return .None }
+    let i = s.explore.current?
+    let set = s.explore.book.sets[i]
+    let view = s.diff.views[v]
+    if set.review.is_empty() || view.root != set.root || view.review_name() != set.review || view.staged_outdated { return .None }
+    let j = set.index(view.path)?
+    if set.files[j].live == .Some((view.id, revision)) { .Some(s.explore.book.sets[i].files[j]) } else { .None }
+}
+
+fn Session.mark_review_window(mut s: Session, i: u64, j: u64, area: marrow.layout.Area, line: u64) -> bool {
+    let .Some(v) = s.active_diff() else { return false }
+    let view = s.diff.views[v]
+    let .Some(b) = s.buffers.get(s.active.id) else { return false }
+    let height = area.height.saturating_sub(1)
+    let sidebar = if view.list is .Some(list) && list.visible { diff_list_width(area) } else { 0u64 }
+    let split = review_split(view.layout, area.width.saturating_sub(sidebar + 1))
+    let top = s.active.viewport.top_line()
+    let caret = line
+    let count = b.editor().source().line_count()
+    let paint = s.diff.paint(s.active.id, b.revision(), split, view.rename_source())
+    if paint is .Some(p) {
+        top = p.display_top(top, line, count, height)
+        caret = p.patch.working_row(line, split)
+    } else if view.staged_rows.is_none() { return false }
+    let targets: Vec<u64> = []
+    let file = s.explore.book.sets[i].files[j]
+    for row in std.num.max(top, caret.saturating_sub(4))..std.num.min(top + height, caret + 5) {
+        if split && paint is .Some(p) {
+            let pair = p.patch.display_row(row, true, count)
+            if !pair.changed { continue }
+            if pair.work is .Some(work) && file.review_index(p.patch.working_row(work, false)) is .Some(k) { targets.push(k) }
+            if pair.index is .Some(old) && p.patch.removed_display(old) is .Some(at) &&
+                file.review_index(at) is .Some(k) { targets.push(k) }
+        } else if file.review_index(row) is .Some(k) { targets.push(k) }
+    }
+    let changed = false
+    for k in targets { if s.explore.book.sets[i].files[j].mark(k, k + 1, true) { changed = true } }
+    if changed { s.explore.book.dirty = true }
+    changed
+}
+
+fn Session.observe_review_reader(mut s: Session, i: u64, now: u64) -> bool {
+    let .Some(reader) = s.diff.hunk else { return false }
+    let cursor = reader.editor.cursor()
+    if s.explore.hunk_cursor != .Some(cursor) {
+        s.explore.hunk_cursor = .Some(cursor)
+        s.explore.due = now + 350_000_000
+        return false
+    }
+    if s.explore.due == 0 || now < s.explore.due { return false }
+    s.explore.due = 0
+    let row = reader.editor.source().line_of(cursor)
+    let start = reader.display + std.num.max(reader.top, row.saturating_sub(4))
+    let end = reader.display + std.num.min(reader.top + reader.height, std.num.min(row + 5, reader.count))
+    let .Some(j) = s.review_file_index(i) else { return false }
+    let .Some(k) = s.explore.book.sets[i].files[j].review_index(start) else { return false }
+    if s.explore.book.sets[i].files[j].mark(k, k + end.saturating_sub(start), true) {
+        s.explore.book.dirty = true
+        return true
+    }
+    false
+}
+
+fn Session.visit_review_row(mut s: Session, i: u64, j: u64, target: Option<u64>, now: u64) {
+    let set = s.explore.book.sets[i]
+    let .Some(v) = s.active_diff() else { s.notify("Return to the matching comparison", now); return }
+    let view = s.diff.views[v]
+    if view.root != set.root || view.review_name() != set.review { s.notify("Return to the matching comparison", now); return }
+    let path = set.files[j].path.clone()
+    if view.path != path {
+        let .Some(list) = s.diff.views[v].list.take() else { s.notify("Open the full comparison first", now); return }
+        list.reveal(path)
+        let at = list.lower_bound(path)
+        let found = at < list.paths.len() && list.paths[at].path == path
+        s.diff.views[v].list = .Some(move list)
+        if !found { s.notify("Refresh comparison first", now); return }
+        s.open_diff_list_row(at, now)
+        if s.diff.pending { s.explore.landing = .Some((s.diff.epoch, j, target.is_some())) }
+        return
+    }
+    if s.review_file_index(i) != .Some(j) { s.notify("Comparison is updating", now); return }
+    let file = s.explore.book.sets[i].files[j]
+    let k = target ?? file.next(0, false).unwrap_or(0)
+    if k >= file.rows.len() { return }
+    let display = file.rows[k].display
+    let row = display
+    let reader: Option<u64> = .None
+    let .Some(b) = s.buffers.get(s.active.id) else { return }
+    if s.diff.views[v].staged_rows.is_none() {
+        let .Some(paint) = s.diff.paint(s.active.id, b.revision(), false, s.diff.views[v].rename_source()) else { return }
+        let projected = paint.patch.display_row(display, false, b.editor().source().line_count())
+        row = projected.work ?? projected.anchor
+        if projected.work.is_none() {
+            for block in paint.patch.blocks {
+                if display >= block.unified && display - block.unified < block.hunk.old_rows.end - block.hunk.old_rows.start {
+                    row = block.hunk.landing
+                    if target.is_some() { reader = .Some(display - block.unified) }
+                    break
+                }
+            }
+        }
+    }
+    let at = b.editor().source().line_start(row) ?? 0
+    let _ = s.buffers.jump_to(s.active.id, at)
+    s.park_document()
+    if reader is .Some(offset) {
+        s.open_hunk(v, now)
+        if move s.diff.hunk.take() is .Some(hunk) {
+            hunk.focused = true
+            let pos = hunk.editor.source().line_start(offset) ?? 0
+            hunk.editor.jump_to(pos)
+            s.diff.hunk = .Some(move hunk)
+        }
+    }
+}
+
+fn Session.finish_review_visit(mut s: Session, now: u64) {
+    let .Some((epoch, j, jump)) = s.explore.landing.take() else { return }
+    if epoch != s.diff.epoch { return }
+    let .Some(i) = s.explore.current else { return }
+    if s.review_file_index(i) != .Some(j) { return }
+    let target: Option<u64> = if jump { s.explore.book.sets[i].files[j].next(0, false) } else { .None }
+    s.visit_review_row(i, j, target, now)
+}
+
+// Capture only the rows authorized by this particular staging request.
+// The destination is derived from a fresh HEAD/index comparison on success.
+fn Session.capture_staging(mut s: Session, request: GitRequest) {
+    s.explore.staging = .None
+    let .Some(i) = s.explore.current else { return }
+    if s.explore.pending || s.explore.book.sets[i].review != "Unstaged" { return }
+    let .Some(j) = s.review_file_index(i) else { return }
+    let file = s.explore.book.sets[i].files[j].clone()
+    if request.action is .Stage(.Hunk { index }) {
+        let .Some(v) = s.active_diff() else { return }
+        let .Some(paint) = s.diff.paint(s.active.id, request.origin.revision, false, s.diff.views[v].rename_source()) else { return }
+        if index >= paint.patch.blocks.len() { return }
+        let block = paint.patch.blocks[index]
+        let h = block.hunk
+        let end = block.unified + (h.old_rows.end - h.old_rows.start) + (h.new_rows.end - h.new_rows.start)
+        for k in 0..file.rows.len() {
+            if file.rows[k].display < block.unified || file.rows[k].display >= end { let _ = file.mark(k, k + 1, false) }
+        }
+    }
+    if file.seen == 0 { return }
+    s.explore.staging = .Some(marrow.navigation.Exploration { root: s.explore.book.sets[i].root.clone(),
+        review: "Unstaged", files: [move file] })
+}
+
+fn Session.stage_visits(mut s: Session) {
+    let .Some(credit) = move s.explore.staging.take() else { return }
+    if s.explore.pending { return }
+    s.explore.queued = .Some(ExploreScan { staged_root: credit.root.clone() })
+    s.explore.transfer = .Some(move credit)
+    s.explore.pending = true
+}
+
+fn Session.install_staged_visits(mut s: Session, move staged: marrow.navigation.Exploration, credit: marrow.navigation.Exploration) {
+    let dest: Option<u64> = .None
+    for i in 0..s.explore.book.sets.len() {
+        let set = s.explore.book.sets[i]
+        if set.root == credit.root && set.review == staged.review {
+            if dest.is_some() { return }
+            dest = .Some(i)
+        }
+    }
+    let touched = false
+    for j in 0..staged.files.len() {
+        if credit.index(staged.files[j].path) is .Some(k) {
+            staged.files[j].inherit(credit.files[k], true)
+            if staged.files[j].seen > 0 { touched = true }
+        }
+    }
+    if !touched { return }
+    if dest is .Some(i) {
+        let prior = s.explore.book.sets[i]
+        staged.excluded = prior.excluded.clone()
+        for offset in 0..staged.files.len() {
+            let j = staged.files.len() - offset - 1
+            if prior.excludes(staged.files[j].path) { let _ = staged.files.try_remove(j); continue }
+            if prior.index(staged.files[j].path) is .Some(k) {
+                let old = staged.files[j].clone()
+                old.inherit(prior.files[k])
+                for n in 0..old.lines.len() {
+                    if old.lines[n] != 0 { let _ = staged.files[j].mark(n, n + 1, true) }
+                }
+            }
+        }
+        if staged.files.is_empty() { return }
+        s.explore.book.sets[i] = move staged
+    } else {
+        if s.explore.book.sets.len() >= 64 { return }
+        s.explore.book.sets.push(move staged)
+    }
+    s.explore.book.dirty = true
+}

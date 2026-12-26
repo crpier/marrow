@@ -25,6 +25,13 @@ fn Editor.apply_projected_splice(mut e: Editor, range: marrow.text_store.Span, i
     let applied = e.storage.splice(range, inserted)
     assert applied
     e.changes.push(delta)
+    if e.macros.placement is .Some((place, anchor)) {
+        e.macros.placement = .Some((place, remap_offset(anchor, range.start, range.end, inserted.len(), false)))
+    }
+    for i in 0..e.macros.turns.len() {
+        let at = e.macros.turns[i]
+        e.macros.turns[i] = remap_offset(at, range.start, range.end, inserted.len(), false)
+    }
     e.remap_visual(range.start, range.end, inserted.len())
 }
 
@@ -49,16 +56,33 @@ fn storage_indent(text: marrow.text_store.Text, row: u64, end: u64) -> str {
     text.slice(row, at)
 }
 
+// The newline path uses this for both brace blocks and Python suites.
 fn storage_opens_brace(kind: FileKind, text: marrow.text_store.Text, row: u64, end: u64) -> bool {
-    if !(kind is .Blood | .Rust | .JavaScript | .TypeScript) || text.len() > BRACE_SCAN_BYTES { return false }
+    let opener: u8 = match kind {
+        .Blood | .Rust | .JavaScript | .TypeScript | .Tsx => '{',
+        .Python => ':',
+        _ => return false,
+    }
+    if text.len() > INDENT_SCAN_BYTES { return false }
     let .Some(parts) = move text.pieces(marrow.text_store.Span { start: row, end }) else { return false }
     loop {
         let .Some(part) = parts.next() else { return false }
-        if std.bytes.find_byte(part, 0, part.len(), '{') < part.len() { break }
+        if std.bytes.find_byte(part, 0, part.len(), opener) < part.len() { break }
     }
-    // Only brace candidates need the bounded lexical check for a preceding
-    // multiline literal/comment. Ordinary Enter never exports a prefix.
-    opens_brace(kind, text.slice(0, end), row, end)
+    // Only candidates copy a bounded prefix to resolve multiline context.
+    let prefix = text.slice(0, end)
+    if !(kind is .Python) { return opens_brace(kind, prefix, row, end) }
+    match python_suite(prefix, row) {
+        .Header => true,
+        .None => false,
+        .NeedsRowEnd => {
+            // Before more code on the same row, a soft keyword and subscript
+            // can be an annotation (e.g. `match [key]: Type`).
+            let stop = text.row_end(end)
+            let tail = text.nonblank(end, stop)
+            tail == stop || text.byte(tail) == '#'
+        },
+    }
 }
 
 /// A planned replacement in the byte coordinates of one unchanged generation.

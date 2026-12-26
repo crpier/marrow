@@ -1,0 +1,85 @@
+namespace marrow.frontend
+
+fn coaching_key(mut s: Session, key: marrow.editing.Key, now: u64) {
+    let previous = s.coaching.backward.take()
+    s.coaching.toast = .None
+    s.document_input(key, now, .None, .None, .Some(CoachingInput { previous }))
+}
+
+test "shortcut coaching observes live grapheme edits without touching undo or repeat" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coached-edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = navigation_edit_fixture(dir.join("test.txt")?, "a👩‍💻界b")?
+        let id = s.active.id
+        let now = 5u64
+        for left in ["dh", "hx", "hx", "dh"] {
+            coaching_key(mut s, .Text("$"), now)
+            for c in left.chars() { coaching_key(mut s, .Text(std.text.from_scalar(c)), now) }
+            assert s.coaching.toast is .Some(tip) && tip.shortcut == .DeleteLeft && tip.due == now + NOTICE_NS
+            assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "a👩‍💻b"
+            coaching_key(mut s, .Text("u"), now)
+            assert s.coaching.toast.is_none()
+            assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "a👩‍💻界b"
+            now += 1
+        }
+        coaching_key(mut s, .Text("$"), now)
+        coaching_key(mut s, .Text("."), now)
+        assert s.coaching.toast.is_none()
+        assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "a👩‍💻b"
+    }
+}
+
+test "shortcut coaching requires the same pane, buffer, revision and caret" {
+    provide { std.sys.Host } {
+        let buffers = marrow.buffers.Store.new()
+        let one = buffers.open("")?
+        let two = buffers.open("")?
+        let start = EditPosition { pane: marrow.layout.PaneId { value: 1 }, item: one, revision: 3, cursor: 9 }
+        let c = Coaching {}
+        c.observe(CoachingInput { previous: .None }, .Text("h"), "", start, 8, false, 1)
+        let previous = c.backward.take()
+        assert previous is .Some(.MovedLeft(_))
+        let landed = EditPosition { cursor: 8, ..start }
+        for changed in [EditPosition { pane: marrow.layout.PaneId { value: 2 }, ..landed },
+            EditPosition { item: two, ..landed },
+            EditPosition { revision: 4, ..landed }, EditPosition { cursor: 7, ..landed }] {
+            c.observe(CoachingInput { previous }, .Text("x"), "", changed, changed.cursor, true, 2)
+            assert c.toast.is_none()
+        }
+        c.observe(CoachingInput { previous }, .Text("x"), "", landed, 8, false, 2)
+        assert c.toast.is_none()
+        c.observe(CoachingInput { previous }, .Text("x"), "", landed, 8, true, 2)
+        assert c.toast is .Some(tip) && tip.shortcut == .DeleteLeft
+    }
+}
+
+test "shortcut coaching expires once, and unrelated notifications replace it" {
+    provide { std.sys.Host } {
+        let buffers = marrow.buffers.Store.new()
+        let id = buffers.open("")?
+        let s = Session.new(move buffers, id)
+        s.coaching.deferred = .Some(.Render)
+        s.coaching.finish(.Changes, 10)
+        assert s.coaching.deadline() == 0
+        s.coaching.finish(.Render, 20)
+        assert s.coaching.deferred.is_none() && s.coaching.deadline() == 20 + NOTICE_NS
+        assert !s.coaching.expire(20 + NOTICE_NS - 1)
+        assert s.coaching.expire(20 + NOTICE_NS)
+        assert s.coaching.deadline() == 0 && !s.coaching.expire(20 + NOTICE_NS)
+        s.coaching.show(.Save, 30, true)
+        s.notify("Save failed", 31)
+        assert s.notice == "Save failed" && s.coaching.toast.is_none()
+    }
+}
+
+test "shortcut coaching uses workspace actions and not unavailable bindings" {
+    for spelling in ["sp", "split", " split \t"] {
+        let .Some(split) = move marrow.windows.parse_command(spelling) else { assert false; return }
+        assert window_shortcut(split) == .Some(.SplitBelow)
+    }
+    for spelling in ["sp other.txt", "new", "q!", "qa", "bd", "bd!"] {
+        let .Some(command) = move marrow.windows.parse_command(spelling) else { assert false; return }
+        assert window_shortcut(command).is_none()
+    }
+}

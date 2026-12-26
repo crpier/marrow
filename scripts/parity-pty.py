@@ -54,15 +54,14 @@ class Case:
     prior_visit: tuple[str, bytes] | None = None  # File and motion before an orderly exit.
 
 
-def edit(name, initial, keys, expected):
-    return Case(name, {FILE: initial}, {FILE: expected}, keys + b":wq\r")
+def edit(name, initial, keys, expected, *, path=FILE):
+    return Case(name, {path: initial}, {path: expected}, keys + b":wq\r", path=path)
 
 
 SAVED = (b"Written", b"Wrote")
-DIRTY_QUIT = (b"Discard", b"Unsaved")
-# Rust restores its cursor after dismissing the confirmation; Blood's
-# refusal is only a toast, so wait for it to clear before sending more keys.
-DISMISSED = (b"\x1b[?25h", b"\x1b[K")
+DIRTY_QUIT = b"Discard"
+# Both editors restore their document caret after dismissing the review.
+DISMISSED = b"\x1b[?25h"
 # A count can be drawn while the search prompt still owns input. Observe
 # it before submitting, then wait for a fresh editor mode after Enter or
 # Ctrl-C; Rust can hold input while the accepted search is pending.
@@ -86,12 +85,99 @@ CASES = (
     edit("operator-find-repeat", b"a-b-c-d", b"f-d;", b"ac-d"),
     edit("characterwise-yank-counted-put", "e\u0301👩‍💻界".encode(), b"yl2p", "e\u0301e\u0301e\u0301👩‍💻界".encode()),
     edit("linewise-yank-put-crlf", b"one\r\ntwo\r\nlast", b"yyjp", b"one\r\ntwo\r\none\r\nlast"),
+    edit("linewise-yank-end-mark", "seed\r\né👩‍💻\r\nlast".encode(),
+         b"lrx2yyG`]i!" + ESC, "sxed\r\né!👩‍💻\r\nlast".encode()),
+    edit("backwards-yank-start-mark", b"seed\r\nalpha beta\r\nlast",
+         b'j$"ay0G`[i!' + ESC, b"seed\r\n!alpha beta\r\nlast"),
+    Case("counted-crlf-blank-lines", {FILE: b"indented\r\nnext"}, {FILE: b"\r\nindented\r\nnext"},
+         b"uu[ :wq\r", (
+        Step(b"2] j3.:w\r", SAVED, {FILE: b"indented\r\n" + b"\r\n" * 5 + b"next"}),
+    )),
+    edit("blank-below-unterminated-eof", b"one\r\nlast", b"G2] iend" + ESC,
+         b"one\r\nlast\r\nend\r\n"),
+    edit("shift-last-insert-group", b"first\r\nlast", b"iintro\rsecond\r" + ESC + b"Gyy2>pG<pu",
+         b"  intro\r\n  second\r\nfirst\r\nlast"),
+    edit("shift-last-linewise-put-at-eof", b"first\r\nlast", b"yyGpgg>p",
+         b"first\r\nlast\r\n  first\r\n"),
+    edit("shift-last-deletion-point", "head\r\nremove 🦀\r\nkeep e\u0301".encode(), b"jddgg>p",
+         "head\r\n  keep e\u0301".encode()),
+    edit("shift-last-unicode-append-and-undo", "1é\r\nnext".encode(),
+         b"A" + "👩‍💻".encode() + ESC + b"G>p.u", "  1é👩‍💻\r\nnext".encode()),
+    edit("shift-no-change-after-yank", b"first\r\nlast", b"yyG>p<p", b"first\r\nlast"),
+    edit("shift-last-lands-without-an-edit", b"first\r\nlast", b"A!" + ESC + b"G<p.iB" + ESC,
+         b"first!B!\r\nlast"),
+    edit("shift-last-sparse-edit-includes-gap", b"one 1\r\ngap\r\nthree 3\r\nlast", b"V2jg\x01G>p",
+         b"  one 2\r\n  gap\r\n  three 5\r\nlast"),
+    edit("shift-last-marks-end-of-group", b"first\r\nlast", b"iintro\rsecond\r" + ESC + b"G>pG`]iB" + ESC,
+         b"  intro\r\n B second\r\nfirst\r\nlast"),
+    edit("blank-lines-update-change-marks-not-registers", b"head\r\nmid\r\ntail",
+         b'"ayl2] G`]iB' + ESC + b'"ap', b"head\r\nBh\r\n\r\nmid\r\ntail"),
+    edit("shift-last-rejects-counted-dot", b"first\r\nlast", b"iintro\rsecond\r" + ESC + b"G>pG2.",
+         b"  intro\r\n  second\r\nfirst\r\nlast"),
     edit("change-word-object-and-dot", b"alpha beta gamma", b"ciwX" + ESC + b"w.", b"X X gamma"),
     edit("dot-recomputes-counted-motion", b"a bb ccc dddd end", b"2dw.", b"end"),
+    edit("rust-yank-ahead-keeps-caret", "// here\nfn f() { /* 👩‍💻 */ }\n".encode(), b"yifP",
+         "/* 👩‍💻 */// here\nfn f() { /* 👩‍💻 */ }\n".encode(), path="sample.rs"),
+    edit("rust-whole-function-change", b"/// docs\r\n#[inline]\r\nfn run() { call(); }\r\n",
+         b"cafnew" + ESC, b"new\r\n", path="sample.rs"),
+    edit("rust-inner-function-crlf-dot", b"fn a() {\r\n    one()\r\n}\r\nfn b() { two() }",
+         b"cif42" + ESC + b"4G0.", b"fn a() {\r\n    42\r\n}\r\nfn b() { 42 }", path="sample.rs"),
+    edit("rust-function-motion-yank-with-metadata",
+         b"// before\r\n/// docs\r\n#[inline]\r\nfn a() {}\r\nfn b() {}",
+         b"]my]MG$p",
+         b"// before\r\n/// docs\r\n#[inline]\r\nfn a() {}\r\nfn b() {}/// docs\r\n#[inline]\r\nfn a() {}",
+         path="sample.rs"),
+    edit("rust-function-motion-nested-ends-and-return",
+         b"// before\nfn outer() {\n    fn inner() {}\n}\nfn last() {}",
+         b"2]Ma // outer end" + ESC + b"\x0fA!" + ESC,
+         b"// before!\nfn outer() {\n    fn inner() {}\n} // outer end\nfn last() {}",
+         path="sample.rs"),
+    edit("rust-function-motion-miss-keeps-return",
+         b"// origin\nfn outer() {\n    fn inner() {}\n}\nfn last() {}",
+         b"2]m9]m\x0fA!" + ESC,
+         b"// origin!\nfn outer() {\n    fn inner() {}\n}\nfn last() {}", path="sample.rs"),
+    edit("rust-function-motion-reverse-visual",
+         b"// origin\nfn outer() {\n    fn inner() {}\n}\nfn last() {}",
+         b"3]mv[MyG$p",
+         b"// origin\nfn outer() {\n    fn inner() {}\n}\nfn last() {}}\nf", path="sample.rs"),
+    # Identical consecutive write notifications can be elided by the
+    # renderer. Verify the reverse swap in its own session so the undo
+    # sequence never races a second asynchronous save.
+    edit("rust-swap-live-arguments-crlf-reverse",
+         b"fn f() { outer(inner(111, 2, 33,), 4); }\r\n", b"f1li9" + ESC + b"Sp.SP",
+         b"fn f() { outer(inner(2, 1911, 33,), 4); }\r\n", path="swap.rs"),
+    Case("rust-swap-live-arguments-crlf-undo-dot",
+         {"swap.rs": b"fn f() { outer(inner(111, 2, 33,), 4); }\r\n"},
+         {"swap.rs": b"fn f() { outer(inner(1911, 2, 33,), 4); }\r\n"}, b"SPuuu:wq\r", (
+        Step(b"f1li9" + ESC + b"Sp.:w\r", SAVED,
+             {"swap.rs": b"fn f() { outer(inner(2, 33, 1911,), 4); }\r\n"}),
+    ), path="swap.rs"),
+    Case("rust-swap-method-metadata-caret-and-undo",
+         {"swap.rs": b"impl T {\n  /// first\n  #[inline]\n  fn one(&self) {}\n\n  fn two(&self) {}\n}\n"},
+         {"swap.rs": b"impl T {\n  /// first\n  #[inline]\n  fn one(&self) {}\n\n  fn two(&self) {}\n}\n"}, b"uu:wq\r", (
+        Step(b"4GfoSfrO:w\r", SAVED,
+             {"swap.rs": b"impl T {\n  fn two(&self) {}\n\n  /// first\n  #[inline]\n  fn One(&self) {}\n}\n"}),
+    ), path="swap.rs"),
+    edit("jsx-swap-exported-const-with-docs",
+         b"/** first */\nexport const A = () => <b/>;\n\nexport function B() {}\n",
+         b"2Gf<Sf", b"export function B() {}\n\n/** first */\nexport const A = () => <b/>;\n", path="swap.jsx"),
+    edit("rust-outer-function-visual-metadata",
+         b"fn outer() {\n    /// docs\n    #[inline]\n    // reason\n    fn nested() { body(); }\n    nested();\n}\n",
+         b"2G^vafd", b"fn outer() {\n    nested();\n}\n", path="sample.rs"),
+    edit("rust-whole-function-lookahead", b"// above" + b"\n" * 10 + b"#[inline]\n\nfn f() {}\nfn g() {}\n",
+         b"daf", b"// above" + b"\n" * 10 + b"fn g() {}\n", path="sample.rs"),
+    edit("rust-around-typed-parameter-at-separator", "fn f(a: u8, #[allow(unused)] β: (u8, u8)) {}\r\n".encode(),
+         b"f,daa", b"fn f(a: u8) {}\r\n", path="sample.rs"),
+    edit("rust-inner-argument-masked-raw-string", 'fn f() { outer(inner(r##"1, 🦀 }"##, 2), 3); }'.encode(),
+         b"f1cia9" + ESC, b"fn f() { outer(inner(9, 2), 3); }", path="sample.rs"),
     edit("counted-insert", b"tail", b"3i!?" + ESC, b"!?!?!?tail"),
     edit("word-delete-keeps-crlf", b"one\r\ntwo\r\n", b"dw", b"\r\ntwo\r\n"),
     edit("insert-crlf-into-unterminated-file", b"one\r\nlast", b"A!\rnext" + ESC, b"one!\r\nnext\r\nlast"),
     edit("join-with-and-without-spacing", b"a\r\n  b\r\n  c\r\nend", b"JgJ", b"a b  c\r\nend"),
+    edit("visual-spaced-join-dot-count-replaces-span", b"a\r\n  b\r\nc\r\n  d\r\n\te\r\nf\r\n  g\r\nh\r\nend\r\n",
+         b"2GVkJj3.j.", b"a b\r\nc d e\r\nf g h\r\nend\r\n"),
+    edit("visual-literal-join-dot-count-replaces-span", b"a\r\n  b\r\nc\r\n  d\r\n\te\r\nf\r\n  g\r\nh\r\nend\r\n",
+         b"v2jgJj3.", b"a  bc\r\n  d\tef\r\n  g\r\nh\r\nend\r\n"),
     edit("arrows-home-end-and-delete", b"one\nabc\nlast", b"\x1b[B\x1b[F\x1b[D\x1b[3~\x1b[HrA",
          b"one\nAc\nlast"),
     edit("insert-delete-joins-crlf", b"one\r\nlast", b"A\x1b[3~" + ESC, b"onelast"),
@@ -145,6 +231,10 @@ CASES = (
     edit("surround-change-delete-and-dot-after-miss", "(( 界 ))\r\n{\r\n  Ω\r\n}\r\n{next}\r\n".encode(),
          b"3lds)j0cs}]4gg.5gg.", "( 界 )\r\n[\r\n  Ω\r\n]\r\n[next]\r\n".encode()),
     edit("surround-visual-word", b"cat dog owl", b'wviwS"', b'cat "dog" owl'),
+    edit("surround-visual-gs-repeats-exact-graphemes", "a é界tail\r\nb 👩‍💻Ωrest\r\nlast".encode(),
+         b"3lvhgs]u" + REDO + b"2G02l.3G0gs)", "a [é界]tail\r\nb [👩‍💻Ω]rest\r\n(last)".encode()),
+    edit("surround-visual-gs-cancels-and-refuses", b"alpha beta",
+         b"vlgs" + ESC + b"0vl2gs]" + ESC + b"0vlgsx" + ESC + b"0rA", b"Alpha beta"),
     # Separate sessions make each transaction boundary independently observable
     # without issuing another undo while an asynchronous save is still settling.
     edit("undo-latest-insert-group", b"abc", TWO_INSERT_GROUPS + b"u", b"ABabc"),
@@ -273,6 +363,7 @@ def fixture_env(root):
         "LANG": "C.UTF-8",
         "TERM": "xterm-256color",
         "COLORTERM": "truecolor",
+        "MARROW_LSP": "off",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CEILING_DIRECTORIES": str(root),
@@ -384,6 +475,12 @@ def run_case(case, binary, root, flavor):
     work = root / "work"
     work.mkdir(parents=True)
     env = fixture_env(root)
+    # Saved-byte comparisons need no external tools, and archived Den does
+    # not honor MARROW_LSP (including when a language server is installed).
+    no_tools = root / "bin"
+    no_tools.mkdir()
+    env["PATH"] = str(no_tools)
+    env["MARROW_SPELL"] = "off"
     for name, content in case.initial.items():
         (work / name).write_bytes(content)
     # Restart fixtures intentionally reuse only this case's private state.

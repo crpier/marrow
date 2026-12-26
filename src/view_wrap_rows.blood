@@ -19,8 +19,8 @@ struct Start {
     through: u64 = 0,
 }
 
-@derive(Copy)
-struct Row { start: Start, line: marrow.text_store.Line, indent: u64, end: u64, last: bool }
+struct Row { start: Start, line: marrow.text_store.Line, indent: u64, end: u64, last: bool,
+    cells: Vec<CellRun> = [], rule: bool = false, horizontal: bool = false }
 
 @derive(Copy)
 struct Point { byte: u64, column: u64, span: u64 = 1 }
@@ -118,12 +118,13 @@ fn first(text: marrow.text_store.Text, row: u64) -> Start {
     Start { row, byte, through: byte }
 }
 
-@derive(Copy)
-struct Walker { next_start: Option<Start>, line: marrow.text_store.Line, indent: u64, words: bool }
+struct Walker { next_start: Option<Start>, line: marrow.text_store.Line, indent: u64, words: bool,
+    table: Option<TableWalk> = .None }
 
-priv fn prose_line(space: Space, start: u64, runs: Option<[marrow.markdown.Range]>) -> bool {
+priv fn prose_line(space: Space, start: u64, runs: Option<Blocks>) -> bool {
     if !(space.flow is .Prose) { return false }
-    let .Some(verbatim) = runs else { return true }
+    let .Some(blocks) = runs else { return true }
+    let verbatim = blocks.literal
     let lo = 0u64
     let hi = verbatim.len
     while lo < hi {
@@ -134,16 +135,28 @@ priv fn prose_line(space: Space, start: u64, runs: Option<[marrow.markdown.Range
 }
 
 fn Walker.at(text: marrow.text_store.Text, space: Space, start: Start,
-    verbatim: Option<[marrow.markdown.Range]> = .None) -> Walker {
+    verbatim: Option<Blocks> = .None) -> Walker {
     let line = text.line(start.row) ?? marrow.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
     let indent = if space.flow is .Source { leading_indent(text, line, space.width) } else { 0u64 }
-    Walker { next_start: .Some(start), line, indent, words: prose_line(space, line.start, verbatim) }
+    let table: Option<TableWalk> = if space.flow is .Prose && verbatim is .Some(blocks) {
+        table_walk(text, space, blocks.tables, line, start)
+    } else { .None }
+    Walker { next_start: .Some(start), line, indent, words: prose_line(space, line.start, verbatim), table: move table }
 }
 
 fn Walker.next(mut w: Walker, text: marrow.text_store.Text, space: Space, insert: Option<u64>, mut scratch: str,
-    verbatim: Option<[marrow.markdown.Range]> = .None) -> Row {
+    verbatim: Option<Blocks> = .None) -> Row {
     let .Some(start) = w.next_start else { assert false; return Row { start: Start {}, line: w.line, indent: 0, end: w.line.end, last: true } }
     let line = w.line
+    if move w.table.take() is .Some(table) {
+        let part = table.next(text, space, line, start, mut scratch)
+        if table.next_byte is .Some(at) {
+            w.next_start = .Some(Start { row: start.row, byte: at, through: line.end })
+            w.table = .Some(move table)
+        } else if start.row + 1 < text.line_count() { w = Walker.at(text, space, first(text, start.row + 1), verbatim) }
+        else { w.next_start = .None }
+        return move part
+    }
     let indent = if start.byte == line.start { 0u64 } else { w.indent }
     let room = space.width - indent
     let at = start.byte
@@ -202,7 +215,7 @@ fn Walker.next(mut w: Walker, text: marrow.text_store.Text, space: Space, insert
 }
 
 fn containing(text: marrow.text_store.Text, space: Space, byte: u64, insert: Option<u64>, hint: Option<Start>,
-    mut scratch: str, verbatim: Option<[marrow.markdown.Range]> = .None) -> Row
+    mut scratch: str, verbatim: Option<Blocks> = .None) -> Row
 {
     let row = text.line_of(byte)
     let line = text.line(row) ?? marrow.text_store.Line { start: text.len(), end: text.len(), next: text.len() }
@@ -210,9 +223,10 @@ fn containing(text: marrow.text_store.Text, space: Space, byte: u64, insert: Opt
         (h.byte < line.end || (h.byte == line.end && insert == .Some(h.byte))) { h }
         else { first(text, row) }
     let walk = Walker.at(text, space, start, verbatim)
+    if walk.table.is_some() && start.byte != line.start { walk = Walker.at(text, space, first(text, row), verbatim) }
     loop {
         let part = walk.next(text, space, insert, mut scratch, verbatim)
-        if part.last || byte < part.end { return part }
+        if part.last || part.contains_byte(byte) { return move part }
     }
 }
 
@@ -223,7 +237,7 @@ struct Back { start: Start, checkpoint: Start }
 /// logical line length. Retain one nearby predecessor for subsequent upward
 /// movement, so nudging the viewport doesn't rescan the entire prefix.
 fn before(text: marrow.text_store.Text, space: Space, start: Start, count: u64, insert: Option<u64>,
-    hint: Option<Start>, mut scratch: str, verbatim: Option<[marrow.markdown.Range]> = .None) -> Back
+    hint: Option<Start>, mut scratch: str, verbatim: Option<Blocks> = .None) -> Back
 {
     if count == 0 { return Back { start, checkpoint: start } }
     let queue: Vec<Start> = []
@@ -260,17 +274,18 @@ fn before(text: marrow.text_store.Text, space: Space, start: Start, count: u64, 
 }
 
 fn forward(text: marrow.text_store.Text, space: Space, start: Start, count: u64, insert: Option<u64>, mut scratch: str,
-    verbatim: Option<[marrow.markdown.Range]> = .None) -> Row {
+    verbatim: Option<Blocks> = .None) -> Row {
     let walk = Walker.at(text, space, start, verbatim)
     let row = walk.next(text, space, insert, mut scratch, verbatim)
     for _ in 0..count {
         if walk.next_start.is_none() { break }
         row = walk.next(text, space, insert, mut scratch, verbatim)
     }
-    row
+    move row
 }
 
 fn point(text: marrow.text_store.Text, space: Space, row: Row, byte: u64, mut scratch: str) -> Point {
+    if !row.cells.is_empty() { return table_point(text, space, row, byte, mut scratch) }
     let at = row.start.byte
     let col = row.start.column
     while at < row.end {
@@ -301,6 +316,7 @@ fn logical_destination(text: marrow.text_store.Text, line: marrow.text_store.Lin
 }
 
 fn destination(text: marrow.text_store.Text, space: Space, row: Row, cell: u64, block: bool, mut scratch: str) -> Point {
+    if !row.cells.is_empty() { return table_destination(text, space, row, cell, mut scratch) }
     let goal = row.start.column + cell.saturating_sub(row.indent)
     let at = row.start.byte
     let col = row.start.column

@@ -1,0 +1,124 @@
+namespace marrow.format
+
+test "Format: select only the supported local file suffixes" {
+    assert Tool.for_path("/project/source.rs") == .Some(.Rustfmt)
+    for path in ["/project/source.py", "/project/with spaces.pyi"] {
+        assert Tool.for_path(path) == .Some(.Ruff)
+    }
+    for path in ["/project/web.js", "/project/web.jsx", "/project/web.ts", "/project/web.tsx", "/src/app.component.html"] {
+        assert Tool.for_path(path) == .Some(.Prettier)
+    }
+    for path in ["", "relative.py", "https://example.com/web.js", "/project/app.html", "/project/app.component.html.bak",
+        "/project/script.PY", "/project/script.mjs", "/project/source.md", "/project/.component.html/subdir"] {
+        assert Tool.for_path(path).is_none()
+    }
+}
+
+test "Rust format: exact manifest chooses only the resolved package edition" {
+    let manifest = "/root/workspace/member/Cargo.toml"
+    let packages = """
+      {"version":1,"packages":[
+        {"manifest_path":"/root/workspace/other/Cargo.toml","edition":"2018"},
+        {"manifest_path":"/root/workspace/member/Cargo.toml","edition":"2024"}
+      ]}
+      """
+    assert package_edition(packages, manifest)? == "2024"
+    assert (try package_edition(packages, "/root/workspace/Cargo.toml")).is_err()
+    assert (try package_edition(packages.replace("2024", "2030"), manifest)).is_err()
+    assert (try package_edition(packages.replace("other", "member"), manifest)).is_err()
+    assert (try package_edition(packages.replace("version\":1", "version\":2"), manifest)).is_err()
+    assert (try package_edition("not JSON", manifest)).is_err()
+}
+
+test "Rust format: nearest manifest is authoritative and unusable nearer entries fail closed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-format-manifest")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        let source = std.path.join(root, "member/src")
+        let outer = std.path.join(root, "Cargo.toml")
+        let inner = std.path.join(root, "member/Cargo.toml")
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.write_text(outer, "[workspace]\n")?
+        let budget = Budget { deadline: std.perf.now_ns() + TIME_NS }
+        let cancel = std.sync.Atomic.new(false)
+        assert nearest_manifest(source, budget, cancel)? == .Some(outer)
+        std.sys.Fs.symlink(std.path.join(root, "missing-manifest"), inner)?
+        assert (try nearest_manifest(source, budget, cancel)).is_err()
+        std.sys.Fs.remove(inner)?
+        std.sys.write_text(inner, "[package]\n")?
+        assert nearest_manifest(source, budget, cancel)? == .Some(inner)
+        cancel.store(true, .Release)
+        assert (try nearest_manifest(source, budget, cancel)).is_err()
+    }
+}
+
+test "Rust format: minimal transaction preserves CRLF and final newline presence" {
+    let old = "fn one() { }\r\nfn two(){}"
+    let output = "fn one() { }\nfn two() {}\n\n"
+    let .Some(edit) = plan(old, output, "\r\n", old.len() - 1)? else { assert false; return }
+    assert edit.start == edit.end && edit.start == old.len() - 2 && edit.replacement == " "
+    assert edit.caret == old.len()
+    assert plan("same\r\n", "same", "\r\n", 0)?.is_none()
+    assert plan("same", "same\n", "\n", 0)?.is_none()
+    assert plan("", "\n", "\n", 0)?.is_none()
+    let .Some(tail) = plan("row\r\n", "row /* x */", "\r\n", 0)? else { assert false; return }
+    assert tail.start == 3 && tail.end == 3 && tail.replacement == " /* x */"
+}
+
+test "Rust format: the replacement and caret never split a grapheme" {
+    let .Some(accent) = plan("a e\u{301} z", "a e\u{300} z", "\n", 2)? else { assert false; return }
+    assert accent.start == 2 && accent.end == 5 && accent.replacement == "e\u{300}" && accent.caret == 2
+    let .Some(tail) = plan("👩‍💻!", "💻!", "\n", 0)? else { assert false; return }
+    assert tail.start == 0 && tail.end == "👩‍💻".len() && tail.replacement == "💻"
+    let .Some(flag) = plan("🇺🇸🇯🇵!", "🇸🇯🇵!", "\n", 0)? else { assert false; return }
+    assert flag.start == 0 && flag.end == "🇺🇸🇯🇵".len() && flag.replacement == "🇸🇯🇵"
+    let .Some(middle) = plan("// before\nabcdef\n// after", "// before\n界x\n// after", "\n", 12)? else { assert false; return }
+    assert middle.start == 10 && middle.caret == 10
+}
+
+test "Rust format: reject broken, empty and oversized replacements" {
+    assert (try validate_output("rustfmt", "fn main() {}", "  \r\n", false)).is_err()
+    assert (try validate_output("rustfmt", "fn main() {}", "a\0b", false)).is_err()
+    assert (try validate_output("rustfmt", "fn main() {}", "a\rb", false)).is_err()
+    assert (try plan("fn main() {}\r\n", "x\n".repeat(MAX_BYTES / 2), "\r\n", 0)).is_err()
+}
+
+test "Format: only Ruff safe fixes may empty nonblank input" {
+    let source = "import unused"
+    assert (try validate_output("Ruff safe fixes", source, "", true)).is_ok()
+    let imports = "import os as system\r\nfrom .tools import (\r\n    café,\r\n    other,\r\n)\r\n"
+    assert (try validate_output("Ruff safe fixes", imports, "\r\n", true)).is_ok()
+    for draft in ["x = 7", "import unused\nvalue=7\n", "import os; run()", "from pkg import (\nname,\n)\nrun()",
+        "# keep\nimport unused", "from pkg import *", "from pkg import (\nname"] {
+        assert (try validate_output("Ruff safe fixes", draft, "", true)).is_err()
+    }
+    assert (try validate_output("Ruff safe fixes", source, "\0", true)).is_err()
+    assert (try validate_output("Ruff safe fixes", source, "\r ", true)).is_err()
+    assert (try validate_output("Ruff import sort", source, "", false)).is_err()
+    assert (try validate_output("Ruff format", source, " \n", false)).is_err()
+    assert (try validate_output("Ruff format", "", "", false)).is_ok()
+    assert (try validate_output("prettier", source, "", false)).is_err()
+    let .Some(edit) = plan(source, "", "\n", 7)? else { assert false; return }
+    assert edit.start == 0 && edit.end == source.len() && edit.replacement == "" && edit.caret == 0
+    let .Some(crlf) = plan("import unused\r\n", "", "\r\n", 7)? else { assert false; return }
+    assert crlf.start == 0 && crlf.end == source.len() && crlf.replacement == "" && crlf.caret == 0
+}
+
+namespace marrow.keymaps
+
+test "Format: gq discovery is scoped to the current tool and uncounted Normal mode" {
+    let rust = Scope { context: .File, named: true, formatter: .Some(.Rustfmt) }
+    let other = Scope { context: .File, named: true }
+    assert continuations(rust, "g", 'n').any(|row| row.starts_with("gq  "))
+    assert !continuations(rust, "2g", 'n').any(|row| row.starts_with("gq  "))
+    assert !continuations(rust, "g", 'v').any(|row| row.starts_with("gq  "))
+    assert !continuations(other, "g", 'n').any(|row| row.starts_with("gq  "))
+    let py = Scope { context: .File, named: true, formatter: .Some(.Ruff) }
+    let web = Scope { context: .File, named: true, formatter: .Some(.Prettier) }
+    assert continuations(py, "g", 'n').any(|row| row.starts_with("gq  ") && row.ends_with("Ruff"))
+    assert !continuations(py, "g", 'n').any(|row| row.starts_with("gq  ") && row.ends_with("rustfmt"))
+    assert continuations(web, "g", 'n').any(|row| row.starts_with("gq  ") && row.ends_with("Prettier"))
+    assert !continuations(web, "2g", 'n').any(|row| row.starts_with("gq  "))
+    assert !continuations(py, "g", 'v').any(|row| row.starts_with("gq  "))
+}

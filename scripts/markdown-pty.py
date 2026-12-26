@@ -6,7 +6,11 @@
 """Local Markdown through the actual editor, worker, and terminal protocol."""
 
 import argparse
+import base64
+import re
 import importlib.util
+import shutil
+import subprocess
 from pathlib import Path
 import tempfile
 
@@ -82,6 +86,91 @@ def quit(marrow):
     marrow.finish()
 
 
+def local_media(binary, root):
+    decoder = shutil.which("ffmpeg")
+    if not decoder:
+        print("SKIP Markdown media decode: FFmpeg unavailable")
+        return
+    for extension, options in (("png", ["-frames:v", "1"]), ("gif", []),
+                               ("mp4", ["-c:v", "mpeg4"])):
+        # A trailing moov atom beyond FFmpeg's input buffer requires seeking.
+        fixture = "320x160:rate=10:duration=12" if extension == "mp4" else "64x32:rate=10:duration=1"
+        subprocess.run([decoder, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        f"testsrc2=size={fixture}", "-threads", "1",
+                        *options, str(root / f"demo.{extension}")], check=True)
+    assert (root / "demo.mp4").read_bytes().find(b"moov") > 65536
+    (root / "still.md").write_text("![Still](demo.png)\n")
+    with windows.pty.Pty(binary, root, "still.md", columns=84, rows=14, term_program="ghostty") as native:
+        native.status("NORMAL", dirty=False)
+        native.send(b"gm")
+        native.wait(lambda: b"\x1b\\\x1b8" in native.output and b"\x1b_Ga=T" in native.output,
+                    "native image and cursor restore")
+        chunks = re.findall(rb"\x1b_G[^;]+;([A-Za-z0-9+/=]+)\x1b\\", native.output)
+        assert len(chunks) == 8 and len(base64.b64decode(b"".join(chunks))) == 128 * 64 * 3
+        native.resize(34, 10)
+        native.wait(lambda: b"\x1b_Ga=d,d=I,i=1297216000" in native.output, "remove hidden placement")
+        native.send(b":qa!\r")
+        native.finish(0)
+    path = root / "local.md"
+    path.write_text('Start\n\n![Still](demo.png)\n\n![Loop](demo.gif)\n\n'
+                    '<video src="demo.mp4"></video>\n\nEnd\n')
+    with windows.Pty(binary, root, path.name, columns=84, rows=30) as marrow:
+        points_at(marrow, "Start")
+        marrow.send(b"gm")
+        marrow.see("[Video]")
+        marrow.wait(lambda: sum(row.count("▀") for row in marrow.screen.display) >= 3 * 28 * 7,
+                    "three local previews")
+        def colors(start, end):
+            return tuple(marrow.screen.buffer[y][x].fg for y in range(start, end) for x in range(56, 84))
+
+        before = colors(9, 16)
+        marrow.wait(lambda: colors(9, 16) != before, "GIF frame advance")
+        marrow.send(b"Vjy")
+        marrow.see("Yanked text only")
+        assert b"mime=aW1hZ2UvcG5n" not in marrow.output
+        marrow.send(b"gg")
+        marrow.send(b"]i")
+        points_at(marrow, "[Still]")
+        (root / "demo.png").unlink()
+        marrow.send(b"Vy")
+        marrow.wait(lambda: b"mime=aW1hZ2UvcG5n;iVBORw0KGgo" in marrow.output, "snapshot PNG clipboard")
+        marrow.send(b"]v")
+        points_at(marrow, "[Video]")
+        marrow.send(b"\r")
+        marrow.see("Video paused")
+        still = colors(16, 23)
+        before = colors(9, 16)
+        marrow.wait(lambda: colors(9, 16) != before, "GIF still playing")
+        assert colors(16, 23) == still
+        marrow.send(b"\r")
+        marrow.see("Video playing")
+        marrow.wait(lambda: colors(16, 23) != still, "resumed video frame advance")
+        marrow.resize(34, 10)
+        marrow.wait(lambda: marrow.screen.columns == 34 and "▀" not in screen(marrow), "narrow fallback")
+        quit(marrow)
+
+
+def media_motion(binary, root):
+    path = root / "media.md"
+    path.write_text('Start\n\n![Still](a.png)\n\n<video src="a.mp4"></video>\n\n'
+                    'Text ![Loop](b.gif)\n\n[Plain link](c.mp4)\n\n<video src="b.mp4"></video>\n')
+    with windows.Pty(binary, root, path.name, columns=112, rows=18) as marrow:
+        points_at(marrow, "Start")
+        marrow.send(b"gm")
+        marrow.see("[Video]")
+        marrow.send(b"2]i")
+        points_at(marrow, "[Loop]")
+        marrow.send(b"]v")
+        points_at(marrow, "[Video]")
+        marrow.send(b"]v")
+        marrow.see("No further video")
+        marrow.send(b"[v[i")
+        points_at(marrow, "[Still]")
+        marrow.send(CTRL_O)
+        points_at(marrow, "[Video]")
+        quit(marrow)
+
+
 def toggle_style_and_navigation(binary, root):
     path = root / "notes.md"
     other = root / "other.txt"
@@ -113,6 +202,12 @@ def toggle_style_and_navigation(binary, root):
         assert ink_at(marrow, "return").fg == "c6a0f6"
         assert "**strong**" not in screen(marrow) and "```" not in screen(marrow)
         assert hazard not in marrow.output and path.read_bytes() == original
+        marrow.send(b"sksh")
+        marrow.see("Keymaps: Markdown reader")
+        marrow.see("Search the heading outline")
+        marrow.send(CTRL_C)
+        marrow.status("NORMAL", dirty=False, buffer="[Rendered]")
+        points_at(marrow, "Some strong")
         command(marrow, "buffers")
         marrow.see("Open Buffers")
         marrow.see("other.txt")
@@ -214,7 +309,9 @@ def split_refresh_and_refusals(binary, root):
         assert not (root / "forbidden.txt").exists()
         assert path.read_bytes() == original
         command(marrow, "qa")
-        marrow.see("Unsaved changes")
+        marrow.see("s Save · d Discard")
+        marrow.send(CTRL_C)
+        points_at(marrow, "reader stays", side="right")
         marrow.send(CTRL_H)
         windows.see_in_half(marrow, "# Before newest", 0)
         # One source edit crosses 512 KiB. Delay its refusal until the idle
@@ -267,9 +364,65 @@ def split_refresh_and_refusals(binary, root):
         marrow.status("NORMAL", dirty=True, buffer=path.name)
         absent(marrow, "[Rendered]")
         command(marrow, "qa")
-        marrow.see("Unsaved changes")
+        marrow.see("s Save · d Discard")
+        marrow.send(CTRL_C)
+        marrow.status("NORMAL", dirty=True, buffer=path.name)
         quit(marrow)
     assert path.read_bytes() == original
+
+
+def reader_git(binary, root):
+    p = root / "notes.md"
+    p.write_text("# Start\n\n## Before\n\nlast\n")
+    subprocess.run(["git", "init", "--template=", "-q", root], check=True, timeout=5)
+    subprocess.run(["git", "-C", root, "add", "--", p.name], check=True, timeout=5)
+    p.write_text("# Start\n\n## After\n\nlast\n")
+    with windows.Pty(binary, root, p.name, columns=72, rows=12) as marrow:
+        marrow.status("NORMAL", dirty=False)
+        marrow.send(b"gm")
+        marrow.status("NORMAL", dirty=False, buffer="[Rendered]")
+        marrow.wait(lambda: any("┃After" in row for row in marrow.screen.display),
+                    "Git sign on rendered heading")
+        marrow.send(b"]c")
+        points_at(marrow, "After")
+        quit(marrow)
+
+
+def table_width(binary, root):
+    p = root / "table.md"
+    p.write_text("| Id | Action | Last |\n|---|---|---|\n"
+                 "| 1 | alpha beta gamma delta epsilon zeta eta theta iota kappa | END |\n")
+    with windows.Pty(binary, root, p.name, columns=43, rows=12) as marrow:
+        marrow.status("NORMAL", dirty=False)
+        marrow.send(b"gm")
+        marrow.status("NORMAL", dirty=False, buffer="[Rendered]")
+        marrow.wait(lambda: any("alpha" in row and "END" in row for row in marrow.screen.display),
+                    "first and last cells visible together")
+        marrow.see("kappa")
+        # The query spans two display rows. The underlying line and caret
+        # stay put through changes to the pane width and wrap setting.
+        marrow.send(b"/gamma delta epsilon zeta eta theta iota kappa\r")
+        points_at(marrow, "gamma")
+        marrow.send(b"/kappa\r")
+        points_at(marrow, "kappa")
+        narrow_y = marrow.screen.cursor.y
+        assert narrow_y > 2
+        marrow.resize(100, 12)
+        marrow.see("alpha beta gamma delta epsilon zeta eta theta iota kappa")
+        points_at(marrow, "kappa")
+        assert marrow.screen.cursor.y == 2
+        marrow.resize(43, 12)
+        marrow.wait(lambda: any("alpha" in row and "END" in row for row in marrow.screen.display),
+                    "table refitted after resize")
+        points_at(marrow, "kappa")
+        assert marrow.screen.cursor.y == narrow_y
+        marrow.send(b"kl")
+        marrow.wait(lambda: marrow.screen.cursor.y == narrow_y - 1, "move up one table display row")
+        marrow.send(b"j")
+        marrow.wait(lambda: marrow.screen.cursor.y == narrow_y, "move down one table display row")
+        marrow.send(b"3G$")
+        points_at(marrow, "D")
+        quit(marrow)
 
 
 def wraps_use_full_width(binary, root):
@@ -431,8 +584,9 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="marrow-markdown-pty-") as temp:
         for name, run in (("toggle", toggle_style_and_navigation), ("split", split_refresh_and_refusals),
-                          ("wrap", wraps_use_full_width), ("positions", independent_viewports),
-                          ("outline", source_outline), ("resume", resumed_outline)):
+                          ("wrap", wraps_use_full_width), ("table", table_width), ("positions", independent_viewports),
+                          ("outline", source_outline), ("resume", resumed_outline), ("media", media_motion),
+                          ("local", local_media), ("git", reader_git)):
             with windows.pty.isolated_case(Path(temp), name) as root:
                 run(binary, root)
     print("Markdown PTY: local projection, ownership, split refresh, wrap, outline, and status trail passed")

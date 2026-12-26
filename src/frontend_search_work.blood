@@ -6,6 +6,7 @@ const INLINE_EXACT_BYTES: u64 = 64 * 1024
 struct SearchWork {
     serial: u64,
     origin: SearchOrigin,
+    start: Option<u64> = .None,
     direction: marrow.search.Direction,
     count: u64,
     snapshot: str,
@@ -21,9 +22,9 @@ struct SearchReply {
 }
 
 fn SearchWork.run(move job: SearchWork) -> SearchReply {
-    let SearchWork { serial, origin, direction, count, snapshot, query } = move job
+    let SearchWork { serial, origin, start, direction, count, snapshot, query } = move job
     let preview = marrow.search.SearchView.new()
-    preview.begin(origin.cursor, direction, count)
+    preview.begin(start ?? origin.cursor, direction, count)
     let result = try preview.preview(snapshot, origin.revision, move query)
     SearchReply { serial, origin, snapshot: move snapshot, preview: move preview, result: move result }
 }
@@ -79,6 +80,7 @@ fn Session.take_search_work(mut s: Session, now: u64) -> Option<SearchWork> {
 }
 
 fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
+    if s.search.direct.is_some() { s.install_selection_search(move reply, now); return }
     let .Some(p) = move s.search.prompt.take() else { return }
     let origin = p.origin
     if !s.is_current(origin) {

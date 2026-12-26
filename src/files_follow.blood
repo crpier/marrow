@@ -69,6 +69,20 @@ fn local_target(path: str) -> FollowTarget needs { std.sys.Fs } fails { Error } 
     fail problem(path, "File reference not found")
 }
 
+// Bookmarks are saved by canonical name. Unlike a file picker, do not
+// follow an alias substituted at that name (including a parent symlink).
+fn bookmark_target(path: str) -> FollowTarget needs { std.sys.Fs } fails { Error } {
+    let target = local_target(path)?
+    target.check_bookmark_path()?
+    move target
+}
+
+fn FollowTarget.check_bookmark_path(target: FollowTarget) fails { Error } {
+    if target.canonical != target.requested || target.entry.kind != .File {
+        fail problem(target.requested, "Bookmark path was redirected")
+    }
+}
+
 fn FollowTarget.check(target: FollowTarget) needs { std.sys.Fs } fails { Error } {
     let .Some(now) = probe(target.requested, target.literal)? else { fail problem(target.requested, "File reference disappeared") }
     if now.canonical != target.canonical || now.entry != target.entry || now.observed != target.observed ||
@@ -97,6 +111,12 @@ fn FollowTarget.read(target: FollowTarget, limit: u64) -> str needs { std.sys.Fs
     } catch { std.os.Errno { code } => fail io_problem(target.requested, std.sys.io_of(code, target.requested).kind), _ => ? }
     target.check_landing()?
     move contents
+}
+
+fn FollowTarget.open(target: FollowTarget, limit: u64) -> File needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let source = checked_source(target.canonical, target.observed)?
+    let text = target.read(limit)?
+    source.capture(move text)?
 }
 
 /// The caller owns an O_PATH descriptor obtained without invoking the leaf's

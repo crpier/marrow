@@ -1,0 +1,101 @@
+namespace marrow.git
+
+struct ProjectStage {
+    facts: marrow.project.Facts,
+    pin: Option<marrow.explorer.Identity>,
+    comparison: str,
+    dirty: Vec<str>,
+    approved: Option<StagePlan> = .None,
+}
+
+struct StagePlan {
+    stamp: StagedStamp,
+    status: Vec<u8>,
+    rows: Vec<str>,
+}
+
+enum StageOutcome { Nothing, Review(StagePlan), Staged }
+
+fn stage_project(request: ProjectStage) -> StageOutcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error }
+{
+    let scope = try { request.facts.resolve()? } catch { e => fail Error { message: e.message.clone() } }
+    let .Some(root) = scope.checkout() else { fail Error { message: "No Git worktree for this project" } }
+    let directory = utf8(root.view_of(), "Git checkout")?
+    if !request.comparison.is_empty() && request.comparison != directory {
+        fail Error { message: "Project scope differs from this comparison; check :project before staging" }
+    }
+    if request.pin is .Some(id) {
+        let current = stat_optional(std.path.OsPath.from_str(request.facts.pin))?
+        if !(current is .Some(st) && st.dev == id.device && st.inode == id.inode && st.kind == .Dir) {
+            fail Error { message: "Pinned directory changed; check :project" }
+        }
+    }
+    let repo = Repository { directory: directory.clone() }
+    let now = std.sys.Clock.now()
+    check_worktree(repo, now)?
+    let stamp = staged_stamp(repo, now)?
+    let status = checked("Git status", run(directory, ["status", "--porcelain=v1", "-z", "--untracked-files=all",
+        "--no-renames", "--ignore-submodules=dirty"], 4 * 1024 * 1024, now)?)?
+    if request.approved is .Some(plan) {
+        if plan.stamp.root != directory || !std.bytes.eq(plan.status.view_of(), status.view_of()) {
+            fail Error { message: "Worktree paths changed; review gA again" }
+        }
+        plan.stamp.recheck(repo, now)?
+    }
+    let narrow = scope.explicit() && scope.directory() != directory
+    let foreign = false
+    if scope.explicit() && !request.facts.source.is_empty() {
+        let parent = std.path.parent(request.facts.source) ?? ""
+        foreign = !(discover(parent)? is .Some(other) && other.root() == directory)
+    }
+    let rows: Vec<str> = ["Repository: $directory"]
+    if foreign { rows.push("Pinned checkout differs from the focused checkout") }
+    if narrow { rows.push("Entire checkout, including paths outside ${scope.directory()}") }
+    let prefix = if directory == "/" { "/" } else { "$directory/" }
+    let dirty = false
+    for path in request.dirty {
+        if !path.starts_with(prefix) { continue }
+        if !dirty { rows.push("Unsaved edits NOT included:"); dirty = true }
+        rows.push("  ${path[prefix.len()..path.len()]}")
+    }
+    let review = request.approved.is_none() && (dirty || foreign || narrow)
+    let header = rows.len()
+    rows.push("")
+    let paths = std.bytes.Bytes.new()
+    let at = 0u64
+    let count = 0u64
+    while at < status.len() {
+        let end = std.bytes.find_byte(status.view_of(), at, status.len(), 0)
+        if end == status.len() || end <= at + 3 || status[at + 2] != ' ' { fail malformed("Git status") }
+        let xy = utf8(status.view_of()[at..at + 2], "Git status")?
+        if xy is "DD" | "AA" || xy.contains("U") { fail Error { message: "Resolve Git conflicts before staging" } }
+        if status[at + 1] != ' ' {
+            let raw = status.view_of()[at + 3..end]
+            let name = utf8(raw, "Git staging path")?
+            let file = repo.file(std.path.OsPath.from_str(name))?
+            if stat_optional(file.path())? is .Some(st) {
+                if st.kind == .Dir { fail Error { message: "Stage nested repositories separately" } }
+            }
+            count += 1
+            if count > 16384 { fail Error { message: "Too many paths to stage" } }
+            if review {
+                let outside = narrow && !name.starts_with("${scope.directory()[prefix.len()..scope.directory().len()]}/")
+                rows.push(if outside { "[outside] $xy $name" } else { "$xy $name" })
+            }
+            paths.push_bytes(raw)
+            paths.push_byte(0)
+        }
+        at = end + 1
+    }
+    if count == 0 { return .Nothing }
+    stamp.recheck(repo, now)?
+    if review {
+        rows[header] = "Saved targets ($count):"
+        return .Review(StagePlan { stamp: move stamp, status: move status, rows: move rows })
+    }
+    // Never pass an empty pathspec: Git would treat that as the entire tree.
+    let cmd = command(directory, ["--literal-pathspecs", "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"], now)?
+    let _ = checked("Git add", run_input(cmd, paths.view_of(), 65536)?)?
+    .Staged
+}

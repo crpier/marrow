@@ -28,11 +28,13 @@ const PI_PICKER_PREFIX: u8 = 34
 const PI_CHANGED_PREFIX: u8 = 35
 
 fn Session.pi_file_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending: str,
-    launch: str, roam: marrow.roam.Client, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    t: TerminalUi, roam: marrow.roam.Client, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 {
+    let launch = t.launch_dir
     if s.picker.prefix is PI_PICKER_PREFIX | PI_CHANGED_PREFIX {
         if kind == terminal.KEY_PRESS {
             let prefix = std.mem.replace(mut s.picker.prefix, 0)
+            if prefix == PI_PICKER_PREFIX && s.file_keymaps(code, mods, now) { return true }
             if !no_modifier(mods) { return true }
             if prefix == PI_CHANGED_PREFIX {
                 if code == 'c' { s.pi_file_picker(.Changed, launch, roam, now) }
@@ -41,7 +43,7 @@ fn Session.pi_file_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending:
                     '"' => s.open_registers(now),
                     'f' => s.pi_file_picker(.Git, launch, roam, now),
                     'F' => s.pi_file_picker(.Filesystem, launch, roam, now),
-                    'o' => s.pi_recent_paths(launch, roam, now),
+                    'o' => s.pi_recent_paths(t, roam, now),
                     'g' => { s.picker.prefix = PI_CHANGED_PREFIX },
                     _ => {},
                 }
@@ -90,6 +92,7 @@ fn register_picker_rows(body: marrow.layout.Area) -> u64 {
 fn Session.register_input(mut s: Session, input: marrow.picker_ui.Input, rows: u64, now: u64) {
     let .Some(regs) = s.picker.registers else { return }
     if input is .Edit(.Escape | .Cancel) | .Control('c') {
+        s.hit(.Registers, (if input is .Edit(.Escape) { marrow.usage.ESC } else { marrow.usage.ctrl('c') }).to_u64())
         s.close_registers(now)
         return
     }
@@ -102,6 +105,7 @@ fn Session.register_input(mut s: Session, input: marrow.picker_ui.Input, rows: u
         } else if !(regs.input is .Ready) { s.picker.feedback = "Wait for the register selection to be visible" }
     } else {
         let action = s.picker.control.handle(input, rows, s.picker_origin())
+        s.hit_picker(s.picker.control.binding())
         if action is .Closed { s.close_registers(now); return }
         assert action is .Stay
     }
@@ -131,6 +135,7 @@ fn Session.finish_registers(mut s: Session, t: TerminalUi, now: u64) -> bool {
     }
     if action is .Clear(_) {
         if s.buffers.clear_register(slot, regs.stamp) {
+            s.hit(.Registers, marrow.usage.ctrl('d').to_u64())
             s.picker.control.forget_register(slot, rows)
             next.stamp = s.buffers.registers().stamp
             // The replacement selection must have its own visible frame.
@@ -141,16 +146,21 @@ fn Session.finish_registers(mut s: Session, t: TerminalUi, now: u64) -> bool {
     }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
     let generation = buffer.editor().text_revision()
-    match s.buffers.put_register(s.active.id, regs.origin.revision, slot, regs.stamp) {
-        .Applied => { s.finish_external_edit(generation, now); s.park_document(); s.close_registers(now) },
-        .Rich => s.picker.feedback = "This buffer cannot hold source annotations",
-        .Refused => s.picker.feedback = "Put refused: destination or size limit",
+    let result = s.buffers.put_register(s.active.id, regs.origin.revision, slot, regs.stamp)
+    match result {
+        .Applied => { s.hit(.Registers, marrow.usage.ENTER.to_u64()); s.finish_external_edit(generation, now); s.park_document(); s.close_registers(now) },
+        .Rich | .Refused => {
+            let reason = if result is .Rich { "This buffer cannot hold source annotations" }
+                else { "Put refused: destination or size limit" }
+            s.picker.feedback = reason.clone()
+            s.reports.messages.remember(reason)
+        },
         .Unavailable => { s.close_registers(now); s.notify("Register destination changed; reopen :registers", now) },
     }
     true
 }
 
-fn Session.pi_stash(mut s: Session, t: TerminalUi, roam: marrow.roam.Client, now: u64) {
+fn Session.pi_stash(mut s: Session, t: TerminalUi, roam: marrow.roam.Client, now: u64, coach: bool = false) {
     if !(s.pi_tab() && s.pi.tab is .Some(tab) && s.active.id == tab.prompt) {
         s.notify("Focus the Pi draft before stashing", now)
         return
@@ -177,6 +187,7 @@ fn Session.pi_stash(mut s: Session, t: TerminalUi, roam: marrow.roam.Client, now
             s.park_document()
             let name = std.text.from_scalar(slot.to_u32())
             s.notify("Stashed Pi draft in [$name] · s\" to recover", now)
+            if coach { s.coaching.show(.PiStash, now, true) }
         },
         .Full => s.notify("All named registers are occupied; clear one in :registers", now),
         .Empty => s.notify("Pi draft is empty", now),

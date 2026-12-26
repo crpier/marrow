@@ -1,0 +1,144 @@
+namespace marrow.files
+
+const REVIEW_BYTES: u64 = 4 * 1024 * 1024
+const REFRESH_GROWTH: u64 = 64 * 1024 * 1024
+const REVIEW_LINES: u64 = 100_000
+
+struct DiskTarget { path: str, parent: Option<std.sys.FileId> }
+
+/// The exact bytes and entry observed by Compare. Read and verify on its worker;
+/// the main loop still checks metadata immediately before installing the result.
+struct DiskSnapshot {
+    priv target: DiskTarget,
+    priv meta: std.sys.Stat,
+    text: str,
+}
+
+fn File.disk_target(f: File) -> DiskTarget { DiskTarget { path: f.location.clone(), parent: f.parent } }
+fn DiskSnapshot.path(d: DiskSnapshot) -> view str { d.target.path }
+fn DiskSnapshot.observed(d: DiskSnapshot) -> std.sys.Stat { d.meta }
+
+fn DiskTarget.changed(move target: DiskTarget, previous: Option<std.sys.Stat>, baseline_bytes: u64 = 0) -> Option<DiskSnapshot>
+    needs { std.sys.Fs } fails { Error }
+{
+    if previous is .Some(meta) {
+        let current = try { std.sys.Fs.stat(target.path)? } catch { e => fail io_problem(target.path, e.kind) }
+        if current == meta { return .None }
+    }
+    // Bound unexpected growth relative to bytes the user already opened.
+    // A replacement's own stat must never authorize its allocation.
+    .Some(DiskTarget.read(move target, baseline_bytes + REFRESH_GROWTH)?)
+}
+
+fn DiskTarget.read(move target: DiskTarget, limit: u64 = REVIEW_BYTES) -> DiskSnapshot needs { std.sys.Fs } fails { Error } {
+    let path = target.path
+    require_directory(path, target.parent)?
+    let (meta, text) = try {
+        let .Some((fd, meta)) = open_disk(path)? else { fail problem(path, "File removed · :recreate or :w PATH") }
+        defer std.sys.close_quiet(move fd)
+        let reason = if limit == REVIEW_BYTES { "Comparison limited to 4 MiB per side" } else { "Automatic refresh growth limited to 64 MiB" }
+        if meta.len > limit { fail problem(path, reason) }
+        let contents = std.bytes.Bytes.with_capacity(std.num.min(limit + 1, meta.len + 1))
+        loop {
+            let remaining = limit + 1 - contents.len()
+            if remaining == 0 { fail problem(path, reason) }
+            if std.sys.Fs.read_some_max(fd, mut contents, std.num.min(remaining, COMPARE_WINDOW))? == 0 { break }
+        }
+        verify_disk(path, meta)?
+        require_directory(path, target.parent)?
+        (meta, std.bytes.Bytes.into_str(move contents)?)
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        std.Malformed { .. } => fail problem(path, "File is not valid UTF-8"),
+        _ => ?,
+    }
+    DiskSnapshot { target: move target, meta, text: move text }
+}
+
+fn DiskSnapshot.check_current(d: DiskSnapshot) needs { std.sys.Fs } fails { Error } {
+    let path = d.target.path
+    require_directory(path, d.target.parent)?
+    try { verify_disk(path, d.meta)? }
+    catch { std.sys.IoError { kind, .. } => fail io_problem(path, kind), _ => ? }
+}
+
+fn DiskSnapshot.check_bytes(d: DiskSnapshot) needs { std.sys.Fs } fails { Error } {
+    let path = d.target.path
+    let chunk = std.bytes.Bytes.new()
+    if check_baseline(path, d.text, mut chunk)? != d.meta { fail problem(path, "File changed during comparison") }
+    d.check_current()?
+}
+
+/// Returns whether the previous saved undo node still denotes these bytes.
+fn File.accept_disk(mut f: File, move disk: DiskSnapshot) -> bool {
+    assert f.location == disk.target.path && f.parent == disk.target.parent
+    let unchanged = f.existed && f.saved_text == disk.text
+    f.saved_text = move disk.text
+    f.existed = true
+    f.identity = disk.meta.file_id()
+    f.observed = .Some(disk.meta)
+    f.baseline_version += 1
+    unchanged
+}
+
+priv fn remove_relative_stage(dir: std.os.DirFd, name: str) needs { std.os.Libc } {
+    let _ = try { dir.unlink_at(name, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+fn stage_in(dir: std.os.DirFd, leaf: str, path: str) -> (str, std.os.Fd)
+    needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, Error }
+{
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    for i in 0..64u64 {
+        let name = std.os.temp_name("", leaf, pid, nonce.wrapping_add(i))
+        try {
+            let fd = dir.open_at_bytes(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL |
+                std.os.o_nofollow() | std.os.O_CLOEXEC, 0o600u32)?
+            return (move name, move fd)
+        } catch { std.os.Errno { code } if code == std.os.EEXIST => continue, _ => ? }
+    }
+    fail problem(path, "Cannot reserve a staging file")
+}
+
+/// Recreate is not an alternate overwrite. Stage and publish relative to the
+/// original directory handle so a replaced ancestor cannot redirect the link.
+fn File.recreate(mut f: File, text: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let path = f.location
+    if !f.existed { fail problem(path, ":recreate needs a previously existing backing file") }
+    if f.parent.is_none() { fail problem(path, "Cannot identify the backing directory") }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    let leaf = std.path.file_name_view(path) ?? ""
+    require_directory(path, f.parent)?
+    let identity = try {
+        let dir = std.os.DirFd.open_dir_nofollow(parent)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if std.sys.stat_meta(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() != f.parent {
+            fail problem(path, "File directory changed")
+        }
+        // Missing and dangling are different. The final link repeats the
+        // absence check atomically, even if a file appears during the flush.
+        let absent = try {
+            let _ = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+            false
+        } catch { std.os.Errno { code } if code == std.os.ENOENT => true, _ => ? }
+        if !absent { fail problem(path, "Destination already exists") }
+        let (name, fd) = stage_in(dir, leaf, path)?
+        defer remove_relative_stage(dir, name)
+        let staged = flush_stage(move fd, path, .Flat(text), .None)?
+        if std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) != staged {
+            fail problem(path, "Staged file changed; recreate refused")
+        }
+        require_directory(path, f.parent)?
+        dir.link_at_bytes(name, dir, leaf, 0)?
+        staged.file_id()
+    } catch {
+        std.os.Errno { code } if code == std.os.EEXIST => fail problem(path, "Destination already exists"),
+        std.os.Errno { code } => fail io_problem(path, std.sys.io_of(code, path).kind),
+        std.sys.IoError { kind, .. } => fail io_problem(path, kind),
+        _ => ?,
+    }
+    f.identity = identity
+    f.observed = .None
+    f.baseline_version += 1
+    remember_baseline(mut f.saved_text, text)
+}

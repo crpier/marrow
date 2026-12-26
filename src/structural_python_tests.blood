@@ -1,0 +1,41 @@
+namespace marrow.editing
+
+test "Python objects include decorators and use original multiline byte boundaries" {
+    let source = "@decorate\nclass Test:\n    @classmethod\n    def each(cls):\n        return 1\n\nnext_row()"
+    assert marrow.replay.apply_with_path(source.clone(), "5Gdaf", "a.py")? == "@decorate\nclass Test:\n\nnext_row()"
+    assert marrow.replay.apply_with_path(source.clone(), "5Gdac", "a.py")? == "\nnext_row()"
+    assert marrow.replay.apply_with_path(source.clone(), "5Gcifpass<Esc>", "a.py")? ==
+        "@decorate\nclass Test:\n    @classmethod\n    def each(cls):\n        pass\n\nnext_row()"
+    assert marrow.replay.apply_with_path(source.clone(), "5Gcicpass<Esc>", "a.py")? ==
+        "@decorate\nclass Test:\n    pass\n\nnext_row()"
+}
+
+test "Python docstrings exclude assignments and only contiguous content is editable" {
+    let source = "def sample():\r\n    \"\"\"\r\n    text e\u{301}\r\n    \"\"\"\r\n    other = \"\"\"not documentation\"\"\"\r\n"
+    assert marrow.replay.apply_with_path(source.clone(), "3Gciynew<Esc>", "a.pyi")? ==
+        "def sample():\r\n    \"\"\"\r\nnew\r\n    \"\"\"\r\n    other = \"\"\"not documentation\"\"\"\r\n"
+    assert marrow.replay.apply_with_path(source.clone(), "5Gfnday", "a.py")? == source
+    let chain = "def f():\n    ('ab' 'cd')\n"
+    assert marrow.replay.apply_with_path(chain.clone(), "2Gfadiy", "a.py")? == chain
+    assert marrow.replay.apply_with_path(chain.clone(), "2Gfaday", "a.py")? == "def f():\n    ()\n"
+    for bad in ["b'abc'", "f'abc'", "if True:\n    'abc'", "'first'\n'abc'"] {
+        assert marrow.replay.apply_with_path(bad.clone(), "G0faday", "a.py")? == bad
+    }
+}
+
+test "Python swaps move complete methods and keep argument roles" {
+    let a = "    @classmethod\r\n    def first(cls, left, right):\r\n        return left"
+    let b = "    @staticmethod\r\n    async def second():\r\n        return 2"
+    let source = "class C:\r\n$a\r\n\r\n$b\r\n"
+    assert marrow.replay.apply_with_path(source.clone(), "4G$$Sf", "a.py")? == "class C:\r\n$b\r\n\r\n$a\r\n"
+    let call = "def f():\n    call(x=inner(1, 2), y=3)\n"
+    assert marrow.replay.apply_with_path(call.clone(), "2GfxSp", "a.py")? == "def f():\n    call(y=3, x=inner(1, 2))\n"
+    assert marrow.replay.apply_with_path(call.clone(), "2Gf1daa", "a.py")? == "def f():\n    call(x=inner(2), y=3)\n"
+    for text in ["def f(a, /, b): pass", "def f(a, *, b): pass", "def f(a, b=2): pass", "f(a, b=2)",
+        "class X(a, b): pass", "f(a, b, # b\n   c)", "def f(a, *b): pass"] {
+        assert marrow.replay.apply_with_path(text.clone(), "f(lSp", "a.py")? == text
+    }
+    for broken in ["def f():\n", "def f():\n   pass\n  pass", "def f():\n    'unterminated", "def f():\n\tpass\n    pass"] {
+        assert marrow.replay.apply_with_path(broken.clone(), "daf", "a.py")? == broken
+    }
+}

@@ -27,6 +27,10 @@ struct PiUi {
     open_from: Option<marrow.picker_ui.Origin> = .None,
     sessions: Option<PiSessions> = .None,
     agent_picker: Option<PiAgents> = .None,
+    choices: Option<PiOptions> = .None,
+    commands: Option<marrow.picker.Ticket> = .None,
+    templates: Vec<str> = [],
+    discovered: bool = false,
     identity: Option<marrow.roam.Identity> = .None,
     synced: u64 = 0,
     parked_editors: Vec<ParkedPiEditor> = [],
@@ -45,6 +49,11 @@ struct PiUi {
     retained_attempt: bool = false,
     queue: PiQueue = PiQueue {},
     follow_tail: bool = true,
+    stops: Vec<PiStop> = [],
+    entries: Vec<PiEntry> = [],
+    expanded: Vec<str> = [],
+    projection: u64 = 0,
+    thinking: bool = false,
     refresh: bool = false,
     painted: Option<str> = .None,
     marks: Vec<marrow.markdown.StyleSpan> = [],
@@ -80,7 +89,8 @@ fn Session.pi_quit_guard(mut s: Session, now: u64) -> bool {
     true
 }
 
-const PI_COMMAND_NAMES: [str; 13] = ["pi", "piprompt", "piqueue", "piabort", "piclose", "piclose!", "pirecover",
+const PI_COMMAND_NAMES: [str; 26] = ["piattach", "pipaste", "pihistory", "picommands", "pimodel", "pimodelnext", "pithinking", "pithinkingnext", "piname", "picompact",
+    "pifind", "pitools", "pithinkingview", "pi", "piprompt", "piqueue", "piabort", "piclose", "piclose!", "pirecover",
     "pisessions", "pisession", "piagents", "pimain", "pinew", "pistash"]
 
 fn pi_command_name(name: str) -> bool { has_command(PI_COMMAND_NAMES[..], name) }
@@ -90,30 +100,62 @@ fn private_pi_command(draft: str) -> bool {
     text[0..marrow.prompt.command_name_end(text)].starts_with("pi")
 }
 
-fn Session.pi_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, name: str, arg: str, now: u64) -> bool
+fn Session.pi_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, name: str, arg: str, now: u64,
+    coaching: bool) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
     if !pi_command_name(name) { return false }
+    if name is "piattach" | "pipaste" {
+        if (name == "piattach") == arg.is_empty() { s.notify("Use :piattach PATH or :pipaste", now) }
+        else { s.request_image(t.launch_dir, arg, now) }
+        return true
+    }
     let keep = name == "piclose" && arg.trim_view() == "keep"
-    if name != "pi" && !keep && !arg.trim_view().is_empty() {
+    if name == "pihistory" {
+        s.pi_history(mut t, arg.trim(), now)
+        return true
+    }
+    if !(name is "pi" | "piname" | "picompact") && !keep && !arg.trim_view().is_empty() {
         s.notify("Pi command takes no arguments (except :piclose keep)", now)
         return true
     }
-    match name {
-        "pi" => s.pi_open(mut t, mut roam, arg.trim(), now),
-        "piprompt" => s.pi_focus(mut t, true, now),
-        "piqueue" => s.pi_queue_toggle(mut t, roam, now),
-        "pistash" => s.pi_stash(t, roam, now),
-        "piabort" => s.pi_abort(mut roam, now),
-        "piclose" if keep => s.pi_detach_keep(mut roam, now),
-        "piclose" | "piclose!" => s.pi_close(mut t, mut roam, name == "piclose!", now),
-        "pirecover" => s.pi_recover(mut t, mut roam, now),
-        "pisessions" | "pisession" => s.pi_sessions(t, now),
-        "piagents" => s.pi_agents(roam, now),
-        "pimain" => s.pi_main(mut t, mut roam, now),
-        "pinew" => s.pi_new(mut t, mut roam, now),
-        _ => {},
+    let coach = coaching && arg.trim_view().is_empty()
+    let tip: Option<Shortcut> = match name {
+        "pi" => { s.pi_open(mut t, mut roam, arg.trim(), now); .Some(.PiOpen) },
+        "piprompt" => { s.pi_focus(mut t, true, now); .Some(.PiPrompt) },
+        "piqueue" => {
+            let returning = s.pi_queue_focused()
+            s.pi_queue_toggle(mut t, roam, now)
+            if returning != s.pi_queue_focused() { .Some(if returning { .PiReturn } else { .PiQueue }) } else { .None }
+        },
+        "pistash" => { s.pi_stash(t, roam, now, coach); .None },
+        "piabort" => { s.pi_abort(mut roam, now, coach); .None },
+        "piclose" if keep => { s.pi_detach_keep(mut roam, now); .None },
+        "piclose" | "piclose!" => {
+            s.pi_close(mut t, mut roam, name == "piclose!", now,
+                if coach && name == "piclose" { .Some(.PiClose) } else { .None })
+            .None
+        },
+        "pirecover" => { s.pi_recover(mut t, mut roam, now); .None },
+        "pisessions" | "pisession" => { s.pi_sessions(t, now); .Some(.PiSessions) },
+        "piagents" => { s.pi_agents(roam, now); .Some(.PiAgents) },
+        "pifind" | "pitools" => { s.pi_find(name == "pitools", now); .None },
+        "pithinkingview" => { s.pi_thinking(now); .None },
+        "picommands" => { s.pi_commands(mut roam, now); .None },
+        "pimodel" | "pimodelnext" | "pithinking" | "pithinkingnext" | "piname" | "picompact" => {
+            let command: marrow.roam.Control = match name {
+                "pimodel" => .Models, "pimodelnext" => .CycleModel,
+                "pithinking" => .Thinking, "pithinkingnext" => .CycleThinking,
+                "piname" => .Rename(arg.trim()), _ => .Compact(arg.trim()),
+            }
+            s.pi_configure(mut roam, command, now)
+            .None
+        },
+        "pimain" => { s.pi_main(mut t, mut roam, now); .Some(.PiMain) },
+        "pinew" => { s.pi_new(mut t, mut roam, now); .Some(.PiNew) },
+        _ => .None,
     }
+    if coach { s.coach_quiet(tip, now) }
     true
 }
 
@@ -214,6 +256,12 @@ fn Session.pi_open_at(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
     if initial { s.pi_focus(mut t, true, now) }
 }
 
+fn Session.pi_history(mut s: Session, mut t: TerminalUi, arg: str, now: u64) {
+    if arg == "live" { s.pi_focus(mut t, false, now) }
+    else if arg is "" | "older" | "newer" { s.notify("Open older history in Pi Roam", now) }
+    else { s.notify("Usage: :pihistory [older|newer|live]", now) }
+}
+
 fn Session.pi_focus(mut s: Session, mut t: TerminalUi, prompt: bool, now: u64) {
     let .Some(pi) = s.pi.tab else { s.notify("Use :pi to open the Pi tab", now); return }
     t.show_document()
@@ -277,16 +325,19 @@ fn Session.pi_load_draft(mut s: Session, draft: marrow.roam.Draft, same_recipien
     if s.buffers.get(pi.prompt) is .Some(buffer) { s.pi.synced = buffer.revision() }
 }
 
-fn Session.pi_send(mut s: Session, mut roam: marrow.roam.Client, intent: marrow.roam.Intent, now: u64) needs { std.sys.Clock } {
+fn Session.pi_send(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, intent: marrow.roam.Intent, now: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let .Some(epoch) = s.pi.epoch else { s.notify("Pi conversation is not ready; draft kept", now); return }
     if !(s.pi.phase is .Idle | .Running) {
         s.notify("Pi conversation is not ready; draft kept", now)
         return
     }
     // Complete a counted Insert or Change before taking the revision to send.
-    s.document_input(.Escape, now)
+    s.document_input(.Escape, now, .None, .None, .None, false)
     try {
         s.pi_sync(mut roam)?
+        if roam.draft().notes.any(|n| n.image.is_some()) { s.notify("Roam cannot send images; draft kept", now); return }
+        if s.pi_route_action(mut t, mut roam, intent is .Steer, now) { return }
         let _ = roam.send(epoch, roam.draft().revision, intent)?
         s.pi.pending = true
         s.pi.delivery = "Waiting for receipt"
@@ -294,17 +345,19 @@ fn Session.pi_send(mut s: Session, mut roam: marrow.roam.Client, intent: marrow.
     } catch { e => s.notify(safe_inspection_text(e.message, false), now) }
 }
 
-fn Session.pi_abort(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Clock } {
+fn Session.pi_abort(mut s: Session, mut roam: marrow.roam.Client, now: u64, coach: bool = false) needs { std.sys.Clock } {
     let .Some(epoch) = s.pi.epoch else { s.notify("Pi conversation is not ready to Stop", now); return }
     try {
         let _ = roam.abort(epoch)?
         s.pi.pending = true
         s.pi.poll_at = now
         s.notify("Pi Stop requested", now)
+        if coach { s.coaching.show(.PiStop, now, true) }
     } catch { e => s.notify(safe_inspection_text(e.message, false), now) }
 }
 
-fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, discard: bool, now: u64) needs { std.sys.Process, std.sys.Fs } {
+fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, discard: bool, now: u64,
+    tip: Option<Shortcut> = .None) needs { std.sys.Process, std.sys.Fs } {
     let .Some(pi) = s.pi.tab else { s.notify("No Pi tab to detach", now); return }
     if s.pi.pending { s.notify("Wait for pending Pi Roam requests before detaching", now); return }
     if !discard && s.pi.attaching() {
@@ -344,6 +397,7 @@ fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Cli
     s.retire_review(true)
     s.pi_fence()
     s.notify("Pi detached (no Stop sent)", now)
+    if !discard && tip is .Some(shortcut) { s.coaching.show(shortcut, now, true) }
 }
 
 fn Session.pi_detach_keep(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Process } {

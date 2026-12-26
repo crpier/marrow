@@ -12,13 +12,14 @@ pub struct Origin {
 }
 
 @derive(Copy, Eq)
-pub enum Launch { Files, Buffers, Registers, Recent, Resume, Quickfix, Diagnostics, Grep(marrow.project.GrepPattern), WordAtCaret }
+pub enum Launch { Files, Buffers, Registers, Recent, Projects, Resume, Quickfix, Diagnostics, Grep(marrow.project.GrepPattern), WordAtCaret }
 
 /// The frontend owns prefix detection: call only for an unmodified suffix
 /// after a bare Normal-mode `s`, not an editor operator's pending command.
 pub fn shortcut(suffix: u32) -> Option<Launch> {
     match suffix {
         'f' => .Some(.Files), ' ' => .Some(.Buffers), 'r' => .Some(.Resume), 'o' => .Some(.Recent), '"' => .Some(.Registers),
+        'p' => .Some(.Projects),
         '/' => .Some(.Grep(.Literal)), '?' => .Some(.Grep(.Word)),
         'w' => .Some(.WordAtCaret), 'q' => .Some(.Quickfix), 'd' => .Some(.Diagnostics), _ => .None,
     }
@@ -40,7 +41,7 @@ pub struct Discovery {
 /// For grep, pass all open document IDs, including hidden/other-tab ones.
 /// Callers can instead supply rows with `install` (e.g. location sources).
 pub fn Discovery.run(work: Discovery, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> Vec<marrow.picker.Candidate>
-    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { marrow.picker.Error } {
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { marrow.picker.Error } {
     if work.source is .Buffers { return marrow.picker.buffer_rows(store, ids) }
     let overlays: Vec<marrow.project.Overlay> = if work.source is .Grep(req) && !req.disk_only {
         marrow.picker.dirty_overlays(store, ids)
@@ -64,17 +65,23 @@ pub struct Controller {
     priv editors: [marrow.editing.Editor; 3] = [query_editor(""), query_editor(""), query_editor("")],
     priv grep: Option<marrow.project.Grep> = .None,
     priv grep_input: marrow.editing.Editor = query_editor(""),
+    priv searches: marrow.prompt.History = marrow.prompt.History.new(),
+    priv search_index: Option<u64> = .None,
     priv origin: Origin = Origin { pane: marrow.layout.PaneId { value: 0 } },
     priv total: u64 = 0,
     priv feedback: str = "",
     priv pending: Option<u64> = .None,
     priv serial: u64 = 0,
     priv blocked: bool = false,
+    priv keymap_example: bool = false,
+    priv binding: Option<marrow.usage.Binding> = .None,
 }
 
 pub fn Controller.new() -> Controller { Controller {} }
 pub fn Controller.active(c: Controller) -> bool { c.grep.is_some() || c.core.source().is_some() }
 pub fn Controller.picker(c: Controller) -> view marrow.picker.Picker { c.core }
+fn Controller.resuming_buffers(c: Controller) -> bool { c.core.resuming_buffers() }
+
 pub fn Controller.total(c: Controller) -> u64 { c.total }
 @derive(Copy)
 pub struct GrepControls {
@@ -112,7 +119,9 @@ pub fn filter_name(mode: marrow.search.Mode) -> str {
 }
 
 pub fn grep_name(pattern: marrow.project.GrepPattern) -> str {
-    match pattern { .Literal => "Grep", .Word => "Grep Word", .Regex => "Grep Regex", .RegexWord => "Grep Regex Word" }
+    match pattern {
+        .Literal => "Grep", .Word => "Grep Word", .Regex => "Grep Regex", .RegexWord => "Grep Regex Word", .Todo => "TODOs",
+    }
 }
 
 pub fn case_name(casing: marrow.project.GrepCase) -> str {
@@ -135,17 +144,14 @@ pub fn Controller.launch(mut c: Controller, launch: Launch, facts: marrow.projec
     if launch is .Resume { return c.resume(origin) }
     if launch is .Buffers { return .Discover(c.begin(.Buffers, origin)) }
     if launch is .Recent { return .Discover(c.begin(.Recent, origin)) }
+    if launch is .Projects { return .Discover(c.begin(.Projects(facts.launch.clone()), origin)) }
     if launch is .Quickfix { return .Discover(c.begin(.Quickfix, origin)) }
     if launch is .Diagnostics { return .Discover(c.begin(.Diagnostics, origin)) }
     if launch is .Registers { return .Discover(c.begin(.Registers, origin)) }
     let scope = try { facts.resolve()? } catch { marrow.project.Error { message } => return .Notice(message.clone()) }
     if launch is .Files { return .Discover(c.begin(.Files(move scope), origin)) }
     if launch is .Grep(pattern) {
-        c.origin = origin
-        c.feedback = ""
-        let casing: marrow.project.GrepCase = if pattern is .Regex | .RegexWord { .Smart } else { .Sensitive }
-        c.grep = .Some(marrow.project.Grep { scope: move scope, query: "", pattern, casing })
-        c.grep_input = query_editor("")
+        c.start_grep(move scope, pattern, origin)
         return .Stay
     }
     let .Some(id) = origin.item else { return .Notice("No word under the caret") }
@@ -162,7 +168,7 @@ pub fn Controller.begin(mut c: Controller, move source: marrow.picker.Source, or
     move work
 }
 
-priv fn Controller.resume(mut c: Controller, origin: Origin) -> Action {
+fn Controller.resume(mut c: Controller, origin: Origin) -> Action {
     if c.core.resume_heading_owner() is .Some(owner) && (origin.pane != owner.pane || origin.item != .Some(owner.item)) {
         return .Notice("Return to the original Markdown window to resume the outline")
     }
@@ -176,6 +182,7 @@ priv fn Controller.resume(mut c: Controller, origin: Origin) -> Action {
 
 priv fn Controller.reset_input(mut c: Controller, origin: Origin) {
     c.origin = origin
+    c.keymap_example = false
     c.feedback = ""
     c.total = 0
     c.editors = [query_editor(""), query_editor(""), query_editor("")]
@@ -194,6 +201,11 @@ pub fn Controller.install(mut c: Controller, ticket: marrow.picker.Ticket, move 
 
 pub fn Controller.pi_scope(mut c: Controller, ticket: marrow.picker.Ticket, all: bool) {
     c.core.pi_scope(ticket, all)
+}
+
+fn Controller.pi_replies(mut c: Controller, replies: bool, move rows: Vec<marrow.picker.Candidate>) {
+    c.total = rows.len()
+    c.core.pi_replies(replies, move rows)
 }
 
 fn Controller.register_choice(c: Controller, rows: u64, origin: Origin) -> Option<u8> {

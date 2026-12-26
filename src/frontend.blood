@@ -3,7 +3,7 @@ namespace marrow.frontend
 pub enum Error { Open(str), Config(str), Terminal(i32) }
 
 @derive(Copy)
-pub enum Startup { Document, LastFile, Agent }
+pub enum Startup { Document, LastFile, Restore, Agent }
 
 const NOTICE_NS: u64 = 4_000_000_000
 
@@ -21,26 +21,45 @@ struct Session {
     // the workspace before changing focus; inactive panes use only their visits.
     active: ActiveDocument,
     navigation: Navigation = Navigation.empty(),
+    explore: ExploreUi = ExploreUi {},
+    spell: SpellUi = SpellUi {},
+    format: FormatUi = FormatUi {},
+    ruff: RuffUi = RuffUi {},
     window_keys: marrow.windows.WindowKeys = marrow.windows.WindowKeys.new(),
     item_prefix: u8 = 0,
     item_count: Option<u64> = .None,
     wrap_prefix: u8 = 0,
+    consumed_suffix: Option<u32> = .None,
     width_method: ui.tokens.WidthMethod = .Unicode,
     theme: marrow.theme.Theme = marrow.theme.Theme.macchiato(),
     syntax: Vec<SyntaxEntry> = [],
     startup: Option<marrow.buffers.Id> = .None,
+    startup_hint: bool = false,
+    prefix_help: Option<PrefixHelp> = .None,
+    coaching: Coaching = Coaching {},
     // The command input never owns or changes the document caret.
     command: Option<marrow.prompt.Prompt> = .None,
+    history: Option<HistoryBrowser> = .None,
+    reports: Reports = Reports {},
+    usage: Usage = Usage {},
+    compare: CompareUi = CompareUi {},
+    substitute: SubstituteInput = SubstituteInput {},
     commands: marrow.prompt.Commands = marrow.prompt.Commands.new(),
     command_recall: CommandRecall = .Unrequested,
+    direct_copy_packet: Option<str> = .None,
+    git_link: GitLinkUi = GitLinkUi {},
+    yank: Option<YankPulse> = .None,
     search: FileSearch = FileSearch {},
     review: Option<Review> = .None,
+    close_ui: CloseUi = CloseUi {},
     picker: PickerUi = PickerUi {},
+    bookmarks: BookmarkUi = BookmarkUi {},
     lsp: LspUi = LspUi {},
     refactor: RefactorUi = RefactorUi {},
     completion: CompletionUi = CompletionUi {},
     paths: PathUi = PathUi {},
     git: GitUi = GitUi {},
+    status_checkouts: Vec<StatusCheckout> = [],
     diff: DiffUi = DiffUi {},
     markdown: MarkdownUi = MarkdownUi {},
     follow: FollowUi = FollowUi {},
@@ -48,6 +67,7 @@ struct Session {
     quickfix: QuickfixUi = QuickfixUi {},
     web: WebUi = WebUi {},
     pi: PiUi = PiUi {},
+    images: DraftImages = DraftImages {},
     inbox: ReviewInbox = ReviewInbox {},
     work_at: u64 = 0,
     notice: str = "",
@@ -55,13 +75,17 @@ struct Session {
     quit: bool = false,
 }
 
+// Transient display only. For recall-safe feedback use recall_notice or provide a
+// separate safe summary with report_notice.
 fn Session.notify(mut s: Session, move message: str, now: u64) {
+    s.coaching.toast = .None
     s.notice = move message
     s.notice_until = now + NOTICE_NS
 }
 
-fn Session.reload(mut s: Session, discard: bool, now: u64) needs { std.sys.Fs } {
-    let id = s.active.id
+fn Session.reload(mut s: Session, discard: bool, now: u64,
+    move observed: Option<(marrow.buffers.CompareStamp, marrow.buffers.Refresh)> = .None) needs { std.sys.Fs } {
+    let id = if observed is .Some((target, _)) { target.id } else { s.active.id }
     let .Some(buffer) = s.buffers.get(id) else { return }
     let old = buffer.editor().text()
     let tracked = s.navigation.index(id)
@@ -70,14 +94,15 @@ fn Session.reload(mut s: Session, discard: bool, now: u64) needs { std.sys.Fs } 
     let path = buffer.path().to_owned()
     s.sync_saved_marks(id)
     try {
-        s.buffers.reload(id, discard)?
+        if move observed is .Some((stamp, disk)) { s.buffers.refresh_snapshot(stamp, move disk)? }
+        else { s.buffers.reload(id, discard)? }
         let _ = s.lsp.clear_findings(id)
         s.navigation.jumps.unload(id, if clean && had_saved_jumps { path } else { "" }, old)
         let waiting = s.navigation.saved_jump_paths.remove(path).is_some()
         let rebinding = (clean && had_saved_jumps) || waiting
         if s.buffers.get(id) is .Some(reloaded) {
             let text = reloaded.editor().text()
-            s.workspace.remap_edit(id, old, text, .Some(s.active.pane))
+            s.workspace.remap_edit(id, old, text, if id == s.active.id { .Some(s.active.pane) } else { .None })
             if s.navigation.marked_paths.contains_str(path) { s.navigation.marks.reload(id, path, text) }
             else { s.navigation.marks.unload(id) }
             if rebinding { s.navigation.jumps.bind(id, path, text) }
@@ -88,40 +113,39 @@ fn Session.reload(mut s: Session, discard: bool, now: u64) needs { std.sys.Fs } 
             s.navigation.loaded[i].moved_marks = false
             s.navigation.loaded[i].gutter = .None
         }
-        s.reset_search_view()
-        s.active.viewport = marrow.view.Viewport.new()
-        s.park_document()
-        s.notify("Reloaded from disk (undo history reset)", now)
+        if id == s.active.id {
+            s.reset_search_view()
+            s.active.viewport = marrow.view.Viewport.new()
+            s.park_document()
+            s.recall_notice("Reloaded from disk (undo history reset)", now)
+        } else { s.recall_notice("Reloaded from disk: $path (undo history reset)", now) }
     } catch {
-        marrow.buffers.Error.Dirty => s.notify("Unsaved changes; use :e! to reload", now),
-        e => { let reason = e.message(); s.notify("Reload failed: $reason", now) },
+        marrow.buffers.Error.Dirty => s.recall_notice("Unsaved changes; use :e! to reload", now),
+        e => { let reason = e.message(); s.report_notice("Reload failed: $reason", "Reload failed", now) },
     }
 }
 
-fn Session.quit_clean(mut s: Session, now: u64) {
-    if s.pi_quit_guard(now) { return }
-    let count = s.buffers.dirty_ids().len()
-    if count == 0 { s.quit = true }
-    else { s.notify("Unsaved changes in $count buffer(s); use :wa or :qa!", now) }
-}
-
-fn Session.save(mut s: Session, path: str, quit_after: bool, body: marrow.layout.Area, now: u64)
+fn Session.save(mut s: Session, path: str, quit_after: bool, body: marrow.layout.Area, now: u64,
+    tip: Option<Shortcut> = .None)
     needs { std.sys.Fs }
 {
     let result = try { s.buffers.save(s.active.id, path)? } catch {
         marrow.buffers.Error.Unnamed => {
-            s.begin_command(if quit_after { "wq " } else { "w " })
+            s.begin_document_command(if quit_after { "wq " } else { "w " })
             return
         },
-        e => { let reason = e.message(); s.notify("Save failed: $reason", now); return },
+        e => { let reason = e.message(); s.report_notice("Save failed: $reason", "Save failed", now); return },
     }
     match result {
         .Saved(saved) => {
             s.navigation_written(s.active.id)
             if quit_after { s.window_command(.Quit { force: false, all: false }, body, now) }
-            else { s.notify("Wrote $saved", now) }
+            else {
+                s.report_notice("Wrote $saved", "Wrote buffer", now)
+                if path.is_empty() && tip is .Some(shortcut) { s.coaching.show(shortcut, now, true) }
+            }
         },
-        .Exported(_) => s.notify("Copy written; original buffer unchanged", now),
+        .Exported(_) => s.recall_notice("Copy written; original buffer unchanged", now),
     }
 }
 
@@ -138,124 +162,221 @@ fn Session.save_all(mut s: Session, now: u64) needs { std.sys.Fs } {
         }
     }
     let failed = ids.len() - written
-    if failed == 0 { s.notify("Wrote $written buffer(s)", now) }
-    else { s.notify("Wrote $written; $failed unsaved: $first_error", now) }
+    if failed == 0 { s.recall_notice("Wrote $written buffer(s)", now) }
+    else { s.report_notice("Wrote $written; $failed unsaved: $first_error", "Wrote $written; $failed unsaved", now) }
 }
 
 // False means a parse/validation failure: keep the exact modal draft editable.
-fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, now: u64) -> bool
+fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, now: u64,
+    interactive: bool = false) -> bool
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
-    if t.jobs.focused().is_none() && !s.workspace.quickfix().focused && !s.diff_list_focused() && !s.pi_tab() && !s.read_only() && marrow.search.is_substitute(draft) {
-        return s.submit_substitute(draft, now)
-    }
     let text: view str = draft.trim_start_view()
     let at = marrow.prompt.command_name_end(text)
-    let name: view str = text[0..at]
+    let typed: view str = text[0..at]
+    let name: view str = if save_quit_alias(typed) { "wq" } else { typed }
     let arg = text[at..text.len()].trim_start()
     let focus = t.jobs.focused()
-    if review_command_name(name) { s.review_command(mut t, mut roam, name, arg, now); return true }
-    if focus.is_none() && !s.pi_tab() && s.quickfix_ex(draft, name, arg, document_body(t), now) { return true }
+    if name == "copylink" {
+        if !arg.is_empty() { s.recall_notice(":copylink takes no arguments", now); return false }
+        s.hit_ex(name, interactive)
+        s.start_git_link(t, now)
+        return true
+    }
+    if name is "compare" | "recreate" {
+        if !arg.is_empty() { s.recall_notice(":$name takes no arguments", now); return false }
+        if focus.is_some() || !s.backed_document() { s.recall_notice(":$name needs a focused local file pane", now); return false }
+        s.hit_ex(typed, interactive)
+        if name == "compare" { s.start_compare(now) }
+        else { s.recreate_file(now) }
+        return true
+    }
+    if report_command(name) {
+        if name != "health" && !arg.trim_view().is_empty() {
+            s.recall_notice(":$name takes no arguments", now)
+            return false
+        }
+        s.hit_ex(typed, interactive)
+        if name == "usage" { s.open_usage() }
+        else if name == "messages" { s.open_messages() }
+        else { s.open_health(arg.trim_view()) }
+        return true
+    }
+    if name == "history" {
+        if !arg.is_empty() { s.recall_notice(":history takes no arguments", now); return false }
+        let opened = s.open_history(focus.is_some(), now)
+        if opened { s.hit_ex(typed, interactive) }
+        return opened
+    }
+    let coach = interactive && s.coaching_allowed(t)
+    let source: ExSource = if coach { .Coached } else if interactive { .Interactive } else { .Synthetic }
+    if review_command_name(name) {
+        if (name == "pireview" && arg.trim_view() is "" | "all") || name == "pireply" ||
+            (name != "pireview" && arg.trim_view().is_empty()) { s.hit_ex(typed, interactive) }
+        s.review_command(mut t, mut roam, name, arg, now)
+        if coach && name == "pireview" && arg.trim_view().is_empty() && s.inbox.pin.is_some() {
+            s.coaching.deferred = .Some(.PiReview)
+        }
+        return true
+    }
+    if focus.is_none() && !s.pi_tab() && name == "coverage" {
+        s.coverage(arg.trim(), t.launch_dir, now)
+        return true
+    }
+    if focus.is_none() && !s.pi_tab() && s.quickfix_ex(draft, name, arg, document_body(t), now, interactive) { return true }
     if name is "registers" | "reg" && arg.is_empty() {
-        if focus.is_none() && !s.diff_list_focused() { s.open_registers(now) }
-        else { s.notify("Registers need a focused editable buffer", now) }
+        s.hit_ex(typed, interactive)
+        if focus.is_none() && !s.diff_list_focused() {
+            s.open_registers(now)
+            if coach && s.picker.registers.is_some() { s.coach_quiet(.Some(.Registers), now) }
+        } else { s.recall_notice("Registers need a focused editable buffer", now) }
         return true
     }
     if name == "pistash" && focus.is_some() {
         s.notify("Focus the Pi draft before stashing", now)
         return true
     }
-    if s.pi_command(mut t, mut roam, name, arg, now) { return true }
-    if focus.is_none() && s.pi_tab() { s.pi_ex(mut t, mut roam, draft, name, arg, now); return true }
+    if s.pi_command(mut t, mut roam, name, arg, now, coach) {
+        if name == "pi" || name == "piclose" && arg.trim_view() == "keep" || arg.trim_view().is_empty() { s.hit_ex(typed, interactive) }
+        return true
+    }
+    if focus.is_none() && s.pi_tab() { s.pi_ex(mut t, mut roam, draft, typed, arg, now, source); return true }
     if focus.is_none() && name is "explore" | "exploreleft" {
-        if !arg.is_empty() { s.notify("Explorer commands take no arguments; use :project to pin a root", now); return false }
-        s.explore(name == "exploreleft" || s.diff_list_focused(), t.launch_dir, document_body(t), now)
+        if !arg.is_empty() { s.recall_notice("Explorer commands take no arguments; use :project to pin a root", now); return false }
+        s.hit_ex(typed, interactive)
+        let left = name == "exploreleft" || s.diff_list_focused()
+        let same_binding = coach && s.active_diff().is_none() && !s.staged_active() && s.explorer.index(s.active.id).is_none()
+        s.explore(left, t.launch_dir, document_body(t), now)
+        if same_binding && s.explorer.pending.is_some() {
+            s.coaching.deferred = .Some(if left { .ExploreLeft } else { .ExploreHere })
+        }
         return true
     }
     if focus.is_none() && s.explorer.index(s.active.id).is_some() {
         if name is "e" | "edit" | "e!" | "edit!" {
-            if arg.is_empty() { s.explorer_refresh(name.ends_with("!"), document_body(t), now) }
+            if arg.is_empty() { s.hit_ex(typed, interactive); s.explorer_refresh(name.ends_with("!"), document_body(t), now) }
             else { s.notify("Explorer :e refreshes the tree; use Enter to open a file", now) }
             return true
         }
-        if name is "w" | "write" | "wq" | "x" | "recreate" || marrow.search.is_substitute(draft) {
-            if arg.is_empty() && name is "w" | "write" { s.review_explorer(t, now) }
-            else { s.notify("Explorer has no backing text file · :w reviews the plan", now) }
+        if name is "w" | "write" | "wq" | "recreate" || marrow.search.is_substitute(draft) {
+            if arg.is_empty() && name is "w" | "write" { s.hit_ex(typed, interactive); s.review_explorer(t, now) }
+            else { s.recall_notice("Explorer has no backing text file · :w reviews the plan", now) }
             return true
         }
     }
-    if !s.diff_list_focused() && !s.staged_active() && (name == "e" || name == "edit") && marrow.web.looks_like_url(arg) {
-        if s.edit_web(arg, focus, now) && focus.is_some() { t.show_document() }
+    if !s.diff_list_focused() && !s.staged_active() && marrow.web.looks_like_url(arg) &&
+        name is "e" | "edit" | "sp" | "split" | "vs" | "vsplit" | "new" | "vnew" {
+        let split: Option<marrow.layout.Axis> = match name {
+            "sp" | "split" | "new" => .Some(.Rows),
+            "vs" | "vsplit" | "vnew" => .Some(.Columns),
+            _ => .None,
+        }
+        if split.is_some() && s.pi_tab() { s.notify("Pi owns these panes; use gt for file editing", now); return true }
+        s.hit_ex(typed, interactive)
+        if s.edit_web(arg, focus, now, split, document_body(t)) && focus.is_some() { t.show_document() }
         return true
     }
     if focus.is_none() && s.web_active() {
-        s.web_command(mut t, draft, name, arg, now)
+        s.web_command(mut t, draft, name, arg, now, source)
+        return true
+    }
+    if focus.is_some() && marrow.picker_ui.command(draft) is .Some(.Buffers) && t.jobs.mode() == .Some(.Normal) {
+        s.hit_ex(typed, interactive)
+        s.launch_picker(.Buffers, t, now)
         return true
     }
     if (focus.is_some() || !s.read_only()) &&
-        s.submit_terminal(mut t, name, arg, now) is .Some(accepted) { return accepted }
+        s.submit_terminal(mut t, name, arg, now) is .Some(accepted) {
+        if accepted { s.hit_ex(typed, interactive) }
+        return accepted
+    }
     let body = document_body(t)
     if t.jobs.focused().is_none() {
         if s.diff_list_focused() {
             if arg.is_empty() && (name == "e" || name == "edit" || name == "gitdiffrefresh") {
+                s.hit_ex(typed, interactive)
                 s.refresh_diff_list(now)
                 return true
             }
             if arg.is_empty() && move marrow.windows.parse_command(draft) is .Some(command) &&
                 command is .Close | .Quit { .. } | .CloseTab {
+                s.hit_ex(typed, interactive)
                 s.window_command(command, body, now)
-            } else { s.notify("Changes is read-only; Ctrl-l returns to the buffer", now) }
+            } else { s.recall_notice("Changes is read-only; Ctrl-l returns to the buffer", now) }
             return true
         }
         if s.markdown_active() {
-            s.reader_command(mut t, draft, name, arg, body, now)
+            s.reader_command(mut t, draft, name, arg, body, now, source)
             return true
         }
         if !s.staged_active() && name == "render" && arg.is_empty() {
-            s.toggle_markdown(now)
+            s.hit_ex(typed, interactive)
+            s.ex_render(now, coach)
             return true
         }
-        if s.git_diff_command(name, arg, t.launch_dir, now) is .Some(accepted) { return accepted }
+        if ((name == "blame" || name == "gitblame") && arg.is_empty()) || (name == "Git" && arg.trim_view() == "blame") {
+            s.hit_ex(if name == "Git" { "Git blame" } else { name.to_owned() }, interactive)
+            s.inspect_blame(.None, now)
+            return true
+        }
+        if s.git_diff_command(name, arg, t.launch_dir, now, coach && s.explorer.index(s.active.id).is_none()) is .Some(accepted) {
+            if accepted { s.hit_ex(typed, interactive) }
+            return accepted
+        }
         if s.staged_active() {
             if arg.is_empty() && (name == "copy" || name == "noh" || name == "nohlsearch") {
-                if name == "copy" { s.clipboard_command(draft, now) } else { s.search.view_state.hide() }
+                s.hit_ex(typed, interactive)
+                if name == "copy" { s.clipboard_command(draft, now) } else { s.ex_clear_search(now, coach) }
             } else if arg.is_empty() && marrow.picker_ui.command(draft) is .Some(.Buffers) {
-                s.launch_picker(.Buffers, t.launch_dir, now)
-            } else if arg.is_empty() && line_address(name) is .Some(line) { s.address_jump(line) }
+                s.hit_ex(typed, interactive)
+                s.launch_picker(.Buffers, t, now)
+            } else if arg.is_empty() && line_address(name) is .Some(line) { s.hit_ex("#address", interactive); s.address_jump(line) }
             else if move marrow.windows.parse_command(draft) is .Some(command) &&
                 command is .Close | .CloseTab | .CloseItem(_) | .Quit { .. } | .Only | .Split(_) | .Open { .. } {
-                s.window_command(command, body, now)
-            } else { s.notify("HEAD → Index is read-only · gf opens the working file", now) }
+                s.hit_ex(typed, interactive)
+                s.ex_window(command, body, now, coach && !name.ends_with("!"))
+            } else { s.recall_notice("Git snapshot is read-only · gf opens the working file", now) }
             return true
         }
         if s.explorer.index(s.active.id).is_some() && (name is "copyfile" | "paste" | "retrycut" | "putcut") {
-            s.notify("Explorer changes only through filename editing and :w review", now)
+            s.recall_notice("Explorer changes only through filename editing and :w review", now)
+            return true
+        }
+        if name == "copypath" {
+            if !arg.is_empty() { s.recall_notice(":copypath takes no arguments", now); return false }
+            s.hit_ex(typed, interactive)
+            s.copy_file_path(now)
             return true
         }
         if name == "copyfile" || (arg.is_empty() && (name == "copy" || name == "paste" ||
             name == "retrycut" || name == "putcut")) {
+            s.hit_ex(typed, interactive)
             s.clipboard_command(draft, now)
             return true
         }
         if marrow.picker_ui.command(draft) is .Some(launch) {
-            s.launch_picker(launch, t.launch_dir, now)
+            s.hit_ex(typed, interactive)
+            s.ex_picker(launch, t, now, coach)
             return true
         }
         if name == "project" || name == "project!" {
+            s.hit_ex(typed, interactive)
             s.project_command(name == "project!", arg, t.launch_dir, now)
             return true
         }
-        if name == "renamereview" && arg.is_empty() { s.show_rename_review(now); return true }
-        if name == "jumps" && arg.is_empty() { s.show_jumps(body.height); return true }
-        if name == "nearback" && arg.is_empty() { s.nearby_back(now); return true }
-        if arg.is_empty() && line_address(name) is .Some(line) { s.address_jump(line); return true }
+        if name == "renamereview" && arg.is_empty() { s.hit_ex(typed, interactive); s.show_rename_review(now); return true }
+        if name == "jumps" && arg.is_empty() { s.hit_ex(typed, interactive); s.show_jumps(body.height); return true }
+        if name == "nearback" && arg.is_empty() { s.hit_ex(typed, interactive); s.nearby_back(now); return true }
+        if arg.is_empty() && line_address(name) is .Some(line) { s.hit_ex("#address", interactive); s.address_jump(line); return true }
         // Preserve the existing :edit argument exactly (including trailing
         // spaces in a file name). Workspace Ex commands use their own parser.
         if (name == "e" || name == "edit") && !arg.is_empty() {
+            s.hit_ex(typed, interactive)
             return s.open(arg, now)
         }
         if move marrow.windows.parse_command(draft) is .Some(command) {
-            s.window_command(command, body, now)
+            s.hit_ex(typed, interactive)
+            s.ex_window(command, body, now, coach && !name.ends_with("!"))
             return true
         }
     }
@@ -263,18 +384,19 @@ fn Session.submit(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
         "" => {},
         "e" | "edit" if arg.is_empty() => s.reload(false, now),
         "e!" | "edit!" if arg.is_empty() => s.reload(true, now),
-        "w" | "write" => s.save(arg, false, body, now),
+        "w" | "write" => s.save(arg, false, body, now, if coach { .Some(.Save) } else { .None }),
         "wq" => s.save(arg, true, body, now),
         "wa" | "wall" if arg.is_empty() => s.save_all(now),
-        "noh" | "nohlsearch" if arg.is_empty() => s.search.view_state.hide(),
+        "noh" | "nohlsearch" if arg.is_empty() => s.ex_clear_search(now, coach),
         // Terminal-owned Ex commands keep the existing whole-session quit.
         "q!" | "qa!" | "quit!" | "qall!" if arg.is_empty() => s.quit = true,
-        "q" | "qa" | "quit" | "qall" if arg.is_empty() => s.quit_clean(now),
+        "q" | "qa" | "quit" | "qall" if arg.is_empty() => s.request_close(.Session, false, now),
         _ => {
-            s.notify("Unknown command", now)
+            s.recall_notice("Unknown command", now)
             return false
         },
     }
+    s.hit_ex(typed, interactive)
     true
 }
 
@@ -311,7 +433,8 @@ fn document_key(code: u32, mods: u8, mode: marrow.editing.Mode) -> Option<marrow
     else { .None }
 }
 
-fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, now: u64)
+fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8, now: u64,
+    previous: Option<BackwardWatch> = .None)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     if s.review.is_some() {
@@ -325,6 +448,8 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
         }
     } else if s.buffers.get(s.active.id) is .Some(buffer) {
         let mode = buffer.editor().mode()
+        // Observe the actual document dispatch, never a key owned by an overlay.
+        defer { if mode != .Insert { s.track_prefix(t, now) } }
         let pending = buffer.editor().pending()
         let read_only = buffer.read_only()
         let staged = buffer.staged_comparison()
@@ -332,13 +457,38 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
         let web = buffer.web_info().is_some()
         let pi = buffer.pi_private()
         let explorer = buffer.explorer()
+        let viewport_keys = document_has_viewport(buffer)
+        let visual = mode is .Visual(_) && !buffer.editor().discarding_clipboard_change()
+        if s.item_prefix == 'x' {
+            if kind == terminal.KEY_PRESS {
+                s.item_prefix = 0
+                if no_modifier(mods) { s.exploration_key(code, t.launch_dir, now) }
+            }
+            return
+        }
+        if (!read_only || staged) && !pi && !explorer && (mode == .Normal || visual) && pending == " " && code == 'x' && no_modifier(mods) {
+            if kind == terminal.KEY_PRESS { s.buffers.cancel_pending(s.active.id); s.item_prefix = 'x' }
+            return
+        }
+        if s.viewport_chord(t, code, mods, kind, pending, viewport_keys && mode != .Insert, now) { return }
+        let visual_document = visual && viewport_keys &&
+            s.active_diff().is_none() &&
+            pending.is_empty() && s.pi.chord == .Idle && !s.window_keys.pending() && (s.item_prefix is 0 | '/') &&
+            s.wrap_prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix
+        if s.selection_search_chord(code, mods, kind, visual_document, now) { return }
+        if visual_document && code == 'y' && no_modifier(mods) && s.yank_picture(kind, now) { return }
+        if visual_document && !read_only && code == ':' && no_modifier(mods) {
+            if kind == terminal.KEY_PRESS { s.hit_document(marrow.usage.chord(":")); s.begin_visual_command() }
+            return
+        }
         if !s.window_keys.pending() && s.item_prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix &&
             s.pi_key(mut t, mut roam, code, mods, kind, mode, pending, now) { return }
         if !pi && !read_only && s.git_object_key(code, mods, kind, now) { return }
         if mode == .Normal {
             if !s.window_keys.pending() && s.item_prefix == 0 && s.picker.prefix == 0 && !s.lsp.prefix {
-                if staged && no_modifier(mods) && pending == "g" && code == 'f' {
+                if staged && no_modifier(mods) && pending == "g" && code is 'f' | 'F' {
                     if kind == terminal.KEY_PRESS {
+                        s.hit_document(marrow.usage.chord(if code == 'f' { "gf" } else { "gF" }))
                         let _ = s.buffers.handle(s.active.id, .Escape)
                         s.staged_working_file(now)
                     }
@@ -347,23 +497,26 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
                 if !pi && !reader && !web && !explorer && s.diff_normal_key(code, mods, kind, pending, t.launch_dir, now) { return }
                 if !pi && (explorer || pending == " " && (code == 'e' || code == 'E')) && s.explorer_key(t, code, mods, kind, pending, explorer, now) { return }
                 if !pi && !read_only && s.git_key(code, mods, kind, pending, now) { return }
+                if !pi && !read_only && s.format_key(t, code, mods, kind, pending, now) { return }
                 if !pi && (!read_only || reader || web) && s.active_diff().is_none() &&
                     s.follow_key(code, mods, kind, pending, t.launch_dir, now) { return }
                 if !pi && !staged && s.markdown_key(code, mods, kind, pending, now) { return }
             }
+            if s.occurrence_key(t, code, mods, kind, pending, now) { return }
             if !pi && !read_only && s.language_key(code, mods, kind, pending, now) { return }
-            if pi && !read_only && s.pi_file_chord(code, mods, kind, pending, t.launch_dir, roam, now) { return }
-            if !pi && (!read_only || reader || web || explorer) && s.picker_chord(code, mods, kind, pending, t.launch_dir, now) { return }
+            if pi && !read_only && s.pi_file_chord(code, mods, kind, pending, t, roam, now) { return }
+            if (!pi || read_only) && s.picker_chord(code, mods, kind, pending, t, now) { return }
             if s.workspace_key(mut t, mut roam, code, mods, kind, pending, now) { return }
         }
-        if mode != .Insert && s.wrap_navigation_key(t, code, mods, pending, now) { return }
+        if mode != .Insert && s.viewport_navigation_key(t, code, mods, pending, viewport_keys, now) { return }
         if mode == .Insert && s.completion_owner(t.jobs.focused().is_some()) &&
             s.completion_key(code, mods, kind, now, t.launch_dir, roam) { return }
         if mods == terminal.MOD_CTRL && code == 's' {
             s.completion.menu = .None
             if kind == terminal.KEY_PRESS {
+                if !read_only { s.hit_document(marrow.usage.ctrl('s').to_u64()) }
                 if read_only && s.buffers.get(s.active.id) is .Some(snapshot) {
-                    s.notify(snapshot.read_only_message(), now)
+                    s.recall_notice(snapshot.read_only_message(), now)
                 }
                 else { s.save("", false, document_body(t), now) }
             }
@@ -374,21 +527,23 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
                 modal_count(pending[0..pending.len() - 1]).is_some() {
                 let cursor = s.document_cursor()
                 let _ = s.buffers.jump_to(s.active.id, cursor)
-                if pending != "@" { s.notify("@: takes no count", now) }
-                else { s.repeat_command(mut t, mut roam, now) }
+                if pending != "@" { s.recall_notice("@: takes no count", now) }
+                else { s.hit_document(marrow.usage.chord("@:")); s.repeat_command(mut t, mut roam, now) }
                 return
             }
             if pending.is_empty() {
                 if code == ':' {
+                    s.hit_document(marrow.usage.chord(":"))
                     s.navigation.jumps.end_run(s.active.pane)
-                    s.begin_command("")
+                    s.begin_document_command("")
                     return
                 }
-                if code == terminal.KEY_ESCAPE { s.search.view_state.hide(); return }
+                if code == terminal.KEY_ESCAPE { s.hit_document(marrow.usage.ESC.to_u64()); s.search.view_state.hide(); return }
             }
             if code == '/' || code == '?' || code == '*' || code == '#' || code == 'n' || code == 'N' {
                 if search_count(pending) is .Some(count) {
                     if !pending.is_empty() { let _ = s.buffers.handle(s.active.id, .Escape) }
+                    if count <= 10_000 { s.hit_document(code.to_u64()) }
                     s.normal_search_key(code, count, now)
                     return
                 }
@@ -397,7 +552,12 @@ fn Session.key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, 
         if document_key(code, mods, mode) is .Some(key) {
             if mode != .Insert {
                 let rows: Option<marrow.editing.DisplayInput> = if !staged && s.display_pane(t) is .Some(pane) { .Some(pane.input) } else { .None }
-                s.document_input(key, now, rows)
+                let observe: Option<CoachingInput> = if mode == .Normal && !read_only && !pi && !explorer &&
+                    code is 'd' | 'h' | 'x' && no_modifier(mods) && kind != terminal.KEY_RELEASE {
+                    .Some(CoachingInput { previous })
+                } else { .None }
+                s.document_input(key, now, rows, .None, observe)
+                if viewport_keys && pending.ends_with("@") { s.follow_macro(t, now) }
             } else if read_only { s.document_input(key, now) }
             else { s.completion_document_key(key, mode, now, t.launch_dir) }
         }
@@ -440,7 +600,7 @@ fn Session.paste(mut s: Session, bytes: [u8], now: u64) {
             if pending_replace(buffer.editor().pending()) {
                 let message = buffer.read_only_message()
                 s.buffers.cancel_pending(s.active.id)
-                s.notify(move message, now)
+                s.recall_notice(move message, now)
             }
             return
         }
@@ -450,14 +610,14 @@ fn Session.paste(mut s: Session, bytes: [u8], now: u64) {
     }
     let text = try { std.bytes.to_str(bytes)? } catch {
         std.Malformed { .. } => {
-            if replacing { s.document_input(.Cancel, now) }
-            s.notify("Paste is not UTF-8", now)
+            if replacing { s.document_input(.Cancel, now, .None, .None, .None, false) }
+            s.recall_notice("Paste is not UTF-8", now)
             return
         },
     }
     if replacing && !valid_replacement(text) {
-        s.document_input(.Cancel, now)
-        s.notify("Replace needs one complete grapheme", now)
+        s.document_input(.Cancel, now, .None, .None, .None, false)
+        s.recall_notice("Replace needs one complete grapheme", now)
     } else { s.document_input(.Text(move text), now) }
 }
 
@@ -469,14 +629,14 @@ pub fn run(path: str)
     run_startup(path, .None)?
 }
 
-/// Run interactive Marrow with parsed launch options. --last-file and an
+/// Run interactive Marrow with parsed launch options. Resume modes and an
 /// explicit path are mutually exclusive; theme errors precede raw mode.
-pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Document)
+pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Document, usage_uid: Option<u32> = .None)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
         terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Process, std.tasks.Tasks, marrow.explorer.RenameSys }
     fails { Error }
 {
-    if startup is .LastFile | .Agent && !path.is_empty() { fail .Config("Startup mode cannot be used with a file") }
+    if startup is .LastFile | .Restore | .Agent && !path.is_empty() { fail .Config("Startup mode cannot be used with a file") }
     // Validate settings and open the file before acquiring the raw terminal.
     let theme = try { marrow.theme.Theme.load_startup(theme_path)? } catch { e => fail .Config(e.message()) }
     let config = try { marrow.config.Config.load()? } catch { e => fail .Config(e.message()) }
@@ -486,24 +646,38 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
     let buffers = marrow.buffers.Store.new()
     let root = marrow.history.state_root()
     buffers.set_state_root(root.clone())
-    let nav = Navigation.load(move root)
+    let nav = Navigation.load(root.clone())
     let restored: Option<marrow.buffers.Id> = if startup is .LastFile { nav.resume_file(mut buffers) } else { .None }
     let id = if restored is .Some(found) { found }
         else if marrow.web.looks_like_url(path) { open_startup_web(mut buffers, path)? }
         else { try { buffers.open_startup(path)? } catch { e => fail .Open(e.message()) } }
     let s = Session.new(move buffers, id)
+    s.usage.uid = usage_uid
     s.lsp.enabled = std.sys.Env.var("MARROW_LSP") != .Some("off")
+    s.spell.enabled = std.sys.Env.var("MARROW_SPELL") != .Some("off")
     s.theme = move theme
     s.navigation = move nav
+    let layout_warning = ""
+    let layout_store: Option<marrow.workspace.Store> = if startup is .Restore {
+        let .Some(state) = root else { fail .Config("--restore requires a state directory") }
+        s.restore_layout(state, launch_dir, mut layout_warning)
+    } else { .None }
     let startup_jumps = std.mem.replace(mut s.navigation.startup_jumps, [])
     s.navigation.jumps.seed(s.active.pane, startup_jumps.view_of())
-    s.bind_navigation(id)
-    let _ = s.buffers.jump_to(id, s.resumed_visit(id).position.cursor)
+    if startup is .Restore {
+        for opened in s.buffers.open_ids() { s.bind_navigation(opened) }
+    } else {
+        s.bind_navigation(id)
+        let _ = s.buffers.jump_to(id, s.resumed_visit(id).position.cursor)
+    }
     s.park_document()
-    if path.is_empty() && restored.is_none() { s.startup = .Some(id) }
-    let t = TerminalUi { config: move config, launch_dir: move launch_dir }
+    if path.is_empty() && restored.is_none() && s.buffers.get(id).is_some() { s.startup = .Some(id) }
+    s.startup_hint = startup is .Document | .Restore && s.startup.is_some()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let t = TerminalUi { config: move config, launch_dir: move launch_dir, home: move home }
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false })
-    if !s.navigation.warning.is_empty() {
+    if !layout_warning.is_empty() { s.notify(move layout_warning, host.now()) }
+    else if !s.navigation.warning.is_empty() {
         let warning = std.mem.replace(mut s.navigation.warning, "")
         s.notify(move warning, host.now())
     }
@@ -517,6 +691,8 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
     }
     let wall = marrow.navigation.timestamp()
     let completed = host.is_tty() && drive_with_input_worker(mut host, mut s, mut t, mut roam, wall)
+    let cleanup = s.markdown.graphics.clear()
+    if !cleanup.is_empty() && !host.write(cleanup) { completed = false }
     s.navigation.stamp = marrow.navigation.timestamp()
     let document_focused = t.jobs.focused().is_none()
     let status = terminal.Host.close(move host)
@@ -524,14 +700,38 @@ pub fn run_startup(path: str, theme_path: Option<str>, startup: Startup = .Docum
     marrow.roam.Client.close(move roam)
     if !completed || status != 0 { fail .Terminal(status) }
     if s.quit {
-        s.persist_navigation(document_focused)
-        s.persist_commands()
+        if move layout_store is .Some(store) { s.persist_layout(store) }
+        s.persist_bookmarks()
+        s.persist_explorations()
+        if s.navigation.root is .Some(state) {
+            // Independent private files have separate locks. Overlap durable
+            // commits, then report errors in order before returning to the shell.
+            let path = state.clone()
+            let commands = s.commands
+            let uid = s.usage.uid
+            let counts = s.usage.delta
+            scope(max_concurrency = 2) {
+                let history = fork { persist_commands(commands, path) }
+                let usage = fork { persist_usage(counts, uid, path) }
+                s.persist_navigation(document_focused)
+                if history.join_ok() is .Some(message) { std.sys.Stdio.eprintln("marrow: command history: $message") }
+                if usage.join_ok() is .Some(message) { std.sys.Stdio.eprintln("marrow: usage: $message") }
+            }
+        }
+        // An explicit zg followed by quit in the same terminal read has not
+        // reached the idle worker yet. Honor it after restoring the terminal.
+        if move s.spell.queued.take() is .Some(.Add(word)) {
+            let state = root.clone() ?? ""
+            try { marrow.spell.add_word(state, marrow.spell.normalized(word.word))? } catch {
+                err => std.sys.Stdio.eprintln("marrow: ${err.message()}"),
+            }
+        }
     }
 }
 
 fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, wall: u64,
-    requests: std.sync.Channel<InputWork>, replies: std.sync.Channel<InputReply>,
-    lsp_work: std.sync.Channel<LspWork>, lsp_replies: std.sync.Channel<LspReply>,
+    requests: std.sync.Channel<InputWork>, replies: std.sync.Channel<InputReply>, substitutes: std.sync.Atomic<u64>,
+    health_generation: std.sync.Atomic<u64>, lsp_work: std.sync.Channel<LspWork>, lsp_replies: std.sync.Channel<LspReply>,
     lsp_generation: std.sync.Atomic<u64>) -> bool
     needs { std.sys.Env, std.sys.Fs, terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup,
         std.sys.Process, std.sys.Clock, std.tasks.Tasks, marrow.explorer.RenameSys }
@@ -546,8 +746,30 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
     let clipboard = ClipboardIo {}
     defer ClipboardIo.close(move clipboard)
     let lsp_state = s.navigation.root.clone()
+    let spell_state = lsp_state.clone() ?? ""
+    let spell_work = std.sync.Channel.new<SpellJob>(1)
+    defer spell_work.release()
+    let spell_replies = std.sync.Channel.new<SpellReply>(1)
+    let spell_cancel = std.sync.Atomic.new(false)
+    defer spell_replies.release()
+    s.spell.activity(started)
+    let format_work = std.sync.Channel.new<FormatWork>(1)
+    let lint_work = std.sync.Channel.new<RuffWork>(1)
+    let lint_replies = std.sync.Channel.new<Vec<Finding>>(1)
+    let lint_cancel = std.sync.Atomic.new(false)
+    defer lint_work.release()
+    defer lint_replies.release()
+    let format_replies = std.sync.Channel.new<FormatReply>(1)
+    let format_cancel = std.sync.Atomic.new(false)
+    defer format_work.release()
+    defer format_replies.release()
+    let link_generation = std.sync.Atomic.new(0u64)
     let git_work = std.sync.Channel.new<GitJob>(1)
     let git_replies = std.sync.Channel.new<GitReply>(1)
+    let compare_work = std.sync.Channel.new<CompareJob>(1)
+    let compare_replies = std.sync.Channel.new<CompareReply>(1)
+    defer compare_work.release()
+    defer compare_replies.release()
     let markdown_work = std.sync.Channel.new<MarkdownJob>(1)
     let markdown_replies = std.sync.Channel.new<MarkdownReply>(1)
     let follow_work = std.sync.Channel.new<FollowWork>(1)
@@ -567,8 +789,15 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
     defer markdown_replies.release()
     defer git_work.release()
     defer git_replies.release()
-    scope {
+    let shell_work = std.sync.Channel.new<ProjectShellTask>(1)
+    let shell_done = std.sync.Atomic.new(false)
+    let completed = scope {
+        let spell_task: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
+        let format_task: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
+        let lint_task: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
+        let shell_task: Option<std.tasks.Task<Option<ProjectShellSpawned>, std.tasks.NoError>> = .None
         let git: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
+        let compare: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
         let markdown: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
         let follow: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
         let web: Option<std.tasks.Task<(), std.tasks.NoError>> = .None
@@ -577,12 +806,27 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
         let result = loop {
             let now = host.now()
             if s.tick(mut t, now) { screen.dirty = true }
+            if s.observe_exploration(t, now) { screen.dirty = true }
+            if s.expire_yank(now) { screen.dirty = true }
+            if s.tick_prefix(t, now) { screen.dirty = true }
+            if s.coaching.expire(now) { screen.dirty = true }
             if !s.pi.attaching() && s.pump_pi(mut t, mut roam, now) { screen.dirty = true }
-            if !s.refactor.draining && !s.pi.draining && screen.stale(0) {
+            // A restored document caret signals that fresh keys are accepted.
+            // Keep the review frame until its trailing input has drained.
+            let present = !s.refactor.draining && !s.pi.draining && !s.close_ui.draining
+            let redraw = present && screen.stale(0)
+            let native = screen.caps.mux is .None && screen.caps.kind is .Ghostty | .Kitty
+            if redraw {
+                for reader in mut s.markdown.readers {
+                    for picture in mut reader.pictures.items {
+                        picture.visible = false
+                        picture.placements.clear()
+                    }
+                }
                 let next_shape = s.draw_frame(mut t, mut screen, now)
                 if s.navigation.list.is_some() {
                     s.paint_jumps(mut screen.grid, document_body(t))
-                } else if t.jobs.focused().is_none() && !s.picker.active() && !s.navigation.marked_paths.is_empty() &&
+                } else if t.jobs.focused().is_none() && s.close_ui.review.is_none() && s.history.is_none() && s.reports.open.is_none() && !s.compare.active() && !s.picker.active() && s.picker.help.is_none() && !s.navigation.marked_paths.is_empty() &&
                     !(s.refactor.phase is .Some(.Naming { .. } | .Preview(_) | .Group(_))) {
                     s.paint_navigation_marks(mut screen.grid, document_body(t))
                 }
@@ -591,9 +835,16 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     shape = next_shape
                 }
             }
-            if !s.refactor.draining && !s.pi.draining {
+            if present {
+                let graphics = if redraw && native {
+                    let state = std.mem.replace(mut s.markdown.graphics, Graphics {})
+                    let wire = state.update(s.markdown, screen.grid)
+                    s.markdown.graphics = move state
+                    move wire
+                } else { "" }
                 let bytes = screen.present(0)
                 if !host.show(mut screen, bytes) { break false }
+                if !graphics.is_empty() && !host.write(graphics) { break false }
             }
             if s.picker.accept.is_some() && s.picker.control.picker().source() is .Some(.MarkdownHeadings(_)) &&
                 !s.picker.control.picker().pending() {
@@ -615,11 +866,11 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 language = .Some(move worker)
                 let _ = s.pump_lsp(t, host.now(), false, lsp_work, lsp_replies, lsp_generation)
             }
-            let git_changed = if git.is_some() || s.git.due != 0 || s.diff.pending || s.git_candidate(t) {
+            let git_changed = if git.is_some() || s.git.writing || s.git.due != 0 || s.diff.pending || s.git_link.queued.is_some() || s.git_candidate(t) || s.status_probe_needed(t) {
                 s.pump_git(mut t, git_work, git_replies, host.now())
             } else { false }
             if git.is_none() && s.git.busy {
-                let worker = fork { provide { std.sys.Env.Snapshot } { git_worker(git_work, git_replies) } }
+                let worker = fork { provide { std.sys.Env.Snapshot } { git_worker(git_work, git_replies, link_generation) } }
                 match move git {
                     .Some(previous) => previous.join_ok(),
                     .None => (),
@@ -628,12 +879,11 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
             }
             let markdown_ready = s.markdown_work_needed() && screen.wait_deadline(0) == 0
             let markdown_changed = if markdown_ready {
-                let display = MarkdownDisplay { obscured: t.jobs.visible(.Full).is_some(),
-                    document_focused: t.jobs.focused().is_none() }
+                let display = MarkdownDisplay { document_focused: t.jobs.focused().is_none() }
                 s.pump_markdown(display, markdown_work, markdown_replies, host.now())
             } else { false }
             if markdown.is_none() && s.markdown.busy {
-                let worker = fork { markdown_worker(markdown_work, markdown_replies) }
+                let worker = fork { provide { std.sys.Env.Snapshot } { markdown_worker(markdown_work, markdown_replies) } }
                 match move markdown {
                     .Some(previous) => previous.join_ok(),
                     .None => (),
@@ -641,21 +891,33 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 markdown = .Some(move worker)
             }
             if git_changed || markdown_changed { screen.dirty = true; continue }
-            let ui_deadline = next_deadline(next_deadline(t.deadline, clipboard.poll_at),
-                next_deadline(s.web.deadline(now), next_deadline(s.search.refresh_at, s.notice_until)))
+            if s.compare.next_check == 0 { s.compare.next_check = now + 1_000_000_000 }
+            s.observe_disk(t, now)
+            let ui_deadline = next_deadline(next_deadline(next_deadline(t.deadline, t.search_due), next_deadline(clipboard.poll_at, s.compare.next_check)),
+                next_deadline(s.web.deadline(now), next_deadline(s.search.refresh_at,
+                    next_deadline(s.notice_until, next_deadline(s.coaching.deadline(), next_deadline(s.prefix_deadline(), s.yank_deadline()))))))
             let drain = s.picker.handoff.is_some() || s.picker.draining
             // Read once more before switching owners, even if the accepting
             // burst spans multiple OS reads. If a sequence straddles the boundary,
             // wait on the decoder's deadline instead of spinning or leaking it.
             let register_wait = s.picker.registers is .Some(regs) && regs.input is .Unpainted | .Painted
-            let due = if drain || register_wait || s.explorer.approval_wait() || s.refactor.draining || s.diff.draining || s.pi.draining || s.quickfix.draining || s.quickfix.ready.is_some() ||
-                    (s.picker.quickfix_preview.is_some() && s.input_worker_idle()) {
+            let due = if drain || register_wait || s.git_link.ready.is_some() || s.compare.drain_due() || s.close_ui.waits() || s.explorer.approval_wait() || s.refactor.draining || s.diff.draining || s.pi.draining || s.quickfix.draining || s.quickfix.ready.is_some() || s.bookmarks.ready.is_some() || t.projects.ready.is_some() || s.project_visit_ready() ||
+                    ((s.picker.disk_preview.is_some() || t.projects.resolve.is_some()) && s.input_worker_idle()) ||
+                    (shell_task.is_none() && (t.projects.spawn.is_some() || t.jobs.retiring())) {
                     std.num.max(now, screen.wait_deadline(0))
                 }
                 else { next_deadline(next_deadline(s.follow.deadline(now), s.explorer.deadline(now)), next_deadline(
                     if markdown_ready { s.markdown.due } else { 0 }, next_deadline(ui_deadline,
                     next_deadline(s.git.due, next_deadline(s.work_at, next_deadline(s.lsp.poll_at, next_deadline(s.pi.poll_at, s.pi_list_deadline()))))))) }
-            let count = host.read(screen.wait_deadline(due), mut input)
+            let spell_due = if s.spell.in_flight.is_some() { s.spell.poll } else { next_deadline(s.spell.due, s.spell.poll) }
+            due = next_deadline(due, s.explore.due)
+            due = next_deadline(due, s.explore.rescan)
+            let shell_due = if shell_task.is_some() { now + INPUT_WORK_POLL_NS } else { 0u64 }
+            let format_due = if format_task.is_some() { now + FORMAT_POLL_NS }
+                else if s.format.origin.is_some() { std.num.max(std.num.max(1, now), screen.wait_deadline(0)) } else { 0u64 }
+            let lint_due = s.ruff_deadline(now, lint_cancel)
+            let count = host.read(screen.wait_deadline(next_deadline(next_deadline(due, next_deadline(spell_due, lint_due)),
+                next_deadline(format_due, next_deadline(shell_due, s.compare.deadline(now))))), mut input)
             if count < 0 { break host.status() == 0 }
             screen.keys_from_host(host)
             let discard_tail = false
@@ -667,13 +929,55 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                 t.frame = frame_area(screen)
                 s.width_method = screen.grid.width_method
                 let input_event = event is .Key { kind, .. } && kind != terminal.KEY_RELEASE || event is .Paste { .. }
+                if input_event || event is .Focus { .. } {
+                    if s.occurrence_activity(t, event, now) { screen.dirty = true }
+                }
+                if input_event || event is .Focus { gained: false } {
+                    s.cancel_git_link(link_generation)
+                    if s.format.origin.is_some() { s.format_activity(t, event, format_cancel) }
+                }
+                // Reports own the entire key/paste stream. Scroll and close do
+                // not trigger the document's pre-input hooks or clipboard dispatch.
+                if input_event && s.reports.open.is_some() {
+                    if !discard_tail {
+                        let _ = s.report_input(event, marrow.view.body_area(t.frame))
+                        discard_tail = std.mem.replace(mut s.navigation.fence, false)
+                        screen.dirty = true
+                    }
+                    continue
+                }
+                if !discard_tail && s.reports.guard_repeat(event) { continue }
+                if input_event || event is .Resize { .. } | .Focus { .. } { s.spell.activity(now) }
+                if input_event && s.startup_hint {
+                    s.startup_hint = false
+                    screen.dirty = true
+                }
                 if clipboard.poll_at != 0 && (input_event || event is .Focus { gained: false }) {
                     clipboard.stale = true
                 }
+                // Consume the backward-edit observation even if this input is
+                // going to be swallowed by a different owner or by a drain.
+                let previous: Option<BackwardWatch> = if input_event {
+                    if s.coaching.toast.is_some() { screen.dirty = true }
+                    s.coaching.toast = .None
+                    s.coaching.deferred = .None
+                    s.coaching.backward.take()
+                } else { .None }
                 if event is .Focus { gained } {
+                    if !gained { s.prefix_help = .None; s.yank = .None; s.coaching = Coaching {}; screen.dirty = true }
                     s.completion.focused = gained
                     s.git.probe = gained
+                    if gained { s.compare.next_check = now; s.compare.next_pane = 0; s.compare.checked.clear() }
+                    else { s.compare.observation = .None }
                     if !gained {
+                        if s.spell.pending.is_some() { s.notice = ""; s.notice_until = 0 }
+                        s.spell.cancel_suggestions()
+                        s.cancel_close(now)
+                        s.cancel_compare(now)
+                        if s.item_prefix is 'Z' | 'l' { s.item_prefix = 0 }
+                        s.substitute.clear_draft()
+                        s.picker.help_prefix = .None
+                        s.picker.help = .None
                         s.inbox.pin = .None
                         s.inbox.report = .None
                         s.cancel_git_read()
@@ -686,6 +990,12 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                         if s.quickfix.visit.is_some() { s.cancel_quickfix_visit(now) }
                         else { s.quickfix.offer = .None }
                         s.cancel_location_picker_handoff()
+                        s.invalidate_terminal_pick("Picker input owner changed; select again")
+                        s.cancel_project_visit("Picker input owner changed")
+                        s.cancel_bookmark_input(now)
+                        t.projects.prefix = 0
+                        s.cancel_project_shell(mut t, now)
+                        t.cancel_terminal_search()
                         s.cancel_web(now)
                         if s.git.preview is .Some(preview) && preview.prefix { let _ = s.buffers.handle(s.active.id, .Escape) }
                         s.git.preview = .None
@@ -695,6 +1005,10 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                         }
                         s.lsp.prefix = false
                         s.pi.chord = .Idle
+                        s.images.origin = .None
+                        s.images.queued = .None
+                        if s.item_prefix == 'z' { s.cancel_viewport_chord() }
+                        if s.item_prefix == '/' { s.item_prefix = 0 }
                         if s.picker.registers.is_some() { s.close_registers(now) }
                         if s.picker.prefix == 's' || s.picker.prefix is PI_PICKER_PREFIX | PI_CHANGED_PREFIX { s.picker.prefix = 0 }
                         s.picker.register_fresh = .None
@@ -715,6 +1029,15 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     screen.dirty = true
                 }
                 if event is .Resize { .. } {
+                    s.invalidate_terminal_pick("Terminal layout changed; select again")
+                    if move s.spell.menu.take() is .Some(menu) {
+                        menu.shown = false
+                        s.spell.menu = .Some(move menu)
+                    }
+                    s.resize_close(now)
+                    s.resize_compare(now)
+                    s.invalidate_history_frame()
+                    s.picker.keymaps_drawn = false
                     s.cancel_explorer(now)
                     s.invalidate_explorer_review(t, true)
                     s.explorer.last = .None
@@ -754,7 +1077,7 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     s.annotation_key(code, mods, kind, now)
                     screen.dirty = true
                 }
-                if !discard_tail && !s.picker.draining && !s.refactor.draining && !s.diff.draining && !s.follow.draining && !s.web.draining && !s.pi.draining && !s.quickfix.draining && input_event {
+                if !discard_tail && !s.picker.draining && !s.compare.draining && !s.refactor.draining && !s.diff.draining && !s.follow.draining && !s.web.draining && !s.pi.draining && !s.quickfix.draining && input_event {
                     s.inbox.pin = .None
                     s.notice = ""
                     s.notice_until = 0
@@ -763,7 +1086,8 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     let reviewing = s.review.is_some()
                     let confirming = t.confirm.is_some()
                     if s.git.intent.is_some() || s.git.reading { s.cancel_git_read() }
-                    s.input_event(mut t, mut roam, event, screen.rx.view_of(), now)
+                    s.input_event(mut t, mut roam, event, screen.rx.view_of(), now, previous)
+                    t.sync_project(mut s)
                     s.dispatch_clipboard(mut clipboard, mut host, now)
                     // Do not hand a command/paste tail to a newly entered shell.
                     // Leaving shell input can still be followed by an Ex command.
@@ -778,18 +1102,78 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
             if s.quit { break true }
             host.sync_input_deadline(screen.wait_deadline(0))
             if count == 0 && drain && screen.wait_deadline(0) == 0 {
+                let at = host.now()
+                if s.picker.handoff.is_some() && s.picker.buffers_view.is_some() && t.deadline != 0 {
+                    // Observe a child exit that arrived during the accepting burst.
+                    t.deadline = at
+                    let _ = s.tick(mut t, at)
+                }
                 s.picker.draining = false
-                s.commit_picker(mut t, roam, host.now())
+                s.commit_exploration(t.launch_dir, at)
+                s.commit_picker(mut t, roam, at)
                 s.navigation.fence = false // The picker already drained its input read.
                 screen.dirty = true
             }
-            if (s.work_at != 0 || s.picker.work.is_some() || s.search.prompt.is_some() ||
-                s.paths.due != 0 || s.command.is_some() || s.quickfix.queued.is_some() || s.picker.quickfix_preview.is_some()) &&
-                s.pump_input_work(requests, replies, t, roam, host.now()) {
+            if (s.work_at != 0 || s.explore.queued.is_some() || s.images.queued.is_some() || s.picker.work.is_some() || s.search.prompt.is_some() ||
+                s.search.direct.is_some() || s.paths.due != 0 || s.command.is_some() ||
+                s.quickfix.queued.is_some() || s.picker.disk_preview.is_some() || s.reports.queued.is_some() || s.usage_load_pending() ||
+                t.projects.resolve.is_some()) &&
+                s.pump_input_work(requests, replies, substitutes, health_generation, mut t, roam, host.now()) {
                 screen.dirty = true
             }
             let input_idle = count == 0 && screen.wait_deadline(0) == 0
             if input_idle {
+                if move lint_replies.try_recv() is .Ok(items) {
+                    if move lint_task is .Some(worker) { worker.join_ok() }
+                    lint_task = .None
+                    if s.ruff.running.take() is .Some(source) && !lint_cancel.load(.Acquire) &&
+                        s.ruff_target() == .Some(source) && s.publish_findings(source, move items, true) {
+                        screen.dirty = true
+                    }
+                }
+                if lint_task.is_none() && move s.take_ruff(now) is .Some(job) {
+                    lint_cancel.store(false, .Release)
+                    assert lint_work.try_send(move job).is_ok()
+                    let worker = fork {
+                        provide { std.sys.Env.Snapshot } { ruff_worker(lint_work, lint_replies, lint_cancel) }
+                    }
+                    if move lint_task is .Some(previous) { previous.join_ok() }
+                    lint_task = .Some(move worker)
+                }
+                if spell_task.is_some() || s.spell.due != 0 || s.spell.poll != 0 {
+                    let now = host.now()
+                    if move spell_replies.try_recv() is .Ok(reply) {
+                        match move spell_task { .Some(worker) => worker.join_ok(), .None => () }
+                        spell_task = .None
+                        s.finish_spell(t, move reply, now)
+                        screen.dirty = true
+                    }
+                    if spell_task.is_some() {
+                        if s.stale_spell_work(t) { spell_cancel.store(true, .Release) }
+                        s.spell.poll = now + SPELL_POLL_NS
+                    } else {
+                        s.spell.poll = 0
+                        if move s.next_spell_work(t, now) is .Some(job) {
+                            s.spell.in_flight = .Some(job.tag())
+                            s.spell.poll = now + SPELL_POLL_NS
+                            spell_cancel.store(false, .Release)
+                            assert spell_work.try_send(move job).is_ok()
+                            let worker = fork {
+                                provide { std.sys.Env.Snapshot } { spell_worker(spell_state, spell_cancel, spell_work, spell_replies) }
+                            }
+                            match move spell_task { .Some(previous) => previous.join_ok(), .None => () }
+                            spell_task = .Some(move worker)
+                        }
+                    }
+                }
+                if s.compare.active() || s.compare.busy || s.compare.draining || s.compare.queued.is_some() {
+                    if s.compare_idle(t, host.now(), compare_work, compare_replies) { screen.dirty = true }
+                    if compare.is_none() && s.compare.busy {
+                        let worker = fork { compare_worker(compare_work, compare_replies) }
+                        match move compare { .Some(previous) => previous.join_ok(), .None => () }
+                        compare = .Some(move worker)
+                    }
+                }
                 if s.explorer_review_idle(t, host.now()) { screen.dirty = true }
                 s.quickfix.draining = false
                 s.pi.draining = false
@@ -797,7 +1181,39 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
                     s.pi.poll_at = host.now()
                     if s.pump_pi(mut t, mut roam, host.now()) { screen.dirty = true }
                 }
+                if s.finish_substitute(t, host.now()) { screen.dirty = true }
+                if s.finish_git_link(t, host.now()) {
+                    if s.direct_copy_packet.is_some() { s.dispatch_clipboard(mut clipboard, mut host, host.now()) }
+                    screen.dirty = true
+                }
                 if s.finish_quickfix_work(t, host.now()) { screen.dirty = true }
+                if s.finish_bookmark_open(mut t, host.now()) { screen.dirty = true }
+                if s.finish_project_resolution(mut t, host.now()) { screen.dirty = true }
+                if shell_done.load(.Acquire) {
+                    shell_done.store(false, .Release)
+                    match move shell_task {
+                        .Some(worker) => match move worker.join_ok() {
+                            .Some(reply) => { s.finish_project_spawn(mut t, move reply, host.now()); screen.dirty = true },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    shell_task = .None
+                }
+                if shell_task.is_none() {
+                    if s.queue_project_shell_task(mut t, shell_work, host.now()) { screen.dirty = true }
+                    if shell_work.len() != 0 {
+                        let worker = fork {
+                            provide { std.sys.Env.Snapshot } { ProjectShellTask.run(shell_work, shell_done) }
+                        }
+                        match move shell_task {
+                            .Some(previous) => match move previous.join_ok() { .Some(reply) => ProjectShellSpawned.reap(move reply), .None => {} },
+                            .None => {},
+                        }
+                        shell_task = .Some(move worker)
+                    }
+                }
+                if s.finish_project_visit(t) { screen.dirty = true }
                 if s.finish_review_pin(t, host.now()) { screen.dirty = true }
                 if s.pi.annotation is .Some(choice) && choice.approved.is_some() {
                     // Observe a receipt or recipient change before applying a
@@ -861,13 +1277,61 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
             if language.is_some() && s.pump_lsp(t, host.now(), input_idle, lsp_work, lsp_replies, lsp_generation) {
                 screen.dirty = true
             }
+            if input_idle && s.close_idle(mut t, host.now()) { screen.dirty = true }
+            // A formatter owns no input. Drain terminal input before taking
+            // the snapshot or letting a reply commit against the live editor.
+            if s.format.origin.is_some() {
+                s.validate_format(t, format_cancel)
+                if input_idle {
+                    if move format_replies.try_recv() is .Ok(reply) {
+                        if move format_task is .Some(worker) { worker.join_ok() }
+                        format_task = .None
+                        s.finish_format(t, move reply, host.now())
+                        screen.dirty = true
+                    } else if format_task.is_none() {
+                        if move s.take_format_work(t) is .Some(job) {
+                            format_cancel.store(false, .Release)
+                            assert format_work.try_send(move job).is_ok()
+                            let worker = fork {
+                                provide { std.sys.Env.Snapshot } { format_worker(format_work, format_replies, format_cancel) }
+                            }
+                            match move format_task { .Some(previous) => previous.join_ok(), .None => () }
+                            format_task = .Some(move worker)
+                        } else {
+                            s.format.origin = .None
+                            s.format_canceled(t, host.now())
+                            screen.dirty = true
+                        }
+                    }
+                }
+            }
+            if s.quit { break true }
         }
+        lint_cancel.store(true, .Release)
+        lint_work.close()
+        lint_replies.close()
+        if move lint_task is .Some(worker) { worker.join_ok() }
+        format_cancel.store(true, .Release)
+        format_work.close()
+        format_replies.close()
+        if move format_task is .Some(worker) { worker.join_ok() }
         lsp_work.close()
         lsp_replies.close()
+        s.cancel_git_link(link_generation)
         git_work.close()
+        spell_cancel.store(true, .Release)
+        spell_work.close()
+        spell_replies.close()
+        match move spell_task { .Some(worker) => worker.join_ok(), .None => () }
+        if move shell_task is .Some(worker) {
+            match move worker.join_ok() { .Some(reply) => ProjectShellSpawned.reap(move reply), .None => {} }
+        }
         git_replies.close()
         markdown_work.close()
         markdown_replies.close()
+        compare_work.close()
+        compare_replies.close()
+        match move compare { .Some(worker) => worker.join_ok(), .None => () }
         follow_work.close()
         follow_replies.close()
         explorer_work.close()
@@ -901,4 +1365,6 @@ fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut roam: m
         }
         result
     }
+    Vec.drain_with(std.sync.Channel.into_vec(move shell_work)) { move work => ProjectShellTask.reap(move work) }
+    completed
 }

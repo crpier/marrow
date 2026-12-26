@@ -1,0 +1,60 @@
+namespace marrow.frontend
+
+priv fn pulse_keys(mut s: Session, keys: str, now: u64) {
+    for key in keys.chars() { s.document_input(.Text(std.text.from_scalar(key)), now) }
+}
+
+test "local yank pulse expires on its sole deadline, with marks and registers unchanged by clearing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-yank")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = navigation_edit_fixture(dir.join("yank.txt")?, "abc\r\nnext")?
+        let id = s.active.id
+        pulse_keys(mut s, "lly0", 2)
+        assert s.yank_deadline() == 2 + YANK_NS && !s.expire_yank(1 + YANK_NS)
+        assert s.expire_yank(2 + YANK_NS) && s.yank_deadline() == 0 && !s.expire_yank(3 + YANK_NS)
+        assert s.navigation.marks.automatic(id, '[', "abc\r\nnext") == .Some(0u64)
+        assert s.navigation.marks.automatic(id, ']', "abc\r\nnext") == .Some(1u64)
+        assert s.notice.is_empty() && s.buffers.get(id) is .Some(buffer) && !buffer.dirty()
+        pulse_keys(mut s, "\"_yy", 3 + YANK_NS)
+        assert s.yank.is_none()
+        pulse_keys(mut s, "yyx", 4 + YANK_NS)
+        assert s.expire_yank(5 + YANK_NS) && s.yank.is_none() // edit beats the timer
+    }
+}
+
+test "explicit yank feedback waits for the matching successful write and original revision and pane" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-sent-yank")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = navigation_edit_fixture(dir.join("yank.txt")?, "abc\nnext")?
+        let id = s.active.id
+        for trial in 0..4 {
+            pulse_keys(mut s, "\"+yy", 1)
+            let .Some(events) = move s.buffers.take_clipboard_events() else { assert false; return }
+            let .Some(request) = move events.request else { assert false; return }
+            assert s.yank_deadline() == 0 && s.yank.is_some()
+            s.finish_sent_yank(request.id + 1, true, 10)
+            assert s.yank_deadline() == 0 && s.yank.is_some()
+            if trial == 1 { pulse_keys(mut s, "x", 11) }
+            if trial == 2 { s.window_command(.Split(.Columns), NAV_TEST_BODY, 11) }
+            let success = trial != 0
+            s.finish_sent_yank(request.id, success, 12)
+            let _ = s.buffers.finish_clipboard(.Some(id), request.id, if success { .Done } else { .Failed("write failed") })
+            if trial == 3 {
+                assert s.yank_deadline() == 12 + YANK_NS && s.notice.is_empty()
+                assert s.expire_yank(12 + YANK_NS)
+            } else { assert s.yank.is_none() }
+        }
+        pulse_keys(mut s, " yy", 15)
+        let .Some(events) = move s.buffers.take_clipboard_events() else { assert false; return }
+        let .Some(request) = move events.request else { assert false; return }
+        pulse_keys(mut s, " yy", 16)
+        let .Some(refusal) = move s.buffers.take_clipboard_events() else { assert false; return }
+        assert refusal.request.is_none() && refusal.notice == .Some("Clipboard request already in progress")
+        assert s.yank_deadline() == 0
+        s.finish_sent_yank(request.id, false, 17)
+        assert s.yank.is_none()
+        let _ = s.buffers.finish_clipboard(.Some(id), request.id, .Failed("write failed"))
+    }
+}

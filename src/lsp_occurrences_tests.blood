@@ -1,0 +1,236 @@
+namespace marrow.lsp
+
+priv fn occurrence_fixture(spans: [ByteSpan], text: str, encoding: Encoding, uri: str = "file:///main.jsx") -> Vec<ByteSpan>
+    fails { std.Malformed, std.json.Bad } {
+    let source = std.bytes.Bytes.new()
+    source.push_str("[{\"uri\":\"file:///foreign\"}")
+    let i = spans.len
+    while i != 0 {
+        i -= 1
+        let .Some(start) = encoding.position(text, spans[i].start) else { assert false; return [] }
+        let .Some(end) = encoding.position(text, spans[i].end) else { assert false; return [] }
+        source.push_str(",{\"uri\":\"$uri\",\"range\":{\"start\":")
+        push_position(mut source, start)
+        source.push_str(",\"end\":")
+        push_position(mut source, end)
+        source.push_str("}}")
+    }
+    source.push_byte(']')
+    let value = source.to_str()?
+    occurrence_ranges(std.json.Cursor.new(value), uri, text, encoding)?
+}
+
+priv fn reported_identifiers(text: str, name: str) -> Vec<ByteSpan> {
+    let at = 0u64
+    let spans: Vec<ByteSpan> = []
+    while at < text.len() {
+        let pos = try { text[at..text.len()].find(name)? } catch { std.NotFound {} => break }
+        at += pos
+        spans.push(ByteSpan { start: at, end: at + name.len() })
+        at += name.len()
+    }
+    move spans
+}
+
+test "occurrence references share exact CRLF Unicode stops and reject JS module and shorthand ambiguity" {
+    let text = "import {value as value} from 'm';\r\nconst x = {value}; export {value as value};\r\nf('😀', value, database, 'value'); // value\r\nexport {value as other} from 'n';\r\nfunction g({value = 1}) {}\r\nconst el = <b>{value}</b>;\r\n"
+    let spans = reported_identifiers(text, "value")
+    assert spans.len() == 11
+    let want = [spans[1], spans[3], spans[5], spans[10]]
+    spans.push(spans[0])
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let reported = occurrence_fixture(spans.view_of(), text, encoding)?
+        assert reported.len() == 11
+        for i in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+            let ring = occurrence_ring("main.jsx", text, spans[i].start + 1, reported.view_of())
+            if i is 1 | 3 | 5 | 10 { assert ring.view_of() == want[..] }
+            else { assert ring.is_empty() }
+        }
+    }
+}
+
+test "occurrence references refuse partial tokens, unaliased specifiers and singleton rings" {
+    let text = "import {value} from 'm'; export {value}; f(value, value); function g({value}) {} export * as value from 'b';"
+    let span = reported_identifiers(text, "value")
+    assert span.len() == 6
+    let want = [span[2], span[3]]
+    assert occurrence_ring("main.js", text, span[2].start, span.view_of()).view_of() == want[..]
+    for i in [0u64, 1, 4, 5] { assert occurrence_ring("main.js", text, span[i].start, span.view_of()).is_empty() }
+    let partial = [ByteSpan { start: span[2].start, end: span[2].end - 1 }, span[3]]
+    assert occurrence_ring("main.js", text, span[2].start, partial[..]).is_empty()
+    assert occurrence_ring("main.js", text, span[3].start, partial[..]).is_empty()
+    let incomplete = "$text\nfunction bad("
+    assert occurrence_ring("main.js", incomplete, span[2].start, span.view_of()).is_empty()
+    for path in ["main.blood", "main.html"] { assert !occurrences_supported(path) }
+    assert occurrences_supported("file.js") && occurrences_supported("file.jsx") && occurrences_supported("file.rs")
+}
+
+test "Python references map nested indentation and opaque strings back to source" {
+    let source = "def f(café):\r\n    if café:\r\n        print('café') # café\r\n    return café\r\n"
+    let spans = reported_identifiers(source, "café")
+    let real = [spans[0], spans[1], spans[4]]
+    let imported = "from x import data as data\r\nprint('😀', data, database, 'data') # data\r\n"
+    let names = reported_identifiers(imported, "data")
+    let local = [names[1], names[2]]
+    for path in ["a.py", "a.pyi"] {
+        assert occurrence_ring(path, imported, names[1].start, names.view_of()).view_of() == local[..]
+        assert occurrence_ring(path, source, spans[1].start, spans.view_of()).view_of() == real[..]
+        assert occurrence_ring(path, source, spans[2].start, spans.view_of()).is_empty()
+    }
+}
+
+test "TypeScript symbol stops include types and TSX expressions but exclude shorthand and JSX text" {
+    for path in ["test.ts", "test.tsx"] {
+        let text = "interface Row { id: string }\nconst value: Row = { id: 'Row' };"
+        let spans = reported_identifiers(text, "Row")
+        assert occurrence_ring(path, text, spans[0].start, spans.view_of()).view_of() == spans.view_of()[0..2]
+    }
+    let source = "const name: string = 'hi'; const pair = {name}; const view = <p>name {name}</p>;"
+    let spans = reported_identifiers(source, "name")
+    let expected = [spans[0], spans[3]]
+    assert occurrence_ring("x.tsx", source, spans[0].start, spans.view_of()).view_of() == expected[..]
+}
+
+test "Rust occurrence roles keep exact Unicode ranges and veto shorthand, token trees and opaque text" {
+    let source = "struct Item { café: i32 }\r\n#[doc(alias(café))]\r\nfn demo<'a>(café: &'a i32) {\r\n    let _ = Item { café }; let Item { ref café } = item;\r\n    let _ = Item { café: 0 }; let _ = *café;\r\n    let _ = br##\"cafe\"#\"##;\r\n    let _ = /* café /* 😀 */ café */ r###\"café\"##\r\ncafé\"###;\r\n    let _ = '\u{1F600}'; let _ = c\"café\\u{00_41}\";\r\n    run!({ another!(café); }); macro_rules! m { (café) => { café }; }\r\n    use_value(1.max(2), 1..2, 1.5e+2f64, tuple.0.1); use_value(\"😀\", café);\r\n    let café = 2; let _ = café; // café\r\n}\r\n"
+    let spans = reported_identifiers(source, "café")
+    assert spans.len() == 19
+    // Only the server connects binding identities. Withhold the later shadow
+    // binding and its use altogether, even though both are syntactic identifiers.
+    let real = [spans[2], spans[6], spans[15]]
+    let raw = [spans[i] for i in 0..spans.len() if !(i is 0 | 5 | 16 | 17)]
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let reported = occurrence_fixture(raw.view_of(), source, encoding, "file:///main.rs")?
+        for i in 0..spans.len() {
+            let ring = occurrence_ring("main.rs", source, spans[i].start, reported.view_of())
+            if i is 2 | 6 | 15 { assert ring.view_of() == real[..] }
+            else { assert ring.is_empty() }
+        }
+    }
+}
+
+test "Rust occurrence roles cover type, field, self and whole raw identifiers" {
+    let text = "struct Pair { field: i32 } impl Pair { fn f(&self, r#match: i32) { f(self.field, r#match); } }"
+    for name in ["Pair", "field", "self", "r#match"] {
+        let spans = reported_identifiers(text, name)
+        assert spans.len() == 2
+        assert occurrence_ring("x.rs", text, spans[0].start, spans.view_of()).view_of() == spans.view_of()
+    }
+    let partial = reported_identifiers(text, "match")
+    assert occurrence_ring("x.rs", text, partial[0].start, partial.view_of()).is_empty()
+    let lifetimes = "fn f<'a>(x: &'a i32) -> &'a i32 { x }"
+    for name in ["'a", "a"] {
+        let spans = reported_identifiers(lifetimes, name)
+        assert occurrence_ring("x.rs", lifetimes, spans[0].start, spans.view_of()).is_empty()
+    }
+}
+
+test "Rust occurrences survive raw delimiters, a shebang, and wide token whitespace without shifting bytes" {
+    let hashes = "#".repeat(255)
+    let text = "#!/usr/bin/env rust-script\r\n#! [allow(unused)]\r\nfn f(name: i32) {\r\n    let _ =\u{200E}cr${hashes}\"😀 name \"##\r\n/*\"${hashes}; name;\r\n}\r\n"
+    let spans = reported_identifiers(text, "name")
+    let real = [spans[0], spans[2]]
+    assert occurrence_ring("x.rs", text, spans[0].start, spans.view_of()).view_of() == real[..]
+    assert occurrence_ring("x.rs", text, spans[1].start, spans.view_of()).is_empty()
+    let too_many = "#$hashes"
+    let bad_raw = "fn f(name: i32) { let _ = r${too_many}\"text\"${too_many}; name; }"
+    let bad_spans = reported_identifiers(bad_raw, "name")
+    assert occurrence_ring("x.rs", bad_raw, bad_spans[0].start, bad_spans.view_of()).is_empty()
+}
+
+test "Rust occurrences fail closed on recovery, broken external tokens, and oversized input" {
+    let text = "fn f(name: i32) { let _ = name; }\r\n"
+    let spans = reported_identifiers(text, "name")
+    assert occurrence_ring("x.rs", text, spans[0].start, spans.view_of()).len() == 2
+    for bad in ["fn bad(", "fn bad() { let = ; }", "/* outer /* nested */", "const BAD: &str = r###\"bad\"##;",
+        "fn bad() { let _ = \"\\q\"; }", "fn bad() { let _ = 'bad'; }", "fn bad() { let _ = 1. max(2); }", "\u{0}"] {
+        let broken = "$text$bad"
+        assert occurrence_ring("x.rs", broken, spans[0].start, spans.view_of()).is_empty()
+    }
+    let padding = " ".repeat(OCCURRENCE_MAX_BYTES)
+    let oversized = "$text$padding"
+    assert occurrence_ring("x.rs", oversized, spans[0].start, spans.view_of()).is_empty()
+    let broken_attr = "#! [broken\r\n$text"
+    let after_attr = reported_identifiers(broken_attr, "name")
+    assert occurrence_ring("x.rs", broken_attr, after_attr[0].start, after_attr.view_of()).is_empty()
+    assert occurrence_ring("x.ts", text, spans[0].start, spans.view_of()).is_empty()
+}
+
+priv fn occurrence_range_json(start: u64, end: u64, line: u64 = 0) -> str {
+    "{\"uri\":\"file:///main.js\",\"range\":{\"start\":{\"line\":0,\"character\":$start},\"end\":{\"line\":$line,\"character\":$end}}}"
+}
+
+test "occurrence decoder rejects surrogate splits, non-grapheme edges, overlaps and malformed replies" {
+    let text = "😀a\u{301} x\r\nx\r\n"
+    let good = occurrence_range_json(5, 6)
+    let overlap = occurrence_range_json(4, 6)
+    let foreign = "{\"uri\":\"file:///other\",\"range\":false}"
+    assert occurrence_ranges(std.json.Cursor.new("[$foreign,$good,$good]"), "file:///main.js", text, .Utf16)?.len() == 1
+    assert occurrence_ranges(std.json.Cursor.new("null"), "file:///main.js", text, .Utf16)?.is_empty()
+    for bad in [occurrence_range_json(1, 2), occurrence_range_json(2, 3), occurrence_range_json(5, 7),
+        occurrence_range_json(5, 5), occurrence_range_json(5, 1, 1), "{\"uri\":\"file:///main.js\"}", "{}", overlap] {
+        assert (try occurrence_ranges(std.json.Cursor.new("[$good,$bad]"), "file:///main.js", text, .Utf16)).is_err()
+    }
+    assert (try occurrence_ranges(std.json.Cursor.new("$good"), "file:///main.js", text, .Utf16)).is_err()
+}
+
+namespace marrow.frontend
+
+test "occurrence publication needs the current input generation, workspace epoch, revision and owner" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("marrow-occurrence")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("sample.js")?
+        std.sys.Fs.write(path, std.bytes.of_str("value + value + value"))?
+        let s = fixture(path)?
+        let t = TerminalUi { config: marrow.config.Config.load()?, launch_dir: temp.path().clone() }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.lsp.epoch = 7
+        s.lsp.path = path.clone()
+        s.lsp.workspace = .Some(LspWorkspace { epoch: 7, root: temp.path().clone(), language: .JsTs,
+            sent: [], completion: false, triggers: [], references: true })
+        let spans = [marrow.lsp.ByteSpan { start: 0, end: 5 }, marrow.lsp.ByteSpan { start: 8, end: 13 },
+            marrow.lsp.ByteSpan { start: 16, end: 21 }]
+        let motion = OccurrenceMotion { count: 1, backward: false }
+        s.start_occurrence(.Some(motion), 1)
+        let .Some(old) = s.lsp.query else { assert false; return }
+        s.start_occurrence(.Some(motion), 2)
+        let .Some(current) = s.lsp.query else { assert false; return }
+        assert !s.finish_occurrences(t, old, 7, spans[..])
+        assert s.lsp.query is .Some(q) && q.generation == current.generation
+        assert !s.finish_occurrences(t, current, 6, spans[..])
+        s.start_occurrence(.Some(motion), 3)
+        let .Some(current) = s.lsp.query else { assert false; return }
+        s.begin_command("")
+        assert !s.finish_occurrences(t, current, 7, spans[..])
+        s.close_command()
+        s.start_occurrence(.Some(motion), 4)
+        let .Some(current) = s.lsp.query else { assert false; return }
+        search_test_keys(mut s, "rVugg")  // same caret and bytes, different revision
+        assert s.document_cursor() == 0 && current.origin.revision != s.picker_origin().revision
+        assert !s.finish_occurrences(t, current, 7, spans[..])
+        assert s.document_cursor() == 0 && s.occurrence_paint(t).is_none()
+        s.start_occurrence(.None, 5)
+        let .Some(current) = s.lsp.query else { assert false; return }
+        assert s.finish_occurrences(t, current, 7, spans[..]) && s.document_cursor() == 0
+        let next = marrow.usage.Binding { context: .Document, mode: 'n', keys: marrow.usage.ctrl('n').to_u64() }
+        let prev = marrow.usage.Binding { context: .Document, mode: 'n', keys: marrow.usage.ctrl('p').to_u64() }
+        assert s.usage.delta.get(next) == 0 && s.usage.delta.get(prev) == 0
+        search_test_keys(mut s, "2")
+        assert s.occurrence_key(t, 'n', terminal.MOD_CTRL, terminal.KEY_PRESS, "2", 6)
+        assert s.document_cursor() == 16 && s.lsp.query.is_none() && s.occurrence_paint(t).is_some()
+        assert s.usage.delta.get(next) == 1 && s.usage.delta.get(prev) == 0
+        let inventory = marrow.usage.inventory()
+        assert inventory.by_label.lookup(next.label()) == .Some(next) && inventory.by_label.lookup(prev.label()) == .Some(prev)
+    }
+}
+
+test "occurrence count wraps in both directions without moving a whole-cycle or unanchored caret" {
+    let spans = [marrow.search.Span { start: 5, end: 9 }, marrow.search.Span { start: 12, end: 16 },
+        marrow.search.Span { start: 20, end: 24 }]
+    assert occurrence_landing(spans[..], 6, OccurrenceMotion { count: 2, backward: false }) == .Some(20)
+    assert occurrence_landing(spans[..], 6, OccurrenceMotion { count: 4, backward: true }) == .Some(20)
+    assert occurrence_landing(spans[..], 21, OccurrenceMotion { count: 1, backward: false }) == .Some(5)
+    assert occurrence_landing(spans[..], 6, OccurrenceMotion { count: 3, backward: false }).is_none()
+    assert occurrence_landing(spans[..], 9, OccurrenceMotion { count: 1, backward: false }).is_none()
+}

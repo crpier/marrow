@@ -1,0 +1,79 @@
+namespace marrow.editing
+
+@derive(Copy)
+struct UsageInput {
+    mode: u8,
+    keys: u64,
+    token: u8,
+    target: bool,
+    operator: bool,
+    context: marrow.usage.Context = .Document,
+}
+
+fn Mode.usage_mode(mode: Mode) -> u8 {
+    match mode { .Normal => 'n', .Insert => 'i', .Visual(_) => 'v' }
+}
+
+fn Editor.binding(e: Editor) -> Option<marrow.usage.Binding> { e.binding }
+fn Editor.clear_binding(mut e: Editor) { e.binding = .None }
+
+fn Key.usage_token(key: Key) -> u8 {
+    match key {
+        .Text(s) if s.len() == 1 && s.byte(0) >= ' ' && s.byte(0) < 127 => s.byte(0),
+        .Escape => marrow.usage.ESC, .Cancel => marrow.usage.ctrl('c'),
+        .Enter => marrow.usage.ENTER, .Backspace => marrow.usage.BS, .Delete => marrow.usage.DEL,
+        .Left => marrow.usage.LEFT, .Right => marrow.usage.RIGHT, .Up => marrow.usage.UP, .Down => marrow.usage.DOWN,
+        .Home => marrow.usage.HOME, .End => marrow.usage.END, .Tab => marrow.usage.TAB,
+        .Redo => marrow.usage.ctrl('r'), .BlockVisual => marrow.usage.ctrl('v'), .CtrlA => marrow.usage.ctrl('a'),
+        .CtrlE => marrow.usage.ctrl('e'), .CtrlU => marrow.usage.ctrl('u'), .CtrlW => marrow.usage.ctrl('w'),
+        .CtrlX => marrow.usage.ctrl('x'), _ => 0,
+    }
+}
+
+fn Editor.usage_input(e: Editor, key: Key) -> Option<UsageInput> {
+    if e.mode == .Insert && key is .Text(_) { return .None }
+    let cancel = key is .Escape | .Cancel
+    if e.discarding_insert_body() && !cancel { return .None }
+    let p = e.command
+    let token = if cancel { key.usage_token() }
+        else if p.count() > MAX_COUNT || p.prefix is .Register || p.prefix is .Swap && p.count() != 0 ||
+            key is .Text(".") && e.mode is .Normal && p.prefix is .None && p.operator.is_none() &&
+                p.count() != 0 && e.last_edit is .Some(recipe) && recipe.edit is .Swap(_) { return .None }
+        else if p.surround is .Some(input) {
+            if input is .Rejected || (input is .Word | .Delete | .Old | .New(_) |
+                .Visual { allow_count: false }) && p.count() > 1 || !(key is .Text(_)) ||
+                Delimiter.parse(key.symbol()).is_none() { return .None }
+            marrow.usage.PAIR
+        } else if p.prefix is .Find(_) | .Replace { marrow.usage.CHAR }
+        else if p.prefix is .Record {
+            if key is .Text(name) && name.len() == 1 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' {
+                marrow.usage.APPEND
+            } else { marrow.usage.SLOT }
+        } else if p.prefix is .Play && !(key is .Text("@")) { marrow.usage.SLOT }
+        else {
+            let code = key.usage_token()
+            let digits = p.prefix is .None && key is .Text(_) && code >= '0' && code <= '9'
+            if digits && (code != '0' || (if p.operator.is_some() { p.inner } else { p.outer }) != 0) { return .None }
+            code
+        }
+    if token == 0 { return .None }
+    let context: marrow.usage.Context = if key is .Tab && e.mode == .Insert && e.call_active() {
+        if e.call_tab_exits() { .CallExit } else { .CallNext }
+    } else { .Document }
+    .Some(UsageInput { mode: if context == .Document { e.mode.usage_mode() } else { 0 }, token,
+        keys: if cancel { 0 } else { p.usage_keys }, target: !cancel && p.surround_target && p.surround.is_none(),
+        operator: !cancel && p.operator.is_some(), context })
+}
+
+fn Editor.finish_usage(mut e: Editor, input: UsageInput) {
+    let keys = marrow.usage.append(input.keys, input.token)
+    let p = e.command
+    if p.prefix is .Register {
+        // A register is an operand to the subsequent invocation, not part of its ID.
+        e.command.usage_keys = 0
+    } else if p.operator.is_some() || !(p.prefix is .None) || p.surround.is_some() {
+        e.command.usage_keys = keys
+    } else if !input.target && !(input.operator && input.token is ';' | ',' && e.last_find.is_none()) {
+        e.binding = .Some(marrow.usage.Binding { context: input.context, mode: input.mode, keys })
+    }
+}

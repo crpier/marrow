@@ -1,6 +1,7 @@
 namespace marrow.frontend
 
 const LIVE_GREP_DELAY_NS: u64 = 45_000_000
+const LIVE_MARKS_FEEDBACK: str = "Ctrl-q pin or Ctrl-z clear marks to edit"
 
 struct LivePicker {
     // The modal draft owns the ripgrep pattern. It is not the Fuzzy draft of
@@ -29,23 +30,41 @@ fn Session.live_picker_input(mut s: Session, input: marrow.picker_ui.Input, rows
     if s.picker.control.has_pending_open() { return false }
     if !live.draft.draft_blocked() && (input is .Edit(.Enter | .Up | .Down | .Tab) | .Control('j' | 'k' | 's' | 'g' | 'z' | 'q')
         || (input is .Control('v') && live.draft.editor().mode() == .Insert)) { return false }
-    if s.picker.control.picker().reviewing() && !(input is .Edit(.Escape | .Cancel | .Text("Q")) | .Control('c')) {
+    let marked = s.picker.control.picker().mark_count() != 0
+    let escape = input is .Edit(.Escape)
+    let cancel = input is .Edit(.Cancel) | .Control('c')
+    let editor = live.draft.editor()
+    let quit = input is .Edit(.Text("Q")) && editor.mode() is .Normal && editor.pending().is_empty()
+    // Result actions above still own their keys. Freeze the live draft while
+    // marks refer to this result set, but leave the dismissal path available.
+    if marked && !(escape || cancel || quit) {
+        s.picker.feedback = LIVE_MARKS_FEEDBACK
         return true
     }
     let origin = s.picker_origin()
-    let revision = live.draft.editor().text_revision()
+    let revision = editor.text_revision()
+    // Escape can expand a counted Insert. Keep the original draft and undo
+    // group if that edits text or trips the single-line draft safety guard.
+    let before: Option<marrow.picker_ui.Controller> = if marked && escape { .Some(live.draft.clone()) } else { .None }
     let live = s.picker.live.take()
     let .Some(draft) = move live else { return false }
     let action = draft.draft.handle(input, rows, origin)
     if action is .Closed {
+        s.hit_picker(draft.draft.binding())
         s.picker.control.close()
         s.picker_action(.Closed, now)
         return true
     }
     let changed = draft.draft.editor().text_revision() != revision || input is .Control('y' | 'd')
+    if move before is .Some(saved) && (changed || draft.draft.draft_blocked()) {
+        s.picker.live = .Some(LivePicker { draft: move saved })
+        s.picker.feedback = LIVE_MARKS_FEEDBACK
+        return true
+    }
+    s.hit_picker(draft.draft.binding())
     let req: Option<marrow.project.Grep> = if changed { draft.draft.draft_grep() } else { .None }
     s.picker.live = .Some(move draft)
-    if changed || input is .Edit(.Escape | .Cancel) | .Control('c') { s.picker.accept = .None }
+    if changed || escape || cancel { s.picker.accept = .None }
     else if s.picker.accept.is_some() { s.picker.feedback = "Opening when ready · Esc cancels" }
     if move req is .Some(request) {
         let work = s.picker.control.begin(.Grep(move request), origin)

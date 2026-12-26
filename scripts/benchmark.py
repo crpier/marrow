@@ -29,8 +29,9 @@ import termios
 import time
 import unicodedata
 
-import pyte
 from wcwidth import wcwidth
+
+from pty_screen import screen_and_stream
 
 
 COLS, ROWS = 104, 24
@@ -106,8 +107,7 @@ def peak_rss_kib(pid):
 
 class Pty:
     def __init__(self, binary, work, env, timeout):
-        self.screen = pyte.Screen(COLS, ROWS)
-        self.stream = pyte.ByteStream(self.screen)
+        self.screen, self.stream = screen_and_stream(COLS, ROWS)
         self.tail = b""
         self.bytes_read = 0
         self.eof = False

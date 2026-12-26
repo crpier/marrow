@@ -23,6 +23,7 @@ fn Session.quickfix_input(mut s: Session, mut t: TerminalUi, mut roam: marrow.ro
     }
     if t.jobs.focused().is_some() || !s.workspace.quickfix().focused { return false }
     let body = document_body(t)
+    if (s.command.is_some() || s.quickfix.search.is_some()) && s.help_chord(t, event, now) { return true }
     if s.command.is_some() {
         match event {
             .Key { code, mods, kind, .. } => if kind == terminal.KEY_PRESS || code != terminal.KEY_ENTER {
@@ -40,7 +41,11 @@ fn Session.quickfix_input(mut s: Session, mut t: TerminalUi, mut roam: marrow.ro
     if move s.quickfix.search.take() is .Some(p) {
         let action: marrow.prompt.Action = match event {
             .Key { code, mods, kind, .. } if kind == terminal.KEY_PRESS || code != terminal.KEY_ENTER =>
-                if move document_key(code, mods, p.mode()) is .Some(key) { p.handle(key) } else { .None },
+                if move document_key(code, mods, p.mode()) is .Some(key) {
+                    let result = p.handle(key)
+                    s.hit_prompt(p, .QuickfixSearch)
+                    move result
+                } else { .None },
             .Paste { span } => {
                 let a = span.off.to_u64()
                 let b = a + span.len.to_u64()
@@ -86,11 +91,30 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
         if kind != terminal.KEY_PRESS { return }
         let prefix = reader.prefix
         s.set_quickfix_prefix(0)
-        if prefix == 'w' {
+        if prefix == 's' {
+            if code == 'k' && no_modifier(mods) {
+                s.hit(.Quickfix, marrow.usage.chord("sk"), 'n')
+                s.consumed_suffix = .Some(code)
+                s.begin_keymaps(marrow.keymaps.Scope { context: .QuickfixWindow }, true, now)
+            } else if !cancel_key(code, mods) {
+                // Preserve the refused substitute's input fence. A queued
+                // body such as `xdd` must never remove a Quickfix entry.
+                let q = s.workspace.take_quickfix()
+                if move q.list.take() is .Some(list) {
+                    let _ = s.buffers.handle_generated(mut list.editor, .Text("s"))
+                    q.list = .Some(move list)
+                }
+                s.workspace.put_quickfix(move q)
+            }
+        } else if prefix == 'w' {
             let key = suffix_byte(code, mods)
-            if key is 'k' | 'p' | 'w' | 'W' | 't' { s.quickfix_return(now) }
-            else if key == 'c' { s.leave_quickfix(true); s.quickfix.draining = true }
+            if key is 'k' | 'p' | 'w' | 'W' | 't' | 'c' {
+                s.hit_key(.Quickfix, code, mods, marrow.usage.ctrl('w').to_u64(), 'n')
+                if key == 'c' { s.leave_quickfix(true); s.quickfix.draining = true }
+                else { s.quickfix_return(now) }
+            }
         } else if no_modifier(mods) && code is 'q' | 'Q' {
+            if s.quickfix.count <= 10_000 { s.hit_key(.Quickfix, code, mods, prefix.to_u64(), 'n') }
             s.quickfix_step(marrow.quickfix.motion(prefix, code), s.quickfix.count, body, now)
         }
         return
@@ -101,6 +125,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
             if kind == terminal.KEY_PRESS {
                 s.set_quickfix_prefix(0)
                 if move marrow.windows.navigation_key('g', code.to_u8(), optional_count(digits)) is .Some(command) {
+                    if (modal_count(digits) ?? 1) <= 10_000 { s.hit_key(.Quickfix, code, mods, marrow.usage.chord("g"), 'n') }
                     s.quickfix.offer = .None
                     s.window_command(command, body, now)
                     s.quickfix.draining = true
@@ -113,22 +138,29 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
         modal_count(pending[0..pending.len() - 1]).is_some() {
         if kind == terminal.KEY_PRESS {
             let row = reader.row()
-            if s.quickfix_has_row(body) { s.quickfix_delete(row) }
+            if s.quickfix_has_row(body) { s.hit(.Quickfix, marrow.usage.chord("dd"), 'n'); s.quickfix_delete(row) }
             else { s.set_quickfix_prefix(0); s.notify("Resize to read Quickfix entries", now) }
         }
         return
     }
     if normal && count.is_some() {
+        if pending.is_empty() && code == 's' && mods == 0 {
+            if kind == terminal.KEY_PRESS {
+                s.quickfix.offer = .None
+                s.set_quickfix_prefix('s')
+            }
+            return
+        }
         if no_modifier(mods) && code == terminal.KEY_ENTER {
-            if kind == terminal.KEY_PRESS { s.quickfix_visit(reader.row(), true, body, now) }
+            if kind == terminal.KEY_PRESS { s.hit(.Quickfix, marrow.usage.ENTER.to_u64(), 'n'); s.quickfix_visit(reader.row(), true, body, now) }
             return
         }
         if no_modifier(mods) && code is 'q' | 'Q' || mods == terminal.MOD_CTRL && code == 'q' {
-            if kind == terminal.KEY_PRESS { s.leave_quickfix(true); s.quickfix.draining = true }
+            if kind == terminal.KEY_PRESS { s.hit_key(.Quickfix, code, mods, 0, 'n'); s.leave_quickfix(true); s.quickfix.draining = true }
             return
         }
         if mods == terminal.MOD_CTRL && code == 'k' {
-            if kind == terminal.KEY_PRESS { s.quickfix_return(now) }
+            if kind == terminal.KEY_PRESS { s.hit_key(.Quickfix, code, mods, 0, 'n'); s.quickfix_return(now) }
             return
         }
         if mods == terminal.MOD_CTRL && code == 'w' || no_modifier(mods) && code is '[' | ']' {
@@ -142,6 +174,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
             if kind == terminal.KEY_PRESS {
                 s.quickfix.offer = .None
                 s.set_quickfix_prefix(0)
+                s.hit_key(.Quickfix, code, mods, 0, 'n')
                 if code == ':' { s.begin_command("") }
                 else {
                     s.quickfix.count = count ?? 1
@@ -152,7 +185,11 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
             }
             return
         }
-        if no_modifier(mods) && code is 'n' | 'N' { s.quickfix_repeat(code == 'N', count ?? 1, now); return }
+        if no_modifier(mods) && code is 'n' | 'N' {
+            if (count ?? 1) <= 10_000 { s.hit_key(.Quickfix, code, mods, 0, 'n') }
+            s.quickfix_repeat(code == 'N', count ?? 1, now)
+            return
+        }
     }
     // Numeric prefixes can be part of a fresh repeated [q/]q visit.
     if !(normal && count.is_some() && no_modifier(mods) && code >= '0' && code <= '9') { s.quickfix.offer = .None }
@@ -160,6 +197,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
         let q = s.workspace.take_quickfix()
         if move q.list.take() is .Some(list) {
             let _ = s.buffers.handle_generated(mut list.editor, key)
+            if list.editor.binding() is .Some(binding) { s.usage.delta.add(binding) }
             q.list = .Some(move list)
         }
         s.workspace.put_quickfix(move q)

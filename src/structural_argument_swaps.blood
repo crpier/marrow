@@ -1,0 +1,133 @@
+namespace marrow.editing
+
+@derive(Copy)
+priv struct SwapArgument { span: Span, role: SwapArgumentRole, leading_comment: bool }
+
+@derive(Copy, Eq)
+priv enum SwapArgumentRole { Plain, Special, Fixed }
+
+priv struct SwapArguments { items: Vec<SwapArgument>, trailing_comment: bool }
+
+fn argument_swap_pair(syntax: StructuralSyntax, text: str, at: u64, kind: FileKind, backward: bool) -> Option<SwapPair> {
+    let .Some(lists) = move argument_lists(syntax, text, at, at + 1, kind, false) else { return .None }
+    let .Some(list) = lists.containing else { return .None }
+    if !swap_scope(syntax, syntax.range(list), at, kind, false) { return .None }
+    let .Some(args) = move swap_arguments(syntax, text, kind, list) else { return .None }
+    let items = args.items.view_of()
+    for i in 0..items.len {
+        if !structural_contains(items[i].span, at) { continue }
+        let .Some(peer) = swap_neighbor(i, items.len, backward) else { return .None }
+        let a = items[if backward { peer } else { i }]
+        let last = if backward { i } else { peer }
+        let b = items[last]
+        if a.role is .Fixed || a.role != b.role || a.leading_comment || b.leading_comment || a.span.end > b.span.start ||
+            args.trailing_comment && last + 1 == items.len || trailing_swap_comment(text, b.span.end, true) { return .None }
+        let gap = text[a.span.end..b.span.start]
+        if !comma_only(gap) && !(kind is .Blood && structural_space(gap) && gap.contains("\n")) { return .None }
+        return .Some(SwapPair { left: a.span, right: b.span })
+    }
+    .None
+}
+
+priv fn swap_arguments(syntax: StructuralSyntax, text: str, kind: FileKind, list: tree_sitter.QueryNode) -> Option<SwapArguments> {
+    let range = syntax.range(list)
+    if text.byte(range.start) != '(' || text.byte(range.end - 1) != ')' { return .None }
+    let rust = kind is .Rust
+    let blood = kind is .Blood
+    let .Some(children) = move swap_children(syntax, list, rust) else { return .None }
+    let items: Vec<SwapArgument> = []
+    let attribute: Option<u64> = .None
+    let comment = false
+    let previous = range.start + 1
+    let params = !structural_name(syntax, list, "arguments") && !structural_name(syntax, list, "argument_list")
+    let roles: Map<u32, SwapArgumentRole> = Map.new()
+    if !swap_argument_roles(syntax, list, kind, params, mut roles) { return .None }
+    let receiver = blood && params && blood_receiver_slot(syntax, list)
+    for child in children {
+        if syntax.expired() { return .None }
+        let .Some(part) = syntax.checked(text, child) else { return .None }
+        if part.start < previous || part.end >= range.end { return .None }
+        if swap_comment(syntax, child) {
+            comment = true
+            continue
+        }
+        if rust && structural_name(syntax, child, "attribute_item") {
+            if attribute.is_none() { attribute = .Some(part.start) }
+            continue
+        }
+        if rust && structural_name(syntax, child, ",") {
+            if attribute.is_some() { return .None }
+            continue
+        }
+        if child.is_extra() { return .None }
+        let start = attribute ?? part.start
+        if previous > start { return .None }
+        if blood && (!(structural_name(syntax, child, "argument") || structural_name(syntax, child, "parameter")) ||
+            (!items.is_empty() && !blood_separator(text[previous..start]))) { return .None }
+        let fixed = (receiver && items.is_empty()) || structural_name(syntax, child, "self_parameter") ||
+            structural_name(syntax, child, "variadic_parameter") || structural_name(syntax, child, "rest_pattern") ||
+            structural_name(syntax, child, "spread_element") || (params && structural_name(syntax, child, "this"))
+        let role = if fixed { SwapArgumentRole.Fixed } else { roles.lookup(child.id) ?? .Plain }
+        if kind is .Python {
+            let value = text[start..part.end]
+            if value.starts_with("*") || value == "/" { role = .Fixed }
+            if params && items.is_empty() {
+                let end = start
+                while end < part.end && python_word_byte(text.byte(end)) { end += 1 }
+                if text[start..end] is "self" | "cls" { role = .Fixed }
+            }
+        }
+        items.push(SwapArgument { span: Span { start, end: part.end }, role, leading_comment: comment })
+        previous = part.end
+        attribute = .None
+        comment = false
+    }
+    if attribute.is_some() { .None } else { .Some(SwapArguments { items: move items, trailing_comment: comment }) }
+}
+
+priv fn swap_argument_roles(syntax: StructuralSyntax, list: tree_sitter.QueryNode, kind: FileKind, params: bool,
+    mut roles: Map<u32, SwapArgumentRole>) -> bool {
+    if kind is .JavaScript || (!params && (kind is .Rust || kind.js_family())) { return true }
+    // Rust parses an explicitly typed receiver as a normal parameter.
+    // Match its pattern, not a use of self in a call or a type.
+    let pattern = if kind is .Rust {
+        "(parameter pattern: (self)) @fixed"
+    } else if kind is .Python {
+        "[(default_parameter) (typed_default_parameter) (keyword_argument)] @special"
+    } else if kind.js_family() {
+        "(optional_parameter) @special\n(required_parameter value: (_)) @special\n(required_parameter [(rest_pattern) (this)]) @fixed"
+    } else if params {
+        // Blood defaulted parameters cannot cross required ones, nor
+        // named arguments positional ones. Keep variadic and spread slots fixed.
+        "(parameter default: (_)) @special\n[(parameter \"...\") (parameter type: (self_type))] @fixed"
+    } else { "(argument label: (_)) @special\n(argument (spread)) @fixed" }
+    let .Some(query) = move syntax.query(pattern) else { return false }
+    let cursor = structural_children(syntax, list)
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return false }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() != 1 { return false }
+        let capture = captures[0]
+        if roles.lookup(capture.node.id) is .Some(.Fixed) { continue }
+        let fixed: [u8] = "fixed"
+        let role: SwapArgumentRole = if tree_sitter.query_capture_name(query, capture.capture) == fixed { .Fixed } else { .Special }
+        let _ = roles.insert(capture.node.id, role)
+    }
+    !tree_sitter.query_cursor_did_exceed_match_limit(cursor)
+}
+
+priv fn blood_receiver_slot(syntax: StructuralSyntax, list: tree_sitter.QueryNode) -> bool {
+    // For qualified methods and trait/impl declarations, keep the possible
+    // receiver slot fixed. Do not try to resolve receiver types from syntax.
+    let .Some(query) = move syntax.query("
+        (fn_item name: \".\" parameters: (parameters) @params)
+        ([(trait_item) (impl_item)] (fn_item parameters: (parameters) @params))") else { return true }
+    let at = list.start_byte.to_u64()
+    let cursor = syntax.cursor(at, at + 1)
+    while syntax.next(mut cursor, query) is .Some(hit) {
+        if syntax.expired() { return true }
+        let captures = tree_sitter.query_cursor_captures(cursor, hit)
+        if captures.len() != 1 || captures[0].node.id == list.id { return true }
+    }
+    tree_sitter.query_cursor_did_exceed_match_limit(cursor)
+}

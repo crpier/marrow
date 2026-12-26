@@ -1,0 +1,77 @@
+namespace marrow.editing
+
+priv fn usage_check(mut e: Editor, key: Key, label: str = "") {
+    let _ = e.handle(key)
+    let actual = if e.binding() is .Some(id) { id.label() } else { "" }
+    assert actual == label
+}
+
+test "usage follows the modal parser, drops operands and counts replay only at entry" {
+    let e = Editor.new("alpha beta gamma\nlast")
+    usage_check(mut e, .Text("2"))
+    usage_check(mut e, .Text("j"), "Normal j")
+    usage_check(mut e, .Text("j"), "Normal j") // Can't move down.
+    usage_check(mut e, .Down, "Normal <Down>")
+    usage_check(mut e, .Text("f"))
+    usage_check(mut e, .Text("Ω"), "Normal f{char}") // No match still invokes find.
+    usage_check(mut e, .Text("r"))
+    usage_check(mut e, .Text("λ"), "Normal r{char}")
+    usage_check(mut e, .Text("\""))
+    usage_check(mut e, .Text("z"))
+    usage_check(mut e, .Text("d"))
+    usage_check(mut e, .Text("2"))
+    usage_check(mut e, .Text("w"), "Normal dw")
+    usage_check(mut e, .Text("g"))
+    usage_check(mut e, .Text("j")) // Retired gj: nothing executed.
+    usage_check(mut e, .Text("q"))
+    usage_check(mut e, .Text("1")) // Not a recording slot.
+    usage_check(mut e, .Text("q"))
+    usage_check(mut e, .Text("Z"), "Normal q{append}")
+    usage_check(mut e, .Text("x"), "Normal x")
+    usage_check(mut e, .Text("q"), "Normal q")
+    usage_check(mut e, .Text("@"))
+    usage_check(mut e, .Text("z"), "Normal @{slot}")
+    usage_check(mut e, .Text("@"))
+    usage_check(mut e, .Text("@"), "Normal @@")
+    usage_check(mut e, .Text("."), "Normal .")
+    usage_check(mut e, .Text("v"), "Normal v")
+    usage_check(mut e, .Text("j"), "Visual j")
+    usage_check(mut e, .Escape, "Visual <Esc>")
+    usage_check(mut e, .Text("i"), "Normal i")
+    usage_check(mut e, .Text("SECRET_INSERT_BODY"))
+    usage_check(mut e, .Tab, "Insert <Tab>")
+    usage_check(mut e, .Escape, "Insert <Esc>")
+    for key in ["1", "0", "0", "0", "1", "j"] { usage_check(mut e, .Text(key.clone())) }
+}
+
+test "usage normalizes function motions without counting bracket prefixes, counts or register names" {
+    let e = Editor.new("// before\nfn a() {}\nfn b() {}\nfn c() {}\nfn d() {}")
+    e.set_file_path("sample.rs")
+    for key in ["2", "\"", "a", "y", "2", "]"] { usage_check(mut e, .Text(key.clone())) }
+    usage_check(mut e, .Text("M"), "Normal y]M")
+    usage_check(mut e, .Text("]"))
+    usage_check(mut e, .Text("m"), "Normal ]m")
+    usage_check(mut e, .Text("v"), "Normal v")
+    usage_check(mut e, .Text("["))
+    usage_check(mut e, .Text("x"))
+    usage_check(mut e, .Text("]"))
+    usage_check(mut e, .Text("M"), "Visual ]M")
+}
+
+test "usage distinguishes call stops from indentation and normalizes surround operands" {
+    let e = Editor.new("example")
+    usage_check(mut e, .Text("g"))
+    usage_check(mut e, .Text("s"))
+    usage_check(mut e, .Text("?")) // Invalid operand is not an invocation.
+    usage_check(mut e, .Text("g"))
+    usage_check(mut e, .Text("s"))
+    usage_check(mut e, .Text("]"), "Normal gs{pair}")
+    usage_check(mut e, .Text("A"), "Normal A")
+    let at = e.cursor()
+    assert e.complete_insert(InsertCompletion { primary: RangeEdit { span: SelectedSpan { start: at, end: at }, text: "f(a, b)" },
+        stops: [SelectedSpan { start: at + 2, end: at + 3 }, SelectedSpan { start: at + 5, end: at + 6 }], exit: at + 7 })
+    usage_check(mut e, .Tab, "Call next argument <Tab>")
+    usage_check(mut e, .Text("another private value"))
+    usage_check(mut e, .Tab, "Call exit <Tab>")
+    usage_check(mut e, .Tab, "Insert <Tab>")
+}

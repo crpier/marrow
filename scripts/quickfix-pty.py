@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 
-import pyte
+from pty_screen import screen_and_stream
 
 
 spec = importlib.util.spec_from_file_location("picker_fixture", Path(__file__).with_name("picker-pty.py"))
@@ -24,37 +24,10 @@ PIN, DOWN, UP, CANCEL = b"\x11", b"\x1b[106;5u", b"\x1b[107;5u", b"\x03"
 TO_EXACT = b"\x14\x14"  # Fuzzy → Regex → Exact.
 
 
-class ScrollScreen(pyte.Screen):
-    # Blood moves dirty regions with DECSTBM and CSI S/T. Stock pyte handles
-    # the margins, but ignores explicit scroll-up/scroll-down.
-    def scroll_region(self, down, count):
-        top, bottom = self.margins or (0, self.lines - 1)
-        row = self.cursor.y
-        self.cursor.y = top if down else bottom
-        for _ in range(min(count or 1, bottom - top + 1)):
-            if down:
-                self.reverse_index()
-            else:
-                self.index()
-        self.cursor.y = row
-
-    def scroll_up(self, count=1):
-        self.scroll_region(False, count)
-
-    def scroll_down(self, count=1):
-        self.scroll_region(True, count)
-
-
-class ScrollStream(pyte.ByteStream):
-    csi = pyte.ByteStream.csi | {"S": "scroll_up", "T": "scroll_down"}
-    events = pyte.ByteStream.events | {"scroll_up", "scroll_down"}
-
-
 class Pty(fixture.Pty):
     def __init__(self, *args, columns, rows, **kwargs):
         super().__init__(*args, columns=columns, rows=rows, **kwargs)
-        self.screen = ScrollScreen(columns, rows)
-        self.stream = ScrollStream(self.screen)
+        self.screen, self.stream = screen_and_stream(columns, rows)
 
 ESC = b"\x1b"
 LABEL = "[Quickfix List] [-]"
@@ -133,6 +106,17 @@ def inspect_and_isolate(binary, root):
         assert not (root / "rejected.txt").exists()
         marrow.send(b"/beta\r")
         reader(marrow, "2:1")
+        marrow.send(b"skdd")
+        marrow.see("Keymaps: Quickfix window")
+        marrow.see("Remove one entry")
+        marrow.send(b"\r")
+        marrow.see("Ctrl-c: return to Quickfix window")
+        marrow.send(b"\x03dd")
+        reader(marrow, "2:1")
+        marrow.see("beta.txt|1 col 1|")
+        marrow.send(b"sxdd\x1b[27u")
+        reader(marrow, "2:1")
+        marrow.see("beta.txt|1 col 1|")
         marrow.send(b"vlllly")
         reader(marrow, "2:1")
         marrow.send(b":w rejected.txt\r")
@@ -509,6 +493,111 @@ def picked_cramped_split(binary, root):
         quit(marrow)
 
 
+def exploration(binary, root):
+    with Pty(binary, root, "origin.txt", columns=150, rows=34) as marrow:
+        status(marrow, "origin.txt", "1:1")
+        files(marrow, ".txt", "3/4")
+        marrow.send(TO_EXACT + bracket(".txt"))
+        marrow.see("Exact · INSERT")
+        marrow.see("3/4")
+        marrow.send(PIN)
+        reader(marrow)
+        marrow.send(b":coverage quickfix\r")
+        marrow.see("Exploration started: 3")
+        marrow.absent_for("1/3 files", seconds=0.46)
+        marrow.send(b":coverage status\r")
+        marrow.see("0/3 files")
+        marrow.send(b"\r")
+        status(marrow, "alpha.txt")
+        marrow.send(b"j")
+        status(marrow, "alpha.txt", "2:1")
+        marrow.absent_for("2/3 files", seconds=0.5)
+        marrow.send(b":coverage status\r")
+        marrow.see("1/3 files")
+        marrow.send(b"]u")
+        status(marrow, "beta.txt")
+        marrow.send(b" xv")
+        marrow.see("2/3 files")
+        marrow.send(b":coverage\r")
+        marrow.see("Exploration started: 1")
+        marrow.send(b":coverage previous\r")
+        marrow.see("2/3 files")
+        marrow.send(b" xp")
+        marrow.see("Exploration paused")
+        quit(marrow)
+    with Pty(binary, root, "origin.txt", columns=150, rows=34) as marrow:
+        status(marrow, "origin.txt")
+        marrow.send(b"su")
+        marrow.see("Explorations")
+        marrow.send(bracket("3 selected"))
+        marrow.see("2/3 files")
+        marrow.send(b"\r")
+        marrow.see("Exploration resumed")
+        marrow.send(b":coverage files\r")
+        marrow.see("Exploration files")
+        marrow.send(CANCEL)
+        marrow.wait(lambda: "Exploration files" not in "".join(marrow.screen.display), "files closed")
+        marrow.send(b"sU")
+        marrow.see("Exploration files")
+        marrow.send(bracket("beta.txt") + b"\r")
+        status(marrow, "beta.txt")
+        marrow.send(b" xu")
+        marrow.see("1/3 files")
+        marrow.absent_for("2/3 files", seconds=0.5)
+        marrow.send(b":coverage status\r")
+        marrow.see("1/3 files")
+        marrow.send(b":coverage stop\r:coverage status\r")
+        marrow.see("No exploration in progress")
+        marrow.send(b":coverage project\r")
+        marrow.see("Exploration started: 4")
+        marrow.send(b" xs")
+        marrow.see("Exploration colors on")
+        marrow.send(b"ggVj xv")
+        marrow.see("2/11 lines")
+        marrow.send(b"ggVj xu")
+        marrow.see("0/11 lines")
+        marrow.absent_for("2/11 lines", seconds=0.45)
+        marrow.send(b" xv")
+        marrow.see("3/11 lines")
+        marrow.send(b" xr")
+        marrow.see("Exploration refreshed")
+        marrow.see("3/11 lines")
+        marrow.send(b"ggx")
+        marrow.see("2/11 lines")
+        (root / "nested").mkdir()
+        (root / "nested/new.txt").write_text("extra\n")
+        marrow.send(b" xr")
+        marrow.see("2/12 lines")
+        marrow.send(b" xe")
+        marrow.see("Exclude from exploration")
+        marrow.send(bracket("nested/") + b"\r")
+        marrow.see("Directory excluded")
+        marrow.see("2/11 lines")
+        (root / "nested/next.txt").write_text("another\n")
+        marrow.send(b" xr")
+        marrow.see("Exploration refreshed")
+        marrow.see("2/11 lines")
+        quit(marrow)
+    with Pty(binary, root, "origin.txt", columns=150, rows=34) as marrow:
+        status(marrow, "origin.txt")
+        marrow.send(b"su")
+        marrow.see("Explorations")
+        marrow.send(bracket("Project paused"))
+        marrow.see("Project · 1/4 files")
+        marrow.send(b"\x04\r")
+        marrow.see("Enter deletes this exploration")
+        marrow.absent_for("Exploration deleted", seconds=0.2)
+        marrow.send(ESC)
+        marrow.wait(lambda: "Enter deletes this exploration" not in "".join(marrow.screen.display),
+                    "confirmation dismissed")
+        marrow.send(b"\r")
+        marrow.see("Exploration resumed")
+        marrow.send(b" xr")
+        marrow.see("Exploration refreshed")
+        marrow.see("0/11 lines")
+        quit(marrow)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -518,7 +607,7 @@ def main():
         parser.error("Git and ripgrep are required")
     with tempfile.TemporaryDirectory(prefix="marrow-quickfix-pty-") as temp:
         for case in (inspect_and_isolate, marks_and_tabs, loaded_evidence, additional_sources,
-                     changed_disk_offer, failed_visits, picked_identity, picked_atomic_batch, picked_cramped_split):
+                     changed_disk_offer, failed_visits, picked_identity, picked_atomic_batch, picked_cramped_split, exploration):
             parent = Path(temp) / case.__name__
             with fixture.case_environment(parent, git, rg):
                 os.environ["MARROW_LSP"] = "off"

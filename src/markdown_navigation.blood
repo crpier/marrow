@@ -49,8 +49,15 @@ fn heading_path(headings: [Heading], space: Space, cursor: u64) -> Vec<u64> {
 }
 
 pub fn Snapshot.media_jump(s: Snapshot, cursor: u64, direction: Direction, count: u64, kind: MediaKind) -> Option<u64> {
+    jump_media(s.media.view_of(), cursor, direction, count, kind)
+}
+
+fn ReaderMetadata.media_jump(s: ReaderMetadata, cursor: u64, direction: Direction, count: u64, kind: MediaKind) -> Option<u64> {
+    jump_media(s.media.view_of(), cursor, direction, count, kind)
+}
+
+priv fn jump_media(items: [Media], cursor: u64, direction: Direction, count: u64, kind: MediaKind) -> Option<u64> {
     let remaining = std.num.max(1, count)
-    let items = s.media.view_of()
     let at = 0u64
     let high = items.len
     while at < high {
@@ -138,6 +145,7 @@ fn ReaderMetadata.source_passage(s: ReaderMetadata, rendered_row: u64) -> u64 {
 
 /// The editor owns projected text; the source stays in its original buffer.
 struct ReaderMetadata {
+    media: Vec<Media>,
     spans: Vec<StyleSpan>,
     syntax: Vec<marrow.syntax.Span>,
     headings: Vec<Heading>,
@@ -146,13 +154,13 @@ struct ReaderMetadata {
     priv origins: Vec<RowOrigin>,
 }
 
-struct ReaderText { text: str, verbatim: Vec<Range>, metadata: ReaderMetadata }
+struct ReaderText { text: str, verbatim: Vec<Range>, tables: Vec<Table>, metadata: ReaderMetadata }
 
 fn Snapshot.into_reader(move s: Snapshot) -> ReaderText {
-    let Snapshot { text, spans, syntax, headings, links, anchors, origins, verbatim, .. } = move s
-    let metadata = ReaderMetadata { spans: move spans, syntax: move syntax, headings: move headings,
+    let Snapshot { text, spans, syntax, headings, links, media, anchors, origins, verbatim, tables, .. } = move s
+    let metadata = ReaderMetadata { media: move media, spans: move spans, syntax: move syntax, headings: move headings,
         links: move links, anchors: move anchors, origins: move origins }
-    ReaderText { text: move text, verbatim: move verbatim, metadata: move metadata }
+    ReaderText { text: move text, verbatim: move verbatim, metadata: move metadata, tables: move tables }
 }
 
 fn ReaderMetadata.link_at(s: ReaderMetadata, byte: u64) -> Option<view str> { link_target(s.links.view_of(), byte) }
@@ -161,6 +169,18 @@ fn ReaderMetadata.anchor(s: ReaderMetadata, fragment: str) -> Option<u64> {
     .Some(at)
 }
 fn ReaderMetadata.aligned_row(s: ReaderMetadata, row: u64) -> u64 { aligned_passage(s.origins.view_of(), row) }
+
+fn ReaderMetadata.git_signs(s: ReaderMetadata, hunks: [marrow.git.Hunk], count: u64) -> Vec<Option<marrow.git.Sign>> {
+    let signs: Vec<Option<marrow.git.Sign>> = []
+    if hunks.len == 0 { return move signs }
+    for _ in 0..count { signs.push(.None) }
+    for row in s.origins {
+        if row.rendered < count && signs[row.rendered].is_none() {
+            signs[row.rendered] = marrow.git.sign_at(hunks, row.source)
+        }
+    }
+    move signs
+}
 
 pub fn Snapshot.row_at(s: Snapshot, space: Space, byte: u64) -> u64 {
     find_row(if space is .Source { s.source_starts.view_of() } else { s.rendered_starts.view_of() }, byte)

@@ -1,5 +1,61 @@
 namespace marrow.frontend
 
+fn pi_destination(stops: [PiStop], line: u64, kind: u8, backward: bool, count: u64) -> Option<u64> {
+    let remaining = count
+    for i in 0..stops.len {
+        let stop = stops[if backward { stops.len - 1 - i } else { i }]
+        if stop.kind != kind || (backward && stop.offset >= line) || (!backward && stop.offset <= line) { continue }
+        if remaining <= 1 { return .Some(stop.offset) }
+        remaining -= 1
+    }
+    .None
+}
+
+fn Session.pi_jump(mut s: Session, prefix: u8, key: u8, count: u64, now: u64) {
+    if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now); return }
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let text = buffer.editor().source()
+    let line = text.line_start(text.line_of(buffer.editor().cursor())) ?? 0
+    let backward = prefix == '['
+    s.hit(.Pi, marrow.usage.append(prefix.to_u64(), key), 'n')
+    if pi_destination(s.pi.stops.view_of(), line, key, backward, count) is .Some(at) {
+        s.pi.follow_tail = false
+        let _ = s.buffers.jump_to(s.active.id, at)
+        s.finish_viewport_motion()
+    } else {
+        let direction = if backward { "previous" } else { "next" }
+        let label = match key { 'p' => "prompt", 'a' => "reply", 't' => "tool output", _ => "error" }
+        s.notify("No $direction Pi $label", now)
+    }
+}
+
+fn Session.pi_tool_key(mut s: Session, code: u32, kind: u8, now: u64) -> bool {
+    let at = s.document_cursor()
+    for entry in s.pi.entries {
+        if entry.kind != 't' || at < entry.offset || at >= entry.end { continue }
+        if kind != terminal.KEY_PRESS { return true }
+        if code == 'K' {
+            let output = if entry.output.is_empty() { "No text output" } else { entry.output.clone() }
+            s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Tool(move output) })
+            s.hit(.Pi, marrow.usage.chord("K"), 'n')
+            return true
+        }
+        let key = entry.tool.clone()
+        let offset = entry.offset
+        if s.pi.expanded.contains(key) { s.pi.expanded.retain(|id| id != key) }
+        else { s.pi.expanded.push(move key) }
+        let .Some(raw) = s.pi.painted else { s.notify("Transcript changed", now); return true }
+        let view = project_pi(raw, s.pi.thinking, s.pi.expanded)
+        s.pi.follow_tail = false
+        s.pi_transcript(move view, false)
+        let _ = s.buffers.jump_to(s.active.id, offset)
+        s.finish_viewport_motion()
+        s.hit(.Pi, marrow.usage.ENTER.to_u64(), 'n')
+        return true
+    }
+    false
+}
+
 fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, code: u32, mods: u8, kind: u8,
     mode: marrow.editing.Mode, pending: str, now: u64) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
@@ -8,16 +64,34 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
         if kind == terminal.KEY_PRESS {
             let chord = std.mem.replace(mut s.pi.chord, .Idle)
             if chord is .Visual {
-                if mode is .Visual(_) && no_modifier(mods) && code == 'a' { s.pi_annotate(roam, now) }
+                if mode is .Visual(_) && no_modifier(mods) && code == 'a' { s.hit_document(marrow.usage.chord("  a")); s.pi_annotate(roam, now) }
                 return true
             }
             if mode != .Normal { return true }
+            if no_modifier(mods) && code is 'p' | 'i' | 'a' | 'c' | 's' | 'g' | 'b' | 'B' | 'n' | 'r' | 'u' | 'z' | 'f' | 't' | 'T' | 'm' | 'M' | 'h' | 'H' | 'C' | 'N' | '/' | 'o' | 'v' {
+                s.hit_document(marrow.usage.append(marrow.usage.chord("  "), code.to_u8()))
+            }
             if no_modifier(mods) && code == 'p' { s.pi_open(mut t, mut roam, "", now) }
+            else if no_modifier(mods) && code == 'v' { s.request_image(t.launch_dir, "", now) }
+            else if no_modifier(mods) && code == 'o' {
+                if s.pi.tab is .Some(pi) && pi.prompt == s.active.id { s.begin_document_command("piattach ") }
+                else { s.notify("Focus the Pi draft first", now) }
+            }
             else if no_modifier(mods) && code == 'i' { s.pi_focus(mut t, true, now) }
             else if no_modifier(mods) && code == 'a' { s.pi_fence(); s.pi_abort(mut roam, now) }
             else if no_modifier(mods) && code == 'c' { s.pi_close(mut t, mut roam, false, now) }
             else if no_modifier(mods) && code == 's' { s.pi_sessions(t, now) }
             else if no_modifier(mods) && code == 'g' { s.pi_agents(roam, now) }
+            else if no_modifier(mods) && code is 'f' | 't' { s.pi_find(code == 't', now) }
+            else if no_modifier(mods) && code == 'T' { s.pi_thinking(now) }
+            else if no_modifier(mods) && code == 'B' { s.pi_history(mut t, "", now) }
+            else if no_modifier(mods) && code == '/' { s.pi_commands(mut roam, now) }
+            else if no_modifier(mods) && code == 'm' { s.pi_configure(mut roam, .Models, now) }
+            else if no_modifier(mods) && code == 'M' { s.pi_configure(mut roam, .CycleModel, now) }
+            else if no_modifier(mods) && code == 'h' { s.pi_configure(mut roam, .Thinking, now) }
+            else if no_modifier(mods) && code == 'H' { s.pi_configure(mut roam, .CycleThinking, now) }
+            else if no_modifier(mods) && code == 'C' { s.pi_configure(mut roam, .Compact(""), now) }
+            else if no_modifier(mods) && code == 'N' { s.begin_document_command("piname ") }
             else if no_modifier(mods) && code == 'b' { s.pi_main(mut t, mut roam, now) }
             else if no_modifier(mods) && code == 'n' { s.pi_new(mut t, mut roam, now) }
             else if no_modifier(mods) && code == 'r' { s.start_review_pin(t, mut roam, false, now) }
@@ -41,24 +115,38 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
     let .Some(pi) = s.pi.tab else { return false }
     if !s.pi_tab() { return false }
     let composing = s.active.id == pi.prompt
+    if s.active.id == pi.reader && mode == .Normal && pending.is_empty() && no_modifier(mods) &&
+        (code == 'K' || code == terminal.KEY_ENTER) && s.pi_tool_key(code, kind, now) { return true }
     if composing && mode == .Normal && pending.is_empty() && no_modifier(mods) && code == 'K' {
-        if kind == terminal.KEY_PRESS { s.open_quote(roam, now) }
+        if kind == terminal.KEY_PRESS { s.hit(.Pi, marrow.usage.chord("K"), 'n'); s.open_quote(roam, now) }
         return true
     }
     let queue = s.pi_queue_focused()
+    if composing && mode == .Insert && no_modifier(mods) && s.completion_owner(false) {
+        if code == '/' && kind == terminal.KEY_PRESS && s.document_cursor() == 0 && !s.pi.discovered &&
+            s.pi.epoch is .Some(epoch) && (try roam.discover(epoch)) is .Ok(_) {
+            s.pi.discovered = true
+            s.pi.poll_at = now
+        }
+        if code == terminal.KEY_TAB && s.completion.menu is .Some(menu) && menu.slash.is_some() && menu.drawn {
+            if kind == terminal.KEY_PRESS { s.pi_accept_command(mut t, mut roam, now) }
+            return true
+        }
+    }
     if queue && mode is .Normal && pending.is_empty() &&
         (cancel_key(code, mods) || (no_modifier(mods) && code == 'q')) && !s.pi.attaching() {
-        if kind == terminal.KEY_PRESS { s.pi_queue_return() }
+        if kind == terminal.KEY_PRESS { s.hit_key(.Pi, code, mods, 0, 'n'); s.pi_queue_return() }
         return true
     }
-    if mods == terminal.MOD_CTRL && (code == 'y' || code == 'g') {
+    if mods == terminal.MOD_CTRL && (code == 'y' || code == 'g' || code == terminal.KEY_ENTER) {
         if kind == terminal.KEY_PRESS && composing {
-            s.pi_send(mut roam, if code == 'g' { .Steer } else { .Send }, now)
+            s.hit_key(.Pi, code, mods, 0, mode.usage_mode())
+            s.pi_send(mut t, mut roam, if code == 'g' { .Steer } else { .Send }, now)
         }
         return true
     }
     if composing && mods == terminal.MOD_CTRL && code == 'c' {
-        if kind == terminal.KEY_PRESS { s.document_input(.Cancel, now); s.pi_focus(mut t, false, now) }
+        if kind == terminal.KEY_PRESS { s.hit_key(.Pi, code, mods, 0, mode.usage_mode()); s.document_input(.Cancel, now, .None, .None, .None, false); s.pi_focus(mut t, false, now) }
         return true
     }
     if cancel_key(code, mods) && s.pi.attaching() && mode is .Normal {
@@ -76,8 +164,9 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
     if mode == .Normal && pending.is_empty() && no_modifier(mods) && code == terminal.KEY_ENTER {
         if kind == terminal.KEY_PRESS {
             if !queue {
+                s.hit(.Pi, marrow.usage.ENTER.to_u64(), 'n')
                 if !composing { s.pi_focus(mut t, true, now) }
-                if s.active.id == pi.prompt { s.document_input(.Text("i"), now) }
+                if s.active.id == pi.prompt { s.document_input(.Text("i"), now, .None, .None, .None, false) }
             }
         }
         return true
@@ -85,18 +174,35 @@ fn Session.pi_key(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clien
     false
 }
 
-fn Session.pi_ex(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, name: str, arg: str, now: u64)
+fn Session.pi_ex(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, draft: str, name: str, arg: str, now: u64,
+    source: ExSource)
     needs { std.sys.Fs, std.sys.Process }
 {
-    if name == "files" && arg.is_empty() { s.pi_file_picker(.Git, t.launch_dir, roam, now) }
+    let coach = source.coached()
+    let interactive = source.audited()
+    if name == "files" && arg.is_empty() {
+        s.hit_ex(name, interactive)
+        s.pi_file_picker(.Git, t.launch_dir, roam, now)
+        if coach && s.picker.active() { s.coach_quiet(.Some(.Files), now) }
+    }
     else if arg.is_empty() && (name is "q" | "quit" | "q!" | "quit!" | "clo" | "close" | "close!" | "tabclose") {
+        s.hit_ex(name, interactive)
         if s.pi_queue_focused() && name != "tabclose" { s.pi_queue_return() }
         else { s.pi_close(mut t, mut roam, name is "q!" | "quit!", now) }
     } else if move marrow.windows.parse_command(draft) is .Some(cmd) && cmd is .Quit { all: true, .. } | .NewTab(_) {
+        s.hit_ex(name, interactive)
         s.window_command(cmd, document_body(t), now)
-    } else if arg.is_empty() && name is "noh" | "nohlsearch" { s.search.view_state.hide() }
-    else if arg.is_empty() && line_address(name) is .Some(line) { s.address_jump(line) }
-    else if arg.is_empty() && name == "copy" { s.clipboard_command(draft, now) }
-    else if name is "w" | "write" | "wq" { s.notify("Pi buffers stay in memory; use Ctrl-s for the draft", now) }
+    } else if arg.is_empty() && name is "noh" | "nohlsearch" {
+        s.hit_ex(name, interactive)
+        s.ex_clear_search(now, coach && !s.pi_queue_focused() && !s.pi.attaching())
+    }
+    else if arg.is_empty() && line_address(name) is .Some(line) { s.hit_ex("#address", interactive); s.address_jump(line) }
+    else if arg.is_empty() && name == "copy" { s.hit_ex(name, interactive); s.clipboard_command(draft, now) }
+    else if arg.is_empty() && name is "w" | "write" | "wq" && s.pi.tab is .Some(pi) && pi.prompt == s.active.id {
+        s.hit_ex(name, interactive)
+        if name == "wq" { s.pi_focus(mut t, false, now) }
+        s.notify("Pi draft kept in memory (not sent)", now)
+    }
+    else if name is "w" | "write" | "wq" || save_quit_alias(name) { s.notify("Pi buffers stay in memory; use Ctrl-s for the draft", now) }
     else if !name.is_empty() { s.notify("Pi tab: use gt for file editing or :piclose to detach", now) }
 }

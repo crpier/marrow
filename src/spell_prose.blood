@@ -1,0 +1,195 @@
+namespace marrow.spell
+
+const MAX_SOURCE: u64 = 256 * 1024
+const MAX_WORD: u64 = 128
+
+@derive(Copy, Eq)
+enum Prose { Plain, Markdown, Commit }
+
+fn prose_path(path: str) -> Prose {
+    let name = std.path.file_name_view(path) ?? ""
+    if name is "COMMIT_EDITMSG" | "MERGE_MSG" | "TAG_EDITMSG" | "NOTES_EDITMSG" | "EDIT_DESCRIPTION" { return .Commit }
+    let ext = std.path.extension_view(path) ?? ""
+    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") { .Markdown } else { .Plain }
+}
+
+priv fn combining(c: std.text.Char) -> bool { c >= 0x300 && c <= 0x36f }
+priv fn apostrophe(c: std.text.Char) -> bool { c is 0x27 | 0x2019 }
+
+fn valid_word(word: str) -> bool {
+    if word.is_empty() || word.len() > MAX_WORD || terminal.has_term_hazard(word) { return false }
+    let letters = 0u64
+    let trailing_quote = true
+    for c in word.chars() {
+        if std.text.is_alphabetic(c) { letters += 1; trailing_quote = false }
+        else if letters == 0 || trailing_quote || !(combining(c) || apostrophe(c)) { return false }
+        else { trailing_quote = apostrophe(c) }
+    }
+    letters >= 2 && !trailing_quote
+}
+
+fn normalized(word: str) -> str { word.replace("’", "'") }
+
+priv fn word_character(c: std.text.Char) -> bool {
+    std.text.is_alphanumeric(c) || c == '_' || apostrophe(c) || combining(c)
+}
+
+priv fn plain_spans(text: str, base: u64, mut out: Vec<marrow.search.Span>) {
+    let pos = 0u64
+    while pos < text.len() {
+        let c = std.text.decode_char(text, pos)
+        if std.text.is_whitespace(c.c) { pos += c.len; continue }
+        let end = pos + c.len
+        while end < text.len() {
+            let next = std.text.decode_char(text, end)
+            if std.text.is_whitespace(next.c) { break }
+            end += next.len
+        }
+        let chunk = text[pos..end]
+        if !chunk.contains("://") && !chunk.contains("@") && !chunk.contains("www.") {
+            while pos < end {
+                let c = std.text.decode_char(text, pos)
+                let begin = pos
+                pos += c.len
+                if !std.text.is_alphanumeric(c.c) && c.c != '_' { continue }
+                let stop = pos
+                while pos < end {
+                    let next = std.text.decode_char(text, pos)
+                    if !word_character(next.c) { break }
+                    pos += next.len
+                    if !apostrophe(next.c) { stop = pos }
+                }
+                if valid_word(text[begin..stop]) {
+                    out.push(marrow.search.Span { start: base + begin, end: base + stop })
+                }
+            }
+        }
+        pos = end
+    }
+}
+
+// The block parser supplies exact source ranges, including nested quotes/list
+// items, and excludes code blocks, HTML blocks and reference definitions. The
+// inline API emits decoded text without source offsets, so scan just these
+// raw ranges instead of guessing where rendered text came from.
+fn spans(text: str, kind: Prose) -> Vec<marrow.search.Span> {
+    let out: Vec<marrow.search.Span> = []
+    if text.len() > MAX_SOURCE { return move out }
+    match kind {
+        .Plain => plain_spans(text, 0, mut out),
+        .Commit => {
+            let base = 0u64
+            for line in text.split("\n") {
+                if line.starts_with("diff --git ") || (line.starts_with("#") && line.contains("------------------------ >8 ------------------------")) { break }
+                if !line.starts_with("#") { plain_spans(line, base, mut out) }
+                base += line.len() + 1
+            }
+        },
+        .Markdown => {
+            let meta = front_matter_end(text)
+            md.parse_events(text, .Gfm) { batch, mut _parser =>
+                for block in batch.events {
+                    let body: md.Span = match block {
+                        .Para { text: part, .. } | .Heading { text: part, .. } | .Table { text: part, .. } => part,
+                        _ => continue,
+                    }
+                    let source = batch.source_span(body)
+                    let start = std.num.max(meta, source.start)
+                    if start < source.end && source.end <= text.len() {
+                        inline_spans(text[start..source.end], start, mut out)
+                    }
+                }
+            }
+        },
+    }
+    move out
+}
+
+priv fn front_matter_end(text: str) -> u64 {
+    let pos = 0u64
+    let marker = ""
+    for line in text.split("\n") {
+        let row = if line.ends_with("\r") { line[0..line.len() - 1] } else { line }
+        if pos == 0 {
+            if row != "---" && row != "+++" { return 0 }
+            marker = row.clone()
+        } else if row == marker || (marker == "---" && row == "...") { return pos + line.len() + 1 }
+        pos += line.len() + 1
+    }
+    0
+}
+
+priv fn after_bytes(text: str, from: u64, needle: str) -> u64 {
+    if std.text.find_sub_in(text, from, text.len(), needle) is .Some(at) { at + needle.len() } else { text.len() }
+}
+
+priv fn code_end(text: str, start: u64, width: u64, mut budget: u64) -> Option<u64> {
+    let i = start
+    while i < text.len() && budget > 0 {
+        budget -= 1
+        if text.byte(i) != '`' { i += 1; continue }
+        let at = i
+        i += 1
+        while i < text.len() && text.byte(i) == '`' { i += 1; budget = budget.saturating_sub(1) }
+        if i - at == width { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tag_end(text: str, from: u64) -> u64 {
+    let quote = 0u8
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b is '"' | '\'' { quote = b }
+        else if b == '>' { return i + 1 }
+    }
+    text.len()
+}
+
+priv fn link_end(text: str, i: u64, opener: u8) -> u64 {
+    let end = i
+    let depth = 1u64
+    let closer: u8 = if opener == '(' { ')' } else { ']' }
+    let quote = 0u8
+    while end < text.len() {
+        let b = text.byte(end)
+        end += 1
+        if b == '\\' && end < text.len() { end += 1 }
+        else if quote != 0 { if b == quote { quote = 0 } }
+        else if opener == '(' && (b is '"' | '\'') && end >= 2 && std.text.is_ascii_space(text.byte(end - 2)) { quote = b }
+        else if b == opener { depth += 1 }
+        else if b == closer { depth -= 1; if depth == 0 { break } }
+    }
+    end
+}
+
+priv fn inline_spans(text: str, base: u64, mut out: Vec<marrow.search.Span>) {
+    let begin = 0u64
+    let i = 0u64
+    let budget = text.len() * 2
+    while i < text.len() {
+        let start = i
+        let b = text.byte(i)
+        i += 1
+        if b == '`' {
+            while i < text.len() && text.byte(i) == '`' { i += 1 }
+            // If code delimiters are unmatched or ambiguous, do not send the
+            // remainder as guessed prose. Bound repeated closing probes.
+            i = code_end(text, i, i - start, mut budget) ?? text.len()
+        } else if b == '<' && i < text.len() && (std.text.is_ascii_alpha(text.byte(i)) || text.byte(i) is '/' | '!' | '?') {
+            i = if text[start..].starts_with("<!--") { after_bytes(text, start + 4, "-->") } else { tag_end(text, i) }
+        } else if b == ']' && i < text.len() && (text.byte(i) is '(' | '[') {
+            i = link_end(text, i + 1, text.byte(i))
+        } else if b == '&' {
+            while i < text.len() && i - start <= 32 && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == '#') { i += 1 }
+            if i == start + 1 || i == text.len() || text.byte(i) != ';' { continue }
+            i += 1
+        } else if b == '\\' && i < text.len() && text.byte(i) >= 33 && text.byte(i) <= 126 && !std.text.is_ascii_alnum(text.byte(i)) {
+            i += 1
+        } else { continue }
+        plain_spans(text[begin..start], base + begin, mut out)
+        begin = i
+    }
+    plain_spans(text[begin..], base + begin, mut out)
+}

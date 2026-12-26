@@ -1,0 +1,239 @@
+namespace marrow.frontend
+
+@derive(Copy, Eq)
+struct DocumentCommandTarget {
+    tab: marrow.windows.TabId,
+    pane: marrow.layout.PaneId,
+    id: marrow.buffers.Id,
+    revision: u64,
+    cursor: u64,
+    visual: Option<marrow.editing.Selection> = .None,
+}
+
+struct SubstituteInput {
+    target: Option<DocumentCommandTarget> = .None,
+    viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
+    serial: u64 = 0,
+    busy: bool = false,
+    snapshot: Option<str> = .None,
+    draft: Option<SubstituteDraft> = .None,
+    cell: Option<marrow.view.ScreenCaret> = .None,
+}
+
+struct SubstituteDraft {
+    text: str,
+    due: u64,
+    submitting: bool = false,
+    feedback: str = "",
+    ready: Option<CheckedSubstitute> = .None,
+}
+
+struct CheckedSubstitute {
+    plan: marrow.search.SubstitutePlan,
+    projection: Option<InlineSubstitute>,
+}
+
+struct InlineSubstitute {
+    text: marrow.text_store.Text,
+    highlights: Vec<marrow.search.Span>,
+}
+
+struct SubstituteWork {
+    serial: u64,
+    target: DocumentCommandTarget,
+    draft: str,
+    preview: bool,
+    snapshot: str,
+    repeat: marrow.search.RepeatSearch,
+}
+
+struct SubstituteReply {
+    serial: u64,
+    target: DocumentCommandTarget,
+    snapshot: str,
+    checked: Result<CheckedSubstitute, marrow.search.SearchError>,
+}
+
+fn SubstituteWork.run(move job: SubstituteWork, generation: std.sync.Atomic<u64>) -> SubstituteReply {
+    let ticket = job.serial
+    let checked = try job.check({ => generation.load(.Acquire) != ticket })
+    let SubstituteWork { serial, target, snapshot, .. } = move job
+    SubstituteReply { serial, target, snapshot: move snapshot, checked: move checked }
+}
+
+fn SubstituteWork.check(job: SubstituteWork, canceled: () -> bool) -> CheckedSubstitute fails { marrow.search.SearchError } {
+    let target = job.target
+    let plan = marrow.search.scan_substitute(job.snapshot, target.revision, job.draft, target.cursor,
+        target.visual.map({ move selection => selection.anchor }), job.repeat, canceled)?
+    let projection: Option<InlineSubstitute> = if job.preview && plan.has_changes() {
+        if canceled() { fail marrow.search.SearchError { message: "Substitute scan superseded" } }
+        let projected = plan.project(job.snapshot, target.revision)?
+        // Build the indexed, read-only rendering source off the input thread.
+        // The planner bounds the expanded text, and frames borrow these pieces.
+        .Some(InlineSubstitute { text: marrow.text_store.Text.new(move projected.text), highlights: move projected.highlights })
+    } else { .None }
+    CheckedSubstitute { plan: move plan, projection: move projection }
+}
+
+fn Session.substitute_document(s: Session) -> bool {
+    !s.pi_tab() && !s.workspace.quickfix().focused && !s.diff_list_focused() &&
+        s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && document_has_viewport(buffer)
+}
+
+fn Session.substitute_owner(s: Session, t: TerminalUi) -> bool {
+    s.command.is_some() && s.completion.focused && t.jobs.focused().is_none() && t.confirm.is_none() &&
+        !s.picker.active() && !s.picker.keymaps_active() && s.picker.help_prefix.is_none() &&
+        !s.git.writing && !s.diff.pending && s.refactor.phase.is_none() && s.navigation.list.is_none() &&
+        s.lsp.inspection.is_none() && s.git.preview.is_none() && s.review.is_none() && s.search.prompt.is_none() &&
+        s.substitute_document()
+}
+
+fn Session.document_command_target(s: Session) -> Option<DocumentCommandTarget> {
+    if !s.substitute_document() { return .None }
+    let buffer = s.buffers.get(s.active.id)?
+    let editor = buffer.editor()
+    .Some(DocumentCommandTarget { tab: s.workspace.active_tab(), pane: s.active.pane, id: s.active.id,
+        revision: buffer.revision(), cursor: editor.cursor(), visual: editor.selection() })
+}
+
+fn Session.set_substitute_target(mut s: Session) {
+    s.substitute.target = s.document_command_target()
+    s.substitute.viewport = s.active.viewport
+}
+
+fn Session.valid_document_command_target(s: Session, target: DocumentCommandTarget) -> bool {
+    if s.workspace.active_tab() != target.tab || s.active.pane != target.pane || s.active.id != target.id ||
+        !s.substitute_document() { return false }
+    let .Some(buffer) = s.buffers.get(target.id) else { return false }
+    let editor = buffer.editor()
+    if buffer.revision() != target.revision || editor.cursor() != target.cursor || !editor.pending().is_empty() { return false }
+    if target.visual.is_some() {
+        return editor.mode() is .Visual(_) && editor.selection() == target.visual
+    }
+    editor.mode() is .Normal
+}
+
+fn SubstituteInput.clear_draft(mut sub: SubstituteInput) {
+    sub.serial += 1
+    sub.draft = .None
+    sub.cell = .None
+}
+
+fn SubstituteInput.close(mut sub: SubstituteInput) {
+    sub.clear_draft()
+    sub.snapshot = .None
+    sub.target = .None
+}
+
+fn Session.queue_substitute(mut s: Session, p: marrow.prompt.Prompt, now: u64) {
+    if s.substitute.target.is_none() { return }
+    let draft = p.text()
+    s.substitute.clear_draft()
+    if marrow.search.is_substitute(draft) {
+        s.substitute.draft = .Some(SubstituteDraft { text: move draft, due: std.num.max(1, now + SEARCH_DEBOUNCE_NS) })
+    }
+}
+
+fn Session.validate_substitute_input(mut s: Session, t: TerminalUi) -> bool {
+    let .Some(target) = s.substitute.target else { return false }
+    if s.substitute.draft.is_none() { return false }
+    if !s.substitute_owner(t) {
+        s.substitute.clear_draft()
+        return true
+    }
+    if s.valid_document_command_target(target) { return false }
+    let .Some(draft) = move s.substitute.draft.take() else { return false }
+    if draft.feedback == "Substitute canceled: document changed" {
+        s.substitute.draft = .Some(move draft)
+        return false
+    }
+    s.substitute.clear_draft()
+    s.substitute.snapshot = .None
+    s.substitute.draft = .Some(SubstituteDraft { text: move draft.text, due: 0, feedback: "Substitute canceled: document changed" })
+    true
+}
+
+fn Session.take_substitute_work(mut s: Session) -> Option<SubstituteWork> {
+    let target = s.substitute.target?
+    let .Some(draft) = move s.substitute.draft.take() else { return .None }
+    draft.due = 0
+    let .Some(buffer) = s.buffers.get(target.id) else { return .None }
+    if buffer.editor().source().len() > marrow.search.MAX_DOCUMENT_BYTES {
+        draft.feedback = "Substitute limited to 16 MiB documents"
+        draft.submitting = false
+        s.substitute.draft = .Some(move draft)
+        return .None
+    }
+    // Like local search, one flattening travels through the mailbox and
+    // returns even when superseded. No scan or export per typed key.
+    let snapshot = if move s.substitute.snapshot.take() is .Some(saved) { move saved } else { buffer.editor().text() }
+    let job = SubstituteWork { serial: s.substitute.serial, target, draft: draft.text.clone(),
+        preview: !draft.submitting, snapshot: move snapshot, repeat: s.search.repeat_state.clone() }
+    s.substitute.draft = .Some(move draft)
+    .Some(move job)
+}
+
+fn Session.install_substitute(mut s: Session, move reply: SubstituteReply) -> bool {
+    let SubstituteReply { serial, target, snapshot, checked } = move reply
+    if s.substitute.target != .Some(target) || !s.valid_document_command_target(target) { return false }
+    s.substitute.snapshot = .Some(move snapshot)
+    if serial != s.substitute.serial { return false }
+    let .Some(draft) = move s.substitute.draft.take() else { return false }
+    match move checked {
+        .Ok(ready) => draft.ready = .Some(move ready),
+        .Err(error) => { draft.feedback = move error.message; draft.submitting = false },
+    }
+    s.substitute.draft = .Some(move draft)
+    true
+}
+
+fn Session.substitute_pending(s: Session) -> bool {
+    s.substitute.draft is .Some(draft) && draft.submitting
+}
+
+fn Session.substitute_ready(s: Session) -> bool {
+    s.substitute.draft is .Some(draft) && draft.submitting && draft.ready.is_some()
+}
+
+fn Session.request_substitute(mut s: Session, draft: str, now: u64) {
+    if !(s.substitute.draft is .Some(pending) && pending.text == draft) {
+        s.substitute.clear_draft()
+        s.substitute.draft = .Some(SubstituteDraft { text: draft.clone(), due: std.num.max(1, now) })
+    }
+    let .Some(pending) = move s.substitute.draft.take() else { return }
+    if pending.feedback.is_empty() {
+        pending.submitting = true
+        if pending.due != 0 { pending.due = std.num.max(1, now) }
+    }
+    s.substitute.draft = .Some(move pending)
+}
+
+// A checked result is not approval. Only the live prompt's matching Enter is
+// carried across the worker boundary, and only after the terminal input drains.
+fn Session.finish_substitute(mut s: Session, t: TerminalUi, now: u64) -> bool {
+    if !s.substitute_ready() { return false }
+    let .Some(target) = s.substitute.target else { return false }
+    if !s.substitute_owner(t) || !s.valid_document_command_target(target) { return false }
+    let .Some(p) = s.command else { return false }
+    let .Some(draft) = move s.substitute.draft.take() else { return false }
+    if !p.ready() || p.text() != draft.text { return true }
+    let .Some(checked) = move draft.ready else { return true }
+    let origin = SearchOrigin { pane: target.pane, id: target.id, revision: target.revision, cursor: target.cursor,
+        viewport: s.substitute.viewport }
+    s.close_command()
+    if s.commit_substitute(origin, move checked.plan, target.visual.is_some(), now) {
+        s.hit_ex("#substitute", true)
+        if target.visual.is_none() && s.review.is_none() { remember_command(mut s.commands, draft.text) }
+    }
+    s.consumed_suffix = .Some(terminal.KEY_ENTER)
+    true
+}
+
+fn Session.substitute_feedback(s: Session) -> str {
+    if s.command.is_none() { return "" }
+    if s.substitute.draft is .Some(draft) {
+        if draft.submitting { return "Checking substitute… Esc cancels" }
+        return draft.feedback.clone()
+    }
+    ""
+}

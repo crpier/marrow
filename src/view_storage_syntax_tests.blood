@@ -1,5 +1,22 @@
 namespace marrow.syntax
 
+test "first paint syntax never treats a visible prefix as the whole file" {
+    let text = "/* open\r\nmiddle\r\n*/\r\n// TODO: later\nfn main() {}"
+    let edit = marrow.editing.Editor.new(text.clone())
+    let cache = StorageSyntax {}
+    cache.refresh(edit, .Rust, .Some(2))
+    assert cache.partial && !cache.spans().is_empty()
+    assert cache.todo_target(edit.text_revision(), 0, false, 1).is_none()
+    cache.refresh(edit, .Rust)
+    assert !cache.partial && exact_storage_color(cache, edit)
+    assert cache.todo_target(edit.text_revision(), 0, false, 1).is_some()
+    let next = StorageSyntax {}
+    next.refresh(edit, .Rust, .Some(1))
+    assert edit.replace_range(0, 2, "//", 0)
+    next.refresh(edit, .Rust)
+    assert exact_storage_color(next, edit)
+}
+
 fn exact_storage_color(cache: StorageSyntax, editor: marrow.editing.Editor) -> bool {
     let want = highlight(.Rust, editor.text())
     let got = cache.spans()
@@ -25,4 +42,37 @@ test "range syntax: exact deltas preserve a converged suffix and missed batches 
     assert edit.handle(.Text("i")) && edit.handle(.Text("_")) && edit.handle(.Enter) && edit.handle(.Escape)
     cache.refresh(edit, .Rust)
     assert exact_storage_color(cache, edit)
+}
+
+test "range syntax rebuild joins split lines and preserves Lua long comments across pieces" {
+    let text = "${std.text.repeat("local x = 1\r\n\n", 3400)}--[=[${std.text.repeat("é", 20000)} TODO\r\n]=]\nreturn x"
+    let edit = marrow.editing.Editor.new(text.clone())
+    let cache = StorageSyntax {}
+    cache.refresh(edit, .Lua)
+    let expected = highlight(.Lua, text)
+    assert cache.spans().len == expected.len()
+    for i in 0..expected.len() { assert cache.spans()[i] == expected[i] }
+}
+
+test "range syntax TODO targets count starts strictly and reject a stale revision" {
+    let edit = marrow.editing.Editor.new("\"TODO\"\r\n/* TODO FIXME */\r\n// BUG TODO_LATER éNOTE TODO世界\r\n")
+    let cache = StorageSyntax {}
+    cache.refresh(edit, .Rust)
+    let revision = edit.text_revision()
+    assert cache.todo_target(revision, 0, false, 1) == .Some(11u64)
+    assert cache.todo_target(revision, 11, false, 1) == .Some(16u64)
+    assert cache.todo_target(revision, 11, false, 2) == .Some(29u64)
+    assert cache.todo_target(revision, 11, false, 3).is_none()
+    assert cache.todo_target(revision, 11, true, 1).is_none()
+    assert cache.todo_target(revision, 12, true, 1) == .Some(11u64)
+    assert cache.todo_target(revision, 29, true, 2) == .Some(11u64)
+    assert edit.replace_range(0, 1, "// ", 0)
+    assert cache.todo_target(edit.text_revision(), 0, false, 1).is_none()
+    cache.refresh(edit, .Rust)
+    assert cache.todo_target(edit.text_revision(), 0, false, 1) == .Some(3u64)
+    assert edit.handle(.Text("u"))
+    cache.refresh(edit, .Rust)
+    assert cache.todo_target(edit.text_revision(), 0, false, 1) == .Some(11u64)
+    cache.refresh(edit, .Plain)
+    assert cache.todo_target(edit.text_revision(), 0, false, 1).is_none()
 }

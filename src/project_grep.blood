@@ -1,7 +1,7 @@
 namespace marrow.project;
 
 @derive(Copy, Eq)
-pub enum GrepPattern { Literal, Word, Regex, RegexWord }
+pub enum GrepPattern { Literal, Word, Regex, RegexWord, Todo }
 
 @derive(Copy, Eq)
 pub enum GrepCase { Sensitive, Insensitive, Smart }
@@ -13,6 +13,8 @@ pub struct Grep {
     pub casing: GrepCase = .Sensitive,
     pub disk_only: bool = false,
 }
+
+fn Grep.has_pattern(req: Grep) -> bool { req.pattern is .Todo || !req.query.is_empty() }
 
 /// The caller supplies immutable snapshots of dirty named buffers; capture the
 /// canonical absolute path used by the buffer store, not its display label.
@@ -34,14 +36,16 @@ const MAX_OVERLAY_BYTES: u64 = 32 * 1024 * 1024;
 /// coordinates zero based). Eligible dirty snapshots replace disk hits rather
 /// than appending to them. Empty query does not start a child.
 pub fn Grep.run(req: Grep, overlays: [Overlay]) -> Vec<Hit> needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    if req.query.is_empty() { return [] }
-    if req.query.len() > 4096 || req.query.contains("\0") || req.query.contains("\n") {
-        fail Error { message: "Project grep expects a single-line non-NUL pattern up to 4 KiB" }
+    if !req.has_pattern() { return [] }
+    if req.pattern != .Todo {
+        if req.query.len() > 4096 || req.query.contains("\0") || req.query.contains("\n") {
+            fail Error { message: "Project grep expects a single-line non-NUL pattern up to 4 KiB" }
+        }
+        if req.scope.checkout.is_none() && !req.scope.explicit { fail Error { message: "No Git worktree for project grep" } }
     }
-    if req.scope.checkout.is_none() && !req.scope.explicit { fail Error { message: "No Git worktree for project grep" } }
     let started = std.sys.Clock.now()
     let dir = std.path.OsPath.from_str(req.scope.directory)
-    let eligible = if !req.disk_only && overlays.len != 0 { eligible_paths(req.scope, overlays, started)? }
+    let eligible = if !req.disk_only && overlays.len != 0 { eligible_paths(req, overlays, started)? }
         else { Map.new<std.path.OsPath, u64>() }
     let cmd = grep_command(req, ".", started)?
     let disk = capture(cmd, MAX_COMMAND_BYTES)?
@@ -73,8 +77,9 @@ fn time_remaining(started: u64) -> u64 needs { std.sys.Clock } fails { Error } {
     COMMAND_NS - elapsed
 }
 
-fn eligible_paths(scope: Scope, overlays: [Overlay], started: u64) -> Map<std.path.OsPath, u64>
+fn eligible_paths(req: Grep, overlays: [Overlay], started: u64) -> Map<std.path.OsPath, u64>
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let scope = req.scope
     let dirty = Map.new<std.path.OsPath, u64>()
     let dir = std.path.OsPath.from_str(scope.directory)
     for i in 0..overlays.len {
@@ -83,7 +88,11 @@ fn eligible_paths(scope: Scope, overlays: [Overlay], started: u64) -> Map<std.pa
     let found = Map.new<std.path.OsPath, u64>()
     if dirty.len() == 0 { return move found }
     // Same ignore rules as the search, notably excluding missing and ignored files.
-    let cmd = command("rg", scope.directory, ["--no-config", "--files", "--null", "--", "."])
+    let args: Vec<str> = ["--no-config", "--files", "--null"]
+    req.path_flags(mut args)
+    args.push("--")
+    args.push(".")
+    let cmd = command("rg", scope.directory, move args)
     cmd.timeout_ns = time_remaining(started)?
     let result = capture(cmd, MAX_COMMAND_BYTES)?
     check_grep(result)?
@@ -106,14 +115,29 @@ fn eligible_paths(scope: Scope, overlays: [Overlay], started: u64) -> Map<std.pa
     move found
 }
 
+/// TODOs include hidden paths but never Git metadata. Apply the same rules
+/// to disk hits and the paths eligible for an unsaved-text substitution.
+priv fn Grep.path_flags(req: Grep, mut args: Vec<str>) {
+    if req.pattern is .Todo {
+        args.push("--hidden")
+        args.push("--no-require-git")
+        args.push("--glob=!.git")
+    }
+}
+
 fn grep_command(req: Grep, operand: str, started: u64) -> std.sys.Command needs { std.sys.Clock } fails { Error } {
     let args: Vec<str> = ["--no-config", "--color=never", "--no-heading", "--with-filename", "--null",
         "--line-number", "--column", "--sort=path", "--encoding=none", "--crlf"]
-    if req.pattern is .Literal || req.pattern is .Word { args.push("--fixed-strings") }
-    if req.pattern is .Word || req.pattern is .RegexWord { args.push("--word-regexp") }
+    req.path_flags(mut args)
+    if req.pattern is .Literal | .Word | .Todo { args.push("--fixed-strings") }
+    if req.pattern is .Word | .RegexWord | .Todo { args.push("--word-regexp") }
     args.push(match req.casing { .Sensitive => "--case-sensitive", .Insensitive => "--ignore-case", .Smart => "--smart-case" })
-    args.push("-e")
-    args.push(req.query.clone())
+    if req.pattern is .Todo {
+        for tag in marrow.syntax.TODO_TAGS { args.push("-e"); args.push(tag.clone()) }
+    } else {
+        args.push("-e")
+        args.push(req.query.clone())
+    }
     args.push("--")
     args.push(operand.clone())
     let cmd = command("rg", req.scope.directory, move args)

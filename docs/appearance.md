@@ -50,7 +50,9 @@ In code, tint display column 100 with the overlay background. Account for horizo
 
 ## Symbol occurrence highlights
 
-After a short pause in a focused Rust, Python, JS/JSX or TS/TSX window in Normal mode, tint just the identifier cells in the `Ctrl-n` / `Ctrl-p` occurrence cycle, including the caret's occurrence (it is a wraparound stop). Use `symbol_occurrence`, Macchiato `#494d64` from Neovim's `LspReferenceRead`; keep syntax foregrounds and the native caret. Search, selection, yank feedback and bracket matches take precedence. The tint stays put through occurrence jumps and clears on unrelated input or loss of editor focus. No gutter mark, extra row, or same-spelling fallback.
+**Current Blood scope:** Rust, JavaScript and JSX up to 8 KiB. Python and TypeScript/TSX remain targets. See [language tooling](../README.md#language-tooling) for prerequisites and limits.
+
+After a short pause in the focused window in Normal mode, tint just the identifier cells in the `Ctrl-n` / `Ctrl-p` occurrence cycle, including the caret's occurrence (it is a wraparound stop). Use `symbol_occurrence`, Macchiato `#494d64` from Neovim's `LspReferenceRead`; keep syntax foregrounds and the native caret. Search, selection, yank feedback and bracket matches take precedence. The tint stays put through occurrence jumps and clears on unrelated input or loss of editor focus. No gutter mark, extra row, or same-spelling fallback.
 
 ## Git hunks
 

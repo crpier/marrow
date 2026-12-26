@@ -1,0 +1,499 @@
+namespace marrow.frontend
+
+// An in-pane terminal replaces the pane's *display*, not its parked document. This
+// keeps the original visit (including its caret and dirty buffer) available on
+// hide or successful exit, without introducing fake editor text for a PTY.
+@derive(Copy, Eq)
+struct ProjectShellView {
+    pane: marrow.layout.PaneId,
+    document: marrow.buffers.Id,
+    job: marrow.terminals.TerminalId,
+}
+
+@derive(Eq)
+struct ProjectShellRoot { path: str, identity: marrow.explorer.Identity }
+struct ProjectShellJob {
+    id: marrow.terminals.TerminalId,
+    root: ProjectShellRoot,
+    // Hiding a view keeps tab membership. :bd or closing the tab releases
+    // it; :stop deliberately ends the job everywhere.
+    tabs: Vec<marrow.windows.TabId> = [],
+}
+
+struct ProjectShells {
+    views: Vec<ProjectShellView> = [],
+    alternates: Vec<ProjectShellView> = [],
+    jobs: Vec<ProjectShellJob> = [],
+    focused: Option<ProjectShellView> = .None,
+    prefix: u8 = 0,
+    serial: u64 = 0,
+    pending: Option<ProjectShellRequest> = .None,
+    resolve: Option<ProjectShellResolve> = .None,
+    ready: Option<ProjectShellResolved> = .None,
+    spawn: Option<ProjectShellSpawn> = .None,
+}
+
+struct ProjectShellRequest {
+    serial: u64,
+    tab: marrow.windows.TabId,
+    origin: marrow.picker_ui.Origin,
+    owner: TerminalOwner,
+    kind: marrow.terminals.Kind,
+    restart: Option<marrow.terminals.TerminalId> = .None,
+}
+
+struct ProjectShellResolve { serial: u64, facts: marrow.project.Facts, expected: Option<marrow.explorer.Identity> }
+struct ProjectShellResolved { serial: u64, result: Result<ProjectShellRoot, marrow.project.Error> }
+struct ProjectShellSpawn {
+    serial: u64, root: ProjectShellRoot, config: marrow.config.Config, launch: str, size: vt.GridSize, kind: marrow.terminals.Kind,
+}
+struct ProjectShellSpawned { serial: u64, root: ProjectShellRoot, result: Result<marrow.shell.Session, marrow.project.Error> }
+enum ProjectShellTask { Spawn(ProjectShellSpawn), Stop(marrow.shell.Session) }
+
+fn ProjectShellTask.run(requests: std.sync.Channel<ProjectShellTask>, done: std.sync.Atomic<bool>) -> Option<ProjectShellSpawned>
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } {
+    defer done.store(true, .Release)
+    match move requests.try_recv() {
+        .Ok(.Spawn(job)) => .Some(ProjectShellSpawn.run(move job)),
+        .Ok(.Stop(session)) => { let _ = marrow.shell.Session.shutdown(move session); .None },
+        .Err(_) => .None,
+    }
+}
+
+fn ProjectShellTask.reap(move work: ProjectShellTask) needs { std.os.Libc, pty.PtySys } {
+    match move work {
+        .Spawn(_) => {},
+        .Stop(session) => { let _ = marrow.shell.Session.shutdown(move session) },
+    }
+}
+
+fn ProjectShellResolve.run(move work: ProjectShellResolve) -> ProjectShellResolved needs { std.sys.Fs, std.os.Libc } {
+    ProjectShellResolved { serial: work.serial, result: try project_shell_root(work.facts, work.expected) }
+}
+
+fn ProjectShellSpawn.run(move work: ProjectShellSpawn) -> ProjectShellSpawned
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } {
+    let result = try spawn_terminal(work.root, work.config, work.launch, work.size, work.kind)
+    ProjectShellSpawned { serial: work.serial, root: move work.root, result: move result }
+}
+
+fn ProjectShellSpawned.reap(move reply: ProjectShellSpawned) needs { std.os.Libc, pty.PtySys } {
+    let ProjectShellSpawned { result, .. } = move reply
+    match move result {
+        .Ok(session) => { let _ = marrow.shell.Session.shutdown(move session) },
+        .Err(_) => {},
+    }
+}
+
+fn ProjectShellRoot.pin(root: ProjectShellRoot) -> std.os.DirFd from {}
+    needs { std.os.Libc } fails { marrow.project.Error } {
+    try {
+        let dir = marrow.explorer.pin_root(root.path)?
+        errdefer std.os.DirFd.close_quiet(move dir)
+        if marrow.explorer.dir_identity(dir)? != root.identity { fail project_replaced() }
+        move dir
+    } catch { std.os.Errno { .. } => fail project_unavailable(), marrow.explorer.Error { .. } => fail project_unavailable(), _ => ? }
+}
+
+priv fn project_replaced() -> marrow.project.Error { marrow.project.Error { message: "Project directory was replaced" } }
+priv fn project_unavailable() -> marrow.project.Error { marrow.project.Error { message: "Project directory changed or is inaccessible" } }
+
+fn project_shell_root(facts: marrow.project.Facts, expected: Option<marrow.explorer.Identity>) -> ProjectShellRoot
+    needs { std.sys.Fs, std.os.Libc } fails { marrow.project.Error } {
+    try {
+        let path = facts.local_directory()?
+        let dir = marrow.explorer.pin_root(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let identity = marrow.explorer.dir_identity(dir)?
+        if expected is .Some(original) && identity != original { fail project_replaced() }
+        ProjectShellRoot { path: move path, identity }
+    } catch {
+        std.os.Errno { .. } => fail project_unavailable(),
+        marrow.explorer.Error { .. } => fail project_unavailable(),
+        _ => ?,
+    }
+}
+
+fn spawn_terminal(root: ProjectShellRoot, config: marrow.config.Config, launch: str, size: vt.GridSize,
+    kind: marrow.terminals.Kind) -> marrow.shell.Session
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } fails { marrow.project.Error } {
+    let program = if kind == .LazyGit {
+        trusted_path_tool("lazygit") ?? { fail marrow.project.Error { message: "Cannot launch LazyGit · :health lazygit · use gD for Git changes" } }
+    } else {
+        try { config.resolve_shell(launch)? } catch { e => fail marrow.project.Error { message: e.message() } }
+    }
+    let dir = root.pin()?
+    defer std.os.DirFd.close_quiet(move dir)
+    // Linux chdir follows the verified descriptor in the child before exec
+    // (the descriptor is CLOEXEC). Never fall back to another directory.
+    let cwd = if std.os.linux() { "/proc/self/fd/${dir.borrow().raw_fd()}" } else { root.path.clone() }
+    try { marrow.shell.Session.spawn(program, [], cwd, size)? }
+        catch { e => fail marrow.project.Error { message: "Cannot start ${kind.label()}: ${e.kind.message()}" } }
+}
+
+fn ProjectShells.view_for(p: ProjectShells, pane: marrow.layout.PaneId, document: marrow.buffers.Id) -> Option<ProjectShellView> {
+    for shown in p.views { if shown.pane == pane && shown.document == document { return .Some(shown) } }
+    .None
+}
+
+fn ProjectShells.hide(mut p: ProjectShells, pane: marrow.layout.PaneId, target: Option<marrow.buffers.Id> = .None) {
+    for i in 0..p.views.len() {
+        if p.views[i].pane == pane && p.views.try_remove(i) is .Some(view) {
+            p.alternates.retain(|v| v.pane != pane)
+            p.alternates.push(ProjectShellView { document: target ?? view.document, ..view })
+            break
+        }
+    }
+}
+
+fn ProjectShells.show(mut p: ProjectShells, v: ProjectShellView, w: marrow.windows.Workspace) {
+    for job in mut p.jobs {
+        if job.id != v.job { continue }
+        job.tabs.retain(|tab| w.tab_index(tab).is_some())
+        let tab = w.active_tab()
+        if !job.tabs.contains(tab) { job.tabs.push(tab) }
+        break
+    }
+    if p.view_for(v.pane, v.document) == .Some(v) { return }
+    // A shell entered from a document should return to that document,
+    // not to a hidden job from an earlier visit. A direct job-to-job
+    // switch, on the other hand, makes the outgoing job the alternate.
+    p.alternates.retain(|old| old.pane != v.pane)
+    p.hide(v.pane)
+    p.views.push(v)
+}
+
+// Return true only if another live tab still holds this job.
+fn ProjectShells.close_in_tab(mut p: ProjectShells, id: marrow.terminals.TerminalId, w: marrow.windows.Workspace) -> bool {
+    for job in mut p.jobs {
+        if job.id != id { continue }
+        let current = w.active_tab()
+        job.tabs.retain(|tab| tab != current && w.tab_index(tab).is_some())
+        if job.tabs.is_empty() { return false }
+        let panes = w.window_ids()
+        p.views.retain(|v| v.job != id || !panes.contains(v.pane))
+        p.alternates.retain(|v| v.job != id || !panes.contains(v.pane))
+        return true
+    }
+    false
+}
+
+fn ProjectShells.forget(mut p: ProjectShells, id: marrow.terminals.TerminalId) {
+    p.views.retain(|v| v.job != id)
+    p.alternates.retain(|v| v.job != id)
+    for at in 0..p.jobs.len() {
+        if p.jobs[at].id == id { let _ = p.jobs.try_remove(at); return }
+    }
+}
+
+fn ProjectShells.prune(mut p: ProjectShells, w: marrow.windows.Workspace, terms: marrow.terminals.Terminals) -> Vec<marrow.terminals.TerminalId> {
+    let i = p.views.len()
+    while i != 0 {
+        i -= 1
+        let v = p.views[i]
+        if !(w.window(v.pane) is .Some(win) && win.current.item == v.document) { p.hide(v.pane) }
+    }
+    // A further file switch supersedes the earlier terminal alternate.
+    p.alternates.retain(|v| w.window(v.pane) is .Some(win) && win.current.item == v.document)
+    let orphaned: Vec<marrow.terminals.TerminalId> = []
+    for job in mut p.jobs {
+        if terms.bottom() == .Some(job.id) { continue }
+        job.tabs.retain(|tab| w.tab_index(tab).is_some())
+        if job.tabs.is_empty() { orphaned.push(job.id) }
+    }
+    move orphaned
+}
+
+fn ProjectShells.tab_jobs(p: ProjectShells, tab: marrow.windows.TabId) -> Vec<marrow.terminals.TerminalId> {
+    [job.id for job in p.jobs if job.tabs.contains(tab)]
+}
+
+fn ProjectShells.tab_job_count(p: ProjectShells, tab: marrow.windows.TabId) -> u64 {
+    let count = 0u64
+    for job in p.jobs { if job.tabs.contains(tab) { count += 1 } }
+    count
+}
+
+fn ProjectShells.owns_job(p: ProjectShells, tab: marrow.windows.TabId, id: marrow.terminals.TerminalId) -> bool {
+    for job in p.jobs { if job.id == id { return job.tabs.contains(tab) } }
+    false
+}
+
+fn ProjectShells.has_job(p: ProjectShells, id: marrow.terminals.TerminalId) -> bool {
+    for job in p.jobs { if job.id == id { return !job.tabs.is_empty() } }
+    false
+}
+
+fn ProjectShells.alternate(p: ProjectShells, pane: marrow.layout.PaneId) -> Option<marrow.terminals.TerminalId> {
+    for v in p.alternates { if v.pane == pane { return .Some(v.job) } }
+    .None
+}
+
+fn ProjectShells.root_for(p: ProjectShells, id: marrow.terminals.TerminalId) -> Option<view ProjectShellRoot> from { p } {
+    for job in p.jobs { if job.id == id { return .Some(job.root) } }
+    .None
+}
+
+fn ProjectShells.reusable(p: ProjectShells, terms: marrow.terminals.Terminals, root: ProjectShellRoot) -> Option<marrow.terminals.TerminalId> {
+    let failed: Option<marrow.terminals.TerminalId> = .None
+    for job in p.jobs {
+        if job.root != root || terms.kind(job.id) != .Some(.ProjectShell) { continue }
+        match terms.state(job.id) {
+            .Some(.Running | .Draining) => return .Some(job.id),
+            .Some(.Failed(_)) => failed = .Some(job.id),
+            _ => {},
+        }
+    }
+    failed
+}
+
+fn TerminalUi.sync_project(mut t: TerminalUi, mut s: Session) {
+    if !t.projects.jobs.is_empty() { for id in t.projects.prune(s.workspace, t.jobs) { t.retire_job(id) } }
+    s.workspace.reserve_auxiliary_item_row(s.terminal_item_row(t.projects))
+    if t.projects.jobs.is_empty() && t.projects.focused.is_none() { return }
+    let focus = t.jobs.focused()
+    let bottom = focus.is_some() && focus == t.jobs.visible_bottom()
+    let next: Option<ProjectShellView> = if bottom || s.workspace.quickfix().focused { .None }
+        else { t.projects.view_for(s.active.pane, s.active.id) }
+    if next == t.projects.focused { return }
+    t.projects.focused = next
+    t.projects.prefix = 0
+    if next is .Some(v) { let _ = t.jobs.show(v.job) }
+    else if !bottom { let _ = t.jobs.focus(.None) }
+}
+
+fn Session.project_shell_views(s: Session, t: TerminalUi, body: marrow.layout.Area) -> Vec<ProjectShellView> {
+    let visible: Vec<ProjectShellView> = []
+    if t.projects.views.is_empty() { return move visible }
+    for pane in s.workspace.geometry(body).panes {
+        if s.workspace.window(pane.id) is .Some(win) && t.projects.view_for(pane.id, win.current.item) is .Some(v) {
+            visible.push(v)
+        }
+    }
+    move visible
+}
+
+fn Session.begin_project_shell(mut s: Session, mut t: TerminalUi, now: u64,
+    kind: marrow.terminals.Kind = .ProjectShell, restart: Option<marrow.terminals.TerminalId> = .None) {
+    if !s.completion.focused { return }
+    if kind != .BottomShell && (s.pi_tab() || s.staged_active() || s.active_diff().is_some()) {
+        s.recall_notice("Focus a document window to open a terminal", now)
+        return
+    }
+    let facts = s.project_facts(t.launch_dir)
+    let scoped = kind is .ProjectShell | .LazyGit
+    let expected: Option<marrow.explorer.Identity> = if restart is .Some(id) && t.projects.root_for(id) is .Some(root) {
+        facts.pin = root.path.clone()
+        .Some(root.identity)
+    } else if !scoped {
+        facts.pin = t.launch_dir.clone()
+        .None
+    } else if t.projects.focused is .Some(v) && (t.jobs.kind(v.job) is .Some(.ProjectShell | .LazyGit)) &&
+        t.projects.root_for(v.job) is .Some(root) {
+        facts.pin = root.path.clone()
+        .Some(root.identity)
+    } else if !facts.pin.is_empty() { s.picker.pin_identity }
+        else if s.project_explorer() is .Some(i) { .Some(s.explorer.trees[i].root.identity) }
+        else { .None }
+    // The shell cannot receive queued keys from the request's input burst.
+    s.completion.menu = .None
+    s.cancel_path_queue()
+    s.buffers.cancel_call(s.active.id)
+    if s.buffers.get(s.active.id) is .Some(buffer) && buffer.editor().recording_macro().is_some() {
+        let _ = s.buffers.jump_to(s.active.id, buffer.editor().cursor())
+    }
+    s.navigation.jumps.end_run(s.active.pane)
+    t.projects.serial += 1
+    let serial = t.projects.serial
+    t.projects.pending = .Some(ProjectShellRequest { serial, tab: s.workspace.active_tab(),
+        origin: s.picker_origin(), owner: t.owner(), kind, restart })
+    t.projects.resolve = .Some(ProjectShellResolve { serial, facts: move facts, expected })
+    s.recall_notice(terminal_opening(kind), now)
+}
+
+fn Session.cancel_project_shell(mut s: Session, mut t: TerminalUi, now: u64) {
+    let .Some(wanted) = move t.projects.pending.take() else { return }
+    t.projects.resolve = .None
+    t.projects.ready = .None
+    t.projects.spawn = .None
+    s.navigation.fence = true
+    s.recall_notice(if wanted.kind == .ProjectShell { "Project shell canceled" } else { "Terminal launch canceled" }, now)
+}
+
+fn Session.show_project_shell(mut s: Session, mut t: TerminalUi, id: marrow.terminals.TerminalId, now: u64) {
+    if t.jobs.kind(id) == .Some(.BottomShell) { t.projects.focused = .None }
+    else {
+        let v = ProjectShellView { pane: s.active.pane, document: s.active.id, job: id }
+        t.projects.show(v, s.workspace)
+        t.projects.focused = .Some(v)
+    }
+    t.projects.prefix = 0
+    let _ = t.jobs.show(id)
+    s.workspace.reserve_auxiliary_item_row(s.terminal_item_row(t.projects))
+    t.deadline = now
+    s.notice = ""
+    s.notice_until = 0
+}
+
+fn terminal_opening(kind: marrow.terminals.Kind) -> str { "Opening ${kind.label()}… · Esc cancels" }
+
+fn TerminalUi.retire_job(mut t: TerminalUi, id: marrow.terminals.TerminalId) {
+    match move t.jobs.detach(id) { .Some(session) => t.jobs.retire(move session), .None => {} }
+    t.projects.forget(id)
+}
+
+fn Session.project_shell_key(mut s: Session, mut t: TerminalUi, event: terminal.Event, now: u64) -> bool
+    needs { std.sys.Fs } {
+    let .Some(v) = t.projects.focused else { return false }
+    if t.jobs.focused() != .Some(v.job) || t.jobs.mode() != .Some(.Normal) { return false }
+    let .Key { code, mods, kind, .. } = event else { return t.projects.prefix != 0 }
+    let prefix = t.projects.prefix
+    if prefix != 0 {
+        if kind != terminal.KEY_PRESS { return true }
+        t.projects.prefix = 0
+        if prefix == 'm' && no_modifier(mods) {
+            if code == 'g' {
+                s.consumed_suffix = .Some(code)
+                s.hit(.Terminal, marrow.usage.chord("mg"), 'n')
+                s.begin_project_shell(mut t, now)
+            } else if bookmark_key(code) is .Some(action) && action is .Slot(_) &&
+                t.jobs.kind(v.job) is .Some(.ProjectShell | .LazyGit) && t.projects.root_for(v.job) is .Some(root) {
+                s.consumed_suffix = .Some(code)
+                s.hit(.Terminal, marrow.usage.append(marrow.usage.chord("m"), code.to_u8()), 'n')
+                s.begin_bookmark(action, t.launch_dir, now, .Some((v.job, root.path.clone())))
+            }
+        } else if prefix == 'w' {
+            let suffix = suffix_byte(code, mods)
+            let keys = marrow.windows.WindowKeys.new()
+            keys.start(.None)
+            if keys.feed(suffix) is .Run(command) && command is .Focus { .. } | .Previous | .CycleWindow { .. } | .Edge(_) {
+                s.hit_key(.Terminal, code, mods, marrow.usage.ctrl('w').to_u64(), 'n')
+                s.window_command(command, document_body(t), now, t.jobs.focus_caret())
+            }
+        } else if (prefix == '[' || prefix == ']') && no_modifier(mods) && code == 'b' {
+            s.hit(.Terminal, marrow.usage.append(prefix.to_u64(), 'b'), 'n')
+            let _ = s.cycle_terminal_items(mut t, prefix == '[', 1, now)
+        }
+        return true
+    }
+    if !t.jobs.can_open_keymaps() { return false }
+    if no_modifier(mods) && code is 'm' | '[' | ']' || mods == terminal.MOD_CTRL && code == 'w' {
+        if kind == terminal.KEY_PRESS { t.projects.prefix = code.to_u8() }
+        return true
+    }
+    false
+}
+
+struct TerminalLanding {
+    area: marrow.layout.Area,
+    kind: marrow.terminals.Kind,
+    restart: Option<marrow.terminals.TerminalId>,
+}
+
+fn Session.terminal_landing(mut s: Session, mut t: TerminalUi, serial: u64, now: u64) -> Option<TerminalLanding> {
+    let .Some(wanted) = t.projects.pending else { return .None }
+    if wanted.serial != serial { return .None }
+    if wanted.tab != s.workspace.active_tab() || wanted.origin != s.picker_origin() ||
+        wanted.owner != t.owner() || !s.completion.focused {
+        t.projects.pending = .None
+        s.recall_notice(if wanted.kind == .ProjectShell { "Project shell destination changed" } else { "Terminal destination changed" }, now)
+        return .None
+    }
+    let area = if wanted.kind == .BottomShell {
+        pane_area(terminal_geometry(t.frame, true, TOP_PANE), BOTTOM_PANE)
+    } else {
+        let extra_row = s.row_needed_for_terminal(t.projects, true) ||
+            wanted.restart.is_none() && wanted.kind != .ProjectShell && t.projects.tab_job_count(s.workspace.active_tab()) > 0
+        pane_area(s.workspace.geometry(document_body(t), extra_row), s.active.pane)
+    }
+    if area is .Some(room) {
+        if room.width >= vt.MIN_DIM && room.height >= vt.MIN_DIM {
+            return .Some(TerminalLanding { area: room, kind: wanted.kind, restart: wanted.restart })
+        }
+    }
+    t.projects.pending = .None
+    s.recall_notice("No room for ${wanted.kind.label()}", now)
+    .None
+}
+
+fn Session.finish_project_resolution(mut s: Session, mut t: TerminalUi, now: u64) -> bool {
+    let .Some(reply) = move t.projects.ready.take() else { return false }
+    let .Some(landing) = s.terminal_landing(mut t, reply.serial, now) else { return true }
+    let TerminalLanding { area, kind, restart } = landing
+    match move reply.result {
+        .Err(error) => {
+            t.projects.pending = .None
+            s.report_notice(move error.message, "Cannot open ${kind.label()}", now)
+        },
+        .Ok(root) => {
+            if kind == .ProjectShell && t.projects.reusable(t.jobs, root) is .Some(id) {
+                if restart != .Some(id) {
+                    t.projects.pending = .None
+                    s.show_project_shell(mut t, id, now)
+                    return true
+                }
+            }
+            try {
+                if restart.is_none() { t.jobs.check_room(kind)? }
+                t.projects.spawn = .Some(ProjectShellSpawn { serial: reply.serial, root: move root,
+                    config: t.config.clone(), launch: t.launch_dir.clone(), size: grid_size(area), kind })
+            } catch { e => { t.projects.pending = .None; s.report_notice(e.message(), "Cannot open ${kind.label()}", now) } }
+        },
+    }
+    true
+}
+
+fn Session.queue_project_shell_task(mut s: Session, mut t: TerminalUi, requests: std.sync.Channel<ProjectShellTask>, now: u64) -> bool
+    needs { std.os.Libc, pty.PtySys } {
+    let next: Option<ProjectShellTask> = match move t.jobs.take_retired() {
+        .Some(session) => .Some(.Stop(move session)),
+        .None => if move t.projects.spawn.take() is .Some(job) {
+            if s.terminal_landing(mut t, job.serial, now).is_none() { return true }
+            .Some(.Spawn(move job))
+        } else { .None },
+    }
+    match move next {
+        .Some(work) => match move requests.try_send(move work) {
+            .Ok(()) => {},
+            .Err(.Full { item } | .Closed { item }) => {
+                ProjectShellTask.reap(move item)
+                t.projects.pending = .None
+                s.recall_notice("Terminal worker unavailable", now)
+                return true
+            },
+        },
+        .None => {},
+    }
+    false
+}
+
+fn Session.finish_project_spawn(mut s: Session, mut t: TerminalUi, move reply: ProjectShellSpawned, now: u64) {
+    let .Some(landing) = s.terminal_landing(mut t, reply.serial, now) else {
+        let ProjectShellSpawned { result, .. } = move reply
+        match move result {
+            .Ok(session) => t.jobs.retire(move session),
+            .Err(_) => {},
+        }
+        return
+    }
+    t.projects.pending = .None
+    let TerminalLanding { kind, restart, .. } = landing
+    let ProjectShellSpawned { result, root, .. } = move reply
+    match move result {
+        .Err(error) => s.report_notice(move error.message, "Cannot open ${kind.label()}", now),
+        .Ok(session) => {
+            let attached = if restart is .Some(id) { t.jobs.replace_failed(id, move session) }
+                else { t.jobs.attach(kind, move session) }
+            match move attached {
+                .Ok(id) => {
+                    if restart.is_none() { t.projects.jobs.push(ProjectShellJob { id, root: move root }) }
+                    s.show_project_shell(mut t, id, now)
+                },
+                .Err((error, session)) => {
+                    t.jobs.retire(move session)
+                    s.report_notice(error.message(), "Cannot open ${kind.label()}", now)
+                },
+            }
+        },
+    }
+}

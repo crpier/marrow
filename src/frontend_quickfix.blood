@@ -26,7 +26,7 @@ fn Session.pin_quickfix(mut s: Session, plan: marrow.picker.PinPlan, body: marro
         let .Some(candidate) = s.picker.control.picker().pin_row(i) else { continue }
         let target = candidate.target
         let path = match target {
-            .File(file) => try { file.to_str()? } catch { std.Malformed { .. } => continue },
+            .File(file) | .Bookmark(file) => try { file.to_str()? } catch { std.Malformed { .. } => continue },
             .Location(loc) => {
                 if s.picker.control.picker().source() is .Some(.LanguageLocations(_)) {
                     let .Some(row) = lsp_choice(s.lsp.choices.view_of(), loc) else { continue }
@@ -64,7 +64,7 @@ fn Session.pin_quickfix(mut s: Session, plan: marrow.picker.PinPlan, body: marro
                 else if loc.complete { .Some(loc.expected.clone()) } else { .None }
             marrow.quickfix.Entry { path: move path, label: move label, line: loc.line, column: loc.column,
                 captured: move captured, excerpt: move excerpt }
-        } else { marrow.quickfix.Entry { path: move path, label: move label } }
+        } else { marrow.quickfix.Entry { path: move path, label: move label, bookmark: target is .Bookmark(_) } }
         entries.push(move entry)
     }
     if entries.is_empty() { fail picker_open_error("No eligible local file locations to pin") }
@@ -73,7 +73,7 @@ fn Session.pin_quickfix(mut s: Session, plan: marrow.picker.PinPlan, body: marro
     q.pin(move entries)
     s.workspace.put_quickfix(move q)
     s.quickfix.offer = .None
-    if s.show_quickfix(body, now) { s.notify("Pinned $count Quickfix entries", now) }
+    if s.show_quickfix(body, now) { s.recall_notice("Pinned $count Quickfix entries", now) }
 }
 
 fn Session.quickfix_pane(s: Session, pane: marrow.layout.PaneId) -> bool {
@@ -92,11 +92,11 @@ fn Session.quickfix_editor(s: Session) -> Option<marrow.layout.PaneId> {
 
 fn Session.show_quickfix(mut s: Session, body: marrow.layout.Area, now: u64) -> bool {
     if !(s.workspace.quickfix().list is .Some(list) && !list.entries.is_empty()) {
-        s.notify("No Quickfix entries in this tab", now)
+        s.recall_notice("No Quickfix entries in this tab", now)
         return false
     }
     if s.workspace.quickfix_height(body, s.workspace.show_item_row()) == 0 {
-        s.notify("Not enough room for Quickfix; list retained", now)
+        s.recall_notice("Not enough room for Quickfix; list retained", now)
         return false
     }
     s.cancel_search()
@@ -133,7 +133,7 @@ fn Session.quickfix_toggle(mut s: Session, body: marrow.layout.Area, now: u64) {
 }
 
 fn Session.quickfix_return(mut s: Session, now: u64) {
-    let .Some(pane) = s.quickfix_editor() else { s.notify("No source editor in this tab", now); return }
+    let .Some(pane) = s.quickfix_editor() else { s.recall_notice("No source editor in this tab", now); return }
     // Returning focus, unlike a visit, need not have a visible result row.
     s.leave_quickfix(false)
     if s.workspace.window(pane).is_some() {
@@ -158,32 +158,35 @@ fn Session.quickfix_delete(mut s: Session, row: u64) {
 }
 
 fn Session.quickfix_ex(mut s: Session, draft: str, name: str, arg: str,
-    body: marrow.layout.Area, now: u64) -> bool needs { std.sys.Fs }
+    body: marrow.layout.Area, now: u64, interactive: bool = false) -> bool needs { std.sys.Fs }
 {
     if arg.is_empty() && name is "qolder" | "qnewer" | "qswap" {
+        s.hit_ex(name, interactive)
         let how: marrow.quickfix.History = match name { "qolder" => .Older, "qnewer" => .Newer, _ => .Swap }
         let q = s.workspace.take_quickfix()
         let changed = q.history(how)
         s.workspace.put_quickfix(move q)
         s.quickfix.offer = .None
-        if !changed { s.notify("No Quickfix list in that direction", now) }
+        if !changed { s.recall_notice("No Quickfix list in that direction", now) }
         else { s.quickfix.draining = true }
         return true
     }
     if !s.workspace.quickfix().focused { return false }
     if arg.is_empty() && name is "noh" | "nohlsearch" {
+        s.hit_ex(name, interactive)
         let q = s.workspace.take_quickfix()
         if move q.list.take() is .Some(list) { list.search.hide(); q.list = .Some(move list) }
         s.workspace.put_quickfix(move q)
     } else if marrow.windows.parse_command(draft) is .Some(command) {
         match command {
-            .Close | .Quit { all: false, .. } => { s.leave_quickfix(true); s.quickfix.draining = true },
+            .Close | .Quit { all: false, .. } => { s.hit_ex(name, interactive); s.leave_quickfix(true); s.quickfix.draining = true },
             .Quit { all: true, .. } | .CycleTab { .. } | .CloseTab => {
+                s.hit_ex(name, interactive)
                 s.window_command(command, body, now)
                 s.quickfix.draining = true
             },
-            _ => s.notify("Quickfix is read-only; return to the editor first", now),
+            _ => s.recall_notice("Quickfix is read-only; return to the editor first", now),
         }
-    } else if !name.is_empty() { s.notify("Quickfix is read-only; return to the editor first", now) }
+    } else if !name.is_empty() { s.recall_notice("Quickfix is read-only; return to the editor first", now) }
     true
 }

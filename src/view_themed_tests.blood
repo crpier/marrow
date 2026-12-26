@@ -65,6 +65,113 @@ test "the themed compositor paints document panes, separators, status, toast and
     assert terminal.verify_invariants(g)
 }
 
+test "shortcut coaching uses themed toast cells only when the complete notice fits" {
+    let g = terminal.new_grid(64, 8)
+    let theme = override_theme()
+    let frame = marrow.layout.Area { width: 64, height: 8 }
+    let _ = begin_frame_themed(mut g, frame, theme)
+    let tip = "Tip: Ctrl-s saves the file"
+    let caret: Option<ScreenCaret> = .Some(ScreenCaret { x: 62, y: 0 })
+    assert paint_coaching(mut g, frame, caret, "Wrote file", tip, theme)
+    let _ = draw_chrome_themed(mut g, frame, Status { mode: "NORMAL" }, caret, .Block, .None, "", theme)
+    assert row_text(g, 1, 0, 13 + tip.len()) == "Wrote file · Tip: Ctrl-s saves the file"
+    assert terminal.cell_style(g, 1, 0).bg == terminal.rgb(2, 19, 36)
+    assert g.cursor_visible && g.cursor_col == 62 && g.cursor_row == 0
+    let narrow = marrow.layout.Area { width: 22, height: 3 }
+    assert !paint_coaching(mut g, narrow, .None, "Wrote file", tip, theme)
+    assert !paint_coaching(mut g, narrow, .None, "", tip, theme)
+    let middle: Option<ScreenCaret> = .Some(ScreenCaret { x: 31, y: 0 })
+    assert !paint_coaching(mut g, frame, middle, "Wrote file", tip, theme)
+    let _ = begin_frame_themed(mut g, frame, theme)
+    terminal.put_char(mut g, 60, 0, std.text.Char(41), style(theme.foreground, theme.bracket_match))
+    assert paint_coaching(mut g, frame, .None, "", tip, theme)
+    assert row_text(g, 1, 0, tip.len()) == tip
+    assert terminal.cell_text(g, 60, 0) == ")"
+}
+
+test "save coaching preserves the filename, complete tip and protected cells" {
+    let g = terminal.new_grid(64, 8)
+    let theme = override_theme()
+    let frame = marrow.layout.Area { width: 64, height: 8 }
+    let tip = "Tip: Ctrl-s saves the file"
+    let _ = begin_frame_themed(mut g, frame, theme)
+    assert paint_coaching(mut g, frame, .None, "Wrote /dir/file", tip, theme, true)
+    assert row_text(g, 0, 0, 64).trim_view() == "Wrote /dir/file · Tip: Ctrl-s saves the file"
+
+    let _ = begin_frame_themed(mut g, frame, theme)
+    let caret: Option<ScreenCaret> = .Some(ScreenCaret { x: 62, y: 0, span: 2 })
+    let _ = terminal.put_str(mut g, 62, 0, "界", style(theme.foreground, theme.background))
+    let long = "Wrote /very-long-directory/with-another-component/and-an-even-longer-one/界e\u{301}.txt"
+    assert paint_coaching(mut g, frame, caret, long, tip, theme, true)
+    assert row_text(g, 1, 0, 8) == "Wrote …/"
+    assert terminal.cell_text(g, 9, 0) == "界" && terminal.cell_width(g, 10, 0) == 0
+    assert row_text(g, 11, 0, 8 + tip.len()) == "e\u{301}.txt · Tip: Ctrl-s saves the file"
+    assert terminal.cell_text(g, 62, 0) == "界" && terminal.cell_width(g, 63, 0) == 0
+
+    let _ = begin_frame_themed(mut g, frame, theme)
+    let narrow = marrow.layout.Area { width: 43, height: 4 }
+    let long_name = "Wrote /a/very-very-very-very-very-long-doc-name.txt"
+    assert paint_coaching(mut g, narrow, .None, long_name, tip, theme, true)
+    let text = row_text(g, 0, 0, 43).trim()
+    assert text.starts_with("Wrote …") && text.ends_with(".txt · Tip: Ctrl-s saves the file")
+    assert !paint_coaching(mut g, marrow.layout.Area { width: 34, height: 4 }, .None, long, tip, theme, true)
+    assert !paint_coaching(mut g, frame, .Some(ScreenCaret { x: 30, y: 0, span: 2 }), long, tip, theme, true)
+
+    let _ = begin_frame_themed(mut g, frame, theme)
+    terminal.put_char(mut g, 32, 0, std.text.Char(41), style(theme.foreground, theme.bracket_match))
+    assert !paint_coaching(mut g, frame, .None, long, tip, theme, true)
+    assert terminal.cell_text(g, 32, 0) == ")"
+    let _ = begin_frame_themed(mut g, frame, theme)
+    let unsafe = "Wrote /very-long-directory/with-another-component/and-an-even-longer-one/bad\u{001b}.txt"
+    assert paint_coaching(mut g, frame, .None, unsafe, tip, theme, true)
+    let text = row_text(g, 0, 0, 64)
+    assert !text.contains("\u{001b}") && text.contains(".txt · Tip: Ctrl-s saves the file")
+    assert terminal.verify_invariants(g)
+}
+
+test "status clips project and file independently after reserving dirty and pending cells" {
+    let path = "/outside/a-long-parent-directory/draft.md"
+    let pin = "/some/extended/project/directories/manual"
+    let frame = marrow.layout.Area { width: 40, height: 5 }
+    let g = terminal.new_grid(40, 5)
+    let data = Status { mode: "NORMAL", path, pin, dirty: true, line: 8, column: 6 }
+    let _ = draw_chrome_themed(mut g, frame, data, .None, .Default, .None, "", marrow.theme.Theme.macchiato())
+    let row = row_text(g, 0, 4, 40)
+    assert row.starts_with(" NORMAL [pin: …") && row.contains("manual] draft.md [+]") && row.ends_with(" 9:7")
+    data.pending = "2di"
+    let _ = draw_chrome_themed(mut g, frame, data, .None, .Default, .None, "", marrow.theme.Theme.macchiato())
+    let row = row_text(g, 0, 4, 40)
+    assert row.starts_with(" NORMAL [pin: …") && row.contains("draft.md [+]") && row.ends_with(" 2di 9:7")
+}
+
+test "substitute review shares the status row without drawing over the caret or document" {
+    let g = terminal.new_grid(76, 8)
+    let theme = override_theme()
+    let frame = marrow.layout.Area { width: 76, height: 8 }
+    let _ = begin_frame_themed(mut g, frame, theme)
+    let document = "first line with enough content to run under a toast"
+    let document_ink = style(theme.foreground, theme.background)
+    let _ = terminal.put_str(mut g, 0, 0, document, document_ink)
+    let at: Option<ScreenCaret> = .Some(ScreenCaret { x: 5, y: 0 })
+    let status = Status { mode: "NORMAL", dirty: true, line: 12, column: 7,
+        substitute: .Some(.Match { count: "2/16", excerpt: "\"old\" → \"new\"" }) }
+    let _ = draw_chrome_themed(mut g, frame, status, at, .Block, .None, "background notice", theme)
+    assert row_text(g, 0, 0, 76).trim_view() == document
+    assert terminal.cell_style(g, 74, 0) == document_ink
+    assert g.cursor_visible && g.cursor_col == 5 && g.cursor_row == 0
+    let row = row_text(g, 0, 7, 76)
+    assert row.starts_with(" NORMAL [+] 2/16 y/n/a, q cancel / Esc: \"old\" → \"new\"")
+    assert row.ends_with(" 13:8")
+
+    let _ = draw_chrome_themed(mut g, marrow.layout.Area { width: 26, height: 2 }, status,
+        at, .Block, .None, "", theme)
+    assert row_text(g, 0, 1, 26).trim_view() == "[+] 2/16 y/n/a Esc    13:8"
+    let _ = draw_chrome_themed(mut g, marrow.layout.Area { width: 5, height: 1 }, status,
+        at, .Block, .None, "", theme)
+    assert row_text(g, 0, 0, 5) == "Esc  " && !g.cursor_visible
+    assert terminal.verify_invariants(g)
+}
+
 test "themed search shades a wide glyph, a CRLF and a combining cluster with Visual precedence" {
     let screen = test_screen(72, 10)
     let vp = Viewport.new()
