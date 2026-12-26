@@ -4,8 +4,11 @@ Shared vocabulary for Marrow's editing and workspace experience.
 
 ## Language
 
+**Marrow instance**:
+One running editor containing one or more tabs. Its launch directory need not be the project root for every view.
+
 **Tab**:
-A workspace view with its own window layout and set of open items.
+One view of the work in a Marrow instance, with its own window layout and set of open items.
 _Avoid_: Buffer tab (for a label that just switches items)
 
 **Open item**:
@@ -36,7 +39,8 @@ The part of Marrow currently receiving keystrokes, which can differ from the **W
 The visible portion of a buffer in a window. In a soft-wrapped document buffer, the top of the viewport can be a continuation of a logical line.
 
 **Split**:
-A division of the layout into two side-by-side or stacked regions. In casual editing talk, either resulting window can also be called a split.
+A division of the layout into two side-by-side or stacked regions. Splitting a window once gives two windows, not two splits.
+_Avoid_: Split (when referring to a resulting window)
 
 **Buffer**:
 A text target in memory, distinct from any saved file and from the window that shows it.

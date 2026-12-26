@@ -263,7 +263,9 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — [named Quickfix lists](https://github.com/crpier/marrow/issues/19).** Naming a list keeps it independently of Quickfix history rather than just labeling a history entry. Users can return to a walkthrough by name at their previous position even after new grep results or diagnostics evict older lists or branch history. Unnamed lists keep their current history behavior. Tab scope, restart persistence, list management and agent targeting remain open.
 
-**Open design question — what a tab represents.** Settle the roles of buffers, splits and tabs before choosing the scope of named Quickfix lists. For example, two tasks in one repository may share a document without sharing the list being reviewed.
+**User preference — one task, multiple views.** A new tab gives another arrangement for the same task, not a separate task. Keep a review visible in one tab and read the implementation in another. For an unrelated task the user starts a separate Marrow instance; this is a workflow preference, not a restriction. Use “split” for the layout division and “window” for each view.
+
+**Desired workflow — one task across repositories.** Start Marrow in the application repository, edit its Jenkinsfile in one tab and navigate to shared pipeline configuration in another. Project tools should work in the appropriate repository without launching a second instance. How to select the project when windows in one tab show different repositories, and where named Quickfix lists belong, remain open.
 
 **Open proposal — [editor highlights first](https://github.com/crpier/marrow/issues/18).** The preference is to let users temporarily highlight code ranges with optional annotations for their own reading before exposing the same feature to agents guiding a tour. The interaction and lifetime are open.
 
