@@ -389,6 +389,10 @@ Use `:picommands` (Space Space /) for actions and Roam prompt templates. Selecti
 
 Start an empty draft with `/` and press Tab on a suggestion to insert a template or open an action. Ctrl-Y on `/model`, `/thinking`, `/resume`, `/new` or `/name` opens the corresponding control and keeps the draft. Ctrl-Y on `/compact [instructions]` requests compaction and clears the submitted draft only after a matching receipt.
 
+Press `Space Space S` to inspect the selected Pi conversation, including its working directory, model, context, usage and queue. Repeat to refresh the snapshot. Press `q` or Ctrl-6 to return to the transcript. A `~` marks estimated context usage. If upgrading an existing bridge, rerun `node roam/setup.mjs` to link the context estimator.
+
+In the transcript, press `gf` on a file reference, Markdown link or tool header to open the working file. Use `gF` for a specific line and display column, for example `src/main.blood:12:3`. Relative paths start in the attached Pi session’s directory, never a fallback checkout. Marrow reuses unsaved buffers and focuses an existing window or opens a tab. Web links open read-only snapshots. Return with `:pihistory live`.
+
 In the transcript, jump to the next prompt, reply, tool output or error with `]p`, `]a`, `]t` or `]e`. Use `[` for previous and a count to skip entries. These jumps pause tail following; `G` resumes it.
 
 With Pi attached, make a characterwise or linewise Visual selection in a document or transcript and press Space Space a. Marrow appends an editable fenced quote to the recipient’s draft as one undo step. The quote includes unsaved text, not a later read of the file. Focus and selection stay in the source. **In Normal mode, Space Space a requests Stop instead.**

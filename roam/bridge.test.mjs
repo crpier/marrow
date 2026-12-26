@@ -74,7 +74,7 @@ test('bridge creates, chats, lists and reopens across processes', { timeout: 120
   t.after(() => server.close(context));
   const by = await owner(server, context);
   const workspace = await signIn(server, by);
-  const provider = await testModelProvider(server, { workspace, by, script: ['HELLO_ROAM', 'MARROW_RECEIVED'] }, context);
+  const provider = await testModelProvider(server, { workspace, by, script: ['HELLO_ROAM', 'MARROW_RECEIVED: `result.txt:2:1`'] }, context);
   const directory = join(server.home, 'checkout');
   await mkdir(directory);
 
@@ -106,7 +106,7 @@ test('bridge creates, chats, lists and reopens across processes', { timeout: 120
   await editorTest(t, server, directory, attached.id);
 });
 
-// Optional: run the Rust editor itself in a controlling terminal.
+// Optional: run the Blood editor itself in a controlling terminal.
 async function editorTest(t, server, directory, session, ...args) {
   if (!process.env.MARROW_BINARY) return;
   const editor = spawn('python3', [join(import.meta.dirname, '../scripts/roam-pty.py'),

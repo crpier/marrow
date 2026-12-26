@@ -16,6 +16,14 @@ const providerModels = plugin('pi.providers').remote('model-provider-models', {
   state: { providerName: str(), refreshedAt: ModelsRefreshedAt, defined: str(), models: listOf(ModelInfo) },
 });
 
+export function contextWindow(host, context, { provider, modelId }) {
+  return host.root(async ctx => {
+    const source = await ctx.get(providerModels, { provider });
+    const { rows } = await until(source.models, () => true, ctx);
+    return rows.find(row => row.model === modelId)?.contextWindow ?? null;
+  }, context);
+}
+
 async function catalog(ctx, workspace) {
   const list = await ctx.get(SessionModels, { workspace, agents: 'own' });
   await until(list.complete, complete => complete, ctx);

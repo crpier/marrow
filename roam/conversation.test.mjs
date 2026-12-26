@@ -50,7 +50,9 @@ test('watch and submit as a person on a disposable Roam server', { timeout: 9000
   }
   const feed = await attach(host, context, { id, conversation }, event => events.emit('update', event));
   try {
-    assert.deepEqual((await next(() => true)).messages, []);
+    const initial = await next(event => event.stats.context.window !== null);
+    assert.deepEqual(initial.messages, []);
+    assert.equal(initial.stats.context.window, 128000);
     await assert.rejects(feed.compact('Keep key facts'), /nothing to compact/i);
     await feed.send('Hello!', 'followUp', uuidv7());
     await next(event => event.busy);
@@ -61,6 +63,9 @@ test('watch and submit as a person on a disposable Roam server', { timeout: 9000
     assert.match(view.messages[2].content[0].text, /hello/);
     assert.equal(view.messages[3].content[0].text, 'Done.');
     assert.ok(Number.isFinite(view.stats.tokens.total));
+    assert.equal(view.stats.model, 'faux-1');
+    assert.equal(view.stats.context.window, 128000);
+    assert.ok(view.stats.context.used > 0);
 
     await feed.send('Start again', 'steer', uuidv7());
     await next(event => event.busy && event.messages.at(-1)?.content[0]?.text?.includes('running'));

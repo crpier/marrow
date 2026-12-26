@@ -1,6 +1,9 @@
+import { withCancel } from '@earendil-works/chord/context';
 import { withTicks } from '@earendil-works/pi-roam/v1';
 import { inputAuthor, saidParts } from '@earendil-works/pi-roam/v1/harness';
 import { AgentConversation } from '@earendil-works/pi-roam/v1/sessions';
+import { contextUsage } from './context.mjs';
+import { contextWindow } from './settings.mjs';
 
 // Like Roam's transcript, show what the sender wrote, not the sender envelope,
 // chat digest or mention expansions that went to the model.
@@ -72,7 +75,8 @@ function project(source, entry) {
   return result;
 }
 
-function snapshot({ entries, docs }) {
+function snapshot(value, window) {
+  const { entries, docs } = value;
   const live = docs['pi.live'] ?? {};
   const messages = [];
   for (const entry of entries) {
@@ -91,7 +95,13 @@ function snapshot({ entries, docs }) {
     const { reason, detail } = live.runFailure;
     messages.push(project({ role: 'assistant', content: [], stopReason: 'error', errorMessage: clip(detail ?? reason, 4096) }));
   }
-  const view = { type: 'view', busy: live.run !== undefined, messages: [], steering: [], followUp: [], stats: stats(docs['pi.usage']) };
+  const agent = docs['pi.agent'];
+  const figures = { ...stats(docs['pi.usage']), context: contextUsage(value, window) };
+  if (agent?.model) {
+    figures.model = agent.model.modelId;
+    figures.thinking = agent.thinkingLevel ?? 'off';
+  }
+  const view = { type: 'view', busy: live.run !== undefined, messages: [], steering: [], followUp: [], stats: figures };
   let remaining = 400 * 1024;
   for (const { message, size } of messages.reverse()) {
     remaining -= size;
@@ -118,21 +128,46 @@ export async function attach(host, context, { id, conversation }, emit) {
   }
   let watch;
   let closed = false;
+  // Model metadata is optional. Never hold up an attachment or publish a
+  // late lookup with an older transcript or a different model's capacity.
+  let lookup, model, latest, window = null;
+  function update(value) {
+    latest = value;
+    const next = value.docs['pi.agent']?.model;
+    if (model?.provider !== next?.provider || model?.modelId !== next?.modelId) {
+      lookup?.cancel();
+      lookup = undefined;
+      model = next;
+      window = null;
+      if (model) {
+        const request = withCancel(context);
+        lookup = request;
+        void contextWindow(host, request.context, model).catch(() => null).then(size => {
+          if (closed || lookup !== request || !size) return;
+          window = size;
+          try { emit(snapshot(latest, window)); }
+          catch (error) { emit({ type: 'error', message: error?.message ?? String(error) }); }
+        });
+      }
+    }
+    emit(snapshot(value, window));
+  }
   async function close() {
     if (closed) return;
     closed = true;
+    lookup?.cancel();
     try { await watch?.stop(); } finally { await feed.release(); }
   }
   try {
     watch = await requireTick('read').view.watch(context);
     if (!watch.value) throw new Error('Roam conversation not found');
-    emit(snapshot(watch.value));
+    update(watch.value);
     watch.start(async call => {
       if (closed) return;
       try {
         if (call.kind !== 'value') throw call.error;
         if (!call.value) throw new Error('Roam conversation not found');
-        emit(snapshot(call.value));
+        update(call.value);
       } catch (error) {
         emit({ type: 'error', message: error?.message ?? String(error) });
       }
