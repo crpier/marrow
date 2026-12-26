@@ -76,6 +76,8 @@ Marrow uses `marrow/` instead of `den/` under the XDG config and state directori
 
 Before verifying, fetch the locked Blood packages as above. Run `./scripts/verify.sh` with Git, ripgrep, Node, Python 3.10+ and uv on PATH. It checks the package, lint, Blood tests, isolated interactive PTYs and benchmark correctness. Only Marrow’s `unwired_export` warnings are advisory. Set `BLOOD` to an absolute compiler path to override the default lookup. If `/tmp` has limited space, set `TMPDIR` to an existing directory on disk outside the checkout.
 
+After the Blood checks, tests and build, up to four external suites run at once. Each suite keeps its own temporary directories and prints its output together on completion. Any failure fails verification. Set `MARROW_VERIFY_JOBS=1` for the original serial, live-output behavior or choose a worker count from 2 to 32.
+
 The default suite needs no Rust binary, installed language servers or Roam credentials. The [testing guide](docs/testing.md) covers optional real-server checks and comparison against the archived editor.
 
 ## Using Marrow

@@ -4,6 +4,7 @@ set -euo pipefail
 
 usage() {
     printf 'Usage: %s [--rust-binary FILE]\n' "${0##*/}"
+    printf 'Set MARROW_VERIFY_JOBS to 1–32 external workers (default: 4; 1 streams serially).\n'
     printf 'Set BLOOD to select the Blood compiler (default: ~/.blood/bin/blood or PATH).\n'
     printf 'Git, ripgrep (rg), Node (node), Python 3 and uv are required on PATH.\n'
     printf 'Python suites with dependencies reuse the uv cache; UV_OFFLINE=1 disables downloads.\n'
@@ -22,6 +23,12 @@ case $# in
        if [[ $rust_binary != /* ]]; then rust_binary="$PWD/$rust_binary"; fi ;;
     *) usage >&2; exit 2 ;;
 esac
+
+jobs=${MARROW_VERIFY_JOBS-4}
+if [[ ! $jobs =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
+    printf 'verify: MARROW_VERIFY_JOBS must be an integer from 1 to 32\n' >&2
+    exit 2
+fi
 
 find_tool() {
     local tool
@@ -104,16 +111,24 @@ PY
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/marrow-blood-verify.XXXXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
 system_path=$(getconf PATH)
+suites=()
+queue_external=false
 run_isolated() {
     local root="$fixture/$1" path=$2
     shift 2
     mkdir -m 700 -p -- "$root/home" "$root/runtime" "$root/tmp"
-    run env -i PATH="$path" LANG=C.UTF-8 HOME="$root/home" \
+    local -a command=(env -i PATH="$path" LANG=C.UTF-8 HOME="$root/home" \
         XDG_CONFIG_HOME="$root/config" XDG_CONFIG_DIRS="$root/config" \
         XDG_STATE_HOME="$root/state" XDG_DATA_HOME="$root/data" XDG_DATA_DIRS="$root/data" \
         XDG_CACHE_HOME="$root/cache" XDG_RUNTIME_DIR="$root/runtime" TMPDIR="$root/tmp" \
         GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES="$root" MARROW_SPELL=off \
-        "$@"
+        "$@")
+    if [[ $queue_external == false ]]; then
+        run "${command[@]}"
+    else
+        printf '%s\0' "${command[@]}" > "$root/argv"
+        suites+=("$root")
+    fi
 }
 
 # Blood tests use real project tools and other tools on PATH, such as Node.
@@ -129,6 +144,8 @@ ln -s -- "$git" "$fixture/project-tools/git"
 ln -s -- "$rg" "$fixture/project-tools/rg"
 picker_path="$fixture/project-tools:$system_path"
 
+# Only independent external checks can overlap. Keep serial mode streaming.
+if [[ $jobs != 1 ]]; then queue_external=true; fi
 run_python_script_on_path() {
     local path=$1 script=$2
     shift 2
@@ -198,5 +215,8 @@ done
 if [[ -n $rust_binary ]]; then
     run_isolated parity-pty "$system_path" "$python" scripts/parity-pty.py \
         --rust-binary "$rust_binary" --blood-binary "$without_lsp"
+fi
+if [[ $queue_external == true ]]; then
+    "$python" -B scripts/verify_suites.py "$jobs" "${suites[@]}"
 fi
 printf '\nBlood Marrow verification passed.\n'
