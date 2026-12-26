@@ -21,9 +21,8 @@ fn scan_staged(start: str, root: str, current: str, revision: str) -> StagedScan
 fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Result<StagedScan, marrow.git.Error>, now: u64)
     needs { std.sys.Fs }
 {
-    if !s.diff.pending || request.epoch != s.diff.epoch { return }
-    s.diff.pending = false
-    if request.origin != s.picker_origin() { return }
+    if s.diff.load.finish().is_none() { return }
+    if !request.origin.same_caret(s.document_origin()) { return }
     let scan = match move result {
         .Ok(scan) => move scan,
         .Err(err) => { s.staged_error(err, now); return },
@@ -73,27 +72,24 @@ fn Session.finish_staged_scan(mut s: Session, request: DiffScan, move result: Re
 }
 
 @derive(Copy)
-struct StagedRequest { origin: marrow.picker_ui.Origin, epoch: u64, options: DiffOptions, switching: bool }
+struct StagedRequest { origin: marrow.windows.DocumentOrigin, options: DiffOptions, switching: bool }
 
 fn Session.queue_staged_open(mut s: Session, move path: str, options: DiffOptions, move stamp: marrow.git.StagedStamp,
     move initial: Option<DiffList>, switching: bool, now: u64)
 {
-    s.begin_diff_load()
-    let request = StagedRequest { origin: s.picker_origin(), epoch: s.diff.epoch, options, switching }
+    let request = StagedRequest { origin: s.document_origin(), options, switching }
     let historical = stamp.historical.is_some()
-    s.diff.queued = .Some(.OpenStaged { request, path, stamp })
     // Switching keeps the currently shown list intact until validation.
-    s.diff.initial = move initial
+    s.begin_diff_load(.OpenStaged { request, path, stamp }, move initial)
     s.notify(if historical { "Opening commit diff…" } else { "Opening staged Git diff…" }, now)
 }
 
 fn Session.finish_staged_open(mut s: Session, request: StagedRequest, move path: str, stamp: marrow.git.StagedStamp,
     move result: Result<StagedProjection, marrow.git.Error>, now: u64) needs { std.sys.Fs }
 {
-    if !s.diff.pending || request.epoch != s.diff.epoch { return }
-    s.diff.pending = false
-    let initial = s.diff.initial.take()
-    if request.origin != s.picker_origin() { return }
+    let .Some(loaded) = move s.diff.load.finish() else { return }
+    let initial = move loaded.initial
+    if !request.origin.same_caret(s.document_origin()) { return }
     let patch = match move result {
         .Ok(p) => move p,
         .Err(err) => { s.staged_error(err, now); return },
@@ -194,14 +190,13 @@ fn Session.staged_working_file(mut s: Session, now: u64) {
     let path = v.path.clone()
     let root = v.root.clone()
     let existing = s.buffers.by_path(path)
-    s.begin_diff_load()
-    s.diff.queued = .Some(.StagedWorking(WorkingTarget { origin: s.picker_origin(), epoch: s.diff.epoch,
+    s.begin_diff_load(.StagedWorking(WorkingTarget { origin: s.document_origin(),
         root: move root, path: move path, marker, existing }))
     s.notify("Opening working file…", now)
 }
 
 struct WorkingTarget {
-    origin: marrow.picker_ui.Origin, epoch: u64, root: str, path: str, marker: std.sys.Stat, existing: Option<marrow.buffers.Id>,
+    origin: marrow.windows.DocumentOrigin, root: str, path: str, marker: std.sys.Stat, existing: Option<marrow.buffers.Id>,
 }
 struct WorkingRead { observed: std.sys.Stat, prepared: Option<marrow.buffers.ReviewRead> }
 
@@ -218,9 +213,8 @@ fn WorkingTarget.read(target: WorkingTarget) -> WorkingRead needs { std.sys.Fs }
 fn Session.finish_staged_working(mut s: Session, target: WorkingTarget, move result: Result<WorkingRead, marrow.git.Error>, now: u64)
     needs { std.sys.Fs }
 {
-    if !s.diff.pending || target.epoch != s.diff.epoch { return }
-    s.diff.pending = false
-    if target.origin != s.picker_origin() { return }
+    if s.diff.load.finish().is_none() { return }
+    if !target.origin.same_caret(s.document_origin()) { return }
     let read = match move result {
         .Ok(read) => move read,
         .Err(_) => { s.recall_notice("No safe existing working file", now); return },
@@ -269,7 +263,7 @@ fn Session.jump_staged_hunk(mut s: Session, back: bool, count: u64, now: u64) ->
     let at = if back { lo.saturating_sub(count) } else { std.num.min(lo.saturating_add(count.saturating_sub(1)), rows.hunks.len() - 1) }
     if source.line(rows.hunks[at]) is .Some(line) {
         let _ = s.buffers.jump_to(s.active.id, line.start)
-        s.search.view_state.forget_landing()
+        s.search.document.forget_landing()
         s.park_document()
     }
     true

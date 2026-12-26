@@ -27,7 +27,7 @@ struct MarkdownIntent {
     ticket: u64, pane: marrow.layout.PaneId, source: marrow.buffers.Id, revision: u64, cursor: u64, action: MarkdownAction,
 }
 
-fn MarkdownIntent.matches(intent: MarkdownIntent, origin: marrow.picker_ui.Origin) -> bool {
+fn MarkdownIntent.matches(intent: MarkdownIntent, origin: marrow.windows.DocumentOrigin) -> bool {
     origin.item == .Some(intent.source) && intent.pane == origin.pane &&
         intent.revision == origin.revision && intent.cursor == origin.cursor
 }
@@ -39,7 +39,7 @@ struct MarkdownOutline { source: MarkdownSource, result: Result<Vec<marrow.markd
 @derive(Copy)
 struct MarkdownWatch { source: MarkdownSource, at: u64 }
 @derive(Copy)
-struct MarkdownPick { origin: marrow.picker_ui.Origin, ticket: marrow.picker.Ticket }
+struct MarkdownPick { origin: marrow.windows.DocumentOrigin, ticket: marrow.picker.Ticket }
 
 struct MarkdownUi {
     graphics: Graphics = Graphics {},
@@ -90,7 +90,7 @@ fn Session.cancel_markdown(mut s: Session, now: u64) {
 }
 
 fn Session.request_markdown(mut s: Session, action: MarkdownAction, now: u64) {
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     let .Some(source) = origin.item else { return }
     s.markdown.ticket += 1
     s.markdown.pending = .Some(MarkdownIntent { ticket: s.markdown.ticket, pane: origin.pane,
@@ -162,7 +162,7 @@ fn Session.switch_markdown(mut s: Session, source: marrow.buffers.Id, reader: ma
     s.prepare_workspace()
     s.workspace.switch_markdown(source, reader, visit)
     s.activate_document()
-    s.navigation.fence = true
+    s.keys.discard_tail()
 }
 
 fn Session.visit_reader(mut s: Session, i: u64) {
@@ -211,7 +211,7 @@ fn Session.heading_key(mut s: Session, prefix: u8, code: u32, count: u64, now: u
 
 fn Session.service_heading_motion(mut s: Session, display: MarkdownDisplay, now: u64) -> bool {
     let .Some(intent) = s.markdown.pending else { return false }
-    if !display.document_focused || !intent.matches(s.picker_origin()) {
+    if !display.document_focused || !intent.matches(s.document_origin()) {
         s.markdown.pending = .None
         return true
     }
@@ -292,5 +292,5 @@ fn Session.inspect_markdown_link(mut s: Session, now: u64) {
     let snap = s.markdown.readers[i].metadata
     let .Some(destination) = snap.link_at(s.document_cursor()) else { s.recall_notice("No link under the caret", now); return }
     let target = safe_inspection_text(destination, false)
-    s.lsp.inspection = .Some(Inspection { origin: s.picker_origin(), content: .Link(move target) })
+    s.lsp.inspection = .Some(Inspection { origin: s.document_origin(), content: .Link(move target) })
 }

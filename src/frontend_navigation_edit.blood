@@ -83,14 +83,14 @@ fn Session.remap_buffer_edit(mut s: Session, id: marrow.buffers.Id, generation: 
 
 fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
     display: Option<marrow.editing.DisplayInput> = .None, screen_line: Option<u64> = .None,
-    coaching: Option<CoachingInput> = .None, audit: bool = true)
+    coaching: Option<marrow.interaction.CoachingInput> = .None, audit: bool = true)
 {
     let id = s.active.id
     let .Some(buffer) = s.buffers.get(id) else { return }
     if s.explorer.index(id) is .Some(i) { s.edit_explorer(i, key, now, display, audit); return }
     let audit_key = !(buffer.editor().mode() == .Insert && key is .Text(_))
     if buffer.pi_private() {
-        if buffer.pi_prompt && s.pi.identity.is_none() {
+        if buffer.pi_prompt && s.pi.drafts.identity.is_none() {
             s.notify("Wait for a verified Pi recipient before composing", now)
             return
         }
@@ -105,7 +105,7 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
             }
         }
         s.capture_yank(now)
-        s.search.view_state.forget_landing()
+        s.search.document.forget_landing()
         s.park_document()
         return
     }
@@ -114,7 +114,7 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
         if audit && audit_key { s.hit_editor(id) }
         if !handled && s.buffers.get(id) is .Some(snapshot) { s.notify(snapshot.read_only_message(), now) }
         s.capture_yank(now)
-        s.search.view_state.forget_landing()
+        s.search.document.forget_landing()
         s.park_document()
         return
     }
@@ -152,8 +152,8 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
     // Refused commands and stale undo/redo requests must not remap anything.
     let edited = after.editor().text_revision() != generation
     if observe && handled && next == .Normal && coaching is .Some(input) {
-        let before = EditPosition { pane: s.active.pane, item: id, revision: generation, cursor }
-        s.coaching.observe(input, key, pending, before, landed, edited, now)
+        let before = marrow.interaction.EditPosition { pane: s.active.pane, item: id, revision: generation, cursor }
+        s.feedback.observe(input, key, pending, before, landed, edited, now)
     }
     let continuing = mode == .Insert && s.navigation.insert_changed
     if mode is .Visual(_) && !(next is .Visual(_)) && visual is .Some(span) {
@@ -188,12 +188,9 @@ fn Session.document_input(mut s: Session, key: marrow.editing.Key, now: u64,
         (routine_key(key, command).is_none() && !(code >= '0' && code <= '9')) {
         s.navigation.jumps.end_run(s.active.pane)
     }
-    s.search.view_state.forget_landing()
+    s.search.document.forget_landing()
     if move s.buffers.take_macro_search(id) is .Some(result) {
-        let marrow.search.PlaybackSearch { state, repeat } = move result
-        s.search.view_state = move state
-        s.search.repeat_state = move repeat
-        s.search.last_visit = .Some(id)
+        s.search.document.played(id, move result)
     }
     s.queue_search_refresh(now)
 }

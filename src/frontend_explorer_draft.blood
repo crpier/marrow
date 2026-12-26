@@ -73,7 +73,7 @@ fn Session.edit_explorer(mut s: Session, i: u64, key: marrow.editing.Key, now: u
     let _ = s.buffers.handle(id, key, display)
     if audit && !(mode == .Insert && key is .Text(_)) { s.hit_editor(id) }
     s.sync_explorer_draft(i, generation)
-    s.search.view_state.forget_landing()
+    s.search.document.forget_landing()
     s.park_document()
     if mode == .Insert && (key is .Escape | .Cancel) {
         if move s.explorer.trees[i].naming.take() is .Some(path) {
@@ -160,8 +160,8 @@ fn Session.explorer_create(mut s: Session, i: u64, kind: marrow.explorer.Creatio
         }
     }
     if depth > marrow.explorer.DEPTH_LIMIT { s.recall_notice("Explorer depth limit reached", now); return }
-    s.explorer.serial += 1
-    let suffix = "\0${s.explorer.serial}"
+    s.explorer.draft_serial += 1
+    let suffix = "\0${s.explorer.draft_serial}"
     let path = if folder.is_empty() { move suffix } else { "$folder/$suffix" }
     let create = marrow.explorer.Entry { name_at: if folder.is_empty() { 0 } else { folder.len() + 1 }, path: path.clone(), depth, directory: false,
         identity: parent, parent, creation: .Some(kind) }
@@ -182,7 +182,7 @@ fn Session.land_explorer_row(mut s: Session, row: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let at = buffer.editor().source().line_start(row) ?? 0
     let _ = s.buffers.jump_to(s.active.id, at)
-    s.search.view_state.forget_landing()
+    s.search.document.forget_landing()
     s.park_document()
 }
 
@@ -202,8 +202,7 @@ fn Session.install_explorer_projection(mut s: Session, i: u64, move list: marrow
     s.buffers.replace_snapshot(id, move editor)
     s.buffers.mark_explorer_pending(id, !changed.is_empty())
     if s.active.id == id {
-        s.active = active_document(s.workspace.active())
-        let _ = s.buffers.jump_to(id, s.workspace.active().current.position.cursor)
+        s.active = s.workspace.active().resume(mut s.buffers)
         s.reset_search_view()
     }
     s.explorer.trees[i].list = move list

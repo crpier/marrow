@@ -56,7 +56,7 @@ fn Session.review_explorer(mut s: Session, t: TerminalUi, now: u64) {
     let .Some(i) = s.explorer.index(s.active.id) else { return }
     let .Some(b) = s.buffers.get(s.active.id) else { return }
     let tree = s.explorer.trees[i]
-    s.navigation.fence = true
+    s.keys.discard_tail()
     if tree.edited.is_empty() {
         s.recall_notice("No pending Explorer operations", now)
         s.explorer.release_drain = true
@@ -67,18 +67,18 @@ fn Session.review_explorer(mut s: Session, t: TerminalUi, now: u64) {
     let rows = Vec.with_capacity<str>(plan.len())
     for c in plan { rows.push(c.caption()) }
     let focus = s.explorer_focus(document_body(t))
-    let intent = ExplorerIntent { serial: 0, focus, origin: s.picker_origin(), action: .Apply(s.active.id) }
+    let intent = ExplorerIntent { serial: 0, focus, origin: s.document_origin(), action: .Apply(s.active.id) }
     s.cancel_explorer(now)
     let rename_unavailable = !marrow.explorer.rename_supported() && plan.any(|c| c.operation == .Rename)
     s.explorer.review = .Some(ExplorerReview { intent, root: tree.root.path().to_owned(), changes: move plan,
         captions: move rows, rename_unavailable })
 }
 
-fn Session.invalidate_explorer_review(mut s: Session, t: TerminalUi, resize: bool) {
+fn Session.resize_explorer_review(mut s: Session, t: TerminalUi) {
     if move s.explorer.review.take() is .Some(review) {
         let current = s.explorer_focus(document_body(t))
         let origin = review.intent.focus
-        if resize && origin.tab == current.tab && origin.pane == current.pane && origin.item == current.item {
+        if origin.tab == current.tab && origin.pane == current.pane && origin.item == current.item {
             // A resize retires approval, not the underlying review. The
             // shape and target are shown again after input drains.
             review.intent.focus = current
@@ -90,7 +90,7 @@ fn Session.invalidate_explorer_review(mut s: Session, t: TerminalUi, resize: boo
 
 fn Session.explorer_review_input(mut s: Session, t: TerminalUi, event: terminal.Event, now: u64) -> bool {
     if s.explorer.applying() {
-        if s.explorer.queued.is_some() && event is .Key { code, mods, kind, .. } &&
+        if s.explorer.requests.queued_apply().is_some() && event is .Key { code, mods, kind, .. } &&
             kind == terminal.KEY_PRESS && cancel_key(code, mods) { s.cancel_explorer(now) }
         return true
     }
@@ -118,7 +118,7 @@ fn Session.explorer_review_input(mut s: Session, t: TerminalUi, event: terminal.
                     s.land_explorer_row(row)
                 }
                 s.explorer.release_drain = true
-                s.navigation.fence = true
+                s.keys.discard_tail()
                 return true
             }
         }

@@ -1945,9 +1945,10 @@ def plain_register_picker(binary, parent):
             marrow.send(b's"')
             marrow.see("Registers")
             marrow.see("4/4")
-            marrow.send(b"\x1b[O\r")
+            marrow.send(b"\x1b[O\x1b[I")
+            register_filter(marrow, "a", "1/4")
+            marrow.send(ESC)
             picker_closed(marrow)
-            marrow.send(b"\x1b[I")
             marrow.status("NORMAL", dirty=False, buffer=target.name)
             assert target.read_bytes() == base
 

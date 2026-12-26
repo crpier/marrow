@@ -2,6 +2,15 @@ namespace marrow.picker_ui;
 
 pub enum Input { Edit(marrow.editing.Key), Control(u32), Paste(str) }
 
+fn Input.open_mode(input: Input, insert: bool) -> Option<marrow.picker.OpenMode> {
+    match input {
+        .Edit(.Enter) => .Some(.Current),
+        .Control('s') => .Some(.Below),
+        .Control('v') if insert => .Some(.Right),
+        _ => .None,
+    }
+}
+
 /// Maps decoded press/repeat events, not release events. A caller must still
 /// swallow unsupported events while the picker owns input.
 pub fn key(code: u32, mods: u8) -> Option<Input> {
@@ -40,7 +49,7 @@ fn Controller.bind_key(mut c: Controller, context: marrow.usage.Context, input: 
     if token != 0 { c.binding = .Some(marrow.usage.Binding { context, keys: token.to_u64() }) }
 }
 
-pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Origin) -> Action {
+pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: marrow.windows.DocumentOrigin) -> Action {
     c.binding = .None
     let cancel = input is .Control('c') | .Edit(.Cancel)
     let escape = input is .Edit(.Escape)
@@ -133,9 +142,8 @@ pub fn Controller.handle(mut c: Controller, input: Input, rows: u64, origin: Ori
     if c.core.source() is .Some(.Registers) &&
         input is .Edit(.Enter | .Tab) | .Control('d' | 's' | 'q' | 'g' | 'z') { return .Stay }
     if c.core.source() is .Some(.Registers) && insert && input is .Control('v') { return .Stay }
-    if input is .Edit(.Enter) | .Control('s') || insert && input is .Control('v') {
-        let action = c.open(if input is .Edit(.Enter) { .Current } else if input is .Control('s') { .Below } else { .Right },
-            rows, origin)
+    if input.open_mode(insert) is .Some(mode) {
+        let action = c.open(mode, rows, origin)
         if action is .Commit(_) { c.bind_key(.Picker, input) }
         return move action
     }

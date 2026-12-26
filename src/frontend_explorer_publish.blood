@@ -3,7 +3,7 @@ namespace marrow.frontend
 fn Session.explorer_context(s: Session, t: TerminalUi, intent: ExplorerIntent) -> bool {
     if t.jobs.focused().is_some() || s.workspace.quickfix().focused || s.picker.active() || s.command.is_some() ||
         s.search.prompt.is_some() || s.explorer_focus(document_body(t)) != intent.focus { return false }
-    let now = s.picker_origin()
+    let now = s.document_origin()
     if intent.passive() { now.revision == intent.origin.revision && !s.diff_list_focused() }
     else { now == intent.origin && s.document_mode() == .Normal }
 }
@@ -12,31 +12,25 @@ fn Session.pump_explorer(mut s: Session, t: TerminalUi, work: std.sync.Channel<E
     replies: std.sync.Channel<ExplorerReply>, now: u64) -> bool needs { std.sys.Fs, std.os.Libc }
 {
     let changed = false
-    if s.explorer.busy && move replies.try_recv() is .Ok(reply) {
-        s.explorer.busy = false
-        if s.explorer.pending is .Some(intent) && intent.serial == reply.serial {
-            s.explorer.pending = .None
+    if s.explorer.requests.submitted.is_some() && move replies.try_recv() is .Ok(reply) {
+        if s.explorer.requests.receive(reply.serial) is .Some(intent) {
             if intent.action is .Apply(_) || s.explorer_context(t, intent) {
                 try {
                     let result = reply.outcome?
                     let again = s.publish_explorer(intent, move result, now)?
-                    if again { s.explorer.pending = .Some(intent) }
-                    else if intent.action is .Show { left } && s.explorer.index(s.active.id).is_some() {
-                        s.coaching.finish(if left { .ExploreLeft } else { .ExploreHere }, now)
+                    if !again && intent.action is .Show { left } && s.explorer.index(s.active.id).is_some() {
+                        s.feedback.finish(if left { .ExploreLeft } else { .ExploreHere }, now)
                     }
                 } catch { e => if !intent.passive() { s.report_notice(e.message, "Explorer operation failed", now) } }
             } else if !intent.passive() { s.recall_notice("Explorer request no longer matches the focused window", now) }
             changed = true
         }
     }
-    if s.explorer.applying() && s.explorer.queued.is_some() && s.explorer.pending is .Some(intent) &&
-        !s.explorer_context(t, intent) {
+    if s.explorer.requests.queued_apply() is .Some(intent) && !s.explorer_context(t, intent) {
         s.cancel_explorer(now)
         changed = true
     }
-    if !s.explorer.busy && move s.explorer.queued.take() is .Some(job) {
-        if work.try_send(move job).is_ok() { s.explorer.busy = true }
-    }
+    s.explorer.requests.submit(work)
     s.explorer_follow_focus(t) || changed
 }
 
@@ -53,20 +47,19 @@ fn Session.publish_explorer(mut s: Session, intent: ExplorerIntent, move result:
             } else { .None }
             if existing is .Some(item) {
                 s.place_explorer(item, intent, now)?
-                s.notice = ""
-                s.notice_until = 0
+                s.feedback.clear_notice()
                 return false
             }
             if intent.action is .Show { left: true } && s.workspace.new_explorer_room(intent.focus.body) is .Err(reason) {
                 let error: marrow.windows.Error = .Layout(reason)
                 fail marrow.explorer.Error { message: "Explorer sidebar: ${error.message()}" }
             }
-            s.explorer.queued = .Some(ExplorerWork { serial: intent.serial,
-                job: .Scan(ExplorerScan { root: move root, expanded: Set.new(), refresh: true }) })
+            s.explorer.requests.queue(.Scan(ExplorerScan { root: move root, expanded: Set.new(), refresh: true }),
+                intent.action, intent.focus, intent.origin)
             true
         },
         .Scanned(result) => { s.install_explorer(intent, move result, now)?; false },
-        .Opened(result) => { s.visit_explorer_file(intent, move result)?; s.notice = ""; s.notice_until = 0; false },
+        .Opened(result) => { s.visit_explorer_file(intent, move result)?; s.feedback.clear_notice(); false },
         .Applied(result) => { s.finish_explorer_apply(intent, move result, now); false },
     }
 }
@@ -84,9 +77,7 @@ fn Session.place_explorer(mut s: Session, item: marrow.buffers.Id, intent: Explo
     }
     s.unfocus_explorer_changes(intent.focus)
     s.explorer.last = .None
-    // Asynchronous publication already drained the originating input.
-    s.navigation.fence = false
-    s.notice_until = now
+    s.feedback.dismiss_after_frame(now)
 }
 
 fn Session.unfocus_explorer_changes(mut s: Session, from_focus: ExplorerFocus) {
@@ -207,7 +198,7 @@ fn Session.install_explorer(mut s: Session, intent: ExplorerIntent, move result:
         s.explorer.trees[i].highlighted = move highlighted
         if move snapshot is .Some(data) { s.explorer.trees[i].git = move data }
     }
-    if !intent.passive() { s.notice = ""; s.notice_until = 0 }
+    if !intent.passive() { s.feedback.clear_notice() }
 }
 
 fn stale_explorer_open() -> marrow.explorer.Error { marrow.explorer.Error { message: "Explorer open canceled: destination changed" } }
@@ -234,14 +225,11 @@ fn Session.visit_explorer_file(mut s: Session, intent: ExplorerIntent, move resu
     s.bind_navigation(item)
     let origin = s.here()
     if landing.pane != s.active.pane {
-        s.prepare_workspace()
-        let _ = s.workspace.focus(landing.pane)
-        s.activate_document()
+        let _ = s.focus_window(landing.pane)
     }
     let visit = s.resumed_visit(item)
     s.select_visit(visit)
     s.record_jump(origin)
-    s.navigation.fence = false
     s.explorer.last = .None
 }
 

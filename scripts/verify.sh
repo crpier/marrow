@@ -45,13 +45,23 @@ rg=$(find_tool rg)
 python=$(find_tool python3)
 uv=$(find_tool uv)
 # Resolve tool caches before changing directory or replacing HOME and XDG.
-# Frozen Blood tests still need the compiler's package provenance receipts.
-blood_pkg_cache=${BLOOD_PKG_CACHE:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/blood/pkgs}
-if [[ $blood_pkg_cache != /* ]]; then blood_pkg_cache="$PWD/$blood_pkg_cache"; fi
+# Blood 0.0.23 stores the checked workspace and locked packages together.
+blood_cache=${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/blood}
+if [[ $blood_cache != /* ]]; then blood_cache="$PWD/$blood_cache"; fi
 uv_cache=$(UV_NO_CACHE=0 "$uv" --no-config cache dir)
 if [[ $uv_cache != /* ]]; then uv_cache="$PWD/$uv_cache"; fi
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+# The launcher cannot find the user's other toolchains under an isolated HOME.
+pin=$(sed -nE 's/^[[:space:]]*toolchain: "([0-9.]+)"$/\1/p' workspace.blood)
+if [[ $blood -ef ${HOME:-}/.blood/bin/blood && -x ${HOME:-}/.blood/toolchains/v$pin/blood ]]; then
+    blood="$HOME/.blood/toolchains/v$pin/blood"
+fi
+actual=$(BLOOD_TOOLCHAIN=local "$blood" --version)
+if [[ $actual != "blood $pin" && $actual != "blood $pin "* ]]; then
+    printf 'verify: set BLOOD to the Blood %s executable\n' "$pin" >&2
+    exit 1
+fi
 run() {
     printf '\n==>'
     printf ' %q' "$@"
@@ -107,7 +117,7 @@ run_isolated() {
 }
 
 # Blood tests use real project tools and other tools on PATH, such as Node.
-run_isolated blood-test "$PATH" env BLOOD_PKG_CACHE="$blood_pkg_cache" "$blood" test --frozen
+run_isolated blood-test "$PATH" env BLOOD_CACHE_DIR="$blood_cache" "$blood" test --frozen
 mkdir -p .blood
 run "$blood" build --frozen -o .blood/marrow
 

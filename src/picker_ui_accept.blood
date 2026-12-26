@@ -14,7 +14,7 @@ pub enum Intent {
 /// after cancellation; always revalidate immediately before applying it.
 pub struct Handoff {
     priv serial: u64,
-    pub origin: Origin,
+    pub origin: marrow.windows.DocumentOrigin,
     pub intent: Intent,
 }
 
@@ -54,7 +54,7 @@ pub fn Handoff.prepare_open(h: Handoff, store: marrow.buffers.Store, ids: [marro
 /// `rows` comes from the current frame's geometry, not the layout at the key
 /// press. The caller also preflights current split geometry and stages *all*
 /// buffer additions before selecting any of them. Neither check mutates state.
-pub fn Controller.can_commit(c: Controller, h: Handoff, origin: Origin, rows: u64) -> bool {
+pub fn Controller.can_commit(c: Controller, h: Handoff, origin: marrow.windows.DocumentOrigin, rows: u64) -> bool {
     if c.pending != .Some(h.serial) || c.origin != origin || h.origin != origin || !c.can_use_results(rows) {
         return false
     }
@@ -74,7 +74,7 @@ pub fn Controller.can_commit(c: Controller, h: Handoff, origin: Origin, rows: u6
 }
 
 pub fn Controller.can_commit_open(c: Controller, h: Handoff, prepared: PreparedOpen,
-    origin: Origin, rows: u64, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> bool needs { std.sys.Fs } {
+    origin: marrow.windows.DocumentOrigin, rows: u64, store: marrow.buffers.Store, ids: [marrow.buffers.Id]) -> bool needs { std.sys.Fs } {
     if !c.can_commit(h, origin, rows) || prepared.serial != h.serial { return false }
     for landing in prepared.landings {
         if !landing.is_current(store, ids) { return false }
@@ -100,7 +100,7 @@ priv fn Controller.can_use_results(c: Controller, rows: u64) -> bool {
         && (c.has_visible_selection(rows) || c.core.count() == 0 && c.core.mark_count() > 0)
 }
 
-fn Controller.handoff(mut c: Controller, move intent: Intent, origin: Origin) -> Action {
+fn Controller.handoff(mut c: Controller, move intent: Intent, origin: marrow.windows.DocumentOrigin) -> Action {
     if origin != c.origin {
         c.feedback = "Original pane or buffer changed; reopen the picker"
         return .Stay
@@ -110,7 +110,7 @@ fn Controller.handoff(mut c: Controller, move intent: Intent, origin: Origin) ->
     .Commit(Handoff { serial: c.serial, origin, intent: move intent })
 }
 
-fn Controller.open(mut c: Controller, mode: marrow.picker.OpenMode, rows: u64, origin: Origin) -> Action {
+fn Controller.open(mut c: Controller, mode: marrow.picker.OpenMode, rows: u64, origin: marrow.windows.DocumentOrigin) -> Action {
     if !c.can_use_results(rows) { return .Stay }
     if c.core.source() is .Some(.Branches(_)) {
         if mode != .Current { c.feedback = "Use Enter to switch branches"; return .Stay }
@@ -148,7 +148,7 @@ priv fn Controller.project_selection(c: Controller, rows: u64) -> Option<marrow.
     if c.core.selected() is .Some(row) && row.target is .Project(root) { .Some(root.clone()) } else { .None }
 }
 
-fn Controller.insert_path(mut c: Controller, rows: u64, origin: Origin) -> Action {
+fn Controller.insert_path(mut c: Controller, rows: u64, origin: marrow.windows.DocumentOrigin) -> Action {
     if c.core.mark_count() > 0 { c.feedback = "Clear marks before inserting a path (Ctrl-z)"; return .Stay }
     if !c.has_visible_selection(rows) || origin.item.is_none() { return .Stay }
     let .Some(row) = c.core.selected() else { return .Stay }
@@ -163,7 +163,7 @@ fn Controller.bookmark_selection(c: Controller, rows: u64) -> Option<std.path.Os
     if c.core.selected() is .Some(row) && row.target is .Bookmark(path) { .Some(path.clone()) } else { .None }
 }
 
-fn Controller.change_bookmark(mut c: Controller, edit: marrow.navigation.BookmarkEdit, rows: u64, origin: Origin) -> Action {
+fn Controller.change_bookmark(mut c: Controller, edit: marrow.navigation.BookmarkEdit, rows: u64, origin: marrow.windows.DocumentOrigin) -> Action {
     if rows == 0 { c.feedback = "Resize to view results"; return .Stay }
     let .Some(path) = move c.bookmark_selection(rows) else { return .Stay }
     c.handoff(.EditBookmark(move path, edit), origin)
@@ -176,7 +176,7 @@ fn Controller.replace_bookmarks(mut c: Controller, move rows: Vec<marrow.picker.
     c.fit(height)
 }
 
-fn Controller.pin(mut c: Controller, rows: u64, origin: Origin) -> Action {
+fn Controller.pin(mut c: Controller, rows: u64, origin: marrow.windows.DocumentOrigin) -> Action {
     if !c.core.pinnable() { c.feedback = "This picker does not pin local files"; return .Stay }
     if !c.can_use_results(rows) { c.feedback = "No visible current file results to pin"; return .Stay }
     let .Some(plan) = c.core.plan_pin() else { c.feedback = "No current file results to pin"; return .Stay }

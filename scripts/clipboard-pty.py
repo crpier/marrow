@@ -406,9 +406,12 @@ def paste(binary, root):
                 marrow.status("NORMAL", dirty=False, buffer="b.txt")
             elif keys == b":e!\r":
                 marrow.see("Reloaded from disk")
-            # Moving away and back (caret or outer focus) still invalidates
-            # the request even if the final editor context looks identical.
             gate.touch()
+            if keys == b"\x1b[O\x1b[I":
+                marrow.see("Pasted clipboard text")
+                marrow.send(b"u")
+                marrow.status("NORMAL", dirty=False, buffer="a.txt")
+                continue
             marrow.see("Clipboard paste canceled")
             marrow.status("NORMAL", dirty=False, buffer="b.txt" if keys.startswith(b":vsplit") or keys == b"s " else "a.txt")
         mode.write_text("hang")

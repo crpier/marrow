@@ -147,7 +147,7 @@ test "follow drops canceled and superseded worker replies and rechecks origin an
         let replacement = dir.join("replacement")?
         std.sys.write_text(target, "row one\nrow two")?
         let s = navigation_edit_fixture(path, "target.txt:2:2")?
-        let origin = s.picker_origin()
+        let origin = s.document_origin()
         let work = std.sync.Channel.new<FollowWork>(1)
         let replies = std.sync.Channel.new<FollowReply>(1)
         defer work.release()
@@ -160,7 +160,7 @@ test "follow drops canceled and superseded worker replies and rechecks origin an
         let result = try FollowRequest.run(old.request.clone(), .None)
         assert replies.try_send(FollowReply { serial: old.serial, result: move result }).is_ok()
         assert !s.pump_follow(work, replies, true, 5)
-        assert s.picker_origin() == origin && s.buffers.open_ids().len() == 1
+        assert s.document_origin() == origin && s.buffers.open_ids().len() == 1
         answer_follow(mut s, work, replies, 6)
         assert !s.pump_follow(work, replies, true, 7)
         let .Ok(job) = move work.try_recv() else { assert false; return }
@@ -170,8 +170,8 @@ test "follow drops canceled and superseded worker replies and rechecks origin an
         std.sys.Fs.rename_os(std.path.OsPath.from_str(replacement), std.path.OsPath.from_str(target))?
         assert replies.try_send(FollowReply { serial, result: move result }).is_ok()
         assert s.pump_follow(work, replies, true, 8)
-        assert s.notice.contains("changed") && s.follow.pending.is_none()
-        assert s.picker_origin() == origin && s.buffers.open_ids().len() == 1
+        assert s.feedback.notice.contains("changed") && s.follow.pending.is_none()
+        assert s.document_origin() == origin && s.buffers.open_ids().len() == 1
         assert s.workspace.active().alternate.is_none()
         s.begin_follow(true, dir.path(), 9)?
         assert !s.pump_follow(work, replies, true, 10)
@@ -181,8 +181,8 @@ test "follow drops canceled and superseded worker replies and rechecks origin an
         s.document_input(.Text("!"), 12)
         s.document_input(.Escape, 13)
         answer_follow(mut s, work, replies, 14)
-        assert s.notice == "File follow canceled"
-        assert origin.item == .Some(s.active.id) && s.picker_origin().revision != origin.revision
+        assert s.feedback.notice == "File follow canceled"
+        assert origin.item == .Some(s.active.id) && s.document_origin().revision != origin.revision
         assert s.buffers.open_ids().len() == 1 && s.buffers.get(s.active.id) is .Some(b) && b.dirty()
         assert std.sys.Fs.read_text(path)? == "target.txt:2:2"
     }

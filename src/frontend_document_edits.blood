@@ -1,0 +1,58 @@
+namespace marrow.frontend
+
+// Keep the Store's revision (which survives editor replacement) separate
+// from the live generation used to read the editor's last splice batch.
+enum DocumentEdit {
+    Replace { start: u64, end: u64, text: str, caret: u64 },
+    Batch { edits: Vec<marrow.editing.RangeEdit>, caret: u64 },
+    Complete(marrow.editing.InsertCompletion),
+}
+
+fn Session.apply_document_edit(mut s: Session, origin: marrow.windows.DocumentOrigin,
+    move edit: DocumentEdit, now: u64) -> bool {
+    if !origin.same_revision(s.document_origin()) { return false }
+    let id = s.active.id
+    let .Some(buffer) = s.buffers.get(id) else { return false }
+    let generation = buffer.editor().text_revision()
+    let private_draft = buffer.pi_private()
+    let continuing = edit is .Complete(_)
+    let accepted = match move edit {
+        .Replace { start, end, text, caret } => s.buffers.replace_range(id, origin.revision, start, end, text, caret),
+        .Batch { edits, caret } => s.buffers.replace_ranges(id, origin.revision, move edits, caret),
+        .Complete(value) => s.buffers.complete_insert(id, origin.revision, move value),
+    }
+    if !accepted { return false }
+    s.publish_document_edit(generation, now, continuing, private_draft)
+    true
+}
+
+// History, clipboard, and register operations already ran in the Store.
+fn Session.finish_external_edit(mut s: Session, generation: u64, now: u64) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    if buffer.editor().text_revision() == generation { return }
+    if s.explorer.index(s.active.id) is .Some(i) {
+        s.sync_explorer_draft(i, generation)
+        s.park_document()
+        return
+    }
+    s.publish_document_edit(generation, now, false, buffer.pi_private())
+}
+
+priv fn Session.publish_document_edit(mut s: Session, generation: u64, now: u64, continuing: bool, draft: bool) {
+    if draft {
+        // Private drafts have no file marks or exploration credit.
+        s.active.viewport.wrap_splice(0)
+    } else {
+        let changed = s.remap_navigation_edit(generation, continuing && s.navigation.insert_changed)
+        if continuing && changed { s.navigation.insert_changed = true }
+    }
+    s.finish_document_change(now)
+}
+
+// Called once after a batch, including a refactor spanning several buffers.
+fn Session.finish_document_change(mut s: Session, now: u64) {
+    s.navigation.jumps.end_run(s.active.pane)
+    s.search.document.forget_landing()
+    s.queue_search_refresh(now)
+    s.park_document()
+}

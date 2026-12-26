@@ -3,7 +3,7 @@ namespace marrow.frontend
 fn picker_open_error(message: str) -> marrow.picker.Error { marrow.picker.Error { message: message.clone() } }
 
 fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Client, now: u64) needs { std.sys.Fs } {
-    let .Some(handoff) = move s.picker.handoff.take() else { return }
+    let .Some(handoff) = move s.picker.input.take_choice() else { return }
     let body = document_body(t)
     if handoff.intent is .VisitProject(_) {
         s.begin_project_visit(move handoff, t)
@@ -20,25 +20,23 @@ fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Cl
     let terminal_target: Option<marrow.terminals.TerminalId> = if handoff.intent is .Open(plan) { plan.terminal_target() } else { .None }
     let problem = try {
         if s.picker.control.picker().source() is .Some(.Buffers) && s.picker.buffers_view is .Some(snapshot) &&
-            (snapshot.owner != t.owner() || !s.completion.focused) {
+            snapshot.owner != t.owner() {
             fail picker_open_error("Picker input owner changed; reopen Open Buffers")
         }
-        if handoff.intent is .Pin(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) && (t.jobs.focused().is_some() || !s.completion.focused) {
+        if handoff.intent is .Pin(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) && t.jobs.focused().is_some() {
             fail picker_open_error("Picker input owner changed")
         }
         let rows = picker_rows(body, s.picker.control, s.picker.path_only())
-        if !s.picker.control.can_commit(handoff, s.picker_origin(), rows) {
+        if !s.picker.control.can_commit(handoff, s.document_origin(), rows) {
             fail picker_open_error("Selection no longer visible or current")
         }
         match handoff.intent {
             .SwitchBranch(branch) => {
-                if s.git.writing || t.jobs.focused().is_some() || !s.completion.focused { fail picker_open_error("Git or input owner changed") }
+                if s.git.writes.active() || t.jobs.focused().is_some() { fail picker_open_error("Git or input owner changed") }
                 for id in s.buffers.open_ids() {
                     if s.buffers.get(id) is .Some(b) && b.dirty() { fail picker_open_error("Save or discard unsaved edits before switching") }
                 }
-                s.git.branch = .Some(branch.clone())
-                s.git.switching = true
-                s.git.writing = true
+                s.git.queue_write(.Switch(branch.clone()))
             },
             .VisitProject(_) => fail picker_open_error("Project visits use the input worker"),
             .Open(_) if s.picker.path_only() => fail picker_open_error("Use Ctrl-y to insert a path into the Pi draft"),
@@ -101,21 +99,8 @@ fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roam.Cl
 fn Session.invalidate_terminal_pick(mut s: Session, reason: str) {
     if s.picker.buffers_view.is_none() { return }
     s.picker.set_buffer_results_visible(false)
-    if s.picker.handoff is .Some(h) && h.intent is .Open(plan) && plan.terminal_target().is_some() {
-        if move s.picker.handoff.take() is .Some(handoff) {
-            let _ = s.picker.control.finish(handoff, .Some(reason.clone()))
-            s.picker.draining = true
-        }
-    }
-}
-
-fn Session.cancel_location_picker_handoff(mut s: Session) {
-    if s.picker.handoff is .Some(h) && (h.intent is .Pin(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) ||
-        s.picker.control.picker().source() is .Some(.Quickfix | .Diagnostics | .LanguageLocations(_))) {
-        if move s.picker.handoff.take() is .Some(handoff) {
-            let _ = s.picker.control.finish(handoff, .Some("Picker input owner changed"))
-            s.picker.draining = true
-        }
+    if s.picker.input.handoff is .Some(h) && h.intent is .Open(plan) && plan.terminal_target().is_some() {
+        s.picker.input.refuse(mut s.picker.control, reason.clone())
     }
 }
 
@@ -155,7 +140,7 @@ fn Session.open_picked(mut s: Session, handoff: marrow.picker_ui.Handoff, plan: 
     if !s.workspace.fits_picker_batch(axis, adds, body) {
         fail picker_open_error("Not enough room for the pane layout")
     }
-    if !s.picker.control.can_commit_open(handoff, prepared, s.picker_origin(), rows, s.buffers, live_ids) {
+    if !s.picker.control.can_commit_open(handoff, prepared, s.document_origin(), rows, s.buffers, live_ids) {
         fail picker_open_error("Picker target changed; refresh the results")
     }
 
@@ -174,7 +159,7 @@ fn Session.open_picked(mut s: Session, handoff: marrow.picker_ui.Handoff, plan: 
             let already_open = for existing in live_ids { if existing == id { break true } } else { false }
             if !already_open && !added.contains(id) { added.push(id) }
         }
-        if !s.picker.control.can_commit_open(handoff, prepared, s.picker_origin(), rows, s.buffers, live_ids) {
+        if !s.picker.control.can_commit_open(handoff, prepared, s.document_origin(), rows, s.buffers, live_ids) {
             fail picker_open_error("Picker target changed during open; refresh the results")
         }
         let first = staged[0]
@@ -287,11 +272,7 @@ fn Session.focus_existing_window(mut s: Session, id: marrow.buffers.Id, terminal
         }
     }
     let .Some(target) = pane else { return false }
-    s.prepare_workspace()
-    assert s.workspace.focus_tab(tab)
-    assert s.workspace.focus(target)
-    s.activate_document()
-    true
+    s.focus_window(target, .Some(tab))
 }
 
 fn Session.insert_picked_path(mut s: Session, path: std.path.OsPath, t: TerminalUi,
@@ -307,20 +288,13 @@ fn Session.insert_picked_path(mut s: Session, path: std.path.OsPath, t: Terminal
     }
     let absolute = try { path.to_str()? } catch { std.Malformed { .. } => fail picker_open_error("Path is not UTF-8") }
     let at = origin.caret.cursor
-    let generation = buffer.editor().text_revision()
     let document = buffer.editor().source()
     let start = document.row_start(at)
     if at - start > marrow.prompt.PATH_CONTEXT_BYTES { fail picker_open_error("Path context is too long") }
     let .Some(text) = marrow.prompt.inserted_path(absolute, origin.base, document.slice(start, at)) else {
         fail picker_open_error("Path cannot be inserted as plain text in this context")
     }
-    if !s.buffers.replace_range(id, origin.caret.revision, at, at, text, at + text.len()) {
+    if !s.apply_document_edit(origin.caret, .Replace { start: at, end: at, caret: at + text.len(), text: move text }, now) {
         fail picker_open_error("Original editor cannot insert the path within its limits")
     }
-    if origin.epoch.is_none() {
-        let _ = s.remap_navigation_edit(generation, false)
-        s.queue_search_refresh(now)
-    } else { s.active.viewport.wrap_splice(at) }
-    s.search.view_state.forget_landing()
-    s.park_document()
 }

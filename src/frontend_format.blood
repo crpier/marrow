@@ -3,7 +3,7 @@ namespace marrow.frontend
 const FORMAT_POLL_NS: u64 = 12_000_000
 
 struct FormatOrigin {
-    caret: marrow.picker_ui.Origin,
+    caret: marrow.windows.DocumentOrigin,
     tab: marrow.windows.TabId,
     target: marrow.files.DiskTarget,
     tool: marrow.format.Tool,
@@ -15,17 +15,8 @@ struct FormatUi { origin: Option<FormatOrigin> = .None, canceled: bool = false }
 struct FormatWork { origin: FormatOrigin, text: str, newline: str }
 struct FormatReply { result: Result<Option<marrow.format.Change>, marrow.format.Error> }
 
-priv fn Session.format_owner(s: Session, t: TerminalUi) -> bool {
-    s.discovery_owner(t) && s.close_ui.review.is_none() && s.history.is_none() && !s.compare.active() &&
-        !s.compare.draining && s.search.direct.is_none() && s.spell.menu.is_none() &&
-        !(s.explorer.pending is .Some(pending) && !pending.passive()) &&
-        !s.follow.draining && !s.web.draining && !s.refactor.draining && !s.pi.draining && !s.quickfix.draining &&
-        s.quickfix.ready.is_none() && !s.lsp.applying && s.pi.chord == .Idle && s.item_prefix == 0 && s.wrap_prefix == 0 &&
-        s.picker.prefix == 0 && !s.window_keys.pending() && !s.lsp.prefix
-}
-
 priv fn Session.format_current(s: Session, t: TerminalUi, origin: FormatOrigin) -> bool {
-    s.format_owner(t) && s.workspace.active_tab() == origin.tab && s.picker_origin() == origin.caret &&
+    s.format_owner(t) && s.workspace.active_tab() == origin.tab && origin.caret.same_caret(s.document_origin()) &&
         s.buffers.get(s.active.id) is .Some(buffer) && buffer.path() == origin.target.path && !buffer.read_only() &&
         !buffer.pi_private() && buffer.editor().mode() == .Normal && !buffer.editor().discarding_insert_body() &&
         !buffer.editor().discarding_clipboard_change()
@@ -39,7 +30,7 @@ fn Session.format_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: 
     if !s.format_owner(t) || buffer.editor().discarding_clipboard_change() { return false }
     let recording = buffer.editor().recording_macro().is_some()
     s.buffers.cancel_pending(s.active.id)
-    s.consumed_suffix = .Some(code)
+    s.keys.consume(code)
     if pending != "g" { s.recall_notice("gq takes no count", now); return true }
     if recording { s.recall_notice("gq cannot be recorded in a macro", now); return true }
     let .Some(current) = s.buffers.get(s.active.id) else { return true }
@@ -54,7 +45,7 @@ fn Session.format_key(mut s: Session, t: TerminalUi, code: u32, mods: u8, kind: 
         return true
     }
     s.navigation.jumps.end_run(s.active.pane)
-    s.format = FormatUi { origin: .Some(FormatOrigin { caret: s.picker_origin(), tab: s.workspace.active_tab(),
+    s.format = FormatUi { origin: .Some(FormatOrigin { caret: s.document_origin(), tab: s.workspace.active_tab(),
         target: current.disk_target(), tool, budget: marrow.format.Budget { deadline: std.perf.now_ns() + marrow.format.TIME_NS } }) }
     s.notify(match tool {
         .Rustfmt => "Formatting Rust buffer…", .Ruff => "Formatting with Ruff…", .Prettier => "Formatting with Prettier…",
@@ -72,7 +63,7 @@ fn Session.format_activity(mut s: Session, t: TerminalUi, event: terminal.Event,
         s.buffers.get(s.active.id) is .Some(buffer) {
         let pending = buffer.editor().pending()
         if (kind == terminal.KEY_PRESS && (code == 'g' && pending.is_empty() || code == 'q' && pending == "g")) ||
-            (kind == terminal.KEY_REPEAT && code == 'q' && s.consumed_suffix == .Some(code)) { return }
+            (kind == terminal.KEY_REPEAT && code == 'q' && s.keys.consumed == .Some(code)) { return }
     }
     s.cancel_format(cancel)
 }
@@ -105,17 +96,11 @@ fn Session.finish_format(mut s: Session, t: TerminalUi, move reply: FormatReply,
         .Err(error) => s.recall_notice("Formatting failed: ${error.message}", now),
         .Ok(.None) => s.recall_notice("Already formatted", now),
         .Ok(.Some(change)) => {
-            let id = s.active.id
-            let .Some(current) = s.buffers.get(id) else { return }
-            let generation = current.editor().text_revision()
-            if !s.buffers.replace_range(id, origin.caret.revision, change.start, change.end, change.replacement, change.caret) {
+            if !s.apply_document_edit(origin.caret, .Replace { start: change.start, end: change.end,
+                text: move change.replacement, caret: change.caret }, now) {
                 s.format_canceled(t, now)
                 return
             }
-            let _ = s.remap_navigation_edit(generation, false)
-            s.search.view_state.forget_landing()
-            s.queue_search_refresh(now)
-            s.park_document()
             s.spell.activity(now)
             s.recall_notice(match origin.tool {
                 .Rustfmt => "Formatted Rust buffer", .Ruff => "Formatted with Ruff", .Prettier => "Formatted with Prettier",
@@ -126,6 +111,6 @@ fn Session.finish_format(mut s: Session, t: TerminalUi, move reply: FormatReply,
 
 fn Session.format_canceled(mut s: Session, t: TerminalUi, now: u64) {
     let message = "Formatting canceled: editing context changed"
-    if s.format_owner(t) && s.notice.is_empty() { s.recall_notice(message, now) }
+    if s.format_owner(t) && s.feedback.notice.is_empty() { s.recall_notice(message, now) }
     else { s.reports.messages.remember(message) }
 }

@@ -11,7 +11,47 @@ Use this as a map of the intended editor. The [README](../README.md) describes t
 
 ## Architecture review direction
 
+**Preference — deep modules with narrow interfaces in Blood.** A caller should be able to request an editing action without knowing every step needed to keep other windows, search results and navigation in sync. Judge depth by the rules a module hides from callers and the behavior tests can exercise through its interface.
+
+**Implemented — five areas approved together.** The [workflow tests](../src/frontend_workflow_tests.blood) exercise these rules:
+
+1. [Document edits](../src/frontend_document_edits.blood) apply replacements, batches and Insert completions to the captured revision. Spelling corrections now refresh accepted search results like formatting. Modal input keeps its own rules for Insert grouping and yank marks; multi-file rename still preflights the entire group.
+2. [Window focus](../src/frontend_windows.blood) checks the destination tab and pane before canceling a search, parking the current caret or restoring another. Temporary focus during Pi layout changes stays local to the layout operation.
+3. [Input ownership](../src/frontend_interaction.blood) distinguishes discovery during a pending chord from commands requiring idle input. A canceled picker retains its frame until the input burst drains, so a fresh command sent on seeing the document caret is accepted.
+4. [Language requests](../src/frontend_lsp_requests.blood) own debounce, submission and cancellation. A late reply cannot consume a newer lookup. A full worker channel delays committing a new workspace epoch until it accepts the latest destination.
+5. [Document origins](../src/windows_origin.blood) replace the picker-specific origin. Clipboard reads require the same pane, buffer and revision; caret-sensitive replies also check cursor position. Each workflow still checks its own extra facts, such as a Pi attachment or language workspace epoch.
+
+**Implemented — enforce private ownership of related state.** The user approved extending this refactor so that the compiler catches accidental writes from `Session`. In Blood 0.0.22, declaring `priv` inside the frontend namespace still allowed a frontend method to write the field. The owners below live in distinct namespaces. Code in the same package can read the fields, including for painting, but ordinary frontend methods cannot assign them or borrow them mutably.
+
+1. A [window](../src/windows_origin.blood) supplies the active pane and buffer together. The frontend still scrolls the viewport.
+2. [Keys](../src/interaction_keys.blood) clears a prefix, option and count together. The repeat guard survives cancellation until another press of the same key.
+3. [Feedback](../src/interaction_feedback.blood) owns notices, shortcut tips and their next expiry. An unrelated input cancels a deferred tip before a late success can show it.
+4. [Document search](../src/interaction_search.blood) owns accepted matches, repeat queries and refresh timing. Leaving a document drops its offsets while preserving the query for `n` in another buffer.
+5. The [language runtime](../src/frontend_lsp_requests.blood) owns workspace epochs, synchronized revisions, request generations and deadlines. The frontend chooses which results to present. The worker still owns the server processes.
+
+**Implemented — ownership of asynchronous work and window visits.** This pass replaces independent flags and pane-only position updates:
+
+1. [Git writes](../src/frontend_git_writes.blood) hold input while a branch switch or project stage waits behind an existing read. Hunk staging claims input after the document is rechecked.
+2. The [Pi connection](../src/frontend_pi_connection.blood) consumes a focus request once on attachment. A refused switch keeps the previous epoch. Disconnect clears pending receipts and polling.
+3. [Explorer requests](../src/frontend_explorer_requests.blood) separate the submitted job from the latest intent. Canceling a read leaves the worker occupied until its reply. A submitted Apply must report its outcome.
+4. [Picker previews](../src/frontend_picker_cache.blood) belong to the selection, including previews previously stored on the language UI. Returning to the same target cannot revive a previous disk request.
+5. [Window visits](../src/windows_origin.blood) restore the caret and viewport together. `Workspace.save_visit` replaces `set_position` and checks the buffer as well as the pane before saving.
+
+**Implemented — input and background work.**
+
+1. The [shared input worker](../src/frontend_input_worker.blood) tracks one running job and one deadline. [Dispatch](../src/frontend_picker_worker.blood) takes the highest-priority eligible job and leaves the rest with their owners for replacement or cancellation. This replaces nine busy flags and the command history loading flag.
+2. [Key handling](../src/interaction_keys.blood) discards leftover keys only within the current terminal read. An asynchronous visit between reads can no longer consume part of the next command. [Picker input](../src/interaction_picker.blood) keeps the first deferred destination until retry or cancellation. [Repeat guards](../src/interaction_repeats.blood) distinguish held keys from fresh presses after register and quote transitions.
+3. [Git comparison](../src/frontend_git_runtime.blood) waits for edits to settle and reuses the worker’s snapshot on index checks. A [diff load](../src/frontend_git_load.blood) keeps its Changes list with the request. A [clipboard link](../src/frontend_git_clipboard.blood) waits for idle input and a final selection check.
+4. [Pi drafts](../src/frontend_pi_drafts.blood) retain the last verified recipient across disconnects. Restore parked editing history only when both the text and annotations match that recipient’s draft. Explicit recovery starts fresh history.
+5. A [Quickfix visit](../src/frontend_quickfix_open.blood) retires resolution and disk reads together. Repeating a jump to a moved line confirms it only if the destination and file evidence still match.
+
+**Implemented — ignore terminal focus loss.** Switching applications leaves the current interaction intact. This replaces cancellation on focus loss and the proposal to clear every picker chord. Type `s`, switch away, then return and type `g` to continue `sg`. The same rule covers prompts, pickers, previews, clipboard requests and pending edits. The user explicitly approved handling queued Enter normally, including approval of a visible Explorer plan or rename preview. Focus loss alone never approves anything. Ordinary cancellation, resize, visibility and destination checks still apply. Regaining focus rechecks files and the Git index. Moving between panes inside Marrow still changes the input owner.
+
+`Session` continues to coordinate buffers, layout and feature-specific state. Whole owners can still be replaced. The checks above protect field updates; they do not enforce exclusive access to every part of the session.
+
 **User preference:** Make abstractions match the experience people see. A shared concept such as a picker should cover the behavior common to its different uses, rather than forcing each new use to rediscover exceptions. Look for special cases and one-off code, but keep distinct behavior where the workflow calls for it. The [abstraction audit](abstraction-audit.md) records the starting point. The first refactor covers picker actions and list interaction, not a generic widget framework. The second centralizes input ownership. The third separates modal text editing from the workspace. The fourth addresses buffer operations by identity. The fifth separates the open item from the command target. The follow-up work covers tab layouts, Git comparison rows, confirmation input and the five smaller improvements in the audit.
+
+**Preference — reconsider behavior exposed by a refactor.** When preserving an interaction requires a workaround because the code models a different concept from the one the user operates, describe the current workflow, the simpler alternative and the trade-off before changing behavior. Compatibility alone need not settle the choice. Keep meaningful distinctions, such as canceling a queued Explorer operation versus waiting for the result of a filesystem change already submitted.
 
 **Implemented — second architecture review:** All six [follow-up workstreams](architecture-review.md#implementation-and-verification) were approved together. The document maps byte ranges to lines, and the modal editor finishes counted edits before Pi or Nest takes a submission snapshot. Pi confirmations use the same visible-choice rule as other decisions. The Pi tab owns live windows; the current reader provides queue space. The transcript identifies searchable content, and each submission keeps its identity until acknowledged.
 

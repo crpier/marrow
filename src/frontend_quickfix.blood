@@ -2,15 +2,8 @@ namespace marrow.frontend
 
 struct QuickfixUi {
     search: Option<marrow.prompt.Prompt> = .None,
-    visit: Option<QuickfixVisit> = .None,
+    opening: marrow.frontend.quickfix.Opening = marrow.frontend.quickfix.Opening.new(),
     handoff: Option<marrow.picker_ui.Handoff> = .None,
-    selection: Vec<QuickfixSelection> = [],
-    batch: Option<QuickfixBatch> = .None,
-    offer: Option<QuickfixOffer> = .None,
-    serial: u64 = 0,
-    queued: Option<QuickfixWork> = .None,
-    ready: Option<QuickfixReply> = .None,
-    busy: bool = false,
     draining: bool = false,
     prefix: u8 = 0,
     count: u64 = 1,
@@ -72,7 +65,7 @@ fn Session.pin_quickfix(mut s: Session, plan: marrow.picker.PinPlan, body: marro
     let q = s.workspace.take_quickfix()
     q.pin(move entries)
     s.workspace.put_quickfix(move q)
-    s.quickfix.offer = .None
+    s.quickfix.opening.dismiss()
     if s.show_quickfix(body, now) { s.recall_notice("Pinned $count Quickfix entries", now) }
 }
 
@@ -123,7 +116,7 @@ fn Session.leave_quickfix(mut s: Session, hide: bool) {
         q.list = .Some(move list)
     }
     s.workspace.put_quickfix(move q)
-    s.quickfix.offer = .None
+    s.quickfix.opening.dismiss()
 }
 
 fn Session.quickfix_toggle(mut s: Session, body: marrow.layout.Area, now: u64) {
@@ -137,9 +130,7 @@ fn Session.quickfix_return(mut s: Session, now: u64) {
     // Returning focus, unlike a visit, need not have a visible result row.
     s.leave_quickfix(false)
     if s.workspace.window(pane).is_some() {
-        s.prepare_workspace()
-        let _ = s.workspace.focus(pane)
-        s.activate_document()
+        let _ = s.focus_window(pane)
     }
     s.quickfix.draining = true
 }
@@ -153,7 +144,7 @@ fn Session.quickfix_delete(mut s: Session, row: u64) {
         else { q.list = .Some(move list) }
     }
     s.workspace.put_quickfix(move q)
-    s.quickfix.offer = .None
+    s.quickfix.opening.dismiss()
     if !s.workspace.quickfix().focused { s.quickfix.draining = true }
 }
 
@@ -166,7 +157,7 @@ fn Session.quickfix_ex(mut s: Session, draft: str, name: str, arg: str,
         let q = s.workspace.take_quickfix()
         let changed = q.history(how)
         s.workspace.put_quickfix(move q)
-        s.quickfix.offer = .None
+        s.quickfix.opening.dismiss()
         if !changed { s.recall_notice("No Quickfix list in that direction", now) }
         else { s.quickfix.draining = true }
         return true

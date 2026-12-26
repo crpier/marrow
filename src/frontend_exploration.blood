@@ -17,10 +17,9 @@ struct ExploreUi {
     previous: Option<u64> = .None,
     paused: bool = true,
     show: bool = false,
-    watch: Option<marrow.picker_ui.Origin> = .None,
+    watch: Option<marrow.windows.DocumentOrigin> = .None,
     due: u64 = 0,
     queued: Option<ExploreScan> = .None,
-    busy: bool = false,
     pending: bool = false,
     refreshing: Option<u64> = .None,
     rescan: u64 = 0,
@@ -120,7 +119,7 @@ fn Session.activate_exploration(mut s: Session, index: u64, now: u64, fresh: boo
     let active = s.explore.book.sets[index]
     s.explore.rescan = if active.root.is_empty() || active.review.starts_with("Commit ") { 0u64 } else { now + 3_000_000_000 }
     s.explore.paused = false
-    s.explore.watch = .Some(s.picker_origin())
+    s.explore.watch = .Some(s.document_origin())
     s.explore.due = 0
     let _ = s.explored_file(index)
     let set = s.explore.book.sets[index]
@@ -369,24 +368,24 @@ fn Session.observe_exploration(mut s: Session, t: TerminalUi, now: u64) -> bool 
     let .Some(i) = s.explore.current else { return false }
     if s.explore.rescan != 0 && now >= s.explore.rescan {
         s.explore.rescan = now + 2_000_000_000
-        if !s.explore.pending && !s.picker.active() && !s.picker.draining && s.input_worker_idle() && s.completion.focused {
+        if !s.explore.pending && !s.picker.active() && !s.picker.input.draining && s.worker.idle() {
             s.refresh_exploration(i, true, now)
         }
     }
     if s.diff.hunk is .Some(reader) {
-        if reader.focused && !reader.stale && !s.explore.book.sets[i].review.is_empty() && s.completion.focused {
+        if reader.focused && !reader.stale && !s.explore.book.sets[i].review.is_empty() {
             return s.observe_review_reader(i, now)
         }
     }
     s.explore.hunk_cursor = .None
     if s.search.prompt.is_some() || s.command.is_some() || s.picker.active() || s.workspace.quickfix().focused ||
-        s.diff_list_focused() || s.diff.pending || s.diff.hunk.is_some() ||
+        s.diff_list_focused() || s.diff.load.pending() || s.diff.hunk.is_some() ||
         s.active_diff().is_some() == s.explore.book.sets[i].review.is_empty() ||
-        !s.completion.focused || t.jobs.focused().is_some() || s.close_ui.review.is_some() {
+        t.jobs.focused().is_some() || s.close_ui.review.is_some() {
         s.explore.due = 0
         return false
     }
-    let here = s.picker_origin()
+    let here = s.document_origin()
     let old = s.explore.watch
     if old != .Some(here) {
         s.explore.watch = .Some(here)
@@ -459,7 +458,7 @@ fn Session.exploration_picker(mut s: Session, page: u8, now: u64) needs { std.sy
     }
     s.begin_picker_input(now)
     s.explore.confirm = .None
-    let work = s.picker.control.begin(.Explorations(page), s.picker_origin())
+    let work = s.picker.control.begin(.Explorations(page), s.document_origin())
     let _ = s.picker.control.install(work.ticket, move rows)
 }
 
@@ -479,7 +478,7 @@ fn Session.exploration_input(mut s: Session, input: marrow.picker_ui.Input, rows
         if key < 8 { s.picker.feedback = "Select a saved exploration"; return true }
         if code != 'p' {
             s.explore.confirm = .Some((code.to_u8(), key))
-            s.picker.draining = true
+            s.picker.input.drain()
             s.picker.feedback = if code == 'd' { "Enter deletes this exploration · Esc cancels" } else { "Enter resets visits · Esc cancels" }
             return true
         }
@@ -617,7 +616,7 @@ fn Session.exploration_key(mut s: Session, key: u32, launch: str, now: u64) need
     }
     if s.explore.book.sets[i].files[j].mark(first, end, key == 'v') { s.explore.book.dirty = true }
     let _ = s.buffers.handle(s.active.id, .Escape)
-    s.explore.watch = .Some(s.picker_origin())
+    s.explore.watch = .Some(s.document_origin())
     s.explore.due = 0
     s.notify(s.explore.book.sets[i].status(), now)
 }

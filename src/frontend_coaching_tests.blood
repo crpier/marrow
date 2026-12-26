@@ -1,9 +1,8 @@
 namespace marrow.frontend
 
 fn coaching_key(mut s: Session, key: marrow.editing.Key, now: u64) {
-    let previous = s.coaching.backward.take()
-    s.coaching.toast = .None
-    s.document_input(key, now, .None, .None, .Some(CoachingInput { previous }))
+    let previous = s.feedback.next_input()
+    s.document_input(key, now, .None, .None, .Some(marrow.interaction.CoachingInput { previous }))
 }
 
 test "shortcut coaching observes live grapheme edits without touching undo or repeat" {
@@ -16,16 +15,16 @@ test "shortcut coaching observes live grapheme edits without touching undo or re
         for left in ["dh", "hx", "hx", "dh"] {
             coaching_key(mut s, .Text("$"), now)
             for c in left.chars() { coaching_key(mut s, .Text(std.text.from_scalar(c)), now) }
-            assert s.coaching.toast is .Some(tip) && tip.shortcut == .DeleteLeft && tip.due == now + NOTICE_NS
+            assert s.feedback.toast is .Some(tip) && tip.shortcut == .DeleteLeft && tip.due == now + marrow.interaction.NOTICE_NS
             assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "a👩‍💻b"
             coaching_key(mut s, .Text("u"), now)
-            assert s.coaching.toast.is_none()
+            assert s.feedback.toast.is_none()
             assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "a👩‍💻界b"
             now += 1
         }
         coaching_key(mut s, .Text("$"), now)
         coaching_key(mut s, .Text("."), now)
-        assert s.coaching.toast.is_none()
+        assert s.feedback.toast.is_none()
         assert s.buffers.get(id) is .Some(buffer) && buffer.editor().text() == "a👩‍💻b"
     }
 }
@@ -35,21 +34,21 @@ test "shortcut coaching requires the same pane, buffer, revision and caret" {
         let buffers = marrow.buffers.Store.new()
         let one = buffers.open("")?
         let two = buffers.open("")?
-        let start = EditPosition { pane: marrow.layout.PaneId { value: 1 }, item: one, revision: 3, cursor: 9 }
-        let c = Coaching {}
-        c.observe(CoachingInput { previous: .None }, .Text("h"), "", start, 8, false, 1)
-        let previous = c.backward.take()
+        let start = marrow.interaction.EditPosition { pane: marrow.layout.PaneId { value: 1 }, item: one, revision: 3, cursor: 9 }
+        let c = marrow.interaction.Feedback.new()
+        c.observe(marrow.interaction.CoachingInput { previous: .None }, .Text("h"), "", start, 8, false, 1)
+        let previous = c.next_input()
         assert previous is .Some(.MovedLeft(_))
-        let landed = EditPosition { cursor: 8, ..start }
-        for changed in [EditPosition { pane: marrow.layout.PaneId { value: 2 }, ..landed },
-            EditPosition { item: two, ..landed },
-            EditPosition { revision: 4, ..landed }, EditPosition { cursor: 7, ..landed }] {
-            c.observe(CoachingInput { previous }, .Text("x"), "", changed, changed.cursor, true, 2)
+        let landed = marrow.interaction.EditPosition { cursor: 8, ..start }
+        for changed in [marrow.interaction.EditPosition { pane: marrow.layout.PaneId { value: 2 }, ..landed },
+            marrow.interaction.EditPosition { item: two, ..landed },
+            marrow.interaction.EditPosition { revision: 4, ..landed }, marrow.interaction.EditPosition { cursor: 7, ..landed }] {
+            c.observe(marrow.interaction.CoachingInput { previous }, .Text("x"), "", changed, changed.cursor, true, 2)
             assert c.toast.is_none()
         }
-        c.observe(CoachingInput { previous }, .Text("x"), "", landed, 8, false, 2)
+        c.observe(marrow.interaction.CoachingInput { previous }, .Text("x"), "", landed, 8, false, 2)
         assert c.toast.is_none()
-        c.observe(CoachingInput { previous }, .Text("x"), "", landed, 8, true, 2)
+        c.observe(marrow.interaction.CoachingInput { previous }, .Text("x"), "", landed, 8, true, 2)
         assert c.toast is .Some(tip) && tip.shortcut == .DeleteLeft
     }
 }
@@ -59,17 +58,17 @@ test "shortcut coaching expires once, and unrelated notifications replace it" {
         let buffers = marrow.buffers.Store.new()
         let id = buffers.open("")?
         let s = Session.new(move buffers, id)
-        s.coaching.deferred = .Some(.Render)
-        s.coaching.finish(.Changes, 10)
-        assert s.coaching.deadline() == 0
-        s.coaching.finish(.Render, 20)
-        assert s.coaching.deferred.is_none() && s.coaching.deadline() == 20 + NOTICE_NS
-        assert !s.coaching.expire(20 + NOTICE_NS - 1)
-        assert s.coaching.expire(20 + NOTICE_NS)
-        assert s.coaching.deadline() == 0 && !s.coaching.expire(20 + NOTICE_NS)
-        s.coaching.show(.Save, 30, true)
+        s.feedback.await_success(.Render)
+        s.feedback.finish(.Changes, 10)
+        assert s.feedback.deadline() == 0
+        s.feedback.finish(.Render, 20)
+        assert s.feedback.deferred.is_none() && s.feedback.deadline() == 20 + marrow.interaction.NOTICE_NS
+        assert !s.feedback.expire(20 + marrow.interaction.NOTICE_NS - 1)
+        assert s.feedback.expire(20 + marrow.interaction.NOTICE_NS)
+        assert s.feedback.deadline() == 0 && !s.feedback.expire(20 + marrow.interaction.NOTICE_NS)
+        s.feedback.show(.Save, 30, true)
         s.notify("Save failed", 31)
-        assert s.notice == "Save failed" && s.coaching.toast.is_none()
+        assert s.feedback.notice == "Save failed" && s.feedback.toast.is_none()
     }
 }
 

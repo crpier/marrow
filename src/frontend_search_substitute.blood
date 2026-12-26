@@ -44,20 +44,16 @@ fn Session.apply_substitute(mut s: Session, origin: SearchOrigin, batch: marrow.
     s.restore_origin(origin)
     let count = batch.edits.len()
     if count == 0 { s.recall_notice("No changes", now); return }
-    let .Some(buffer) = s.buffers.get(origin.id) else { return }
-    let generation = buffer.editor().text_revision()
-    let start = batch.edits[0].span.start
     let edits: Vec<marrow.editing.RangeEdit> = Vec.with_capacity(count)
     for edit in batch.edits {
         let span = marrow.editing.SelectedSpan { start: edit.span.start, end: edit.span.end }
         edits.push(marrow.editing.RangeEdit { span, text: edit.text.clone() })
     }
-    if !s.buffers.replace_ranges(origin.id, origin.revision, move edits, start) {
+    let caret = edits[0].span.start
+    if !s.apply_document_edit(origin.document(), .Batch { edits: move edits, caret }, now) {
         s.recall_notice("Substitute made no changes", now)
         return
     }
-    let _ = s.remap_navigation_edit(generation, false)
-    s.queue_search_refresh(now)
     s.recall_notice("Replaced $count", now)
 }
 

@@ -9,7 +9,6 @@ const MENU_CANDIDATES: u64 = 32
 struct CompletionUi {
     menu: Option<InsertMenu> = .None,
     signature: str = "",
-    focused: bool = true,
 }
 
 @derive(Copy)
@@ -17,7 +16,7 @@ enum Suggestion { Word(u64), Server(u64), Path(u64) }
 
 struct InsertMenu {
     slash: Option<u64> = .None,
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     prefix: WordPrefix,
     words: Vec<NearbyWord> = [],
     sampled: bool = false,
@@ -34,19 +33,12 @@ struct InsertMenu {
 }
 
 struct ServerMenu {
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     batch: u64,
     epoch: u64,
     prefix: str,
     rows: Vec<ServerSuggestion>,
     incomplete: bool,
-}
-
-fn Session.completion_owner(s: Session, shell: bool) -> bool {
-    s.completion.focused && !shell && s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() &&
-        !s.picker.active() && !s.picker.draining && s.navigation.list.is_none() && s.lsp.inspection.is_none() &&
-        s.refactor.phase.is_none() && !s.pi.draining && s.pi.quote.is_none() && s.pi.annotation.is_none() &&
-        s.buffers.get(s.active.id) is .Some(buffer) && !buffer.read_only() && buffer.editor().completion_eligible()
 }
 
 priv fn completion_space(code: u32, mods: u8) -> bool {
@@ -56,7 +48,7 @@ priv fn completion_space(code: u32, mods: u8) -> bool {
 fn Session.keep_completion_request(s: Session, event: terminal.Event) -> bool {
     // Documentation changes no edit coordinate and never issues a second
     // resolve. All ordinary input still supersedes any deferred acceptance.
-    s.lsp.query is .Some(query) && query.command is .Choose { .. } &&
+    s.lsp.runtime.current() is .Some(query) && query.command is .Choose { .. } &&
         s.completion.menu is .Some(menu) && menu.drawn && menu.origin == query.origin &&
         event is .Key { code, mods, kind, .. } &&
         (completion_space(code, mods) || (menu.docs && mods == terminal.MOD_CTRL && (code == 'u' || code == 'd')) ||
@@ -73,7 +65,7 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
         if explicit && kind == terminal.KEY_PRESS { s.invoke_completion(now, launch) }
         return explicit
     }
-    if menu.origin != s.picker_origin() || (menu.paths is .Some(paths) &&
+    if !menu.origin.same_caret(s.document_origin()) || (menu.paths is .Some(paths) &&
         (!s.path_menu_current(menu, paths) || !paths.destination.attached(roam))) {
         if explicit && kind == terminal.KEY_PRESS { s.invoke_completion(now, launch) }
         return explicit
@@ -133,7 +125,7 @@ fn Session.completion_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
                 return true
             }
             s.accept_suggestion(menu, now)
-            if s.lsp.query is .Some(query) && query.command is .Choose { .. } {
+            if s.lsp.runtime.current() is .Some(query) && query.command is .Choose { .. } {
                 menu.waiting = true
                 s.completion.menu = .Some(move menu)
             }
@@ -151,7 +143,7 @@ priv fn Session.invoke_completion(mut s: Session, now: u64, launch: str) {
 
 fn Session.completion_document_key(mut s: Session, key: marrow.editing.Key, mode: marrow.editing.Mode,
     now: u64, launch: str) {
-    if mode != .Insert || !s.completion.focused { s.document_input(key, now); return }
+    if mode != .Insert { s.document_input(key, now); return }
     let code = if key is .Text(text) && !text.is_empty() { std.text.decode_char(text, 0).c } else { std.text.Char(0) }
     let trigger: Option<CompletionReason> = if !word_scalar(code) && code != 0 { s.completion_trigger(code) } else { .None }
     let typed_word = word_scalar(code) || (code > 127 && s.completion.menu.is_some())
@@ -162,9 +154,9 @@ fn Session.completion_document_key(mut s: Session, key: marrow.editing.Key, mode
         s.document_input(key, now)
         return
     }
-    let before = s.picker_origin()
+    let before = s.document_origin()
     s.document_input(key, now)
-    let after = s.picker_origin()
+    let after = s.document_origin()
     if before.revision == after.revision || !s.completion_owner(false) {
         s.completion.menu = .None
         s.cancel_path_queue()
@@ -190,7 +182,7 @@ fn Session.completion_trigger(s: Session, code: u32) -> Option<CompletionReason>
         let at = buffer.editor().cursor()
         if at == 0 || buffer.editor().source().byte(at - 1) != ':' { return .None }
     }
-    if s.lsp.workspace is .Some(space) && s.lsp.path == buffer.path() {
+    if s.lsp.runtime.workspace is .Some(space) && s.lsp.runtime.path == buffer.path() {
         if !space.completion || !space.triggers.contains(std.text.from_scalar(code)) { return .None }
     } else if code != '.' && !(language == .Rust && code == ':') { return .None }
     .Some(.Character(code))
@@ -204,7 +196,7 @@ fn Session.open_completion(mut s: Session, reason: CompletionReason, explicit: b
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let editor = buffer.editor()
     let source = editor.source()
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     if buffer.pi_prompt && s.pi_complete(source, origin, previous, explicit) { return }
     if move path_prefix(source, origin.cursor) is .Some(path) {
         if source.grapheme_boundary(path.start) && s.path_origin(launch) is .Some(destination) {
@@ -215,7 +207,7 @@ fn Session.open_completion(mut s: Session, reason: CompletionReason, explicit: b
     if !fallback || buffer.pi_private() { return }
     let .Some(prefix) = completion_prefix(source, origin.cursor) else { return }
     if prefix.text.is_empty() && !explicit && !(reason is .Character(_)) { return }
-    let same_word = previous is .Some(old) && old.paths.is_none() && old.origin.pane == origin.pane && old.origin.item == origin.item &&
+    let same_word = previous is .Some(old) && old.paths.is_none() && old.origin.same_document(origin) &&
         old.prefix.start == prefix.start
     let menu = if same_word {
         let .Some(old) = move previous else { return }
@@ -233,30 +225,21 @@ fn Session.open_completion(mut s: Session, reason: CompletionReason, explicit: b
             menu.words = nearby_words(source, menu.prefix, origin.cursor)
             menu.sampled = true
         }
-        menu.rank(s.lsp.epoch)
+        menu.rank(s.lsp.runtime.epoch)
         let size = source.len()
         let can_request = s.lsp.enabled && size <= (if explicit { marrow.lsp.MAX_SOURCE_BYTES } else { AUTO_COMPLETION_BYTES }) &&
             marrow.lsp.Language.for_path(buffer.path()).is_some() &&
-            ((s.lsp.workspace is .Some(space) && s.lsp.path == buffer.path() && space.completion) ||
-                s.lsp.opening || s.lsp.path != buffer.path() || explicit)
+            s.lsp.runtime.can_complete(buffer.path(), explicit)
         if can_request {
             menu.waiting = true
             let start = menu.prefix.start
-            let how = if reason == .Invoked && !explicit && menu.server is .Some(cache) && cache.incomplete && cache.epoch == s.lsp.epoch {
+            let how = if reason == .Invoked && !explicit && menu.server is .Some(cache) && cache.incomplete && cache.epoch == s.lsp.runtime.epoch {
                 CompletionReason.Incomplete
             } else { reason }
-            s.queue_completion(.Complete { start, trigger: how }, origin, if explicit { now } else { now + COMPLETION_DEBOUNCE_NS })
-            if explicit && s.lsp.workspace.is_none() && !s.lsp.opening { s.lsp.retry = true }
+            s.lsp.runtime.request(.Complete { start, trigger: how }, origin, if explicit { now } else { now + COMPLETION_DEBOUNCE_NS }, explicit)
         }
     }
     s.completion.menu = .Some(move menu)
-}
-
-fn Session.queue_completion(mut s: Session, command: LspCommand, origin: marrow.picker_ui.Origin, at: u64) {
-    s.lsp.generation += 1
-    s.lsp.query = .Some(LspQuery { command, generation: s.lsp.generation, origin })
-    s.lsp.submitted = false
-    s.lsp.query_at = at
 }
 
 fn InsertMenu.rank(mut menu: InsertMenu, epoch: u64) {
@@ -309,10 +292,10 @@ fn Session.accept_suggestion(mut s: Session, menu: InsertMenu, now: u64) {
     match menu.ranked[menu.selected] {
         .Word(i) => if s.accept_word(menu, menu.words[i].label, now) { s.hit(.Completion, marrow.usage.TAB.to_u64()) },
         .Path(_) => {},
-        .Server(i) => if menu.server is .Some(server) && server.epoch == s.lsp.epoch {
+        .Server(i) => if menu.server is .Some(server) && server.epoch == s.lsp.runtime.epoch {
             let item = server.rows[i]
             if server.origin == menu.origin {
-                s.queue_completion(.Choose { batch: server.batch, item: item.item }, menu.origin, now)
+                s.lsp.runtime.request(.Choose { batch: server.batch, item: item.item }, menu.origin, now, false)
             } else if menu.prefix.text.starts_with(server.prefix) && item.refilter is .Some(word) {
                 if s.accept_word(menu, word, now) { s.hit(.Completion, marrow.usage.TAB.to_u64()) }
             }
@@ -326,22 +309,14 @@ fn Session.accept_word(mut s: Session, menu: InsertMenu, word: str, now: u64) ->
         text: word.clone() }, exit: span.start + word.len() }, "", now)
 }
 
-fn Session.apply_completion(mut s: Session, origin: marrow.picker_ui.Origin, move edit: marrow.editing.InsertCompletion,
+fn Session.apply_completion(mut s: Session, origin: marrow.windows.DocumentOrigin, move edit: marrow.editing.InsertCompletion,
     move signature: str, now: u64) -> bool {
-    if origin != s.picker_origin() || !s.completion_owner(false) { return false }
-    let id = s.active.id
-    let .Some(buffer) = s.buffers.get(id) else { return false }
-    let revision = buffer.editor().text_revision()
-    if !s.buffers.complete_insert(id, origin.revision, move edit) {
+    if !origin.same_caret(s.document_origin()) || !s.completion_owner(false) { return false }
+    if !s.apply_document_edit(origin, .Complete(move edit), now) {
         s.recall_notice("Completion edit is no longer usable", now)
         return false
     }
     if !signature.is_empty() { s.completion.signature = move signature }
-    if s.remap_navigation_edit(revision, s.navigation.insert_changed) { s.navigation.insert_changed = true }
-    s.navigation.jumps.end_run(s.active.pane)
-    s.search.view_state.forget_landing()
-    s.queue_search_refresh(now)
-    s.park_document()
     true
 }
 
@@ -358,7 +333,7 @@ fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body
         if move menu is .Some(current) { current.drawn = false; s.completion.menu = .Some(move current) }
         return
     }
-    if move menu is .Some(current) && current.origin == s.picker_origin() &&
+    if move menu is .Some(current) && current.origin.same_caret(s.document_origin()) &&
         (!(current.paths is .Some(paths)) || s.path_menu_current(current, paths)) {
         current.drawn = false
         if !current.ranked.is_empty() {
@@ -375,13 +350,13 @@ fn Session.paint_insert_completion(mut s: Session, mut grid: terminal.Grid, body
                         let item = paths.rows[index]
                         rows.push(marrow.view.CompletionRow { label: item.name.clone(), kind: if item.folder { "Folder" } else { "File" } })
                     },
-                    .Server(index) => if current.server is .Some(server) && server.epoch == s.lsp.epoch {
+                    .Server(index) => if current.server is .Some(server) && server.epoch == s.lsp.runtime.epoch {
                         rows.push(server.rows[index].row.clone())
                         if current.docs && current.selected == i { docs = .Some(server.rows[index].docs.clone()) }
                     },
                 }
             }
-            let tab = if current.waiting && s.lsp.query is .Some(query) && query.command is .Choose { .. } { "Resolving…" }
+            let tab = if current.waiting && s.lsp.runtime.current() is .Some(query) && query.command is .Choose { .. } { "Resolving…" }
                 else if hint.is_empty() || current.navigated { "Tab: accept" } else { hint.clone() }
             current.drawn = marrow.view.paint_completion(mut grid, pane, at, rows.view_of(), current.selected,
                 current.prefix.text, docs, mut current.docs_top, tab, s.theme)

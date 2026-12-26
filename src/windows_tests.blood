@@ -271,7 +271,9 @@ test "windows edit and undo remap split, parked and alternate carets through one
         let left = w.active().id
         let right = split_ok(w.split(.Columns, .After, .None, BODY))?
         assert cursor(w, right) == 11
-        assert w.set_position(right, Position { cursor: 23 })
+        assert w.save_visit(right, visit(shared, 23))
+        assert !w.save_visit(right, visit(other, 99))
+        assert cursor(w, right) == 23
         w.select(visit(other, 0))
         let _ = tab_ok(w.new_tab(visit(store.open(path)?, 0)))?
         let source = w.active().id
@@ -284,7 +286,7 @@ test "windows edit and undo remap split, parked and alternate carets through one
         w.remap_edit(shared, original, edited, .Some(source))
         assert cursor(w, source) == 0 && cursor(w, left) == 12
         assert w.window(right) is .Some(next) && next.alternate is .Some(v) && v.position.cursor == 24
-        assert w.set_position(source, Position { cursor: buf.editor().cursor() })
+        assert w.save_visit(source, visit(shared, buf.editor().cursor()))
         assert store.handle(shared, .Text("u"))
         let .Some(undone) = store.get(shared) else { fail Error.NotOpen }
         assert undone.editor().text() == original
@@ -303,15 +305,15 @@ test "windows remap handles replacement edges, grapheme mergers and precise repe
         let w = Workspace.new(visit(a, 0))
         let left = w.active().id
         let right = split_ok(w.split(.Columns, .After, .None, BODY))?
-        assert w.set_position(right, Position { cursor: 2 })
+        assert w.save_visit(right, visit(a, 2))
         w.remap_splice(a, "aaaa", 1, 0, 1, .None)
         assert cursor(w, left) == 0 && cursor(w, right) == 3
-        assert w.set_position(left, Position { cursor: 1 })
-        assert w.set_position(right, Position { cursor: 4 })
+        assert w.save_visit(left, visit(a, 1))
+        assert w.save_visit(right, visit(a, 4))
         w.remap_edit(a, "aX\u{301}z", "a\u{301}z", .None)
         assert cursor(w, left) == 0 && cursor(w, right) == 3
-        assert w.set_position(left, Position { cursor: 1 })
-        assert w.set_position(right, Position { cursor: 4 })
+        assert w.save_visit(left, visit(a, 1))
+        assert w.save_visit(right, visit(a, 4))
         w.remap_edit(a, "aXYZz", "aéz", .None)
         assert cursor(w, left) == 1 && cursor(w, right) == 3
         // The source is not clamped or moved by another caret's mapping.
@@ -370,7 +372,7 @@ test "windows splice clamps Normal carets at CRLF but retains empty lines" {
         let w = Workspace.new(visit(a, 1))
         let left = w.active().id
         let right = split_ok(w.split(.Columns, .After, .None, BODY))?
-        assert w.set_position(right, Position { cursor: 4 })
+        assert w.save_visit(right, visit(a, 4))
         w.remap_edit(a, "aX\r\nX\r\n", "a\r\nX\r\n", .None)
         assert cursor(w, left) == 0 && cursor(w, right) == 3
         w.remap_edit(a, "a\r\nX\r\n", "a\r\n\r\n", .None)
@@ -398,7 +400,7 @@ test "windows renderer stores independent scroll positions and restores alternat
         let area = marrow.layout.Area { x: 7, width: 6, height: 3 }
         let view = marrow.view.Viewport.new()
         let _ = marrow.view.draw_document(mut g, area, mut view, text, text.len() - 1)
-        assert w.set_position(right, Position { cursor: caret_byte, viewport: view })
+        assert w.save_visit(right, Visit { item: shared, position: Position { cursor: caret_byte, viewport: view } })
         w.select(visit(other, 0))
         assert w.alternate() is .Ok(_)
         let geometry = w.geometry(body)
@@ -410,7 +412,7 @@ test "windows renderer stores independent scroll positions and restores alternat
             assert window.current.item == shared && pos.cursor == caret_byte
             let rendered = marrow.view.draw_document(mut g, p.area, mut pos.viewport, text, pos.cursor)
             if rendered.cell is .Some(cell) { cells.push(cell.y) }
-            assert w.set_position(p.id, pos)
+            assert w.save_visit(p.id, Visit { item: shared, position: pos })
         }
         marrow.view.draw_separators(mut g, w.pane_body(body), geometry)
         assert w.window_ids() == [left, right]

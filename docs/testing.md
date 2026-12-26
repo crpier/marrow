@@ -2,6 +2,34 @@
 
 Use [the verifier](../scripts/verify.sh) to check Marrow in a controlling PTY with disposable user directories. Tests distinguish what appeared during input from the final frame. See [visual comparison and evidence](#visual-comparison-and-evidence) for offscreen Ghostty checks.
 
+## Linux Blood 0.0.23 upgrade, release `7f81813cf7ce`
+
+The local verifier passed 765 Blood tests (four cached) and 106/106 archived Rust comparisons. The release passed the real Blood 0.0.23 language-server smoke test. All 19 private-field probes described below still failed with `sealed_field_write` in a disposable copy. The compiler reported the same 93 advisory `unwired_export` warnings as 0.0.22. macOS remains unverified.
+
+The verifier resolves the pinned compiler before isolating `HOME` and shares `BLOOD_CACHE_DIR` so frozen tests can read the checked workspace and package receipts. The new syntax package classifies Bash `echo` as a keyword. The [syntax tests](../src/syntax_tests.blood) check that it retains command styling in command position and stays plain as an argument.
+
+## Linux terminal focus checks, release `d041c200cd80`
+
+Eight release PTY suites passed: interactive, Explorer, refactor, clipboard, search, completion, LSP and Pi. They send terminal focus reports during shortcuts, coaching, approvals, paste, substitution, completion, occurrence navigation and register selection. A queued Enter applies a visible Explorer plan and accepts a rename in memory. The rename test checks disk bytes before undo. The interactive suite also verifies that returning to a changed file reloads a clean buffer and preserves unsaved edits.
+
+## Linux input worker checks, release `78ced4f15885`
+
+The full local Linux verifier passed 764 Blood tests and 106/106 archived Rust comparisons with 93 advisory `unwired_export` warnings. The [workflow tests](../src/frontend_workflow_tests.blood) exercise worker occupancy and deadlines, key repeats across input transitions, deferred picker opens, Pi recovery, Git snapshot reuse and cancellation of a pending diff. The [Quickfix tests](../src/frontend_quickfix_tests.blood) inject a stale resolution while waiting for file reads. The release passed the Blood LSP smoke test and both TypeScript rename scenarios.
+
+In a disposable copy, Blood 0.0.22 rejected all nine attempted frontend writes with `sealed_field_write`: `git.busy`, `diff.load.epoch`, `git_link.active`, `picker.input.waiting`, `pi.quote_keys.armed`, `pi.drafts.synced`, `worker.due`, `keys.discarded` and `quickfix.opening.serial`. macOS remains unverified.
+
+## Linux request and window checks, release `d0d69c63790f`
+
+The local verifier passed 757 Blood tests and 106/106 archived Rust comparisons with 93 advisory `unwired_export` warnings. The [workflow tests](../src/frontend_workflow_tests.blood) cover Git input ownership, Pi handoffs, canceled Explorer reads, Apply submission and stale picker previews. The [window tests](../src/windows_tests.blood) check that a stale visit cannot change the position of a different buffer in the pane.
+
+In a disposable copy, Blood 0.0.22 rejected frontend writes to `git.writes.flight`, `pi.connection.epoch`, `explorer.requests.submitted`, `picker.preview.serial` and `Window.current` with `sealed_field_write`. macOS remains unverified.
+
+## Linux ownership checks, release `204bc7e2c311`
+
+The local verifier passed 752 Blood tests and 106/106 archived Rust comparisons with 93 advisory `unwired_export` warnings. The Blood language-server smoke test and both TypeScript rename scenarios passed on the release build. The [workflow tests](../src/frontend_workflow_tests.blood) exercise request scheduling through the worker channel, stale workspace replies, counted shortcut cancellation and simultaneous notice and tip expiry.
+
+In a disposable copy, Blood 0.0.22 rejected five direct writes from methods on `marrow.frontend.Session` with `sealed_field_write`: `active.pane`, `keys.prefix`, `feedback.notice`, `search.document.refresh_at` and `lsp.runtime.epoch`. This was a one-off compiler check. See [ownership decisions](design.md#architecture-review-direction). macOS remains unverified.
+
 ## Linux migration checks, release `5f73d7ad11ad`
 
 The full local Linux verifier passed 745 Blood tests and 106/106 archived Rust comparisons, with 93 advisory `unwired_export` warnings. See the [paired measurements](BENCHMARKS.md#final-reader-and-parser-build) for the separate performance results. macOS remains unverified.
@@ -137,7 +165,7 @@ The first run exposed a [window PTY](../scripts/windows-pty.py) race: after a sh
 
 **Keymaps in Ghostty (`bcf6be420141`).** At 127×32 cells (1280×720, 13 pt JetBrainsMono Nerd Font), `8G`, `sk`, `zz`, Enter showed an example without moving the caret or scrolling the source. With only one result the example sat 15 blank rows below it. In Filesystem, filtering for `invoice`, selecting `invoice_rules.py` and pressing Escape then `sk` opened nested help. Ctrl-G preserved `Down Arrow` and expanded one result to five. Ctrl-C restored the original Normal-mode picker, filter, selection and preview; the before/after PNGs were byte-identical. The private Weston recording captured 192 frames over 16 seconds. This checks input ownership and presentation, not latency.
 
-**Shortcut discovery.** Linux release `ea6f244fa1a2` passed 575 Blood tests, 25 mandatory PTY suites, 39 benchmark checks and the existing 91 Rust comparisons. The [interactive PTY](../scripts/interactive-pty.py) waits for prefix help without sending a wake-up key, verifies that the pending status remains visible and checks clearing on completion, cancellation and focus loss. The separate optional throughput run failed the initial Insert screen check on both this release and the preceding Keymaps build. That run does not establish a performance change.
+**Shortcut discovery.** Linux release `ea6f244fa1a2` passed 575 Blood tests, 25 mandatory PTY suites, 39 benchmark checks and the existing 91 Rust comparisons. The [interactive PTY](../scripts/interactive-pty.py) at that revision checked prefix help and clearing on completion, cancellation and focus loss. The current test resumes the shortcut after focus returns. The separate optional throughput run failed the initial Insert screen check on both this release and the preceding Keymaps build. That run does not establish a performance change.
 
 **Retained-screen benchmark correction.** Stock pyte 0.8.2 ignored the scroll-down command between setting and resetting the terminal margins. On the plain 48 KiB jump to Insert at line 456 it combined a partial redraw with the wrong old row. The [shared PTY screen](../scripts/pty_screen.py) handles scroll up and down within the active margins for both editors. [Regression tests](../scripts/benchmark_tests.py) replay the observed redraw and reject the malformed line without the scroll. The unchanged `ea6f244fa1a2` release then passed the full verifier with 41 benchmark checks, 575 Blood tests, 25 mandatory PTY suites and 91/91 Rust comparisons.
 
@@ -151,7 +179,7 @@ All three separate persistence workloads restored undo on 8/8 runs per editor in
 
 **Ghostty highlight check (`d7bca73ec70e`).** In a private 79×21 terminal, the active pane’s matching square brackets were bold on `#3E4257` with their original foreground. The Normal block caret obscured one background; placing the Insert bar just after the opener exposed both. The pair followed focus across two views of the same file. A local `y$` preserved syntax colors, tinted only the copied range and emitted no OSC 52 or 5522. The pulse appeared in five consecutive frames at 30 fps. The first clear frame was sampled about 167 ms after input; the pre-yank and idle screenshots were byte-identical. This checks visible feedback, not precise timer latency. A disposable Neovim 0.12.6 reference used the documented bracket style but a yellow `IncSearch` yank flash.
 
-**Inline substitution preview.** Linux release `5cf33a49c92d` passed 585 Blood tests, 25 mandatory PTY suites, 41 benchmark checks and 91/91 Rust comparisons. The [search PTY](../scripts/search-pty.py) checks updating and clearing previews, Unicode cell widths, foreground and background splits showing different text until submission, wrapped Markdown cancellation, original-text review, grouped undo and canceling a submitted scan on focus loss. [Search tests](../src/frontend_search_tests.blood) reject stale plans after a draft, pane or revision change. Strict lint reported 110 advisory `unwired_export` warnings.
+**Inline substitution preview.** Linux release `5cf33a49c92d` passed 585 Blood tests, 25 mandatory PTY suites, 41 benchmark checks and 91/91 Rust comparisons. The [search PTY](../scripts/search-pty.py) checks updating and clearing previews, Unicode cell widths, foreground and background splits showing different text until submission, wrapped Markdown cancellation, original-text review, grouped undo and completing a submitted scan across focus loss. The original release canceled that scan. [Search tests](../src/frontend_search_tests.blood) reject stale plans after a draft, pane or revision change. Strict lint reported 110 advisory `unwired_export` warnings.
 
 **Ghostty substitution check (`5cf33a49c92d`).** In an 1120×640 split view, `:%s/foo/OPTION/g` previewed three replacements on the focused right only. The prompt moved below the first match. Ctrl-C restored the original frame. With `c`, review returned to the original text; `y`, `n`, `a` applied two replacements, and one `u` restored both views and the caret. The before, canceled and undone PNGs were byte-identical. No file writes were observed. The 11-second recording at 8 fps also showed a discrepancy with the [appearance target](appearance.md): the confirmation count, actions and excerpt covered part of the top line instead of using the status line.
 

@@ -85,7 +85,7 @@ priv fn run_compare(move work: CompareWork) -> CompareResult needs { std.sys.Fs 
 // Share the disk reader with :compare without taking over input or showing a
 // review. Explicit requests supersede a passive observation, even mid-read.
 fn Session.observe_disk(mut s: Session, t: TerminalUi, now: u64) {
-    if s.git.writing || now < s.compare.next_check { return }
+    if s.git.writes.active() || now < s.compare.next_check { return }
     s.compare.next_check = now + 1_000_000_000
     if s.compare.busy || s.compare.queued.is_some() || !s.idle_document(t) { return }
     let geometry = s.workspace.geometry(document_body(t))
@@ -143,10 +143,6 @@ priv fn Session.finish_observation(mut s: Session, t: TerminalUi, origin: Compar
     true
 }
 
-fn Session.backed_document(s: Session) -> bool {
-    s.ordinary_document() && (s.buffers.get(s.active.id) is .Some(b) && !b.path().is_empty())
-}
-
 fn Session.start_compare(mut s: Session, now: u64) {
     s.compare.observation = .None
     let request = try { s.buffers.compare_request(s.active.id)? } catch {
@@ -158,7 +154,7 @@ fn Session.start_compare(mut s: Session, now: u64) {
     s.compare.queued = .Some(CompareJob { ticket, work: .Read(move request) })
     s.compare.phase = .Reading
     s.compare.draining = false
-    s.navigation.fence = true
+    s.keys.discard_tail()
     s.prefix_help = .None
     s.yank = .None
 }
@@ -209,7 +205,7 @@ fn Session.compare_input(mut s: Session, t: TerminalUi, event: terminal.Event, n
     if kind == terminal.KEY_RELEASE { return }
     if kind == terminal.KEY_PRESS && (cancel_key(code, mods) || (no_modifier(mods) && code == 'q')) {
         s.cancel_compare(now)
-        s.consumed_suffix = .Some(code)
+        s.keys.consume(code)
         return
     }
     if !s.compare_current(t, origin) {
@@ -232,8 +228,8 @@ fn Session.compare_input(mut s: Session, t: TerminalUi, event: terminal.Event, n
         } else {
             s.compare.queued = .Some(CompareJob { ticket: origin.ticket, work: .Check(move v.review) })
             s.compare.phase = .Checking
-            s.consumed_suffix = .Some(code)
-            s.navigation.fence = true
+            s.keys.consume(code)
+            s.keys.discard_tail()
             return
         }
     } else if count != 0 {
@@ -315,7 +311,6 @@ priv fn Session.apply_compare(mut s: Session, move result: marrow.buffers.DiskRe
     try {
         let clean = s.buffers.apply_disk_review(move result)?
         s.finish_external_edit(generation, now)
-        s.park_document()
         if clean { s.navigation_written(id) }
         s.recall_notice(if clean { "Matches disk" } else { "Reconciled in memory · :w to save" }, now)
     } catch { e => s.report_notice("Comparison not applied: ${e.message()}", "Comparison not applied", now) }

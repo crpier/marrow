@@ -8,19 +8,18 @@ enum RegisterInput { Unpainted, Painted, Ready, Pending(RegisterAction) }
 
 @derive(Copy)
 struct RegisterPicker {
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     stamp: u64,
     epoch: Option<u64>,
     input: RegisterInput = .Unpainted,
 }
 
 fn Session.ready_register_destination(s: Session) -> bool {
-    if !s.completion.focused { return false }
     let .Some(buffer) = s.buffers.get(s.active.id) else { return false }
     if buffer.read_only() || buffer.editor().mode() != .Normal || !buffer.editor().pending().is_empty() {
         return false
     }
-    !buffer.pi_private() || (s.pi_tab() && s.pi.identity.is_some() && !s.pi.attaching() && !s.pi.pending)
+    !buffer.pi_private() || (s.pi_tab() && s.pi.drafts.identity.is_some() && !s.pi.attaching() && !s.pi.connection.pending)
 }
 
 // Keep Pi's `s` family separate: no ordinary picker opens a file over the draft.
@@ -51,7 +50,7 @@ fn Session.pi_file_chord(mut s: Session, code: u32, mods: u8, kind: u8, pending:
         }
         return true
     }
-    if s.window_keys.pending() || s.item_prefix != 0 || !pending.is_empty() || code != 's' || mods != 0 { return false }
+    if s.window_keys.pending() || s.keys.prefix != 0 || !pending.is_empty() || code != 's' || mods != 0 { return false }
     if kind == terminal.KEY_PRESS { s.picker.prefix = PI_PICKER_PREFIX }
     true
 }
@@ -62,17 +61,16 @@ fn Session.open_registers(mut s: Session, now: u64) {
         return
     }
     s.begin_picker_input(now)
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     let list = s.picker.control.begin(.Registers, origin)
     let regs = s.buffers.registers()
     let _ = s.picker.control.install(list.ticket, marrow.picker.register_rows(regs))
-    s.picker.registers = .Some(RegisterPicker { origin, stamp: regs.stamp, epoch: s.pi.epoch })
+    s.picker.registers = .Some(RegisterPicker { origin, stamp: regs.stamp, epoch: s.pi.connection.epoch })
 }
 
 fn Session.close_registers(mut s: Session, now: u64) {
     s.picker.registers = .None
-    s.picker.register_fresh = .None
-    s.picker.guard_register_repeats = true
+    s.picker.register_keys.arm()
     s.picker.control.close()
     s.picker_action(.Closed, now)
 }
@@ -99,12 +97,12 @@ fn Session.register_input(mut s: Session, input: marrow.picker_ui.Input, rows: u
     let next = regs
     next.input = .Unpainted
     if input is .Edit(.Enter) | .Control('d') {
-        if regs.input is .Ready && s.picker.control.register_choice(rows, s.picker_origin()) is .Some(slot) {
+        if regs.input is .Ready && s.picker.control.register_choice(rows, s.document_origin()) is .Some(slot) {
             next.input = .Pending(if input is .Control('d') { .Clear(slot) } else { .Put(slot) })
-            s.picker.draining = true
+            s.picker.input.drain()
         } else if !(regs.input is .Ready) { s.picker.feedback = "Wait for the register selection to be visible" }
     } else {
-        let action = s.picker.control.handle(input, rows, s.picker_origin())
+        let action = s.picker.control.handle(input, rows, s.document_origin())
         s.hit_picker(s.picker.control.binding())
         if action is .Closed { s.close_registers(now); return }
         assert action is .Stay
@@ -115,8 +113,8 @@ fn Session.register_input(mut s: Session, input: marrow.picker_ui.Input, rows: u
 fn Session.finish_registers(mut s: Session, t: TerminalUi, now: u64) -> bool {
     let .Some(regs) = s.picker.registers else { return false }
     let current = s.ready_register_destination() && t.jobs.focused().is_none() &&
-        regs.origin == s.picker_origin() && regs.stamp == s.buffers.registers().stamp &&
-        (!s.pi_tab() || regs.epoch == s.pi.epoch)
+        regs.origin.same_caret(s.document_origin()) && regs.stamp == s.buffers.registers().stamp &&
+        (!s.pi_tab() || regs.epoch == s.pi.connection.epoch)
     if !current {
         s.close_registers(now)
         s.notify("Register destination changed; reopen :registers", now)
@@ -148,7 +146,7 @@ fn Session.finish_registers(mut s: Session, t: TerminalUi, now: u64) -> bool {
     let generation = buffer.editor().text_revision()
     let result = s.buffers.put_register(s.active.id, regs.origin.revision, slot, regs.stamp)
     match result {
-        .Applied => { s.hit(.Registers, marrow.usage.ENTER.to_u64()); s.finish_external_edit(generation, now); s.park_document(); s.close_registers(now) },
+        .Applied => { s.hit(.Registers, marrow.usage.ENTER.to_u64()); s.finish_external_edit(generation, now); s.close_registers(now) },
         .Rich | .Refused => {
             let reason = if result is .Rich { "This buffer cannot hold source annotations" }
                 else { "Put refused: destination or size limit" }
@@ -166,8 +164,7 @@ fn Session.pi_stash(mut s: Session, t: TerminalUi, roam: marrow.roam.Client, now
         return
     }
     s.pi_fence()
-    s.picker.register_fresh = .None
-    s.picker.guard_register_repeats = true
+    s.picker.register_keys.arm()
     if s.pi.attaching() || roam.delivery_pending() || roam.stop_pending() {
         s.notify("Wait for the pending Pi request; draft kept", now)
         return
@@ -178,16 +175,15 @@ fn Session.pi_stash(mut s: Session, t: TerminalUi, roam: marrow.roam.Client, now
         s.notify("Resize to show the Pi draft before stashing", now)
         return
     }
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
     let generation = buffer.editor().text_revision()
     match s.buffers.stash_pi_draft(s.active.id, origin.revision) {
         .Stored(slot) => {
             s.finish_external_edit(generation, now)
-            s.park_document()
             let name = std.text.from_scalar(slot.to_u32())
             s.notify("Stashed Pi draft in [$name] · s\" to recover", now)
-            if coach { s.coaching.show(.PiStash, now, true) }
+            if coach { s.feedback.show(.PiStash, now, true) }
         },
         .Full => s.notify("All named registers are occupied; clear one in :registers", now),
         .Empty => s.notify("Pi draft is empty", now),

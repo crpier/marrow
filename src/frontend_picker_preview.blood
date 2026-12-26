@@ -41,56 +41,47 @@ fn DiskPickerPreviewWork.run(move work: DiskPickerPreviewWork) -> DiskPickerPrev
 }
 
 fn Session.install_disk_picker_preview(mut s: Session, move reply: DiskPickerPreviewReply) -> bool {
-    if reply.serial != s.picker.preview_serial { return false }
     let .Some(selected) = s.picker.control.picker().selected() else { return false }
-    if !(s.picker.preview is .Some(preview) && preview.target == selected.target) { return false }
+    let .Some(entry) = move s.picker.preview.receive(reply.serial, selected.target) else { return false }
     if selected.target is .Bookmark(_) | .Project(_) {
-        s.lsp.preview = move reply.preview
+        s.picker.preview.show(move entry, move reply.preview)
         return true
     }
     let .Pinned(hit) = selected.target else { return false }
     if hit.review { return false }
     let live = s.follow_loaded(reply.path)
-    let height = if s.picker.preview is .Some(entry) { entry.height } else { return false }
-    let canonical = reply.path.clone()
     let preview = if live is .Some(stamp) && s.buffers.get(stamp.id) is .Some(buffer) {
-        (try hit.location.preview_source(buffer.editor().source(), height, buffer.dirty())).ok()
+        (try hit.location.preview_source(buffer.editor().source(), entry.height, buffer.dirty())).ok()
     } else { move reply.preview }
-    let target = selected.target.clone()
-    s.picker.preview = .Some(PickerPreview { target: move target, height, quickfix_live: live, quickfix_path: move canonical })
-    s.lsp.preview = move preview
+    entry.quickfix_live = live
+    entry.quickfix_path = move reply.path
+    s.picker.preview.show(move entry, move preview)
     true
 }
 
 fn Session.quickfix_preview_current(s: Session, rows: u64, target: marrow.picker.Target) -> bool {
-    let .Some(entry) = s.picker.preview else { return false }
+    let .Some(entry) = s.picker.preview.entry else { return false }
     entry.height == rows && entry.target == target && entry.quickfix_live == s.follow_loaded(entry.quickfix_path)
 }
 
 fn Session.refresh_quickfix_preview(mut s: Session, rows: u64, target: marrow.picker.Target) {
     let .Pinned(hit) = target else { return }
     let path = try { hit.location.path.to_str()? } catch { std.Malformed { .. } => return }
-    let cached = s.picker.preview
+    let cached = s.picker.preview.entry
     let canonical = if cached is .Some(old) && old.target == target && !old.quickfix_path.is_empty() {
         old.quickfix_path.clone()
     } else { path.clone() }
     let live = s.follow_loaded(canonical)
-    s.clear_picker_preview()
-    s.picker.preview = .Some(PickerPreview { target: target.clone(), height: rows, quickfix_live: live, quickfix_path: move canonical })
+    let entry = PickerPreview { target: target.clone(), height: rows, quickfix_live: live, quickfix_path: move canonical }
     if live is .Some(stamp) && s.buffers.get(stamp.id) is .Some(buffer) {
-        s.lsp.preview = (try hit.location.preview_source(buffer.editor().source(), rows, buffer.dirty())).ok()
+        s.picker.preview.show(move entry, (try hit.location.preview_source(buffer.editor().source(), rows, buffer.dirty())).ok())
     } else {
-        s.picker.disk_preview = .Some(DiskPickerPreviewWork { serial: s.picker.preview_serial,
-            target: .Quickfix(hit.location.clone(), hit.bookmark), height: rows })
+        s.picker.preview.load(move entry, .Quickfix(hit.location.clone(), hit.bookmark))
     }
 }
 
 fn Session.clear_picker_preview(mut s: Session) {
-    s.picker.preview = .None
-    s.picker.preview_reply = .None
-    s.picker.preview_serial += 1
-    s.picker.disk_preview = .None
-    s.lsp.preview = .None
+    s.picker.preview.clear()
 }
 
 fn Session.refresh_picker_preview(mut s: Session, layout: marrow.picker_view.Geometry) needs { std.sys.Fs } {
@@ -100,38 +91,33 @@ fn Session.refresh_picker_preview(mut s: Session, layout: marrow.picker_view.Geo
     let .Some(row) = s.picker.control.picker().selected() else { return }
     if row.target is .PiChoice { key, .. } && s.picker.control.picker().source() is .Some(.PiFind { projection, .. }) {
         if projection != s.pi.projection { s.clear_picker_preview(); return }
-        if s.picker.preview is .Some(old) && old.height == rows && old.target == row.target { return }
+        if s.picker.preview.matches(row.target, rows) { return }
         let lines = pi_exchange(s.pi.entries.view_of(), key, rows)
         let target = row.target.clone()
-        s.clear_picker_preview()
-        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
-        s.lsp.preview = .Some(marrow.picker.Preview { lines: move lines, first: 0, focus: .None, modified: false })
+        s.picker.preview.show(PickerPreview { target: move target, height: rows },
+            .Some(marrow.picker.Preview { lines: move lines, first: 0, focus: .None, modified: false }))
         return
     }
     if row.target is .Terminal(_) {
-        if s.picker.preview is .Some(old) && old.height == rows && old.target == row.target { return }
+        if s.picker.preview.matches(row.target, rows) { return }
         let target = row.target.clone()
         let lines: Vec<str> = [row.label.clone(), "Enter shows this job in the current pane", "Ctrl-o focuses an existing view"]
-        s.clear_picker_preview()
-        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
-        s.lsp.preview = .Some(marrow.picker.Preview { lines: move lines, first: 0, focus: .None, modified: false })
+        s.picker.preview.show(PickerPreview { target: move target, height: rows },
+            .Some(marrow.picker.Preview { lines: move lines, first: 0, focus: .None, modified: false }))
         return
     }
     if row.target is .Bookmark(_) | .Project(_) {
-        if s.picker.preview is .Some(old) && old.height == rows && old.target == row.target { return }
+        if s.picker.preview.matches(row.target, rows) { return }
         let target = row.target.clone()
         let disk: DiskPreviewTarget = match row.target {
             .Bookmark(path) => .Bookmark(path.clone()), .Project(root) => .Project(root.clone()), _ => return,
         }
-        s.clear_picker_preview()
-        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
-        s.picker.disk_preview = .Some(DiskPickerPreviewWork { serial: s.picker.preview_serial,
-            target: move disk, height: rows })
+        s.picker.preview.load(PickerPreview { target: move target, height: rows }, move disk)
         return
     }
     if row.target is .Pinned(hit) {
         if hit.review {
-            if s.picker.preview.is_some() { s.clear_picker_preview() }
+            if s.picker.preview.entry.is_some() { s.clear_picker_preview() }
             return
         }
         if s.quickfix_preview_current(rows, row.target) { return }
@@ -142,25 +128,22 @@ fn Session.refresh_picker_preview(mut s: Session, layout: marrow.picker_view.Geo
     if row.target is .Diagnostic(hit) && !s.diagnostic_picker_current(hit) { s.clear_picker_preview(); return }
     let .Some(request) = s.picker.control.preview_request(layout.list.height) else { return }
     let ids = s.picker.ids.view_of()
-    if s.picker.preview is .Some(entry) && entry.height == rows && entry.target == row.target
-        && (s.picker.preview_reply.is_none()
-            || (s.picker.preview_reply is .Some(reply) && reply.backing_is_current(s.buffers, ids))) {
+    if s.picker.preview.matches(row.target, rows)
+        && (s.picker.preview.reply.is_none()
+            || (s.picker.preview.reply is .Some(reply) && reply.backing_is_current(s.buffers, ids))) {
         return
     }
     let target = row.target.clone()
-    s.lsp.preview = .None
     if target is .Location(loc) && s.lsp.disk_index(loc.path) is .Some(i) && s.lsp.files[i] is .Some(file) {
-        s.lsp.preview = (try loc.preview_source(file.editor.source(), rows, false)).ok()
-        s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
-        s.picker.preview_reply = .None
+        let preview = (try loc.preview_source(file.editor.source(), rows, false)).ok()
+        s.picker.preview.show(PickerPreview { target: move target, height: rows }, move preview)
         return
     }
     let reply: Option<marrow.picker.PreviewReply> = try {
         let read = request.read(s.buffers, ids, rows)?
         if s.picker.control.preview_is_current(read, s.buffers, ids) { .Some(move read) } else { .None }
     } catch { marrow.picker.Error { .. } => .None }
-    s.picker.preview = .Some(PickerPreview { target: move target, height: rows })
-    s.picker.preview_reply = move reply
+    s.picker.preview.checked(PickerPreview { target: move target, height: rows }, move reply)
 }
 
 namespace marrow.picker

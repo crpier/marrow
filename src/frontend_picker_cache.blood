@@ -1,0 +1,50 @@
+namespace marrow.frontend.previews
+
+// Each selection owns either a ready preview, a checked read, or one disk
+// request. Even returning to the same target starts a new generation.
+struct Selection {
+    priv entry: Option<marrow.frontend.PickerPreview> = .None,
+    priv serial: u64 = 0,
+    priv queued: Option<marrow.frontend.DiskPickerPreviewWork> = .None,
+    priv ready: Option<marrow.picker.Preview> = .None,
+    priv reply: Option<marrow.picker.PreviewReply> = .None,
+}
+
+fn Selection.new() -> Selection { Selection {} }
+
+fn Selection.clear(mut s: Selection) {
+    s.entry = .None
+    s.serial += 1
+    s.queued = .None
+    s.ready = .None
+    s.reply = .None
+}
+
+fn Selection.matches(s: Selection, target: marrow.picker.Target, rows: u64) -> bool {
+    s.entry is .Some(e) && e.height == rows && e.target == target
+}
+
+fn Selection.show(mut s: Selection, move entry: marrow.frontend.PickerPreview, move preview: Option<marrow.picker.Preview>) {
+    s.clear()
+    s.entry = .Some(move entry)
+    s.ready = move preview
+}
+
+fn Selection.checked(mut s: Selection, move entry: marrow.frontend.PickerPreview, move reply: Option<marrow.picker.PreviewReply>) {
+    s.clear()
+    s.entry = .Some(move entry)
+    s.reply = move reply
+}
+
+fn Selection.load(mut s: Selection, move entry: marrow.frontend.PickerPreview, move disk: marrow.frontend.DiskPreviewTarget) {
+    s.clear()
+    s.queued = .Some(marrow.frontend.DiskPickerPreviewWork { serial: s.serial, target: move disk, height: entry.height })
+    s.entry = .Some(move entry)
+}
+
+fn Selection.take_work(mut s: Selection) -> Option<marrow.frontend.DiskPickerPreviewWork> { move s.queued.take() }
+
+fn Selection.receive(mut s: Selection, serial: u64, target: marrow.picker.Target) -> Option<marrow.frontend.PickerPreview> {
+    if serial != s.serial || s.queued.is_some() || !(s.entry is .Some(e) && e.target == target) { return .None }
+    move s.entry.take()
+}

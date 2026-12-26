@@ -5,7 +5,7 @@ struct GitPreview {
     detail: Option<marrow.git.Attribution> = .None,
     repeat_key: u32 = 0,
     table: bool = false,
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     title: str,
     rows: Vec<GitPreviewRow>,
     bordered: bool = false,
@@ -27,7 +27,7 @@ struct GitPreviewRow {
     inserted: bool = false,
 }
 
-fn GitPreview.hunk(origin: marrow.picker_ui.Origin, move patch: marrow.git.Preview) -> GitPreview {
+fn GitPreview.hunk(origin: marrow.windows.DocumentOrigin, move patch: marrow.git.Preview) -> GitPreview {
     let rows: Vec<GitPreviewRow> = []
     for row in patch.rows {
         let safe = safe_inspection_text(row.text, false)
@@ -38,7 +38,7 @@ fn GitPreview.hunk(origin: marrow.picker_ui.Origin, move patch: marrow.git.Previ
     GitPreview { origin, title: patch.title.clone(), rows }
 }
 
-fn GitPreview.blame(origin: marrow.picker_ui.Origin, move blame: marrow.git.BlameRow) -> GitPreview {
+fn GitPreview.blame(origin: marrow.windows.DocumentOrigin, move blame: marrow.git.BlameRow) -> GitPreview {
     let rows: Vec<GitPreviewRow> = []
     if blame.origin is .Some(author) {
         let name = safe_inspection_text(author.author, false)
@@ -49,7 +49,7 @@ fn GitPreview.blame(origin: marrow.picker_ui.Origin, move blame: marrow.git.Blam
     GitPreview { origin, title: "Git blame", rows, bordered: true }
 }
 
-fn GitPreview.file_blame(origin: marrow.picker_ui.Origin, move lines: Vec<marrow.git.BlameRow>, selected: u64) -> GitPreview {
+fn GitPreview.file_blame(origin: marrow.windows.DocumentOrigin, move lines: Vec<marrow.git.BlameRow>, selected: u64) -> GitPreview {
     let rows: Vec<GitPreviewRow> = []
     for line in move lines {
         let label = if line.origin is .Some(a) { "${a.commit[0..8]} · ${safe_inspection_text(a.author, false)}" }
@@ -61,7 +61,7 @@ fn GitPreview.file_blame(origin: marrow.picker_ui.Origin, move lines: Vec<marrow
     GitPreview { origin, title: "File blame · ~ first parent", rows: move rows, row, bordered: true, focused: true, table: true }
 }
 
-fn GitPreview.detail(origin: marrow.picker_ui.Origin, move detail: marrow.git.BlameDetail) -> GitPreview {
+fn GitPreview.detail(origin: marrow.windows.DocumentOrigin, move detail: marrow.git.BlameDetail) -> GitPreview {
     let rows: Vec<GitPreviewRow> = []
     for line in detail.message.split("\n") { rows.push(GitPreviewRow { text: safe_inspection_text(line, false) }) }
     let focused = detail.label == "First parent"
@@ -71,13 +71,10 @@ fn GitPreview.detail(origin: marrow.picker_ui.Origin, move detail: marrow.git.Bl
 
 fn Session.inspect_blame(mut s: Session, move parent: Option<marrow.git.Attribution>, now: u64) {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    if buffer.read_only() || s.git.id != .Some(s.active.id) || !(s.git.map is .Some(current) && current.revision == buffer.revision()) {
-        s.recall_notice("No current tracked Git text comparison", now)
-        return
-    }
-    let .Some(map) = s.git.map else { return }
     let action: GitAction = if parent.is_some() { .Parent } else { .FileBlame(buffer.editor().source().line_of(buffer.editor().cursor())) }
-    s.git.intent = .Some(GitRequest { origin: s.picker_origin(), version: map.version, epoch: s.git.epoch, action, parent: move parent })
+    if buffer.read_only() || !s.git.request(s.document_origin(), action, move parent) {
+        s.recall_notice("No current tracked Git text comparison", now)
+    }
 }
 
 fn Session.stage_project(mut s: Session, launch: str, move approved: Option<marrow.git.StagePlan>) {
@@ -89,17 +86,16 @@ fn Session.stage_project(mut s: Session, launch: str, move approved: Option<marr
         }
     }
     let comparison = if s.active_diff() is .Some(i) { s.diff.views[i].root.clone() } else { "" }
-    s.git.project = .Some(marrow.git.ProjectStage { facts: s.project_facts(launch), pin: s.picker.pin_identity,
-        comparison: move comparison, dirty: move dirty, approved: move approved })
-    s.git.writing = true
-    s.git.preview = .None
+    s.git.queue_write(.Project(marrow.git.ProjectStage { facts: s.project_facts(launch), pin: s.picker.pin_identity,
+        comparison: move comparison, dirty: move dirty, approved: move approved }))
+    s.git_preview = .None
 }
 
 fn Session.git_preview_input(mut s: Session, event: terminal.Event, now: u64, launch: str) -> bool {
-    let .Some(box) = s.git.preview.take() else { return false }
-    if s.picker_origin() != box.origin { return false }
+    let .Some(box) = s.git_preview.take() else { return false }
+    if !box.origin.same_caret(s.document_origin()) { return false }
     let .Key { code, mods, kind, .. } = event else {
-        if box.focused { s.git.preview = .Some(move box); return true }
+        if box.focused { s.git_preview = .Some(move box); return true }
         return false
     }
     if cancel_key(code, mods) || (box.focused && no_modifier(mods) && code == 'q') {
@@ -117,7 +113,7 @@ fn Session.git_preview_input(mut s: Session, event: terminal.Event, now: u64, la
             if target.is_some() { s.inspect_blame(move target, now) }
             else { s.notify("No committed line selected", now) }
         }
-        s.git.preview = .Some(move box)
+        s.git_preview = .Some(move box)
         return true
     }
     if box.focused {
@@ -138,7 +134,7 @@ fn Session.git_preview_input(mut s: Session, event: terminal.Event, now: u64, la
                 _ => {},
             }
         }
-        s.git.preview = .Some(move box)
+        s.git_preview = .Some(move box)
         return true
     }
     if box.prefix && no_modifier(mods) && code == (if box.repeat_key != 0 { box.repeat_key } else if box.bordered { 'l' } else { '/' }) {
@@ -147,12 +143,12 @@ fn Session.git_preview_input(mut s: Session, event: terminal.Event, now: u64, la
             box.focused = box.height != 0
             box.prefix = false
         }
-        s.git.preview = .Some(move box)
+        s.git_preview = .Some(move box)
         return true
     }
     if !box.prefix && no_modifier(mods) && code == 'g' && kind == terminal.KEY_PRESS {
         box.prefix = true
-        s.git.preview = .Some(move box)
+        s.git_preview = .Some(move box)
     }
     false
 }
@@ -179,8 +175,8 @@ fn git_box(pane: marrow.layout.Area, at: marrow.view.ScreenCaret, width: u64, ro
 fn Session.paint_git_preview(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area, at: marrow.view.ScreenCaret)
     -> Option<marrow.view.ScreenCaret>
 {
-    let .Some(box) = s.git.preview.take() else { return .None }
-    if box.origin != s.picker_origin() { return .None }
+    let .Some(box) = s.git_preview.take() else { return .None }
+    if !box.origin.same_caret(s.document_origin()) { return .None }
     let pane = pane_area(s.workspace.geometry(body), box.origin.pane) ?? marrow.layout.Area { width: 0, height: 0 }
     let edge = if box.bordered { 2u64 } else { 1u64 }
     let title = if box.stale { "${box.title} · snapshot" } else { box.title.clone() }
@@ -190,7 +186,7 @@ fn Session.paint_git_preview(mut s: Session, mut grid: terminal.Grid, body: marr
     let .Some(area) = git_box(pane, at, std.num.min(width, 96), box.rows.len() + edge, box.bordered) else {
         box.height = 0
         box.focused = box.stage.is_some()
-        s.git.preview = .Some(move box)
+        s.git_preview = .Some(move box)
         return .None
     }
     box.height = area.height - edge
@@ -216,7 +212,7 @@ fn Session.paint_git_preview(mut s: Session, mut grid: terminal.Grid, body: marr
             caret = .Some(marrow.view.ScreenCaret { x: x + box.column, y })
         }
     }
-    s.git.preview = .Some(move box)
+    s.git_preview = .Some(move box)
     caret
 }
 

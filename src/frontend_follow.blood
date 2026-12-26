@@ -12,7 +12,7 @@ struct FollowUi {
 
 struct FollowIntent {
     serial: u64,
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     from_reader: bool,
     landing: marrow.follow.Landing,
 }
@@ -121,7 +121,7 @@ fn Session.begin_follow(mut s: Session, with_line: bool, launch: str, now: u64)
     needs { std.sys.Env } fails { marrow.follow.Error }
 {
     let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     let reader = s.markdown.by_reader(s.active.id)
     let web: Option<view std.url.Url> = if buffer.web_info() is .Some(meta) { .Some(meta.url) } else { .None }
     let reference = if reader is .Some(i) {
@@ -177,7 +177,7 @@ fn Session.pump_follow(mut s: Session, work: std.sync.Channel<FollowWork>, repli
     if s.follow.busy && move replies.try_recv() is .Ok(reply) {
         s.follow.busy = false
         if s.follow.pending is .Some(intent) && intent.serial == reply.serial {
-            if !document_focused || s.document_mode() != .Normal || intent.origin != s.picker_origin() {
+            if !document_focused || s.document_mode() != .Normal || !intent.origin.same_caret(s.document_origin()) {
                 s.cancel_follow(now)
                 return true
             }
@@ -296,7 +296,7 @@ fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
 {
     let FollowPrepared { destination, file, projection } = move data
     let .Some(intent) = s.follow.pending else { return }
-    if intent.origin != s.picker_origin() || s.document_mode() != .Normal { fail changed_follow() }
+    if !intent.origin.same_caret(s.document_origin()) || s.document_mode() != .Normal { fail changed_follow() }
     let path = destination.disk.canonical
     let live = destination.live
     let reader = destination.reader
@@ -335,7 +335,5 @@ fn Session.commit_follow(mut s: Session, move data: FollowPrepared, now: u64)
     s.select_visit(if destination.render { marrow.windows.Visit { item } } else { visit })
     if point.offset is .Some(offset) { s.land_navigation(marrow.windows.Visit { item, position: marrow.windows.Position { cursor: offset } }) }
     s.record_jump(origin)
-    // Work is published only on input-idle; never fence the next burst.
-    s.navigation.fence = false
     s.report_follow_clamp(point, now)
 }

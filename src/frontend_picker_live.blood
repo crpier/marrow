@@ -9,14 +9,14 @@ struct LivePicker {
     draft: marrow.picker_ui.Controller,
 }
 
-fn Session.live_picker_begin(mut s: Session, req: marrow.project.Grep, origin: marrow.picker_ui.Origin) {
+fn Session.live_picker_begin(mut s: Session, req: marrow.project.Grep, origin: marrow.windows.DocumentOrigin) {
     let draft = marrow.picker_ui.Controller.new()
     draft.start_grep_request(req.clone(), origin)
     s.picker.live = .Some(LivePicker { draft: move draft })
 }
 
 fn Session.start_live_grep(mut s: Session, move scope: marrow.project.Scope, pattern: marrow.project.GrepPattern,
-    origin: marrow.picker_ui.Origin, now: u64) {
+    origin: marrow.windows.DocumentOrigin, now: u64) {
     let req = marrow.project.Grep { scope: move scope, query: "", pattern, casing: .Smart }
     s.live_picker_begin(req, origin)
     let work = s.picker.control.begin(.Grep(move req), origin)
@@ -41,7 +41,7 @@ fn Session.live_picker_input(mut s: Session, input: marrow.picker_ui.Input, rows
         s.picker.feedback = LIVE_MARKS_FEEDBACK
         return true
     }
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     let revision = editor.text_revision()
     // Escape can expand a counted Insert. Keep the original draft and undo
     // group if that edits text or trips the single-line draft safety guard.
@@ -64,8 +64,7 @@ fn Session.live_picker_input(mut s: Session, input: marrow.picker_ui.Input, rows
     s.hit_picker(draft.draft.binding())
     let req: Option<marrow.project.Grep> = if changed { draft.draft.draft_grep() } else { .None }
     s.picker.live = .Some(move draft)
-    if changed || escape || cancel { s.picker.accept = .None }
-    else if s.picker.accept.is_some() { s.picker.feedback = "Opening when ready · Esc cancels" }
+    if changed || escape || cancel { s.picker.input.cancel_wait() }
     if move req is .Some(request) {
         let work = s.picker.control.begin(.Grep(move request), origin)
         s.picker_action(.Discover(move work), now)

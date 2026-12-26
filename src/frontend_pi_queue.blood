@@ -145,7 +145,7 @@ fn Session.pi_queue_publish(mut s: Session, move p: PiQueueProjection, reset: bo
     s.pi.queue.rows = move rows
     s.pi.queue.position = position
     s.buffers.replace_pi_reader(id, move editor, reset)
-    if s.pi.queue.pane is .Some(pane) { let _ = s.workspace.set_position(pane, position) }
+    if s.pi.queue.pane is .Some(pane) { let _ = s.workspace.save_visit(pane, marrow.windows.Visit { item: id, position }) }
     let _ = s.buffers.jump_to(id, position.cursor)
     if s.active.id == id {
         s.active.viewport = position.viewport
@@ -158,9 +158,7 @@ fn Session.pi_queue_discard_route(mut s: Session) {
     s.cancel_search()
     s.pi.chord = .Idle
     s.window_keys = marrow.windows.WindowKeys.new()
-    s.item_prefix = 0
-    s.item_count = .None
-    s.wrap_prefix = 0
+    s.keys.cancel()
     s.buffers.cancel_pending(s.active.id)
     s.pi.draining = true
 }
@@ -176,11 +174,11 @@ fn Session.pi_queue_clear(mut s: Session, label: str) {
 }
 
 fn Session.pi_queue_project(mut s: Session, roam: marrow.roam.Client) -> bool {
-    if !s.pi_tab() || !s.pi.queue.requested || !(s.pi.phase is .Idle | .Running) { return false }
+    if !s.pi_tab() || !s.pi.queue.requested || !(s.pi.connection.phase is .Idle | .Running) { return false }
     let version = roam.queue_version()
     if !s.pi.queue.dirty && s.pi.queue.stamp == .Some(version) { return false }
     let .Some(a) = roam.attachment() else { return false }
-    if s.pi.epoch != .Some(a.epoch) || !(s.pi.identity is .Some(home) && home == a.identity) { return false }
+    if s.pi.connection.epoch != .Some(a.epoch) || !(s.pi.drafts.identity is .Some(home) && home == a.identity) { return false }
     if s.pi.queue.id is .Some(id) && s.buffers.get(id) is .Some(b) &&
         (b.editor().mode() != .Normal || !b.editor().pending().is_empty()) { return false }
     if s.pi_queue_focused() && (s.command.is_some() || s.search.prompt.is_some() ||
@@ -226,7 +224,7 @@ fn Session.pi_queue_layout(mut s: Session, t: TerminalUi) -> bool {
     if s.workspace.split(.Rows, .After, .Some(visit), body) is .Ok(pane) {
         s.pi.queue.pane = .Some(pane)
         s.workspace.set_wrap(false)
-        let _ = s.workspace.set_position(pane, s.pi.queue.position)
+        let _ = s.workspace.save_visit(pane, visit)
         let _ = s.workspace.focus(prompt)
         let _ = s.workspace.resize_to(.Rows, std.num.max(2, std.num.min(prompt_rows, body.height / 3)), body)
         let _ = s.workspace.focus(pane)
@@ -251,18 +249,14 @@ fn Session.pi_queue_toggle(mut s: Session, mut t: TerminalUi, roam: marrow.roam.
     let _ = s.pi_queue_layout(t)
     if s.pi.queue.pane is .Some(pane) {
         s.pi.queue.return_to = prior
-        s.prepare_workspace()
-        let _ = s.workspace.focus(pane)
-        s.activate_document()
+        let _ = s.focus_window(pane)
     } else { s.notify("Pi queue needs more room above the prompt", now) }
 }
 
 fn Session.pi_queue_return(mut s: Session) {
     let .Some(tab) = s.pi.tab else { return }
-    s.prepare_workspace()
     let pane = s.pi_queue_default_pane(tab)
     s.pi.queue.return_to = .None
-    let _ = s.workspace.focus(pane)
-    s.activate_document()
+    let _ = s.focus_window(pane)
     s.pi_fence()
 }

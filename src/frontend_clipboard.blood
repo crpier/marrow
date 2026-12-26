@@ -5,9 +5,7 @@ const CLIPBOARD_POLL_NS: u64 = 4_000_000
 
 @derive(Copy)
 struct ClipboardOrigin {
-    pane: marrow.layout.PaneId,
-    buffer: marrow.buffers.Id,
-    revision: u64,
+    document: marrow.windows.DocumentOrigin,
     pi: bool = false,
 }
 
@@ -161,33 +159,19 @@ fn Session.copy_file_path(mut s: Session, now: u64) {
     } catch { marrow.clipboard.EncodeError.TooLarge => s.notify("Clipboard copy exceeds 64 KiB", now) }
 }
 
-fn Session.finish_external_edit(mut s: Session, generation: u64, now: u64) {
-    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
-    if buffer.editor().text_revision() == generation { return }
-    if s.explorer.index(s.active.id) is .Some(i) {
-        s.sync_explorer_draft(i, generation)
-        s.park_document()
-        return
-    }
-    let _ = s.remap_navigation_edit(generation, false)
-    s.navigation.jumps.end_run(s.active.pane)
-    s.search.view_state.forget_landing()
-    s.queue_search_refresh(now)
-}
-
 fn Session.finish_clipboard_read(mut s: Session, t: TerminalUi, origin: ClipboardOrigin, stale: bool, id: u64,
     completion: marrow.clipboard.Completion, now: u64) {
-    let current = !stale && origin.pane == s.active.pane && origin.buffer == s.active.id &&
+    let .Some(target) = origin.document.item else { return }
+    let current = !stale && origin.document.same_revision(s.document_origin()) &&
         t.jobs.focused().is_none() && t.confirm.is_none() && !s.picker.active() &&
         s.command.is_none() && s.review.is_none() && s.search.prompt.is_none() && s.navigation.list.is_none() && s.history.is_none() && !s.compare.active() &&
         s.reports.open.is_none() && !s.explorer.applying() && s.explorer.review.is_none()
     if origin.pi {
-        let active = current && (s.buffers.get(origin.buffer) is .Some(buffer) && buffer.revision() == origin.revision)
-        let generation = if active && s.buffers.get(origin.buffer) is .Some(b) { b.editor().text_revision() } else { 0 }
-        if move s.buffers.finish_pi_clipboard(origin.buffer, id, completion, active) is .Some(notice) && active {
+        let generation = if current && s.buffers.get(target) is .Some(b) { b.editor().text_revision() } else { 0 }
+        if move s.buffers.finish_pi_clipboard(target, id, completion, current) is .Some(notice) && current {
             s.notify(move notice, now)
         }
-        if active { s.finish_external_edit(generation, now) }
+        if current { s.finish_external_edit(generation, now) }
         return
     }
     // A prompt owns the bank, not the document. Its bank handoff canceled
@@ -204,9 +188,9 @@ fn Session.finish_clipboard_read(mut s: Session, t: TerminalUi, origin: Clipboar
         if move notice is .Some(message) { s.notify(move message, now) }
         return
     }
-    if current && s.buffers.get(origin.buffer) is .Some(buffer) && buffer.revision() == origin.revision {
+    if current && s.buffers.get(s.active.id) is .Some(buffer) {
         let generation = buffer.editor().text_revision()
-        if move s.buffers.finish_clipboard(.Some(origin.buffer), id, completion) is .Some(notice) {
+        if move s.buffers.finish_clipboard(.Some(target), id, completion) is .Some(notice) {
             s.recall_notice(move notice, now)
         }
         s.finish_external_edit(generation, now)
@@ -250,8 +234,9 @@ fn Session.dispatch_clipboard(mut s: Session, mut io: ClipboardIo, mut host: ter
             e => .Failed(e.kind.message()),
         },
         .ReadText => {
-            if s.buffers.get(s.active.id) is .Some(buffer) {
-                let origin = ClipboardOrigin { pane: s.active.pane, buffer: s.active.id, revision: buffer.revision(), pi }
+            let document = s.document_origin()
+            if document.item.is_some() {
+                let origin = ClipboardOrigin { document, pi }
                 try { io.start(id, origin, now)?; return } catch {
                     e => .Failed("cannot start clipboard helper: ${e.kind.message()}"),
                 }

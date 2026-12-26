@@ -7,7 +7,6 @@ struct DraftImages {
     bytes: u64 = 0,
     origin: Option<QuoteOrigin> = .None,
     queued: Option<str> = .None,
-    busy: bool = false,
 }
 
 struct DraftImage { name: str, original: Vec<u8>, rgb: Vec<u8> }
@@ -25,14 +24,14 @@ fn Session.request_image(mut s: Session, launch: str, path: str, now: u64) {
         return
     }
     let .Some(b) = s.buffers.get(s.active.id) else { return }
-    if s.images.busy || s.images.origin.is_some() || b.editor().mode() != .Normal ||
-        !(s.pi.phase is .Idle | .Running) || s.pi.epoch.is_none() {
+    if s.worker.running is .Image || s.images.origin.is_some() || b.editor().mode() != .Normal ||
+        !(s.pi.connection.phase is .Idle | .Running) || s.pi.connection.epoch.is_none() {
         s.notify("Wait for the Pi draft before attaching an image", now)
         return
     }
     if path.contains("://") || path.contains("\0") { s.notify("Use a local PNG or JPEG path", now); return }
     let file = if path.is_empty() || path.starts_with("/") { path.clone() } else { std.path.join(launch, path) }
-    s.images.origin = .Some(QuoteOrigin { draft: s.active.id, pane: s.active.pane, epoch: s.pi.epoch ?? 0,
+    s.images.origin = .Some(QuoteOrigin { draft: s.active.id, pane: s.active.pane, epoch: s.pi.connection.epoch ?? 0,
         revision: b.revision(), caret: b.editor().cursor() })
     s.images.queued = .Some(move file)
     s.notify("Reading image · Esc cancels", now)
@@ -44,9 +43,9 @@ fn Session.finish_image(mut s: Session, roam: marrow.roam.Client, move result: R
     // Drain queued keys without fencing the next fresh chord.
     s.pi.draining = true
     if !(s.pi.tab is .Some(tab) && tab.prompt == origin.draft && s.active.id == origin.draft &&
-        s.active.pane == origin.pane && s.pi_tab() && s.pi.epoch == .Some(origin.epoch) &&
+        s.active.pane == origin.pane && s.pi_tab() && s.pi.connection.epoch == .Some(origin.epoch) &&
         roam.phase() is .Idle | .Running && roam.attachment() is .Some(owner) && owner.epoch == origin.epoch &&
-        s.pi.identity is .Some(home) && owner.identity == home) {
+        s.pi.drafts.identity is .Some(home) && owner.identity == home) {
         s.notify("Pi recipient changed; attachment canceled", now)
         return
     }

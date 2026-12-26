@@ -1,0 +1,65 @@
+namespace marrow.frontend.quickfix
+
+// Resolution and disk reads belong to one visit. Give each step its own
+// serial so even a repeated resolution cannot replace a prepared batch.
+struct Opening {
+    priv visit: Option<marrow.frontend.QuickfixVisit> = .None,
+    priv selection: Vec<marrow.frontend.QuickfixSelection> = [],
+    priv batch: Option<marrow.frontend.QuickfixBatch> = .None,
+    priv serial: u64 = 0,
+    priv queued: Option<marrow.frontend.QuickfixWork> = .None,
+    priv ready: Option<marrow.frontend.QuickfixReply> = .None,
+    priv offer: Option<marrow.frontend.QuickfixOffer> = .None,
+}
+
+fn Opening.new() -> Opening { Opening {} }
+
+priv fn Opening.queue(mut o: Opening, move request: marrow.frontend.QuickfixRequest) {
+    o.serial += 1
+    o.queued = .Some(marrow.frontend.QuickfixWork { serial: o.serial, request })
+}
+
+fn Opening.start(mut o: Opening, visit: marrow.frontend.QuickfixVisit,
+    move selection: Vec<marrow.frontend.QuickfixSelection>, move request: marrow.frontend.QuickfixRequest) {
+    assert o.visit.is_none()
+    o.visit = .Some(visit)
+    o.selection = move selection
+    o.queue(move request)
+}
+
+fn Opening.read(mut o: Opening, move batch: marrow.frontend.QuickfixBatch,
+    move reads: Vec<marrow.frontend.QuickfixRead>, move state: Option<str>) {
+    assert o.visit.is_some() && o.batch.is_none()
+    o.batch = .Some(move batch)
+    o.queue(.Read { reads, state })
+}
+
+fn Opening.take_work(mut o: Opening) -> Option<marrow.frontend.QuickfixWork> { move o.queued.take() }
+
+fn Opening.receive(mut o: Opening, move reply: marrow.frontend.QuickfixReply) {
+    if o.visit.is_some() && o.queued.is_none() && o.ready.is_none() && reply.serial == o.serial {
+        o.ready = .Some(move reply)
+    }
+}
+
+fn Opening.take_ready(mut o: Opening) -> Option<marrow.frontend.QuickfixReply> { move o.ready.take() }
+fn Opening.take_batch(mut o: Opening) -> Option<marrow.frontend.QuickfixBatch> { move o.batch.take() }
+
+fn Opening.finish(mut o: Opening) {
+    o.visit = .None
+    o.selection.clear()
+    o.batch = .None
+    o.queued = .None
+    o.ready = .None
+}
+
+// The confirmation survives the first visit and requires identical evidence.
+fn Opening.confirm(mut o: Opening, move offer: marrow.frontend.QuickfixOffer) -> bool {
+    if o.offer is .Some(previous) {
+        if previous == offer { return true }
+    }
+    o.offer = .Some(move offer)
+    false
+}
+
+fn Opening.dismiss(mut o: Opening) { o.offer = .None }

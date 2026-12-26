@@ -1,0 +1,211 @@
+namespace marrow.frontend.language
+
+const LSP_SYNC_IDLE_NS: u64 = 180_000_000
+const LSP_SYNC_DOCUMENTS: u64 = 24
+const LSP_SYNC_BYTES: u64 = marrow.lsp.MAX_SOURCE_BYTES
+
+fn Runtime.request(mut ui: Runtime, command: marrow.frontend.LspCommand, origin: marrow.windows.DocumentOrigin,
+    at: u64, explicit: bool = true) {
+    ui.serial += 1
+    ui.pending = .Some(marrow.frontend.LspQuery { generation: ui.serial, origin, command })
+    ui.due = .Some(at)
+    if explicit && !ui.opening && ui.workspace.is_none() { ui.retry = true }
+}
+
+// Commit a new epoch only after the worker accepts the change. When the
+// channel is full, retry with the most recent destination on the next pump.
+fn Runtime.focus(mut ui: Runtime, wanted: view str, work: std.sync.Channel<marrow.frontend.LspWork>) -> bool {
+    if wanted == ui.path && !ui.retry { return false }
+    let epoch = ui.epoch + 1
+    if !work.try_send(.Focus { epoch, path: wanted.to_owned() }).is_ok() {
+        ui.retry = true
+        return false
+    }
+    ui.path = wanted.to_owned()
+    ui.epoch = epoch
+    ui.workspace = .None
+    ui.opening = !wanted.is_empty()
+    ui.retry = false
+    ui.applying = false
+    ui.sync_at = 0
+    true
+}
+
+// Exactly one lookup can own a reply. Document sync can run while a
+// debounced lookup is queued and must not resend a submitted lookup.
+struct Runtime {
+    priv path: str = "",
+    priv epoch: u64 = 0,
+    priv opening: bool = false,
+    priv applying: bool = false,
+    priv workspace: Option<marrow.frontend.LspWorkspace> = .None,
+    priv retry: bool = false,
+    priv seen: Option<marrow.frontend.LspRevision> = .None,
+    priv loaded: u64 = 0,
+    priv sync_at: u64 = 0,
+    priv poll_at: u64 = 0,
+    priv serial: u64 = 0,
+    priv pending: Option<marrow.frontend.LspQuery> = .None,
+    priv due: Option<u64> = .None,
+}
+
+fn Runtime.current(r: Runtime) -> Option<marrow.frontend.LspQuery> { r.pending }
+
+fn Runtime.new() -> Runtime { Runtime {} }
+
+fn Runtime.can_complete(r: Runtime, path: str, explicit: bool) -> bool {
+    explicit || r.opening || path != r.path || (r.workspace is .Some(space) && space.completion)
+}
+
+fn Runtime.can_preview_occurrences(r: Runtime, buffer: marrow.buffers.Buffer) -> bool {
+    if r.pending.is_some() || r.applying || r.sync_at != 0 || buffer.path() != r.path { return false }
+    let .Some(space) = r.workspace else { return false }
+    space.references && !space.indexing && space.epoch == r.epoch &&
+        space.sent.any(|stamp| stamp.source.id == buffer.id && stamp.source.revision == buffer.revision() && stamp.path == r.path)
+}
+
+fn Runtime.opened(mut r: Runtime, move space: marrow.frontend.LspWorkspace, now: u64) -> bool {
+    if space.epoch != r.epoch || !r.opening { return false }
+    r.workspace = .Some(move space)
+    r.opening = false
+    r.seen = .None
+    r.sync_at = now
+    true
+}
+
+fn Runtime.set_indexing(mut r: Runtime, epoch: u64, indexing: bool) -> bool {
+    if epoch != r.epoch { return false }
+    let .Some(space) = r.workspace.take() else { return false }
+    space.indexing = indexing
+    r.workspace = .Some(move space)
+    true
+}
+
+fn Runtime.applied(mut r: Runtime, epoch: u64) {
+    if epoch == r.epoch { r.applying = false }
+}
+
+fn Runtime.failed(mut r: Runtime, epoch: u64) {
+    if epoch != r.epoch { return }
+    r.workspace = .None
+    r.opening = false
+    r.applying = false
+    r.invalidate()
+}
+
+fn Runtime.resync(mut r: Runtime, now: u64) { r.sync_at = now }
+
+fn Runtime.set_deadline(mut r: Runtime, now: u64, checking: bool, review: bool, preview: u64) {
+    r.poll_at = if r.opening || r.applying || r.retry || checking { now + marrow.frontend.LSP_POLL_NS }
+        else if r.current().is_some() {
+            r.lookup_deadline(now)
+        } else if r.workspace.is_some() {
+            // Push diagnostics may arrive long after didOpen/change drained.
+            if review { now + 75_000_000 }
+            else { marrow.frontend.next_deadline(r.sync_at, now + 75_000_000) }
+        } else { 0 }
+    if preview > now { r.poll_at = marrow.frontend.next_deadline(r.poll_at, preview) }
+}
+
+// Only export text after checking the active path, debounce and snapshot stamps.
+fn Runtime.sync(mut r: Runtime, id_active: marrow.buffers.Id, buffers: marrow.buffers.Store,
+    navigation: marrow.frontend.Navigation, rename: str, now: u64, work: std.sync.Channel<marrow.frontend.LspWork>) {
+    let .Some(space) = r.workspace else { return }
+    let .Some(active) = buffers.get(id_active) else { return }
+    if space.epoch != r.epoch || active.path() != r.path { return }
+    // Sync invalidates protocol tickets. Occurrence waits are short and new
+    // input cancels them before another revision needs to be sent.
+    if r.blocks_sync() { return }
+    let seen = marrow.frontend.LspRevision { id: id_active, revision: active.revision() }
+    if r.seen != .Some(seen) || r.loaded != navigation.loaded.len() {
+        r.seen = .Some(seen)
+        r.loaded = navigation.loaded.len()
+        if r.sync_at != now { r.sync_at = now + LSP_SYNC_IDLE_NS }
+    }
+    let query = r.ready(now)
+    if r.applying || (query.is_none() && (r.sync_at == 0 || now < r.sync_at)) { return }
+    if query is .Some(q) && q.command is .Occurrences(.None) {
+        // Passive work only borrows a revision already synchronized through
+        // the ordinary pipeline. Do not export companion documents for it.
+        if work.try_send(.Update(marrow.frontend.LspUpdate { epoch: space.epoch, close: [], snapshots: [], query })).is_ok() {
+            r.applying = true
+            r.sent(query)
+        }
+        return
+    }
+    // Prioritize the focused file, then dirty companions, then clean files.
+    // Compare IDs and revisions before asking the piece tree for any text.
+    let stamps: Vec<marrow.frontend.LspStamp> = []
+    let snapshots: Vec<marrow.frontend.LspSnapshot> = []
+    let budget = LSP_SYNC_BYTES
+    for priority in 0..3 {
+        let count = if priority == 0 { 1u64 } else { navigation.loaded.len() }
+        for i in 0..count {
+            if stamps.len() == LSP_SYNC_DOCUMENTS { break }
+            let id = if priority == 0 { id_active } else { navigation.loaded[i].id }
+            if priority != 0 && id == id_active { continue }
+            let .Some(buffer) = buffers.get(id) else { continue }
+            if (priority == 1 && !buffer.dirty()) || (priority == 2 && buffer.dirty()) { continue }
+            let path = buffer.path()
+            let bytes = buffer.editor().source().len()
+            if bytes > budget || !space.language.can_sync(space.root, path) { continue }
+            budget -= bytes
+            let source = marrow.frontend.LspRevision { id, revision: buffer.revision() }
+            let stamp = marrow.frontend.LspStamp { path: path.to_owned(), source }
+            if !space.sent.any(|old| old.source == source && old.path == path) {
+                snapshots.push(marrow.frontend.LspSnapshot { stamp: stamp.clone(), text: buffer.editor().text(),
+                    clean: !buffer.dirty() && navigation.saved(id) })
+            }
+            stamps.push(move stamp)
+        }
+    }
+    let close = [old.path.clone() for old in space.sent if
+        !stamps.any(|next| old.source.id == next.source.id && old.path == next.path)]
+    if query.is_none() && close.is_empty() && snapshots.is_empty() { r.sync_at = 0; return }
+    if work.try_send(.Update(marrow.frontend.LspUpdate { epoch: space.epoch, close: move close, snapshots: move snapshots, query,
+        rename: if query is .Some(q) && q.command == .Rename { rename.clone() } else { "" } })).is_ok() {
+        let .Some(current) = r.workspace.take() else { return }
+        current.sent = move stamps
+        r.workspace = .Some(move current)
+        r.applying = true
+        r.sent(query)
+        r.sync_at = 0
+    } else { r.sync_at = now + marrow.frontend.LSP_POLL_NS }
+}
+
+priv fn Runtime.ready(r: Runtime, now: u64) -> Option<marrow.frontend.LspQuery> {
+    if r.due is .Some(at) && now >= at { r.pending } else { .None }
+}
+
+priv fn Runtime.blocks_sync(r: Runtime) -> bool {
+    r.due.is_none() && r.pending is .Some(q) && q.command is .Occurrences(_)
+}
+
+priv fn Runtime.sent(mut r: Runtime, query: Option<marrow.frontend.LspQuery>) {
+    if query is .Some(q) && r.owns(q) { r.due = .None }
+}
+
+priv fn Runtime.lookup_deadline(r: Runtime, now: u64) -> u64 {
+    if r.due is .Some(at) && at > now { marrow.frontend.next_deadline(r.sync_at, at) } else { now + marrow.frontend.LSP_POLL_NS }
+}
+
+fn Runtime.owns(r: Runtime, query: marrow.frontend.LspQuery) -> bool {
+    r.pending is .Some(q) && q.generation == query.generation
+}
+
+fn Runtime.finish(mut r: Runtime, query: marrow.frontend.LspQuery) -> bool {
+    if !r.owns(query) { return false }
+    r.pending = .None
+    r.due = .None
+    true
+}
+
+fn Runtime.invalidate(mut r: Runtime) {
+    r.pending = .None
+    r.due = .None
+    r.serial += 1
+}
+
+fn Runtime.publish(r: Runtime, generation: std.sync.Atomic<u64>) {
+    generation.store(r.serial, .Release)
+}

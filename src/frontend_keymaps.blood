@@ -10,12 +10,12 @@ fn Session.begin_keymaps(mut s: Session, scope: marrow.keymaps.Scope, nested: bo
         // Keep the actual owner installed, so revision-checked replies can
         // still update its data. Help has its own modal editor and no handoffs.
         let c = marrow.picker_ui.Controller.new()
-        let work = c.begin(.Keymaps(scope, false), s.picker_origin())
+        let work = c.begin(.Keymaps(scope, false), s.document_origin())
         let _ = c.install(work.ticket, marrow.picker.keymap_rows(scope, false))
         s.picker.help = .Some(move c)
     } else {
         if scope.context == .File { s.begin_picker_input(now) }
-        let work = s.picker.control.begin(.Keymaps(scope, false), s.picker_origin())
+        let work = s.picker.control.begin(.Keymaps(scope, false), s.document_origin())
         s.picker_action(.Discover(move work), now)
     }
 }
@@ -42,7 +42,7 @@ fn Session.file_keymaps(mut s: Session, code: u32, mods: u8, now: u64) -> bool {
         else { s.file_keymap_scope(buffer) }
     if scope.context == .Explorer { s.hit(.Explorer, marrow.usage.chord("sk"), 'n') }
     else { s.hit_document(marrow.usage.chord("sk")) }
-    s.consumed_suffix = .Some(code)
+    s.keys.consume(code)
     s.begin_keymaps(scope, scope.context != .File, now)
     true
 }
@@ -68,11 +68,7 @@ fn Session.document_pending(s: Session, move editor_pending: str) -> str {
         if s.picker.prefix == 's' || s.picker.prefix == PI_PICKER_PREFIX { "s" }
         else { "s${std.text.from_scalar(s.picker.prefix.to_u32())}" }
     }
-    else if s.item_prefix == 'z' { "${editor_pending}z" }
-    else if s.item_prefix == 'l' { " l" }
-    else if s.item_prefix == 'x' { " x" }
-    else if s.wrap_prefix != 0 { "${std.text.from_scalar(s.wrap_prefix.to_u32())}o" }
-    else if s.item_prefix != 0 { std.text.from_scalar(s.item_prefix.to_u32()) }
+    else if s.keys.prefix != 0 { s.keys.echo(editor_pending) }
     else if s.lsp.prefix { "gr" }
     else { move editor_pending }
 }
@@ -81,7 +77,7 @@ const PREFIX_PAUSE_NS: u64 = 500_000_000
 
 @derive(Eq)
 struct DocumentPrefix {
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     mode: u8,
     echo: str,
     count: Option<u64>,
@@ -93,30 +89,18 @@ struct PrefixHelp {
     rows: Vec<str> = [],
 }
 
-fn Session.discovery_owner(s: Session, t: TerminalUi, allow_comparison: bool = false) -> bool {
-    s.completion.focused && t.jobs.focused().is_none() && t.confirm.is_none() && !s.pi_tab() &&
-        s.reports.open.is_none() && s.command.is_none() && s.search.prompt.is_none() && s.review.is_none() && !s.picker.active() &&
-        s.picker.help.is_none() && !s.picker.draining && s.picker.handoff.is_none() &&
-        !s.workspace.quickfix().focused && s.quickfix.search.is_none() && s.quickfix.visit.is_none() &&
-        s.navigation.list.is_none() && (allow_comparison || s.active_diff().is_none()) && s.refactor.phase.is_none() &&
-        s.explorer.review.is_none() && !s.explorer.applying() && s.inbox.report.is_none() &&
-        s.pi.annotation.is_none() && s.pi.quote.is_none() && s.git.preview.is_none() && s.lsp.inspection.is_none() &&
-        s.web.intent.is_none() && s.follow.pending.is_none() && s.markdown.pending.is_none() &&
-        s.bookmarks.open.is_none() && t.projects.pending.is_none() && !s.git.writing && !s.diff.pending
-}
-
 priv fn Session.document_prefix(s: Session, t: TerminalUi) -> Option<DocumentPrefix> {
     let buffer = s.buffers.get(s.active.id)?
     let editor = buffer.editor()
     let mode: u8 = match editor.mode() { .Normal => 'n', .Visual(_) => 'v', .Insert => return .None }
     let pending = editor.pending()
     if pending.is_empty() && s.pi.chord == .Idle && !s.window_keys.pending() && s.picker.prefix == 0 &&
-        s.item_prefix == 0 && !s.lsp.prefix { return .None }
+        s.keys.prefix == 0 && !s.lsp.prefix { return .None }
     if buffer.read_only() || buffer.pi_private() || editor.discarding_insert_body() ||
         editor.discarding_clipboard_change() || !s.discovery_owner(t) { return .None }
     let echo = s.document_pending(move pending)
     if modal_count(echo).is_some() { return .None }
-    .Some(DocumentPrefix { origin: s.picker_origin(), mode, echo: move echo, count: s.item_count })
+    .Some(DocumentPrefix { origin: s.document_origin(), mode, echo: move echo, count: s.keys.count })
 }
 
 fn Session.track_prefix(mut s: Session, t: TerminalUi, now: u64) {
@@ -166,8 +150,8 @@ fn Session.paint_discovery(s: Session, t: TerminalUi, mut g: terminal.Grid, care
 }
 
 priv fn PickerUi.help_scope(p: PickerUi) -> Option<marrow.keymaps.Scope> {
-    if p.launch.is_some() || p.handoff.is_some() || p.project_visit.is_some() || p.control.has_pending_open() ||
-        p.accept.is_some() || p.registers is .Some(r) && r.input is .Pending(_) { return .None }
+    if p.launch.is_some() || p.input.handoff.is_some() || p.project_visit.is_some() || p.control.has_pending_open() ||
+        p.input.waiting.is_some() || p.registers is .Some(r) && r.input is .Pending(_) { return .None }
     if p.live is .Some(live) {
         if !bare_help_editor(live.draft.editor()) || live.draft.draft_blocked() { return .None }
     } else {
@@ -214,7 +198,7 @@ fn Session.help_chord(mut s: Session, t: TerminalUi, event: terminal.Event, now:
     let .Some(origin) = scope else { return pending == .Some(.Terminal) }
     if pending == .Some(.Terminal) && origin.context == .Terminal && no_modifier(mods) && code is ' ' | 'r' {
         s.hit(.Terminal, marrow.usage.append(marrow.usage.chord("s"), code.to_u8()), 'n')
-        s.consumed_suffix = .Some(code)
+        s.keys.consume(code)
         s.launch_picker(if code == ' ' { .Buffers } else { .Resume }, t, now)
         return true
     }
@@ -224,7 +208,7 @@ fn Session.help_chord(mut s: Session, t: TerminalUi, event: terminal.Event, now:
             else if origin.context == .Command { .Prompt }
             else if origin.context == .Search { .Search } else { .QuickfixSearch }
         s.hit(ctx, marrow.usage.chord("sk"), 'n')
-        s.consumed_suffix = .Some(code)
+        s.keys.consume(code)
         s.begin_keymaps(origin, origin.context != .Terminal, now)
         return true
     }
@@ -258,13 +242,13 @@ fn Session.keymap_event(mut s: Session, event: terminal.Event, data: [u8], body:
     let example = input is .Edit(.Enter)
     let action = if move s.picker.help.take() is .Some(c) {
         let rows = marrow.picker_view.keymap_input_rows(body, c, example)
-        let action = c.handle(input, rows, s.picker_origin())
+        let action = c.handle(input, rows, s.document_origin())
         s.hit_picker(c.binding())
         if !(action is .Closed) { s.picker.help = .Some(move c) }
         move action
     } else {
         let rows = marrow.picker_view.keymap_input_rows(body, s.picker.control, example)
-        let action = s.picker.control.handle(input, rows, s.picker_origin())
+        let action = s.picker.control.handle(input, rows, s.document_origin())
         s.hit_picker(s.picker.control.binding())
         s.picker_action(move action, now)
         return
@@ -272,8 +256,8 @@ fn Session.keymap_event(mut s: Session, event: terminal.Event, data: [u8], body:
     if action is .Closed {
         // Drain the closing burst, and don't let a held cancellation close
         // the restored prompt or picker after the drain has ended.
-        if event is .Key { code, .. } { s.consumed_suffix = .Some(code) }
-        s.picker.draining = true
+        if event is .Key { code, .. } { s.keys.consume(code) }
+        s.picker.input.drain()
     }
 }
 

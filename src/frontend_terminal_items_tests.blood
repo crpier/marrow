@@ -6,7 +6,6 @@ test "terminal items: placeholder, visible membership, and stale picker handoff"
         let doc = buffers.open("")?
         let s = Session.new(move buffers, doc)
         s.startup = .Some(doc)
-        s.completion.focused = true
         let t = TerminalUi { launch_dir: "", config: marrow.config.Config.load()?,
             frame: marrow.layout.Area { width: 120, height: 24 } }
         defer marrow.terminals.Terminals.shutdown(move t.jobs)
@@ -37,17 +36,17 @@ test "terminal items: placeholder, visible membership, and stale picker handoff"
         assert control.count() == 2 && control.row(1) is .Some(row) && row.target == .Terminal(id) && row.label == "[1*] shell #1 · running"
         s.picker_input(.Control('j'), document_body(t), 4)
         s.picker_input(.Control('o'), document_body(t), 5)
-        assert s.picker.handoff.is_none()
+        assert s.picker.input.handoff.is_none()
         s.picker.set_buffer_results_visible(true)
         s.picker_input(.Control('o'), document_body(t), 5)
-        assert s.picker.handoff.is_some()
+        assert s.picker.input.handoff.is_some()
         s.invalidate_terminal_pick("Terminal layout changed; select again")
-        assert s.picker.handoff.is_none() && s.picker.draining && t.jobs.focused().is_none()
+        assert s.picker.input.handoff.is_none() && s.picker.input.draining && t.jobs.focused().is_none()
         assert s.picker.control.problem() == "Terminal layout changed; select again"
         s.picker.set_buffer_results_visible(true)
-        s.picker.draining = false
+        s.picker.input.idle()
         s.picker_input(.Control('o'), document_body(t), 6)
-        assert s.picker.handoff.is_some()
+        assert s.picker.input.handoff.is_some()
         t.retire_job(id)
         let roam = marrow.roam.Client.new()
         defer marrow.roam.Client.close(move roam)
@@ -62,7 +61,7 @@ namespace marrow.terminals
 
 test "terminal items: picker accepts one typed job but not as a file, mark, or resumed fallback" {
     let c = marrow.picker_ui.Controller.new()
-    let origin = marrow.picker_ui.Origin { pane: marrow.layout.PaneId { value: 0 } }
+    let origin = marrow.windows.DocumentOrigin { pane: marrow.layout.PaneId { value: 0 } }
     let job = TerminalId { serial: 98 }
     let work = c.begin(.Buffers, origin)
     let job_row = marrow.picker.Candidate { target: .Terminal(job), label: "shell #98 · running" }

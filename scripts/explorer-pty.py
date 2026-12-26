@@ -521,18 +521,14 @@ def creation_freshness(binary, root):
         marrow.resize(112, 16)
         marrow.see("Enter Apply all")
         assert list(root.iterdir()) == []
-        # Focus loss cancels a visible review, including a queued approval.
-        marrow.send(b"\x1b[O\r")
-        normal(marrow, dirty=True)
-        assert list(root.iterdir()) == []
-        marrow.send(b"\x1b[I")
-        enter_review(marrow)
-        marrow.send(b"\r\x03")
+        marrow.send(b"\x1b[O\x1b[I\r\x03")
         normal(marrow, dirty=True)
         assert list(root.iterdir()) == []
         enter_review(marrow)
-        marrow.send(b"\rdd:e!\r")
+        # A queued approval still applies; the trailing edits remain fenced.
+        marrow.send(b"\x1b[O\rdd:e!\r")
         marrow.see("Applied 1 Explorer operation")
+        marrow.send(b"\x1b[I")
         normal(marrow)
         assert (root / "keep file").read_bytes() == b""
         marrow.send(b"Onew-dir" + ESC)

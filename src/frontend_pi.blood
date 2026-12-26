@@ -17,36 +17,26 @@ enum PiChord { Idle, Normal, Visual }
 
 struct PiUi {
     tab: Option<PiTab> = .None,
-    phase: marrow.roam.Phase = .Detached,
-    epoch: Option<u64> = .None,
+    connection: marrow.frontend.pi.Connection = marrow.frontend.pi.Connection.new(),
     recipient: str = "",
     target_label: str = "",
     directory: str = "",
     subagents: u64 = 0,
     agents_working: u64 = 0,
-    open_from: Option<marrow.picker_ui.Origin> = .None,
     sessions: Option<PiSessions> = .None,
     agent_picker: Option<PiAgents> = .None,
     choices: Option<PiOptions> = .None,
     commands: Option<marrow.picker.Ticket> = .None,
     templates: Vec<str> = [],
     discovered: bool = false,
-    identity: Option<marrow.roam.Identity> = .None,
-    synced: u64 = 0,
-    parked_editors: Vec<ParkedPiEditor> = [],
-    poll_at: u64 = 0,
+    drafts: marrow.frontend.pi.Drafts = marrow.frontend.pi.Drafts.new(),
     chord: PiChord = .Idle,
-    stash_from: Option<marrow.picker_ui.Origin> = .None,
+    stash_from: Option<marrow.windows.DocumentOrigin> = .None,
     annotation: Option<AnnotationChoice> = .None,
     annotation_keys: u8 = 0,
     quote: Option<QuoteOverlay> = .None,
-    quote_repeat_guard: bool = false,
-    quote_fresh: Option<(u32, u8)> = .None,
+    quote_keys: marrow.interaction.RepeatGuard = marrow.interaction.RepeatGuard.new(),
     draining: bool = false,
-    pending: bool = false,
-    inactive: u64 = 0,
-    recovery: u64 = 0,
-    retained_attempt: bool = false,
     queue: PiQueue = PiQueue {},
     follow_tail: bool = true,
     stops: Vec<PiStop> = [],
@@ -63,7 +53,7 @@ struct PiUi {
     delivery: str = "",
 }
 
-fn PiUi.attaching(pi: PiUi) -> bool { pi.phase is .Connecting | .Switching | .AwaitingSnapshot }
+fn PiUi.attaching(pi: PiUi) -> bool { pi.connection.phase is .Connecting | .Switching | .AwaitingSnapshot }
 
 fn Session.pi_tab(s: Session) -> bool {
     s.pi.tab is .Some(pi) && pi.tab == s.workspace.active_tab()
@@ -75,11 +65,11 @@ fn Session.pi_bytes(s: Session) -> u64 {
 }
 
 fn Session.pi_has_work(s: Session) -> bool {
-    s.pi_bytes() != 0 || s.pi.inactive != 0 || s.pi.recovery != 0 || s.pi.retained_attempt
+    s.pi_bytes() != 0 || s.pi.drafts.retained()
 }
 
 fn Session.pi_quit_guard(mut s: Session, now: u64) -> bool {
-    if s.pi.pending {
+    if s.pi.connection.pending {
         s.notify("Waiting for Pi Roam receipt; :qa! abandons without Stop", now)
     } else if s.pi_has_work() {
         s.notify("Unsent Pi work; :piprompt or :piqueue · :qa! abandons", now)
@@ -120,7 +110,7 @@ fn Session.pi_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
         return true
     }
     let coach = coaching && arg.trim_view().is_empty()
-    let tip: Option<Shortcut> = match name {
+    let tip: Option<marrow.interaction.Shortcut> = match name {
         "pi" => { s.pi_open(mut t, mut roam, arg.trim(), now); .Some(.PiOpen) },
         "piprompt" => { s.pi_focus(mut t, true, now); .Some(.PiPrompt) },
         "piqueue" => {
@@ -160,7 +150,7 @@ fn Session.pi_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
 }
 
 fn Session.pi_fence(mut s: Session) {
-    s.navigation.fence = true
+    s.keys.discard_tail()
     s.pi.draining = true
 }
 
@@ -176,7 +166,7 @@ fn Session.pi_open(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
         s.notify("Pi attachment in progress; Esc cancels from the Pi tab", now)
         return
     }
-    if s.pi.pending { s.notify("Wait for the pending Pi Roam receipt", now); return }
+    if s.pi.connection.pending { s.notify("Wait for the pending Pi Roam receipt", now); return }
     let previous = roam.draft().home
     // An existing session's directory is supplied by its verified attachment.
     // Avoid even resolving Git's root for this case; only a fresh start needs it.
@@ -221,7 +211,7 @@ fn Session.pi_open_at(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
         let config = pi_config()?
         if s.pi.tab.is_some() { s.pi_sync(mut roam)? }
         if roam.phase() == .Detached { roam.open(config, directory, id, expected)? }
-        else if s.pi.epoch is .Some(epoch) && id is .Some(session) {
+        else if s.pi.connection.epoch is .Some(epoch) && id is .Some(session) {
             roam.switch_session(epoch, config, directory, session, expected)?
         } else { fail marrow.roam.Error { message: "Pi conversation is not ready" } }
     } catch { e => { s.notify(safe_inspection_text(e.message, false), now); return } }
@@ -249,9 +239,8 @@ fn Session.pi_open_at(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
             },
         }
     }
-    s.pi.open_from = if initial || s.pi_tab() { .None } else { .Some(s.picker_origin()) }
-    s.pi.phase = roam.phase()
-    s.pi.poll_at = now
+    let origin: Option<marrow.windows.DocumentOrigin> = if initial || s.pi_tab() { .None } else { .Some(s.document_origin()) }
+    s.pi.connection.start(roam.phase(), origin, now)
     s.pi_fence()
     if initial { s.pi_focus(mut t, true, now) }
 }
@@ -282,53 +271,13 @@ fn Session.pi_focus(mut s: Session, mut t: TerminalUi, prompt: bool, now: u64) {
         let _ = s.workspace.focus(if prompt { pi.prompt_pane ?? pi.reader_pane } else { pi.reader_pane })
     }
     s.activate_document()
-    s.navigation.fence = true
-}
-
-fn Session.pi_sync(mut s: Session, mut roam: marrow.roam.Client) fails { marrow.roam.Error } {
-    let .Some(pi) = s.pi.tab else { return }
-    let .Some(buffer) = s.buffers.get(pi.prompt) else { return }
-    let revision = buffer.revision()
-    if revision != s.pi.synced {
-        let live = buffer.editor().draft_view()
-        let notes: Vec<marrow.annotation.Note> = if live.notes is .Some(q) { q.to_vec() } else { [] }
-        let _ = roam.edit_annotated_draft(roam.draft().revision, live.text.slice(0, live.text.len()), move notes)?
-        s.pi.synced = revision
-        s.pi_draft_status(roam)
-    }
-}
-
-fn Session.pi_draft_status(mut s: Session, roam: marrow.roam.Client) {
-    let inactive = roam.inactive_drafts().len
-    let recovery = roam.recoveries().len
-    if s.pi.inactive != inactive || s.pi.recovery != recovery { s.pi.queue.dirty = true }
-    s.pi.inactive = inactive
-    s.pi.recovery = recovery
-    s.pi.retained_attempt = roam.draft().attempt.is_some()
-}
-
-fn Session.pi_load_draft(mut s: Session, draft: marrow.roam.Draft, same_recipient: bool) {
-    let .Some(pi) = s.pi.tab else { return }
-    if s.buffers.get(pi.prompt) is .Some(buffer) {
-        if !same_recipient || !pi_matches_draft(buffer.editor(), draft) {
-            let inserting = s.active.id == pi.prompt && buffer.editor().mode() is .Insert && same_recipient
-            s.buffers.replace_pi_prompt(pi.prompt, draft.text.clone(), draft.notes.view_of())
-            if inserting { let _ = s.buffers.handle(pi.prompt, .Text("i")) }
-            if pi.prompt_pane is .Some(pane) { let _ = s.workspace.set_position(pane, marrow.windows.Position {}) }
-            if s.active.id == pi.prompt {
-                s.active.viewport = marrow.view.Viewport.new()
-                s.reset_search_view()
-                s.park_document()
-            }
-        }
-    }
-    if s.buffers.get(pi.prompt) is .Some(buffer) { s.pi.synced = buffer.revision() }
+    s.keys.discard_tail()
 }
 
 fn Session.pi_send(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, intent: marrow.roam.Intent, now: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let .Some(epoch) = s.pi.epoch else { s.notify("Pi conversation is not ready; draft kept", now); return }
-    if !(s.pi.phase is .Idle | .Running) {
+    let .Some(epoch) = s.pi.connection.epoch else { s.notify("Pi conversation is not ready; draft kept", now); return }
+    if !(s.pi.connection.phase is .Idle | .Running) {
         s.notify("Pi conversation is not ready; draft kept", now)
         return
     }
@@ -339,27 +288,25 @@ fn Session.pi_send(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Clie
         if roam.draft().notes.any(|n| n.image.is_some()) { s.notify("Roam cannot send images; draft kept", now); return }
         if s.pi_route_action(mut t, mut roam, intent is .Steer, now) { return }
         let _ = roam.send(epoch, roam.draft().revision, intent)?
-        s.pi.pending = true
+        s.pi.connection.await_receipt(now)
         s.pi.delivery = "Waiting for receipt"
-        s.pi.poll_at = now
     } catch { e => s.notify(safe_inspection_text(e.message, false), now) }
 }
 
 fn Session.pi_abort(mut s: Session, mut roam: marrow.roam.Client, now: u64, coach: bool = false) needs { std.sys.Clock } {
-    let .Some(epoch) = s.pi.epoch else { s.notify("Pi conversation is not ready to Stop", now); return }
+    let .Some(epoch) = s.pi.connection.epoch else { s.notify("Pi conversation is not ready to Stop", now); return }
     try {
         let _ = roam.abort(epoch)?
-        s.pi.pending = true
-        s.pi.poll_at = now
+        s.pi.connection.await_receipt(now)
         s.notify("Pi Stop requested", now)
-        if coach { s.coaching.show(.PiStop, now, true) }
+        if coach { s.feedback.show(.PiStop, now, true) }
     } catch { e => s.notify(safe_inspection_text(e.message, false), now) }
 }
 
 fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, discard: bool, now: u64,
-    tip: Option<Shortcut> = .None) needs { std.sys.Process, std.sys.Fs } {
+    tip: Option<marrow.interaction.Shortcut> = .None) needs { std.sys.Process, std.sys.Fs } {
     let .Some(pi) = s.pi.tab else { s.notify("No Pi tab to detach", now); return }
-    if s.pi.pending { s.notify("Wait for pending Pi Roam requests before detaching", now); return }
+    if s.pi.connection.pending { s.notify("Wait for pending Pi Roam requests before detaching", now); return }
     if !discard && s.pi.attaching() {
         s.notify("Pi attachment in progress; Esc cancels from the Pi tab", now)
         return
@@ -397,11 +344,11 @@ fn Session.pi_close(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Cli
     s.retire_review(true)
     s.pi_fence()
     s.notify("Pi detached (no Stop sent)", now)
-    if !discard && tip is .Some(shortcut) { s.coaching.show(shortcut, now, true) }
+    if !discard && tip is .Some(shortcut) { s.feedback.show(shortcut, now, true) }
 }
 
 fn Session.pi_detach_keep(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Process } {
-    if s.pi.pending { s.notify("Wait for pending Pi Roam requests before detaching", now); return }
+    if s.pi.connection.pending { s.notify("Wait for pending Pi Roam requests before detaching", now); return }
     if s.pi.tab.is_none() { s.notify("No Pi tab to detach", now); return }
     s.pi_disconnected(mut roam)
     s.pi_fence()
@@ -410,22 +357,22 @@ fn Session.pi_detach_keep(mut s: Session, mut roam: marrow.roam.Client, now: u64
 
 fn Session.pi_disconnected(mut s: Session, mut roam: marrow.roam.Client) needs { std.sys.Process } {
     let _ = roam.detach()
-    s.pi.poll_at = 0
-    s.pi.phase = .Detached
+    s.pi_detached()
+}
+
+fn Session.pi_detached(mut s: Session) {
     s.retire_review(true)
-    s.pi.epoch = .None
+    s.pi.connection.disconnected()
     s.pi.steering = 0
     s.pi.follow_up = 0
     s.pi.refresh = false
-    s.pi.open_from = .None
     s.pi_queue_clear("Pi queue · detached; reattach to review drafts and pending work")
 }
 
 fn Session.pi_cancel_open(mut s: Session, mut roam: marrow.roam.Client, now: u64) needs { std.sys.Process } {
     if roam.cancel_open() {
         if roam.phase() == .Detached { s.pi_disconnected(mut roam) }
-        s.pi.phase = roam.phase()
-        s.pi.open_from = .None
+        s.pi.connection.refused(roam.phase())
         s.pi_fence()
         s.notify("Pi attachment canceled; draft kept", now)
     } else {
@@ -437,13 +384,13 @@ fn Session.pi_recover(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
     // A queued send must not land on either a newly restored draft or the
     // old editor after a refused recovery.
     s.pi_fence()
-    if s.pi.pending || s.pi_bytes() != 0 {
+    if s.pi.connection.pending || s.pi_bytes() != 0 {
         s.notify("Recover into an empty Pi prompt with no request pending", now)
         return
     }
     let .Some(tab) = s.pi.tab else { s.notify("No Pi draft to recover", now); return }
     let .Some(a) = roam.attachment() else { s.notify("Reattach the original Pi recipient before recovering", now); return }
-    if s.pi.epoch != .Some(a.epoch) || !(s.pi.identity is .Some(home) && home == a.identity) ||
+    if s.pi.connection.epoch != .Some(a.epoch) || !(s.pi.drafts.identity is .Some(home) && home == a.identity) ||
         !(roam.phase() is .Idle | .Running) || s.buffers.get(tab.prompt).is_none() {
         s.notify("Wait for a verified Pi recipient before recovering", now)
         return
@@ -463,8 +410,7 @@ fn Session.pi_recover(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
         else if row is .Some(entry) && entry.item is .Inactive(item) {
             try {
                 roam.resume_inactive(epoch, identity, roam.draft().revision, item)?
-                s.pi_control_started(mut t, roam, now)
-                s.pi.open_from = .Some(s.picker_origin())
+                s.pi_control_started(mut t, roam, now, true)
                 s.notify("Returning to the draft's original Pi recipient; no send", now)
             } catch { e => s.notify(safe_inspection_text(e.message, false), now) }
             return
@@ -485,8 +431,8 @@ fn Session.pi_recover(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.C
     }
     try {
         let attempt = roam.recover(epoch, identity, roam.draft().revision, id, submitted)?
-        s.pi_load_draft(roam.draft(), false)
-        s.pi_draft_status(roam)
+        s.pi_load_draft(roam.draft(), true)
+        if s.pi.drafts.observe(roam) { s.pi.queue.dirty = true }
         s.pi.delivery = "Recovered; check Roam before resending (${pi_send_intent(attempt.intent)} rev ${attempt.revision})"
         s.pi_focus(mut t, true, now)
         s.notify(s.pi.delivery.clone(), now)

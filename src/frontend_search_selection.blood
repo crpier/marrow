@@ -7,15 +7,15 @@ struct SelectionSearch {
 }
 
 fn Session.selection_search_chord(mut s: Session, code: u32, mods: u8, kind: u8, eligible: bool, now: u64) -> bool {
-    if s.item_prefix == '/' {
+    if s.keys.prefix == '/' {
         if kind != terminal.KEY_PRESS { return true }
-        s.consumed_suffix = .Some(code)
-        s.item_prefix = 0
+        s.keys.consume(code)
+        s.keys.cancel()
         if eligible && code == '/' && no_modifier(mods) { s.hit_document(marrow.usage.chord("//")); s.search_selection(now) }
         return true
     }
     if !eligible || code != '/' || !no_modifier(mods) { return false }
-    if kind == terminal.KEY_PRESS { s.item_prefix = '/' }
+    if kind == terminal.KEY_PRESS { s.keys.begin('/') }
     true
 }
 
@@ -73,7 +73,7 @@ fn Session.install_selection_search(mut s: Session, move reply: SearchReply, now
     match move reply.result {
         .Err(error) => s.report_notice(move error.message, "Selection search failed", now),
         .Ok(target) => {
-            s.search.view_state.accept_selection(move reply.preview, mut s.search.repeat_state)
+            s.search.document.accept_selection(origin.id, move reply.preview)
             if target.is_some() {
                 s.active.viewport = origin.viewport
                 s.search.center = true
@@ -88,7 +88,7 @@ fn Session.selection_search_input(mut s: Session, event: terminal.Event) -> bool
     if s.search.direct.is_none() { return false }
     if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
         s.search.direct = .None
-        s.navigation.fence = true
+        s.keys.discard_tail()
     }
     true
 }

@@ -14,7 +14,6 @@ struct SubstituteInput {
     target: Option<DocumentCommandTarget> = .None,
     viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
     serial: u64 = 0,
-    busy: bool = false,
     snapshot: Option<str> = .None,
     draft: Option<SubstituteDraft> = .None,
     cell: Option<marrow.view.ScreenCaret> = .None,
@@ -81,10 +80,10 @@ fn Session.substitute_document(s: Session) -> bool {
 }
 
 fn Session.substitute_owner(s: Session, t: TerminalUi) -> bool {
-    s.command.is_some() && s.completion.focused && t.jobs.focused().is_none() && t.confirm.is_none() &&
+    s.command.is_some() && t.jobs.focused().is_none() && t.confirm.is_none() &&
         !s.picker.active() && !s.picker.keymaps_active() && s.picker.help_prefix.is_none() &&
-        !s.git.writing && !s.diff.pending && s.refactor.phase.is_none() && s.navigation.list.is_none() &&
-        s.lsp.inspection.is_none() && s.git.preview.is_none() && s.review.is_none() && s.search.prompt.is_none() &&
+        !s.git.writes.active() && !s.diff.load.pending() && s.refactor.phase.is_none() && s.navigation.list.is_none() &&
+        s.lsp.inspection.is_none() && s.git_preview.is_none() && s.review.is_none() && s.search.prompt.is_none() &&
         s.substitute_document()
 }
 
@@ -168,7 +167,7 @@ fn Session.take_substitute_work(mut s: Session) -> Option<SubstituteWork> {
     // returns even when superseded. No scan or export per typed key.
     let snapshot = if move s.substitute.snapshot.take() is .Some(saved) { move saved } else { buffer.editor().text() }
     let job = SubstituteWork { serial: s.substitute.serial, target, draft: draft.text.clone(),
-        preview: !draft.submitting, snapshot: move snapshot, repeat: s.search.repeat_state.clone() }
+        preview: !draft.submitting, snapshot: move snapshot, repeat: s.search.document.repeat.clone() }
     s.substitute.draft = .Some(move draft)
     .Some(move job)
 }
@@ -225,7 +224,7 @@ fn Session.finish_substitute(mut s: Session, t: TerminalUi, now: u64) -> bool {
         s.hit_ex("#substitute", true)
         if target.visual.is_none() && s.review.is_none() { remember_command(mut s.commands, draft.text) }
     }
-    s.consumed_suffix = .Some(terminal.KEY_ENTER)
+    s.keys.consume(terminal.KEY_ENTER)
     true
 }
 

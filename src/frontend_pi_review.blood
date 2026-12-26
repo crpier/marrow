@@ -5,7 +5,7 @@ const REVIEW_REPORT_PAGE_BYTES: u64 = 16 * 1024
 
 @derive(Copy)
 struct ReviewPinRequest {
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     epoch: u64,
     list: u64,
     row: Option<u64>,
@@ -46,10 +46,10 @@ fn Session.start_review_pin(mut s: Session, t: TerminalUi, mut roam: marrow.roam
         let epoch = a.epoch
         roam.check_review_recipient(epoch)?
         if roam.review_unavailable() || s.inbox.unavailable { fail marrow.roam.Error { message: "Pi review watch unavailable; Quickfix unchanged" } }
-        if !roam.review_watching() { roam.watch_reviews(epoch)?; s.pi.poll_at = now }
+        if !roam.review_watching() { roam.watch_reviews(epoch)?; s.pi.connection.wake(now) }
         let q = s.workspace.quickfix()
         let row: Option<u64> = if q.focused && q.list is .Some(list) { .Some(list.row()) } else { .None }
-        s.inbox.pin = .Some(ReviewPinRequest { origin: s.picker_origin(), epoch, list: q.epoch, row, all,
+        s.inbox.pin = .Some(ReviewPinRequest { origin: s.document_origin(), epoch, list: q.epoch, row, all,
             deadline: now.saturating_add(REVIEW_WAIT_NS) })
         s.pi_fence()
         if s.inbox.live.is_none() { s.notify("Waiting for Pi review · Esc cancels pin", now) }
@@ -57,16 +57,16 @@ fn Session.start_review_pin(mut s: Session, t: TerminalUi, mut roam: marrow.roam
 }
 
 fn Session.review_editor(s: Session, t: TerminalUi) -> bool {
-    t.jobs.focused().is_none() && t.confirm.is_none() && s.completion.focused && !s.pi_tab() &&
+    t.jobs.focused().is_none() && t.confirm.is_none() && !s.pi_tab() &&
         !s.diff_list_focused() && !s.read_only() && !s.picker.active() && s.quickfix.search.is_none() &&
-        s.quickfix.visit.is_none() && s.search.prompt.is_none() && s.review.is_none() &&
+        s.quickfix.opening.visit.is_none() && s.search.prompt.is_none() && s.review.is_none() &&
         s.refactor.phase.is_none() && s.navigation.list.is_none()
 }
 
 fn Session.install_review(mut s: Session, roam: marrow.roam.Client, move snapshot: marrow.roam.ReviewSnapshot, now: u64)
     -> bool needs { std.os.Libc } {
     let .Some(a) = roam.attachment() else { return false }
-    if a.epoch != snapshot.epoch || s.pi.epoch != .Some(a.epoch) { return false }
+    if a.epoch != snapshot.epoch || s.pi.connection.epoch != .Some(a.epoch) { return false }
     let .Ok(checkout) = try marrow.files.review_checkout(snapshot.root, a.directory) else {
         if s.inbox.pin.is_some() { s.notify("Pi review checkout unavailable; Quickfix unchanged", now) }
         s.retire_review(false)
@@ -97,9 +97,9 @@ fn Session.install_review(mut s: Session, roam: marrow.roam.Client, move snapsho
 
 fn Session.finish_review_pin(mut s: Session, t: TerminalUi, now: u64) -> bool {
     let .Some(pending) = s.inbox.pin else { return false }
-    if !s.review_editor(t) || pending.origin != s.picker_origin() || s.workspace.quickfix().epoch != pending.list ||
-        s.workspace.quickfix().focused != pending.row.is_some() || s.pi.epoch != .Some(pending.epoch) ||
-        !(s.pi.phase is .Idle | .Running) || s.command.is_some() || s.document_mode() != .Normal {
+    if !s.review_editor(t) || !pending.origin.same_caret(s.document_origin()) || s.workspace.quickfix().epoch != pending.list ||
+        s.workspace.quickfix().focused != pending.row.is_some() || s.pi.connection.epoch != .Some(pending.epoch) ||
+        !(s.pi.connection.phase is .Idle | .Running) || s.command.is_some() || s.document_mode() != .Normal {
         s.inbox.pin = .None
         return false
     }
@@ -140,18 +140,18 @@ fn Session.finish_review_pin(mut s: Session, t: TerminalUi, now: u64) -> bool {
     let q = s.workspace.take_quickfix()
     q.pin(move entries)
     s.workspace.put_quickfix(move q)
-    s.quickfix.offer = .None
+    s.quickfix.opening.dismiss()
     if s.show_quickfix(document_body(t), now) {
         s.notify("Pinned $count Pi review thread(s)", now)
-        s.coaching.finish(.PiReview, now, true)
+        s.feedback.finish(.PiReview, now, true)
     }
     true
 }
 
 fn Session.review_index(s: Session, pin: marrow.quickfix.ReviewPin) -> Option<u64> {
-    if !(s.pi.phase is .Idle | .Running) { return .None }
+    if !(s.pi.connection.phase is .Idle | .Running) { return .None }
     let .Some(live) = s.inbox.live else { return .None }
-    if s.pi.epoch != .Some(live.snapshot.epoch) || live.scope != pin.scope { return .None }
+    if s.pi.connection.epoch != .Some(live.snapshot.epoch) || live.scope != pin.scope { return .None }
     let i = live.snapshot.by_id.get_view(pin.anchor.id)?
     if live.snapshot.threads[i].anchor != pin.anchor { return .None }
     .Some(i.to_owned())
@@ -192,7 +192,7 @@ fn Session.review_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.ro
         let .Some(a) = roam.attachment() else { fail marrow.roam.Error { message: "Attach Pi Roam and refresh with :pireview" } }
         let epoch = a.epoch
         roam.check_review_recipient(epoch)?
-        if !(s.pi.identity is .Some(identity) && identity == a.identity && s.pi.epoch == .Some(epoch)) {
+        if !(s.pi.drafts.identity is .Some(identity) && identity == a.identity && s.pi.connection.epoch == .Some(epoch)) {
             fail marrow.roam.Error { message: "Wait for the verified Pi attachment" }
         }
         let .Some(i) = s.review_index(pin) else { fail marrow.roam.Error { message: "Pi review changed or unavailable; refresh with :pireview" } }
@@ -203,7 +203,7 @@ fn Session.review_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.ro
         }
         if checked != pin.scope.checkout { fail marrow.roam.Error { message: "Pi review checkout changed" } }
         if name == "pithread" {
-            let reader = Inspection { origin: s.picker_origin(), content: .Symbol(""), focused: true }
+            let reader = Inspection { origin: s.document_origin(), content: .Symbol(""), focused: true }
             let report = ReviewReport { pin: move pin, reader: move reader }
             report.refresh(review_report(thread))
             s.inbox.report = .Some(move report)
@@ -223,8 +223,7 @@ fn Session.review_command(mut s: Session, mut t: TerminalUi, mut roam: marrow.ro
                 fail marrow.roam.Error { message: "Thread is already in the requested state; check :pithread" }
             }
             roam.review_action(epoch, action, thread.anchor.id, arg)?
-            s.pi.pending = true
-            s.pi.poll_at = now
+            s.pi.connection.await_receipt(now)
             s.notify("Waiting for Roam review receipt", now)
         }
     } catch { marrow.roam.Error { message } => s.notify(move message, now) }

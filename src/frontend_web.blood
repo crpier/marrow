@@ -14,7 +14,7 @@ struct WebUi {
 enum WebAction { Open, Refresh, RestoreSource }
 
 struct WebIntent {
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     terminal: Option<marrow.terminals.TerminalId>,
     url: std.url.Url,
     source: Option<FollowBuffer>,
@@ -57,10 +57,9 @@ fn Session.edit_web(mut s: Session, arg: str, focused: Option<marrow.terminals.T
                 return false
             }
             if cached is .Some(id) {
-                s.prepare_workspace()
                 return s.split_loaded(id, axis, body, now)
             }
-            s.queue_web(WebIntent { origin: s.picker_origin(), terminal: focused, url: move url,
+            s.queue_web(WebIntent { origin: s.document_origin(), terminal: focused, url: move url,
                 source: .None, reader: .None, render: false, action: .Open, landing: .Remembered, split }, .Fetch {}, now)
             return false
         }
@@ -75,7 +74,7 @@ fn Session.open_web(mut s: Session, url: std.url.Url, render: bool, landing: mar
 {
     let source: Option<FollowBuffer> = if s.buffers.by_web(url.text) is .Some(id) { s.web_version(id) } else { .None }
     let reader: Option<FollowBuffer> = if render { s.web_reader(url.text) } else { .None }
-    let intent = WebIntent { origin: s.picker_origin(), terminal: focused, url: url.clone(), source, reader,
+    let intent = WebIntent { origin: s.document_origin(), terminal: focused, url: url.clone(), source, reader,
         render, action: .Open, landing: landing.clone() }
     let live: Option<FollowBuffer> = if !render { source }
         else if reader is .Some(found) && s.markdown.by_reader(found.id) is .Some(i) {
@@ -134,7 +133,7 @@ fn Session.refresh_web(mut s: Session, now: u64) {
     let before_reader: Option<str> = if reader is .Some(found) && s.buffers.get(found.id) is .Some(b) {
         .Some(b.editor().text())
     } else { .None }
-    let intent = WebIntent { origin: s.picker_origin(), terminal: .None, url: meta.url.clone(), source, reader,
+    let intent = WebIntent { origin: s.document_origin(), terminal: .None, url: meta.url.clone(), source, reader,
         render: reader.is_some(), action: .Refresh, landing: .Remembered }
     s.queue_web(move intent, .Fetch { before_source: move before_source, before_reader: move before_reader }, now)
 }
@@ -149,7 +148,7 @@ fn Session.restore_web_source(mut s: Session, url: std.url.Url, reader: marrow.b
         s.switch_markdown(id, reader, marrow.windows.Visit { item: id, position: s.reader_to_source(i, id) })
         return
     }
-    let intent = WebIntent { origin: s.picker_origin(), terminal: .None, url: url.clone(), source: .None,
+    let intent = WebIntent { origin: s.document_origin(), terminal: .None, url: url.clone(), source: .None,
         reader: s.web_version(reader), render: false, action: .RestoreSource, landing: .Remembered }
     s.queue_web(move intent, .Fetch {}, now)
 }
@@ -187,7 +186,7 @@ fn Session.pump_web(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<We
     if s.web.busy && move replies.try_recv() is .Ok(reply) {
         s.web.busy = false
         if reply.serial == s.web.serial && move s.web.intent.take() is .Some(intent) {
-            if s.picker_origin() != intent.origin || t.jobs.focused() != intent.terminal || s.document_mode() != .Normal {
+            if !intent.origin.same_caret(s.document_origin()) || t.jobs.focused() != intent.terminal || s.document_mode() != .Normal {
                 s.notify("Web open canceled: focus changed", now)
                 return true
             }
@@ -197,7 +196,6 @@ fn Session.pump_web(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<We
                     .Err(error) => s.report_notice(move error.message, "Web document request failed · :health curl", now),
                 }
             } catch { e => s.report_notice(move e.message, "Cannot install web document", now) }
-            s.navigation.fence = false
             return true
         }
     }
@@ -229,7 +227,6 @@ fn Session.commit_web(mut s: Session, mut t: TerminalUi, move intent: WebIntent,
         if s.buffers.by_web(url.text).is_some() { fail web_changed() }
         let .Some(ready) = move snapshot else { fail web_changed() }
         let id = s.install_web_source(url, .None, move ready, now)
-        s.prepare_workspace()
         if s.split_loaded(id, axis, body, now) && terminal.is_some() { t.show_document(.Some(id)) }
         return
     }
@@ -270,15 +267,15 @@ fn Session.install_web_source(mut s: Session, url: std.url.Url, source: Option<F
     }
     s.buffers.replace_snapshot(id, move editor)
     s.buffers.stamp_web(id, url, fetched)
-    if s.active.id == id { s.resume_snapshot_view(id, now) }
+    if s.active.id == id { s.resume_snapshot_view(now) }
     id
 }
 
-fn Session.resume_snapshot_view(mut s: Session, id: marrow.buffers.Id, now: u64) {
+fn Session.resume_snapshot_view(mut s: Session, now: u64) {
     let window = s.workspace.active()
-    s.active.viewport = window.current.position.viewport
-    let _ = s.buffers.jump_to(id, window.current.position.cursor)
-    s.search.view_state.forget_landing()
+    if window.id != s.active.pane || window.current.item != s.active.id { return }
+    s.active = window.resume(mut s.buffers)
+    s.search.document.forget_landing()
     s.queue_search_refresh(now)
 }
 

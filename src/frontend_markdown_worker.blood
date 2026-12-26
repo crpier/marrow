@@ -56,7 +56,7 @@ fn Session.can_refresh_reader(s: Session, display: MarkdownDisplay, reader: marr
     if s.active.id != reader { return true }
     if !display.document_focused { return true }
     let .Some(buffer) = s.buffers.get(reader) else { return false }
-    buffer.editor().mode() is .Normal && buffer.editor().pending().is_empty() && s.item_prefix == 0 &&
+    buffer.editor().mode() is .Normal && buffer.editor().pending().is_empty() && s.keys.prefix == 0 &&
         !s.window_keys.pending() && s.picker.prefix == 0 && !s.picker.active() &&
         s.command.is_none() && s.search.prompt.is_none() && s.lsp.inspection.is_none() &&
         s.navigation.list.is_none() && s.review.is_none()
@@ -75,7 +75,7 @@ fn Session.outline_due(s: Session, display: MarkdownDisplay) -> u64 {
 }
 
 fn Session.markdown_version(s: Session, display: MarkdownDisplay, now: u64) -> Option<MarkdownVersion> {
-    if s.markdown.pending is .Some(intent) && intent.action is .Render && intent.matches(s.picker_origin()) && display.document_focused {
+    if s.markdown.pending is .Some(intent) && intent.action is .Render && intent.matches(s.document_origin()) && display.document_focused {
         return .Some(MarkdownVersion { source: intent.source, revision: intent.revision,
             purpose: .Explicit { ticket: intent.ticket } })
     }
@@ -201,7 +201,7 @@ fn Session.finish_markdown(mut s: Session, display: MarkdownDisplay, move reply:
             let .Some(waiting) = s.markdown.pending else { return false }
             if waiting.ticket != ticket { return false }
             s.markdown.pending = .None
-            if !waiting.matches(s.picker_origin()) || !display.document_focused { return true }
+            if !waiting.matches(s.document_origin()) || !display.document_focused { return true }
         },
         .Refresh(id, expected) => {
             let .Some(i) = s.markdown.by_reader(id) else { return false }
@@ -226,10 +226,7 @@ fn Session.finish_markdown(mut s: Session, display: MarkdownDisplay, move reply:
             let index = s.install_markdown(version.source, version.revision, move projection, now)
             if index is .Some(i) && version.purpose is .Explicit { .. } {
                 s.visit_reader(i)
-                s.coaching.finish(.Render, now)
-                // Publication is outside input dispatch: do not discard the
-                // tail of the user's *next* read using a prior command fence.
-                s.navigation.fence = false
+                s.feedback.finish(.Render, now)
             }
         },
     }
@@ -262,7 +259,7 @@ fn Session.install_markdown(mut s: Session, source: marrow.buffers.Id, revision:
         s.markdown.readers[i].seen = revision
         s.markdown.readers[i].refresh_at = 0
         s.stamp_web_reader(source, id)
-        if s.active.id == id { s.resume_snapshot_view(id, now) }
+        if s.active.id == id { s.resume_snapshot_view(now) }
         return .Some(i)
     }
     let path = s.buffers.get(source)?.path().to_owned()

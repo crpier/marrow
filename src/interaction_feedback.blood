@@ -1,0 +1,131 @@
+namespace marrow.interaction
+
+const NOTICE_NS: u64 = 4_000_000_000
+
+@derive(Copy, Eq)
+enum Shortcut {
+    DeleteLeft, Save, ClearSearch, SplitBelow, SplitRight, Close, Quit, Only, NextBuffer, PreviousBuffer,
+    Files, Buffers, Registers, Render, ExploreHere, ExploreLeft, Changes,
+    PiOpen, PiPrompt, PiQueue, PiReturn, PiStash, PiStop, PiClose, PiSessions, PiAgents, PiMain, PiNew, PiReview,
+}
+
+fn Shortcut.label(tip: Shortcut) -> str {
+    match tip {
+        .DeleteLeft => "Tip: X deletes the character to your left",
+        .Save => "Tip: Ctrl-s saves the file",
+        .ClearSearch => "Tip: Esc clears search highlights",
+        .SplitBelow => "Tip: Ctrl-w s splits below",
+        .SplitRight => "Tip: Ctrl-w v splits right",
+        .Close => "Tip: Ctrl-w c closes the window",
+        .Quit => "Tip: Ctrl-w q closes the window or quits",
+        .Only => "Tip: Ctrl-w o closes the other windows",
+        .NextBuffer => "Tip: ]b switches to the next buffer",
+        .PreviousBuffer => "Tip: [b switches to the previous buffer",
+        .Files => "Tip: sf finds Git files",
+        .Buffers => "Tip: s then Space finds open buffers",
+        .Registers => "Tip: s then \" finds local registers",
+        .Render => "Tip: gm toggles rendered Markdown",
+        .ExploreHere => "Tip: Space E opens Explorer here",
+        .ExploreLeft => "Tip: Space e opens Explorer on the left",
+        .Changes => "Tip: gD opens repository changes",
+        .PiOpen => "Tip: Space Space p opens Pi or focuses its draft",
+        .PiPrompt => "Tip: Space Space i focuses the Pi draft",
+        .PiQueue => "Tip: Space Space u focuses the Pi queue",
+        .PiReturn => "Tip: Space Space u returns from the Pi queue",
+        .PiStash => "Tip: Space Space z stashes the Pi draft",
+        .PiStop => "Tip: Space Space a requests Pi Stop in Normal mode",
+        .PiClose => "Tip: Space Space c detaches Pi without stopping it",
+        .PiSessions => "Tip: Space Space s finds saved Pi sessions",
+        .PiAgents => "Tip: Space Space g lists the session's agents",
+        .PiMain => "Tip: Space Space b returns to the main agent",
+        .PiNew => "Tip: Space Space n starts a fresh Pi session",
+        .PiReview => "Tip: Space Space r opens Pi review threads",
+    }
+}
+
+@derive(Copy, Eq)
+struct EditPosition { pane: marrow.layout.PaneId, item: marrow.buffers.Id, revision: u64, cursor: u64 }
+
+@derive(Copy)
+enum BackwardWatch { DeletePrefix(EditPosition), MovedLeft(EditPosition) }
+
+@derive(Copy)
+struct CoachingInput { previous: Option<BackwardWatch> }
+
+@derive(Copy)
+struct ShortcutToast { shortcut: Shortcut, due: u64, with_feedback: bool }
+
+struct Feedback {
+    priv notice: str = "",
+    priv notice_until: u64 = 0,
+    priv backward: Option<BackwardWatch> = .None,
+    // Only the existing guarded success publication may promote a deferred tip.
+    priv deferred: Option<Shortcut> = .None,
+    priv toast: Option<ShortcutToast> = .None,
+}
+
+fn Feedback.observe(mut c: Feedback, input: CoachingInput, key: marrow.editing.Key, pending: str,
+    before: EditPosition, cursor: u64, edited: bool, now: u64)
+{
+    if key is .Text("d") && pending.is_empty() && !edited && before.cursor == cursor {
+        c.backward = .Some(.DeletePrefix(before))
+    } else if key is .Text("h") && pending.is_empty() && !edited && cursor < before.cursor {
+        c.backward = .Some(.MovedLeft(EditPosition { cursor, ..before }))
+    } else if edited && ((key is .Text("h") && pending == "d" &&
+            input.previous is .Some(.DeletePrefix(at)) && at == before) ||
+            (key is .Text("x") && pending.is_empty() && input.previous is .Some(.MovedLeft(at)) && at == before)) {
+        c.show(.DeleteLeft, now)
+    }
+}
+
+fn Feedback.show(mut c: Feedback, shortcut: Shortcut, now: u64, with_feedback: bool = false) {
+    c.toast = .Some(ShortcutToast { shortcut, due: now.saturating_add(NOTICE_NS), with_feedback })
+}
+
+fn Feedback.finish(mut c: Feedback, shortcut: Shortcut, now: u64, with_feedback: bool = false) {
+    if c.deferred != .Some(shortcut) { return }
+    c.deferred = .None
+    c.show(shortcut, now, with_feedback)
+}
+
+fn Feedback.deadline(c: Feedback) -> u64 {
+    let .Some(tip) = c.toast else { return c.notice_until }
+    if c.notice_until == 0 { tip.due } else { std.num.min(c.notice_until, tip.due) }
+}
+
+fn Feedback.expire(mut c: Feedback, now: u64) -> bool {
+    let cleared = c.expire_notice(now)
+    if c.toast is .Some(tip) && now >= tip.due { c.toast = .None; return true }
+    cleared
+}
+
+fn Feedback.new() -> Feedback { Feedback {} }
+
+fn Feedback.notify(mut f: Feedback, move message: str, now: u64) {
+    f.toast = .None
+    f.notice = move message
+    f.notice_until = now.saturating_add(NOTICE_NS)
+}
+
+fn Feedback.clear_notice(mut f: Feedback) {
+    f.notice = ""
+    f.notice_until = 0
+}
+
+fn Feedback.dismiss_after_frame(mut f: Feedback, now: u64) { f.notice_until = now }
+
+priv fn Feedback.expire_notice(mut f: Feedback, now: u64) -> bool {
+    if f.notice_until == 0 || now < f.notice_until { return false }
+    f.clear_notice()
+    true
+}
+
+fn Feedback.await_success(mut f: Feedback, shortcut: Shortcut) {
+    f.deferred = .Some(shortcut)
+}
+
+fn Feedback.next_input(mut f: Feedback) -> Option<BackwardWatch> {
+    f.toast = .None
+    f.deferred = .None
+    f.backward.take()
+}

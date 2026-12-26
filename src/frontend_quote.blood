@@ -26,8 +26,8 @@ fn Session.open_quote(mut s: Session, roam: marrow.roam.Client, now: u64) {
     let .Some(draft) = s.buffers.get(s.active.id) else { return }
     let editor = draft.editor()
     let .Some((label, text)) = move editor.quote_snapshot(editor.cursor()) else { return }
-    if !(roam.phase() is .Idle | .Running) || s.pi.epoch != .Some(owner.epoch) ||
-        !(s.pi.identity is .Some(home) && home == owner.identity) {
+    if !(roam.phase() is .Idle | .Running) || s.pi.connection.epoch != .Some(owner.epoch) ||
+        !(s.pi.drafts.identity is .Some(home) && home == owner.identity) {
         s.notify("Wait for the Pi recipient before opening the quote", now)
         return
     }
@@ -35,17 +35,16 @@ fn Session.open_quote(mut s: Session, roam: marrow.roam.Client, now: u64) {
         revision: draft.revision(), caret: editor.cursor() }
     let preview = marrow.editing.Editor.quote_preview(move text, marrow.roam.MAX_DRAFT_BYTES)
     s.pi.quote = .Some(QuoteOverlay { origin, image: editor.image_at(origin.caret), label: move label, editor: move preview })
-    s.pi.quote_repeat_guard = true
-    s.pi.quote_fresh = .None
+    s.pi.quote_keys.arm()
     s.pi_fence()
 }
 
 fn Session.quote_live(s: Session, roam: marrow.roam.Client, origin: QuoteOrigin) -> bool {
     s.active.id == origin.draft && s.active.pane == origin.pane && s.pi_tab() &&
         s.pi.tab is .Some(tab) && tab.prompt == origin.draft &&
-        s.pi.epoch == .Some(origin.epoch) && roam.phase() is .Idle | .Running &&
+        s.pi.connection.epoch == .Some(origin.epoch) && roam.phase() is .Idle | .Running &&
         roam.attachment() is .Some(owner) && owner.epoch == origin.epoch &&
-        s.pi.identity is .Some(home) && home == owner.identity &&
+        s.pi.drafts.identity is .Some(home) && home == owner.identity &&
         s.buffers.get(origin.draft) is .Some(draft) && draft.revision() == origin.revision &&
         draft.editor().cursor() == origin.caret && draft.editor().quote_slot(origin.caret).is_some()
 }
@@ -58,13 +57,12 @@ fn Session.quote_input(mut s: Session, roam: marrow.roam.Client, event: terminal
         return
     }
     if event is .Key { code, mods, kind, .. } {
-        if kind != terminal.KEY_PRESS && (kind == terminal.KEY_RELEASE || s.pi.quote_fresh != .Some((code, mods))) {
+        if kind == terminal.KEY_RELEASE || s.pi.quote_keys.suppress(code, mods, kind) {
             s.pi.quote = .Some(move box)
             return
         }
-        if kind == terminal.KEY_PRESS { s.pi.quote_fresh = .Some((code, mods)) }
         if mods == terminal.MOD_CTRL && code == 'c' {
-            if kind == terminal.KEY_PRESS { s.pi.quote_fresh = .None; s.pi_fence(); return }
+            if kind == terminal.KEY_PRESS { s.pi.quote_keys.forget(); s.pi_fence(); return }
         } else if no_modifier(mods) && code == terminal.KEY_ESCAPE {
             if kind == terminal.KEY_PRESS {
                 if box.editor.mode() != .Normal || !box.editor.pending().is_empty() {
@@ -72,7 +70,7 @@ fn Session.quote_input(mut s: Session, roam: marrow.roam.Client, event: terminal
                     let _ = box.editor.handle(.Escape)
                     box.edited_since(before)
                     s.pi_fence()
-                } else if !box.editing { s.pi.quote_fresh = .None; s.pi_fence(); return }
+                } else if !box.editing { s.pi.quote_keys.forget(); s.pi_fence(); return }
                 else if box.visible.is_none() { box.problem = "Resize to review the quote, or Ctrl-c cancels" }
                 else { box.commit = true; s.pi_fence() }
             }
@@ -83,7 +81,7 @@ fn Session.quote_input(mut s: Session, roam: marrow.roam.Client, event: terminal
                 if kind == terminal.KEY_PRESS {
                     box.editing = true
                     box.editor.enable_quote_edit()
-                    s.pi.quote_fresh = .None
+                    s.pi.quote_keys.forget()
                     s.pi_fence()
                 }
             } else { box.key(code, mods, s.width_method) }

@@ -1,49 +1,11 @@
 namespace marrow.frontend
 
-const GIT_POLL_NS: u64 = 20_000_000
-const GIT_IDLE_NS: u64 = 180_000_000
-const GIT_INDEX_NS: u64 = 900_000_000
-
-struct GitMap {
-    revision: u64,
-    version: u64,
-    hunks: Vec<marrow.git.Hunk>,
-    stops: Vec<u64>,
-}
-
-struct GitUi {
-    branch: Option<marrow.git.Branch> = .None,
-    switching: bool = false,
-    project: Option<marrow.git.ProjectStage> = .None,
-    id: Option<marrow.buffers.Id> = .None,
-    path: str = "",
-    discovering: bool = false,
-    discovery_for: Option<marrow.buffers.Id> = .None,
-    discovery_at: u64 = 0,
-    found: bool = false,
-    busy: bool = false,
-    writing: bool = false,
-    reading: bool = false,
-    probe: bool = false,
-    serial: u64 = 0,
-    seen: Option<u64> = .None,
-    sent: Option<u64> = .None,
-    renamed_from: str = "",
-    live_at: u64 = 0,
-    probe_at: u64 = 0,
-    due: u64 = 0,
-    map: Option<GitMap> = .None,
-    intent: Option<GitRequest> = .None,
-    epoch: u64 = 0,
-    preview: Option<GitPreview> = .None,
-}
-
 fn Session.git_source(s: Session) -> marrow.buffers.Id {
     if s.markdown.by_reader(s.active.id) is .Some(i) { s.markdown.readers[i].source } else { s.active.id }
 }
 
 fn Session.git_candidate(s: Session, t: TerminalUi) -> bool {
-    t.jobs.focused().is_none() && s.completion.focused &&
+    t.jobs.focused().is_none() &&
         s.buffers.get(s.git_source()) is .Some(buffer) && !buffer.path().is_empty() &&
         buffer.editor().source().len() <= marrow.git.LIVE_LIMIT
 }
@@ -54,26 +16,10 @@ fn Session.git_owner(s: Session, t: TerminalUi) -> bool {
         s.lsp.inspection.is_none()
 }
 
-fn GitUi.hunks(git: GitUi, id: marrow.buffers.Id, revision: u64) -> Option<[marrow.git.Hunk]> from { git } {
-    if git.id == .Some(id) && git.map is .Some(map) && map.revision == revision {
-        return .Some(map.hunks.view_of())
-    }
-    .None
-}
-
-fn Session.cancel_git_read(mut s: Session) {
-    s.git.epoch += 1
-    s.git.intent = .None
-}
-
 fn Session.git_reply(mut s: Session, mut t: TerminalUi, move reply: GitReply, now: u64) -> bool needs { std.sys.Fs } {
-    s.git.busy = false
+    s.git.receive(reply)
     match move reply {
         .Switched(name, result) => {
-            s.git.switching = false
-            s.git.writing = false
-            s.git.map = .None
-            s.git.probe = true
             s.compare.next_check = 0
             s.compare.checked.clear()
             match move result {
@@ -83,14 +29,11 @@ fn Session.git_reply(mut s: Session, mut t: TerminalUi, move reply: GitReply, no
             true
         },
         .ProjectStaged(result) => {
-            s.git.writing = false
-            s.git.map = .None
-            s.git.probe = true
             match move result {
                 .Ok(.Review(plan)) => {
                     let rows: Vec<GitPreviewRow> = []
                     for row in plan.rows { rows.push(GitPreviewRow { text: safe_inspection_text(row, false) }) }
-                    s.git.preview = .Some(GitPreview { origin: s.picker_origin(), rows: move rows, focused: true,
+                    s.git_preview = .Some(GitPreview { origin: s.document_origin(), rows: move rows, focused: true,
                         title: "s stage saved files · q cancel", bordered: true, stage: .Some(move plan) })
                 },
                 .Ok(.Nothing) => s.recall_notice("No saved changes to stage", now),
@@ -99,11 +42,11 @@ fn Session.git_reply(mut s: Session, mut t: TerminalUi, move reply: GitReply, no
             }
             true
         },
-        .Discovered(found) => { s.git.found = found; s.git.discovering = false; false },
+        .Discovered(_) => false,
         .StatusRoot(probe, root) => s.install_status_checkout(t, move probe, move root),
         .Unchanged => false,
         .Linked(link) => {
-            if s.git_link.active && link.serial == s.git_link.serial { s.git_link.ready = .Some(move link) }
+            s.git_link.receive(move link)
             false // Deliver only after draining any queued terminal events.
         },
         .DiffOpened(request, result) => { s.finish_diff_open(move request, move result, now); true },
@@ -112,30 +55,21 @@ fn Session.git_reply(mut s: Session, mut t: TerminalUi, move reply: GitReply, no
         .StagedOpened(request, path, stamp, result) => { s.finish_staged_open(request, move path, stamp, move result, now); true },
         .StagedWorkingOpened(target, result) => { s.finish_staged_working(target, move result, now); true },
         .Compared { version, revision, tracked, hunks, review, patch } => {
+            if !s.git.compared(version, revision, tracked, move hunks) { return false }
             if review && s.git.id is .Some(id) {
                 let path = s.git.path.clone()
                 s.update_diff_patch(id, path, revision, move patch)
             }
-            if move s.git.preview.take() is .Some(box) && box.focused {
+            if move s.git_preview.take() is .Some(box) && box.focused {
                 box.stale = true
-                s.git.preview = .Some(move box)
+                s.git_preview = .Some(move box)
             }
-            if !tracked { s.git.map = .None; return true }
-            let stops: Vec<u64> = []
-            for h in hunks {
-                if stops.is_empty() || stops[stops.len() - 1] != h.landing { stops.push(h.landing) }
-            }
-            s.git.map = .Some(GitMap { revision, version, hunks: move hunks, stops: move stops })
             true
         },
         .Acted(request, result) => {
-            s.git.reading = false
             if request.action is .Stage(_) {
-                s.git.writing = false
-                s.git.map = .None
-                s.git.probe = true
-                s.git.preview = .None
-            } else if request.epoch != s.git.epoch || request.origin != s.picker_origin() || !s.git_owner(t) {
+                s.git_preview = .None
+            } else if request.epoch != s.git.epoch || !request.origin.same_caret(s.document_origin()) || !s.git_owner(t) {
                 return false
             }
             match move result {
@@ -143,10 +77,10 @@ fn Session.git_reply(mut s: Session, mut t: TerminalUi, move reply: GitReply, no
                     let message = safe_inspection_text(err.message, false)
                     s.report_notice("Git: $message", "Git hunk operation failed · :health git", now)
                 },
-                .Ok(.Preview(patch)) => s.git.preview = .Some(GitPreview.hunk(request.origin, move patch)),
-                .Ok(.Blame(row)) => s.git.preview = .Some(GitPreview.blame(request.origin, move row)),
-                .Ok(.FileBlame(rows, row)) => s.git.preview = .Some(GitPreview.file_blame(request.origin, move rows, row)),
-                .Ok(.Detail(detail)) => s.git.preview = .Some(GitPreview.detail(request.origin, move detail)),
+                .Ok(.Preview(patch)) => s.git_preview = .Some(GitPreview.hunk(request.origin, move patch)),
+                .Ok(.Blame(row)) => s.git_preview = .Some(GitPreview.blame(request.origin, move row)),
+                .Ok(.FileBlame(rows, row)) => s.git_preview = .Some(GitPreview.file_blame(request.origin, move rows, row)),
+                .Ok(.Detail(detail)) => s.git_preview = .Some(GitPreview.detail(request.origin, move detail)),
                 .Ok(.Staged) => {
                     s.stage_visits()
                     s.recall_notice(if request.action == .Stage(.All) { "Staged all saved hunks" } else { "Staged Git hunk" }, now)
@@ -163,65 +97,33 @@ fn Session.pump_git(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<Gi
 {
     let changed = false
     if move replies.try_recv() is .Ok(reply) { changed = s.git_reply(mut t, move reply, now) }
-    s.git.due = if s.git.busy { now + GIT_POLL_NS } else { 0 }
-    if !s.git.busy && move s.git.branch.take() is .Some(branch) {
-        assert work.try_send(.Switch(move branch)).is_ok()
-        s.git.busy = true
-        s.git.due = now + GIT_POLL_NS
+    let busy = s.git.poll(work, now)
+    if s.git_preview is .Some(box) && box.stage.is_some() { return changed }
+    if s.diff.load.pending() {
+        s.diff.load.submit(mut s.git, work, now)
         return changed
     }
-    if !s.git.busy && move s.git.project.take() is .Some(request) {
-        assert work.try_send(.StageProject(move request)).is_ok()
-        s.git.busy = true
-        s.git.due = now + GIT_POLL_NS
+    if !busy && move s.git_link.take_work() is .Some(link) {
+        s.git.submit(.Link(move link), work, now)
         return changed
     }
-    if s.git.preview is .Some(box) && box.stage.is_some() { return changed }
-    if s.diff.pending {
-        if !s.git.busy && move s.diff.queued.take() is .Some(job) {
-            assert work.try_send(move job).is_ok()
-            s.git.busy = true
-            s.git.due = now + GIT_POLL_NS
-        }
-        return changed
-    }
-    if !s.git.busy && move s.git_link.queued.take() is .Some(link) {
-        assert work.try_send(.Link(move link)).is_ok()
-        s.git.busy = true
-        s.git.due = now + GIT_POLL_NS
-        return changed
-    }
-    if !s.git.busy && s.status_probe_needed(t) && s.status_probe_path(t) is .Some(path) {
-        let probe = StatusProbe { id: s.active.id, path: path.to_owned() }
-        assert work.try_send(.StatusRoot(move probe)).is_ok()
-        s.git.busy = true
-        s.git.due = now + GIT_POLL_NS
+    if !busy && s.status_probe_needed(t) && s.status_probe_path(t) is .Some(path) {
+        s.git.submit(.StatusRoot(StatusProbe { id: s.active.id, path: path.to_owned() }), work, now)
         return changed
     }
     if !s.git_candidate(t) || s.picker.active() {
-        s.git.discovery_for = .None
+        s.git.pause()
         return changed
     }
     let owner = s.git_source()
     let .Some(buffer) = s.buffers.get(owner) else { return changed }
     let revision = buffer.revision()
-    let new_path = s.git.id != .Some(owner) || s.git.path != buffer.path()
-    if new_path && !s.git.busy {
-        // Explicit picker/project work gets the terminal's first input turn.
-        // Avoid discovering every file passed through during a focus burst.
-        if s.git.discovery_for != .Some(owner) {
-            s.git.discovery_for = .Some(owner)
-            s.git.discovery_at = now + GIT_IDLE_NS
-        }
-        if now < s.git.discovery_at { s.git.due = s.git.discovery_at; return changed }
-        let path = buffer.path().to_owned()
-        let repaint = s.git.map.is_some()
-        assert work.try_send(.Discover(path.clone())).is_ok()
-        s.git = GitUi { id: .Some(owner), path: move path, busy: true, discovering: true,
-            due: now + GIT_POLL_NS, serial: s.git.serial, epoch: s.git.epoch }
-        return changed || repaint
+    let repaint = s.git.map.is_some() || s.git_preview.is_some()
+    match s.git.focus(buffer, work, now) {
+        .Changed => { s.git_preview = .None; return changed || repaint },
+        .Waiting => return changed,
+        .Current => {},
     }
-    if new_path || s.git.discovering || !s.git.found { return changed }
     if s.markdown.by_source(owner) is .Some(i) && s.markdown.readers[i].revision == revision &&
         s.git.map is .Some(map) && map.revision == revision && s.markdown.readers[i].git_version != .Some(map.version) &&
         s.buffers.get(s.markdown.readers[i].reader) is .Some(reader) {
@@ -230,42 +132,18 @@ fn Session.pump_git(mut s: Session, mut t: TerminalUi, work: std.sync.Channel<Gi
         s.markdown.readers[i].signs = move signs
         changed = true
     }
-    if s.git.seen != .Some(revision) {
-        s.git.live_at = if s.git.sent.is_none() { now } else { now + GIT_IDLE_NS }
-        s.git.seen = .Some(revision)
-    }
-    if s.git.busy { return changed }
-    if s.git.intent.take() is .Some(request) {
-        let current = s.git.map is .Some(map) && map.version == request.version && request.origin == s.picker_origin()
-        let normal = buffer.editor().mode() == .Normal && buffer.editor().pending().is_empty()
-        let write = request.action is .Stage(_)
-        if !current || !normal || !s.git_owner(t) || (write && buffer.dirty()) {
+    if busy { return changed }
+    if s.git.intent.is_some() {
+        let .Some(request) = move s.git.take_request(s.document_origin(), buffer, s.git_owner(t)) else {
             s.recall_notice("Git target changed; try again", now)
             return true
         }
-        if write { s.capture_staging(request) }
-        assert work.try_send(.Act(move request)).is_ok()
-        s.git.writing = write
-        s.git.reading = !write
-        s.git.busy = true
-        s.git.due = now + GIT_POLL_NS
+        if request.action is .Stage(_) { s.capture_staging(request) }
+        s.git.submit(.Act(move request), work, now)
         return changed
     }
-    let renamed_from = if s.active_diff() is .Some(i) { s.diff.views[i].rename_source().to_owned() } else { "" }
-    let dirty = s.git.sent != .Some(revision) || s.git.renamed_from != renamed_from
-    if (dirty && now >= s.git.live_at) || (!dirty && (s.git.probe || now >= s.git.probe_at)) {
-        // Take at most one bounded snapshot per settled revision, never per
-        // keystroke or periodic index probe. Unrelated paths never get here.
-        let update: Option<GitUpdate> = if dirty { .Some(GitUpdate { revision, text: buffer.editor().text() }) } else { .None }
-        s.git.serial += 1
-        s.git.renamed_from = renamed_from.clone()
-        assert work.try_send(.Compare { version: s.git.serial, update: move update, review: s.diff.follows(owner), renamed_from }).is_ok()
-        s.git.sent = .Some(revision)
-        s.git.busy = true
-        s.git.probe = false
-        s.git.probe_at = now + GIT_INDEX_NS
-        s.git.due = now + GIT_POLL_NS
-    } else { s.git.due = if dirty { s.git.live_at } else { s.git.probe_at } }
+    let renamed_from: view str = if s.active_diff() is .Some(i) { s.diff.views[i].rename_source() } else { "" }
+    s.git.compare(buffer, renamed_from, s.diff.follows(owner), work, now)
     changed
 }
 
@@ -308,7 +186,7 @@ fn Session.git_key(mut s: Session, code: u32, mods: u8, kind: u8, pending: str, 
         else if stage { .Stage(.Hunk { index }) }
         else { .Reset(.Hunk { index }) }
     }
-    s.git.intent = .Some(GitRequest { origin: s.picker_origin(), version: map.version, epoch: s.git.epoch, action })
+    if !s.git.request(s.document_origin(), action) { return true }
     s.notify(if stage { "Checking saved Git hunk…" } else if action is .Reset(_) { "Checking Git index…" } else { "" }, now)
     true
 }
@@ -344,7 +222,7 @@ fn Session.jump_git(mut s: Session, backward: bool, count: u64, now: u64) {
     let position = text.nonblank(line.start, line.end)
     let _ = s.buffers.jump_to(s.active.id, position)
     s.navigation.jumps.end_run(s.active.pane)
-    s.search.view_state.forget_landing()
+    s.search.document.forget_landing()
     s.park_document()
 }
 
@@ -380,10 +258,7 @@ fn Session.git_object_key(mut s: Session, code: u32, mods: u8, kind: u8, now: u6
         }
     }
     if resolved { s.capture_yank(now) }
-    s.navigation.jumps.end_run(s.active.pane)
-    s.search.view_state.forget_landing()
-    s.queue_search_refresh(now)
-    s.park_document()
+    s.finish_document_change(now)
     true
 }
 
@@ -391,16 +266,11 @@ fn Session.apply_git_reset(mut s: Session, request: GitRequest, move edits: Vec<
     let id = s.active.id
     let .Some(buffer) = s.buffers.get(id) else { return }
     if edits.is_empty() { s.recall_notice("No Git hunks to restore", now); return }
-    let generation = buffer.editor().text_revision()
     let caret = if request.action == .Reset(.All) { refactor_caret(buffer.editor(), edits.view_of()) } else { edits[0].span.start }
-    if !s.buffers.replace_ranges(id, request.origin.revision, move edits, caret) {
+    if !s.apply_document_edit(request.origin, .Batch { edits: move edits, caret }, now) {
         s.recall_notice("Git reset refused: buffer changed or edit is not safe", now)
         return
     }
-    let _ = s.remap_buffer_edit(id, generation, false)
-    s.search.view_state.forget_landing()
-    s.queue_search_refresh(now)
-    s.park_document()
     s.recall_notice(if request.action == .Reset(.All) { "Restored all Git hunks in buffer (not saved)" }
         else { "Restored Git hunk in buffer (not saved)" }, now)
 }

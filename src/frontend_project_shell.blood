@@ -36,7 +36,7 @@ struct ProjectShells {
 struct ProjectShellRequest {
     serial: u64,
     tab: marrow.windows.TabId,
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     owner: TerminalOwner,
     kind: marrow.terminals.Kind,
     restart: Option<marrow.terminals.TerminalId> = .None,
@@ -275,7 +275,6 @@ fn Session.project_shell_views(s: Session, t: TerminalUi, body: marrow.layout.Ar
 
 fn Session.begin_project_shell(mut s: Session, mut t: TerminalUi, now: u64,
     kind: marrow.terminals.Kind = .ProjectShell, restart: Option<marrow.terminals.TerminalId> = .None) {
-    if !s.completion.focused { return }
     if kind != .BottomShell && (s.pi_tab() || s.staged_active() || s.active_diff().is_some()) {
         s.recall_notice("Focus a document window to open a terminal", now)
         return
@@ -306,7 +305,7 @@ fn Session.begin_project_shell(mut s: Session, mut t: TerminalUi, now: u64,
     t.projects.serial += 1
     let serial = t.projects.serial
     t.projects.pending = .Some(ProjectShellRequest { serial, tab: s.workspace.active_tab(),
-        origin: s.picker_origin(), owner: t.owner(), kind, restart })
+        origin: s.document_origin(), owner: t.owner(), kind, restart })
     t.projects.resolve = .Some(ProjectShellResolve { serial, facts: move facts, expected })
     s.recall_notice(terminal_opening(kind), now)
 }
@@ -316,7 +315,7 @@ fn Session.cancel_project_shell(mut s: Session, mut t: TerminalUi, now: u64) {
     t.projects.resolve = .None
     t.projects.ready = .None
     t.projects.spawn = .None
-    s.navigation.fence = true
+    s.keys.discard_tail()
     s.recall_notice(if wanted.kind == .ProjectShell { "Project shell canceled" } else { "Terminal launch canceled" }, now)
 }
 
@@ -331,8 +330,7 @@ fn Session.show_project_shell(mut s: Session, mut t: TerminalUi, id: marrow.term
     let _ = t.jobs.show(id)
     s.workspace.reserve_auxiliary_item_row(s.terminal_item_row(t.projects))
     t.deadline = now
-    s.notice = ""
-    s.notice_until = 0
+    s.feedback.clear_notice()
 }
 
 fn terminal_opening(kind: marrow.terminals.Kind) -> str { "Opening ${kind.label()}… · Esc cancels" }
@@ -353,12 +351,12 @@ fn Session.project_shell_key(mut s: Session, mut t: TerminalUi, event: terminal.
         t.projects.prefix = 0
         if prefix == 'm' && no_modifier(mods) {
             if code == 'g' {
-                s.consumed_suffix = .Some(code)
+                s.keys.consume(code)
                 s.hit(.Terminal, marrow.usage.chord("mg"), 'n')
                 s.begin_project_shell(mut t, now)
             } else if bookmark_key(code) is .Some(action) && action is .Slot(_) &&
                 t.jobs.kind(v.job) is .Some(.ProjectShell | .LazyGit) && t.projects.root_for(v.job) is .Some(root) {
-                s.consumed_suffix = .Some(code)
+                s.keys.consume(code)
                 s.hit(.Terminal, marrow.usage.append(marrow.usage.chord("m"), code.to_u8()), 'n')
                 s.begin_bookmark(action, t.launch_dir, now, .Some((v.job, root.path.clone())))
             }
@@ -393,8 +391,8 @@ struct TerminalLanding {
 fn Session.terminal_landing(mut s: Session, mut t: TerminalUi, serial: u64, now: u64) -> Option<TerminalLanding> {
     let .Some(wanted) = t.projects.pending else { return .None }
     if wanted.serial != serial { return .None }
-    if wanted.tab != s.workspace.active_tab() || wanted.origin != s.picker_origin() ||
-        wanted.owner != t.owner() || !s.completion.focused {
+    if wanted.tab != s.workspace.active_tab() || !wanted.origin.same_caret(s.document_origin()) ||
+        wanted.owner != t.owner() {
         t.projects.pending = .None
         s.recall_notice(if wanted.kind == .ProjectShell { "Project shell destination changed" } else { "Terminal destination changed" }, now)
         return .None

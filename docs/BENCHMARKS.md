@@ -2,6 +2,18 @@
 
 The performance target is for Marrow to respond faster, sustain more edits per second, and use less CPU and memory than Rust Den on matched work. These are end-to-end comparisons of the supplied executables, not a language benchmark or evidence of full feature parity.
 
+## Blood architecture changes, Linux, 2026-12-26
+
+Release `78ced4f15885` vs Rust `44b308244468`: seven pairs passed the basic audit. Lua startup (5.071 vs 5.239 ms) and 8 MiB save (31.94 vs 32.87 ms) fell short of the 5% margin. Separate 21-pair reruns of those two cases passed all metrics. Lua startup took 4.556 vs 5.853 ms (16/21 wins), and 8 MiB save took 29.92 vs 38.86 ms (17/21 wins). Local reports: `.blood/{comparison,workflows,files}-worker.json` and `.blood/{workflows,files}-worker-21.json`. These comparisons measure the two editors; they cannot isolate the effect of this refactor.
+
+Release `d0d69c63790f` vs Rust `44b308244468`: seven pairs passed all metrics except startup consistency for Lua and 64 MiB. Both cases passed every metric in separate 21-pair runs. Lua startup was 3.865 ms vs 4.622 ms (11/21 wins, a narrow majority); 64 MiB startup was 51.06 ms vs 55.07 ms (19/21 wins). Reports: `.blood/{comparison,workflows,files}-visits.json` and `.blood/{workflows,files}-visits-21.json`. These measurements do not compare successive Blood builds.
+
+After the private ownership changes, release `204bc7e2c311` passed every basic, workflow and large-file metric against Rust `44b308244468` in seven alternating pairs after warm-up. Local reports: `.blood/{comparison,workflows,files}-ownership.json`. These runs compare with Rust; they do not isolate the cost of the ownership changes relative to the preceding Blood release.
+
+Release `075fee1b4795` vs Rust `44b308244468`: seven alternating pairs passed the basic and large-file audits. The workflow audit missed only Lua startup (6.099 vs 6.096 ms). A separate 21-pair Lua sample selected after that result passed all metrics; startup was 5.141 vs 5.508 ms, with 11/21 pairs clearing the 5% margin. Local reports: `.blood/{comparison,workflows,files}-depth.json` and `.blood/lua-depth-rust-21.json`.
+
+Against the prior Blood release `5f73d7ad11ad`, an unrestricted 21-pair Lua run flagged slower editing throughput (22,220 vs 30,500 edits/s), key p95, CPU and save. To check repeatability on this hybrid CPU, two more runs used CPUs 4, 6, 8 and 10 with 31 pairs each, exchanging binary slots in the second run. Editing throughput differed by less than 1% in both. The first pinned run flagged slower reopen (5.009 vs 4.736 ms); the second measured 4.633 vs 4.773 ms. These measurements do not establish a consistent speed change. In `.blood/lua-depth-previous-blood-21.json` and `.blood/lua-depth-pinned-forward.json` the Rust slot contains the prior Blood release; in `.blood/lua-depth-pinned-reverse.json` it contains the new release.
+
 ## Linux migration check, 2026-12-25
 
 ### Final reader and parser build

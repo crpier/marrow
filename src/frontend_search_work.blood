@@ -34,11 +34,11 @@ fn Session.queue_search_preview(mut s: Session, now: u64) {
     let origin = prompt.origin
     let empty = prompt.query().text().is_empty()
     let delay = if prompt.mode == .Exact && s.buffers.get(origin.id) is .Some(buffer) &&
-        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !s.search.busy { 0u64 } else { SEARCH_DEBOUNCE_NS }
+        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !(s.worker.running is .Search) { 0u64 } else { SEARCH_DEBOUNCE_NS }
     s.refresh_search_history(mut prompt)
     s.search.serial += 1
     s.search.center = false
-    s.search.view_state.begin(origin.cursor, prompt.direction, prompt.count)
+    s.search.document.begin(origin.cursor, prompt.direction, prompt.count)
     prompt.feedback = ""
     prompt.failed = false
     prompt.due = if empty { 0 } else { std.num.max(1, now + delay) }
@@ -98,7 +98,7 @@ fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
         s.search.prompt = .Some(move p)
         return
     }
-    s.search.view_state.install_preview(move preview)
+    s.search.document.preview(move preview)
     s.restore_origin(origin)
     match move result {
         .Ok(.Some(hit)) => {
@@ -116,13 +116,13 @@ fn Session.install_search(mut s: Session, move reply: SearchReply, now: u64) {
 
 fn Session.inline_search(s: Session) -> bool {
     s.search.prompt is .Some(p) && p.mode == .Exact && s.buffers.get(p.origin.id) is .Some(buffer) &&
-        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !s.search.busy
+        buffer.editor().source().len() <= INLINE_EXACT_BYTES && !(s.worker.running is .Search)
 }
 
 fn Session.submit_search(mut s: Session, now: u64) {
     let .Some(p) = move s.search.prompt.take() else { return }
     let empty = p.query().text().is_empty()
-    let settled = p.due == 0 && !s.search.busy
+    let settled = p.due == 0 && !(s.worker.running is .Search)
     if p.failed { s.search.prompt = .Some(move p); return }
     if empty || settled {
         s.search.prompt = .Some(move p)

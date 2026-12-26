@@ -82,13 +82,8 @@ fn next_deadline(a: u64, b: u64) -> u64 {
 }
 
 fn Session.tick(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { pty.PtySys, std.os.Libc } {
-    let redraw = false
-    if s.notice_until != 0 && now >= s.notice_until {
-        s.notice = ""
-        s.notice_until = 0
-        redraw = true
-    }
-    if s.search.refresh_at != 0 && now >= s.search.refresh_at {
+    let redraw = s.feedback.expire(now)
+    if s.search.document.refresh_at != 0 && now >= s.search.document.refresh_at {
         s.refresh_search(now)
         redraw = true
     }
@@ -104,7 +99,7 @@ fn Session.tick(mut s: Session, mut t: TerminalUi, now: u64) -> bool needs { pty
             s.cancel_close(now)
             s.close_command()
             t.cancel_terminal_search()
-            s.picker.draining = true
+            s.picker.input.drain()
         }
         if t.confirm is .Some(pending) &&
             (t.jobs.focused() != .Some(pending.id) || t.jobs.mode() != .Some(.Input)) {
@@ -216,7 +211,7 @@ fn Session.submit_terminal(mut s: Session, mut t: TerminalUi, name: str, arg: st
 }
 
 fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.Client, event: terminal.Event, input: [u8], now: u64,
-    previous: Option<BackwardWatch> = .None)
+    previous: Option<marrow.interaction.BackwardWatch> = .None)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
     if s.images.origin.is_some() {
@@ -242,16 +237,13 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
     if s.compare.active() || s.compare.draining { s.compare_input(t, event, now); return }
     if s.history.is_some() { s.history_input(t, event, now); return }
     if s.close_input(t, event, input, now) { return }
-    if event is .Key { code, kind, .. } && s.consumed_suffix == .Some(code) {
-        if kind == terminal.KEY_REPEAT { return }
-        if kind == terminal.KEY_PRESS { s.consumed_suffix = .None }
-    }
+    if event is .Key { code, kind, .. } && s.keys.suppress(code, kind) { return }
     if s.substitute_pending() {
         // A submitted draft owns the input until checked or canceled. Do
         // not let a queued choice, paste, or global shortcut pass through.
         if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS && cancel_key(code, mods) {
             s.close_command()
-            s.navigation.fence = true
+            s.keys.discard_tail()
         }
         return
     }
@@ -263,14 +255,8 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
     if s.explorer_review_input(t, event, now) { return }
     if s.inbox.report.is_some() { s.review_report_input(event); return }
     if s.pi.quote.is_some() { s.quote_input(roam, event, input, now); return }
-    if s.picker.guard_register_repeats && event is .Key { code, mods, kind, .. } {
-        if kind == terminal.KEY_REPEAT && s.picker.register_fresh != .Some((code, mods)) { return }
-        if kind == terminal.KEY_PRESS { s.picker.register_fresh = .Some((code, mods)) }
-    }
-    if s.pi.quote_repeat_guard && event is .Key { code, mods, kind, .. } {
-        if kind == terminal.KEY_REPEAT && s.pi.quote_fresh != .Some((code, mods)) { return }
-        if kind == terminal.KEY_PRESS { s.pi.quote_fresh = .Some((code, mods)) }
-    }
+    if event is .Key { code, mods, kind, .. } &&
+        (s.picker.register_keys.suppress(code, mods, kind) || s.pi.quote_keys.suppress(code, mods, kind)) { return }
     if s.pi.annotation.is_some() {
         if event is .Key { code, mods, kind, .. } { s.annotation_key(code, mods, kind, now) }
         return
@@ -288,10 +274,10 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
         if event is .Key { code, mods, .. } && cancel_key(code, mods) { s.cancel_web(now) }
         return
     }
-    if s.explorer.pending is .Some(intent) && !intent.passive() {
+    if s.explorer.requests.pending is .Some(intent) && !intent.passive() {
         if event is .Key { code, mods, .. } && cancel_key(code, mods) {
             s.cancel_explorer(now)
-            s.navigation.fence = true
+            s.keys.discard_tail()
         }
         return
     }
@@ -314,17 +300,17 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
     }
     // An explicit index transaction pins the saved buffer through publication.
     // Do not admit edits, reloads or pane switches behind an in-flight write.
-    if s.git.writing || s.diff_pending_input(event, now) { return }
+    if s.git.writes.active() || s.diff_pending_input(event, now) { return }
     if s.diff.hunk.is_some() && s.hunk_input(event) { return }
     if t.jobs.focused().is_none() && s.diff_list_input(event, input, document_body(t), t.launch_dir, now) { return }
     if s.refactor_input(event, input, now) { return }
-    if s.git.preview.is_some() && s.git_preview_input(event, now, t.launch_dir) { return }
+    if s.git_preview.is_some() && s.git_preview_input(event, now, t.launch_dir) { return }
     if s.lsp.inspection.is_some() && s.inspection_input(event) { return }
     if s.navigation.list.is_some() {
         if event is .Key { code, mods, .. } { s.jump_list_key(code, mods, document_body(t).height) }
         return
     }
-    if s.pi.chord != .Idle || s.picker.prefix != 0 || s.window_keys.pending() || s.item_prefix != 0 || s.lsp.prefix {
+    if s.pi.chord != .Idle || s.picker.prefix != 0 || s.window_keys.pending() || s.keys.prefix != 0 || s.lsp.prefix {
         // A pending chord owns the suffix even if it's a terminal shortcut.
         // Paste cannot supply the suffix.
         if event is .Key { code, mods, kind, .. } { s.key(mut t, mut roam, code, mods, kind, now, previous) }
@@ -336,9 +322,9 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
         s.picker_event(event, input, document_body(t), now)
         return
     }
-    if s.quickfix.offer.is_some() && event is .Key { code, mods, .. } &&
+    if s.quickfix.opening.offer.is_some() && event is .Key { code, mods, .. } &&
         !(no_modifier(mods) && (code is '[' | ']' | 'q' | 'Q' || code >= '0' && code <= '9')) {
-        s.quickfix.offer = .None
+        s.quickfix.opening.dismiss()
     }
     if t.confirm.is_some() {
         s.confirm_terminal_paste(mut t, event, now)
@@ -350,7 +336,7 @@ fn Session.input_event(mut s: Session, mut t: TerminalUi, mut roam: marrow.roam.
         // A structural chord owns one pressed suffix. Paste and key repeats
         // cannot complete it or fall through to a workspace shortcut.
         if event is .Key { code, mods, kind, .. } && kind == terminal.KEY_PRESS {
-            s.consumed_suffix = .Some(code)
+            s.keys.consume(code)
             if document_key(code, mods, buffer.editor().mode()) is .Some(key) {
                 s.document_input(key, now)
             } else { s.buffers.cancel_pending(s.active.id) }
@@ -403,19 +389,19 @@ fn Session.route_terminal(mut s: Session, mut t: TerminalUi, event: terminal.Eve
         .Focus(direction) => {
             let pane = s.active.pane
             s.window_command(.Focus { direction, count: 1 }, document_body(t), now, t.jobs.focus_caret())
-            if s.active.pane != pane || s.workspace.quickfix().focused { s.navigation.fence = true }
+            if s.active.pane != pane || s.workspace.quickfix().focused { s.keys.discard_tail() }
         },
         .CycleTab(backward) => s.window_command(.CycleTab { backward, number: .None }, document_body(t), now),
         .LazyGit => {
-            s.consumed_suffix = .Some('g')
+            s.keys.consume('g')
             s.hit(.Terminal, marrow.usage.chord(" lg"), 'n')
             s.begin_project_shell(mut t, now, .LazyGit)
         },
         .Redraw | .Handled => {},
-        .Cancelled => { t.search_due = 0; s.navigation.fence = true },
+        .Cancelled => { t.search_due = 0; s.keys.discard_tail() },
         .Rejected(issue) => {
             s.notify(issue.message(), now)
-            if issue is .Lost | .ReadOnly { s.navigation.fence = true }
+            if issue is .Lost | .ReadOnly { s.keys.discard_tail() }
         },
         .SearchPrompt(backward, count) => {
             if t.jobs.focused() is .Some(id) {

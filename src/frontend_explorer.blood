@@ -17,10 +17,8 @@ struct ExplorerFocus { tab: marrow.windows.TabId, pane: marrow.layout.PaneId, it
 
 struct ExplorerUi {
     trees: Vec<ExplorerTree> = [],
-    serial: u64 = 0,
-    pending: Option<ExplorerIntent> = .None,
-    queued: Option<ExplorerWork> = .None,
-    busy: bool = false,
+    requests: marrow.frontend.explorer.Requests = marrow.frontend.explorer.Requests.new(),
+    draft_serial: u64 = 0,
     last: Option<ExplorerFocus> = .None,
     changes_leader: bool = false,
     review: Option<ExplorerReview> = .None,
@@ -37,7 +35,7 @@ enum ExplorerAction { Show { left: bool }, Update(marrow.buffers.Id), Reveal(mar
 struct ExplorerIntent {
     serial: u64,
     focus: ExplorerFocus,
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     action: ExplorerAction,
 }
 
@@ -53,7 +51,7 @@ fn ExplorerUi.forget(mut ui: ExplorerUi, id: marrow.buffers.Id) {
 }
 
 fn ExplorerUi.applying(ui: ExplorerUi) -> bool {
-    ui.pending is .Some(intent) && intent.action is .Apply(_)
+    ui.requests.pending is .Some(intent) && intent.action is .Apply(_)
 }
 
 fn ExplorerUi.approval_wait(ui: ExplorerUi) -> bool {
@@ -61,7 +59,7 @@ fn ExplorerUi.approval_wait(ui: ExplorerUi) -> bool {
 }
 
 fn ExplorerUi.deadline(ui: ExplorerUi, now: u64) -> u64 {
-    if ui.busy || ui.pending.is_some() { now + EXPLORER_POLL_NS } else { 0 }
+    if ui.requests.active() { now + EXPLORER_POLL_NS } else { 0 }
 }
 
 fn Session.explorer_focus(s: Session, body: marrow.layout.Area) -> ExplorerFocus {
@@ -96,25 +94,14 @@ fn Session.visible_explorer(s: Session, body: marrow.layout.Area) -> Option<u64>
 }
 
 fn Session.queue_explorer(mut s: Session, move job: ExplorerJob, action: ExplorerAction, body: marrow.layout.Area, now: u64) {
-    s.explorer.serial += 1
-    let serial = s.explorer.serial
-    s.explorer.pending = .Some(ExplorerIntent { serial, action, focus: s.explorer_focus(body), origin: s.picker_origin() })
-    s.explorer.queued = .Some(ExplorerWork { serial, job: move job })
+    s.explorer.requests.queue(move job, action, s.explorer_focus(body), s.document_origin())
     if !(action is .Reveal(_) | .Apply(_)) { s.notify("Reading Explorer…", now) }
 }
 
 fn Session.cancel_explorer(mut s: Session, now: u64) {
-    if s.explorer.applying() {
-        // A queued Apply has not entered the worker. Once handed off, do
-        // not lose its report or pretend an irreversible call can cancel.
-        if s.explorer.queued.is_none() { return }
-        s.explorer.release_drain = true
-    }
-    if s.explorer.pending is .Some(intent) {
-        if !intent.passive() { s.recall_notice("Explorer request canceled", now) }
-        s.explorer.pending = .None
-        s.explorer.queued = .None
-    }
+    let .Some(intent) = s.explorer.requests.cancel() else { return }
+    if intent.action is .Apply(_) { s.explorer.release_drain = true }
+    if !intent.passive() { s.recall_notice("Explorer request canceled", now) }
 }
 
 fn Session.explore(mut s: Session, left: bool, launch: str, body: marrow.layout.Area, now: u64) {
@@ -195,7 +182,7 @@ fn Session.explorer_gf(mut s: Session, now: u64) {
 fn Session.explorer_follow_focus(mut s: Session, t: TerminalUi) -> bool {
     if s.explorer.trees.is_empty() || t.jobs.focused().is_some() || s.workspace.quickfix().focused || s.diff_list_focused() ||
         s.picker.active() || s.command.is_some() || s.search.prompt.is_some() || s.close_ui.review.is_some() ||
-        s.explorer.pending.is_some() || s.explorer.review.is_some() { return false }
+        s.explorer.requests.pending.is_some() || s.explorer.review.is_some() { return false }
     let focus = s.explorer_focus(t.frame)
     if s.explorer.last == .Some(focus) { return false }
     s.explorer.last = .Some(focus)

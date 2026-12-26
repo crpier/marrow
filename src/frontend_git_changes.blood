@@ -17,8 +17,7 @@ struct DiffList {
 
 @derive(Copy)
 struct DiffScan {
-    epoch: u64,
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     options: DiffOptions,
     refresh: bool,
 }
@@ -35,9 +34,8 @@ fn Session.scan_diff_list(mut s: Session, current: str, launch: str, options: Di
             revision = if stamp.range.is_empty() { id.clone() } else { stamp.range.clone() }
         }
         let historical = !revision.is_empty()
-        s.begin_diff_load()
-        let request = DiffScan { epoch: s.diff.epoch, origin: s.picker_origin(), options, refresh }
-        s.diff.queued = .Some(.ScanStaged { request, start, root, current: move path, revision: move revision })
+        let request = DiffScan { origin: s.document_origin(), options, refresh }
+        s.begin_diff_load(.ScanStaged { request, start, root, current: move path, revision: move revision })
         s.notify(if historical { "Scanning Commit changes…" } else { "Scanning Staged changes…" }, now)
         return
     }
@@ -60,9 +58,8 @@ fn Session.scan_diff_list(mut s: Session, current: str, launch: str, options: Di
             let _ = live.insert(b.path().to_owned(), b.editor().text())
         }
     }
-    s.begin_diff_load()
-    let request = DiffScan { epoch: s.diff.epoch, origin: s.picker_origin(), options, refresh }
-    s.diff.queued = .Some(.ScanDiff { request, start, root, live })
+    let request = DiffScan { origin: s.document_origin(), options, refresh }
+    s.begin_diff_load(.ScanDiff { request, start, root, live })
     s.notify("Scanning Git Changes…", now)
 }
 
@@ -72,16 +69,15 @@ fn Session.refresh_diff_list(mut s: Session, now: u64) {
         return
     }
     let staged = s.active_diff() is .Some(view_index) && s.diff.views[view_index].list is .Some(paths) && paths.staged.is_some()
-    if !staged { s.git.probe = true }
+    if !staged { s.git.check_index() }
     s.scan_diff_list("", "", DiffOptions { staged }, true, now)
 }
 
 fn Session.finish_diff_scan(mut s: Session, request: DiffScan, move result: Result<marrow.git.ReviewPaths, marrow.git.Error>, now: u64)
     needs { std.sys.Fs }
 {
-    if !s.diff.pending || request.epoch != s.diff.epoch { return }
-    s.diff.pending = false
-    if request.origin != s.picker_origin() { s.recall_notice("Git Changes target changed", now); return }
+    if s.diff.load.finish().is_none() { return }
+    if !request.origin.same_caret(s.document_origin()) { s.recall_notice("Git Changes target changed", now); return }
     let scan = match move result {
         .Ok(paths) => move paths,
         .Err(err) => { s.report_notice("Git Changes: ${safe_inspection_text(err.message, false)}", "Git Changes scan failed · :health git", now); return },
@@ -101,7 +97,7 @@ fn Session.finish_diff_scan(mut s: Session, request: DiffScan, move result: Resu
             list.select_path(selected)
             let present = list.file_index(current).is_some()
             s.diff.views[i].list = .Some(move list)
-            s.git.sent = .None
+            s.git.refresh()
             s.recall_notice(if present { "Refreshed Git Changes" } else { "Current file is no longer in Git Changes" }, now)
         } else if request.options.hierarchy {
             let current = s.diff.views[i].path.clone()
@@ -114,8 +110,7 @@ fn Session.finish_diff_scan(mut s: Session, request: DiffScan, move result: Resu
         let path = b.path().to_owned()
         let list = changes_tree(scan.root.clone(), move scan.paths, path)
         let renamed_from = list.rename_source(path).to_owned()
-        s.diff.initial = .Some(move list)
-        s.queue_diff_open(move path, move scan.root, request.options, false, now, 0, move renamed_from)
+        s.queue_diff_open(move path, move scan.root, request.options, false, now, 0, move renamed_from, .Some(move list))
         return
     }
     if scan.paths.is_empty() { s.recall_notice("No working text changes", now); return }
@@ -126,8 +121,7 @@ fn Session.finish_diff_scan(mut s: Session, request: DiffScan, move result: Resu
     }
     let path = list.paths[list.selected].path.clone()
     let renamed_from = list.paths[list.selected].renamed_from.clone()
-    s.diff.initial = .Some(move list)
-    s.queue_diff_open(move path, move scan.root, request.options, false, now, 0, move renamed_from)
+    s.queue_diff_open(move path, move scan.root, request.options, false, now, 0, move renamed_from, .Some(move list))
 }
 
 fn repo_prefix(root: str) -> str { if root.ends_with("/") { root.clone() } else { "$root/" } }
@@ -325,7 +319,7 @@ fn Session.diff_list_input(mut s: Session, event: terminal.Event, data: [u8], bo
             s.picker.help_prefix = .None
             if code == 'k' && no_modifier(mods) {
                 s.hit_document(marrow.usage.chord("sk"))
-                s.consumed_suffix = .Some(code)
+                s.keys.consume(code)
                 s.begin_keymaps(marrow.keymaps.Scope { context: .Changes }, true, now)
             }
         }

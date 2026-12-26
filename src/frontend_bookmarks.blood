@@ -93,7 +93,7 @@ fn Session.begin_bookmark(mut s: Session, key: BookmarkKey, dir: str, now: u64,
     s.bookmarks.terminal = if shell is .Some((id, _)) { .Some(id) } else { .None }
     let state: Option<str> = if s.bookmarks.lists.is_none() { s.navigation.root.clone() } else { .None }
     s.begin_picker_input(now)
-    let origin = s.picker_origin()
+    let origin = s.document_origin()
     s.picker.serial += 1
     let serial = s.picker.serial
     s.picker.launch = .Some(PickerLaunch { serial, action: .Bookmark(key), origin })
@@ -106,9 +106,9 @@ fn Session.install_bookmark_scope(mut s: Session, serial: u64, move result: Resu
     if !(s.picker.launch is .Some(current) && current.serial == serial && current.action is .Bookmark(_)) { return false }
     let .Some(launch) = move s.picker.launch.take() else { return false }
     let .Bookmark(key) = launch.action else { return false }
-    if launch.origin != s.picker_origin() { s.bookmarks.terminal = .None; s.picker.draining = true; return true }
+    if !launch.origin.same_caret(s.document_origin()) { s.bookmarks.terminal = .None; s.picker.input.drain(); return true }
     let scope = match move result {
-        .Err(message) => { s.bookmarks.terminal = .None; s.picker.draining = true; s.report_notice(move message, "Bookmark scope resolution failed", now); return true },
+        .Err(message) => { s.bookmarks.terminal = .None; s.picker.input.drain(); s.report_notice(move message, "Bookmark scope resolution failed", now); return true },
         .Ok(value) => move value,
     }
     let BookmarkScope { root, loaded } = move scope
@@ -124,14 +124,14 @@ fn Session.install_bookmark_scope(mut s: Session, serial: u64, move result: Resu
                 .Full => "Project bookmark storage is full",
             }
             s.bookmarks.lists = .Some(move lists)
-            s.picker.draining = true
+            s.picker.input.drain()
             s.report_notice(move message, "Bookmark scope resolution failed", now)
         },
         .Manage => {
             let work = s.picker.control.begin(.Bookmarks(move root), launch.origin)
             s.picker_action(.Discover(move work), now)
             for input in move launch.input {
-                if !s.picker.active() || s.picker.draining { break }
+                if !s.picker.active() || s.picker.input.draining { break }
                 s.picker_input(move input, body, now)
             }
         },
@@ -142,7 +142,7 @@ fn Session.install_bookmark_scope(mut s: Session, serial: u64, move result: Resu
                 s.queue_bookmark_open([move request], .Current, .None)
             } else {
                 s.bookmarks.terminal = .None
-                s.picker.draining = true
+                s.picker.input.drain()
                 s.notify("No project bookmark in slot ${slot + 1}", now)
             }
         },
@@ -193,7 +193,7 @@ fn Session.edit_bookmark(mut s: Session, path: std.path.OsPath, edit: marrow.nav
 
 struct BookmarkOpen {
     serial: u64,
-    origin: marrow.picker_ui.Origin,
+    origin: marrow.windows.DocumentOrigin,
     axis: Option<marrow.layout.Axis>,
     picker: Option<marrow.picker_ui.Handoff>,
 }
@@ -240,13 +240,13 @@ fn Session.queue_bookmark_open(mut s: Session, move paths: Vec<BookmarkRead>, mo
     move h: Option<marrow.picker_ui.Handoff>) {
     s.picker.serial += 1
     let serial = s.picker.serial
-    s.bookmarks.open = .Some(BookmarkOpen { serial, origin: s.picker_origin(), axis: picker_open_axis(mode), picker: move h })
+    s.bookmarks.open = .Some(BookmarkOpen { serial, origin: s.document_origin(), axis: picker_open_axis(mode), picker: move h })
     s.picker.work = .Some(.BookmarkOpen(BookmarkWork { serial, paths: move paths, state: s.navigation.root.clone() }))
 }
 
 fn Session.open_bookmark_picker(mut s: Session, move h: marrow.picker_ui.Handoff, body: marrow.layout.Area) {
     let checked: Result<Vec<BookmarkRead>, marrow.picker.Error> = try {
-        if !s.completion.focused || !s.picker.control.can_commit(h, s.picker_origin(), picker_rows(body, s.picker.control)) {
+        if !s.picker.control.can_commit(h, s.document_origin(), picker_rows(body, s.picker.control)) {
             fail picker_open_error("Selection no longer visible or current")
         }
         let .Open(plan) = h.intent else { fail picker_open_error("Not a bookmark open") }
@@ -277,7 +277,7 @@ fn Session.cancel_bookmark_input(mut s: Session, now: u64) {
         s.picker.launch = .None
         s.picker.work = .None
         s.bookmarks.terminal = .None
-        s.picker.draining = true
+        s.picker.input.drain()
         s.recall_notice("Bookmark canceled", now)
     }
     s.cancel_bookmark_open(now)
@@ -288,7 +288,7 @@ fn Session.cancel_bookmark_open(mut s: Session, now: u64) {
     if s.picker.work is .Some(.BookmarkOpen(_)) { s.picker.work = .None }
     s.bookmarks.ready = .None
     if open.picker is .Some(h) { let _ = s.picker.control.finish(h, .Some("Bookmark open canceled")) }
-    s.picker.draining = true
+    s.picker.input.drain()
     s.recall_notice("Bookmark open canceled", now)
 }
 
@@ -299,7 +299,7 @@ fn Session.finish_bookmark_open(mut s: Session, mut t: TerminalUi, now: u64) -> 
     let terminal = s.bookmarks.terminal.take()
     let shell: Option<marrow.terminals.TerminalId> = if open.picker.is_none() { terminal } else { .None }
     let result: Result<(), marrow.picker.Error> = try {
-        if reply.serial != open.serial || s.picker_origin() != open.origin || !s.completion.focused ||
+        if reply.serial != open.serial || !open.origin.same_caret(s.document_origin()) ||
             t.jobs.focused() != shell || s.document_mode() != .Normal ||
             (shell.is_some() && t.jobs.mode() != .Some(.Normal)) {
             fail picker_open_error("Bookmark destination changed")
@@ -324,8 +324,7 @@ fn Session.finish_bookmark_open(mut s: Session, mut t: TerminalUi, now: u64) -> 
     if move problem is .Some(message) { s.report_notice("Bookmark: $message", "Bookmark operation failed", now) }
     else {
         if shell.is_some() { t.show_document(.Some(s.active.id)) }
-        s.notice = ""
-        s.notice_until = 0
+        s.feedback.clear_notice()
     }
     true
 }

@@ -2,7 +2,7 @@ namespace marrow.frontend
 
 @derive(Eq)
 struct PathOrigin {
-    caret: marrow.picker_ui.Origin,
+    caret: marrow.windows.DocumentOrigin,
     tab: marrow.windows.TabId,
     base: str,
     epoch: Option<u64>,
@@ -19,24 +19,23 @@ struct InsertPaths {
 struct InsertPathWork { ticket: u64, directory: str, query: str, spelling: marrow.prompt.PathSpelling }
 struct PathUi {
     ticket: u64 = 0,
-    busy: bool = false,
     queued: Option<InsertPathWork> = .None,
     due: u64 = 0,
 }
 
 fn Session.path_origin(s: Session, launch: str) -> Option<PathOrigin> {
     let buffer = s.buffers.get(s.active.id)?
-    if buffer.read_only() || !s.completion.focused { return .None }
+    if buffer.read_only() { return .None }
     let epoch: Option<u64> = .None
     let base = if buffer.pi_prompt {
         let .Some(pi) = s.pi.tab else { return .None }
         if pi.prompt != s.active.id || pi.prompt_pane != .Some(s.active.pane) || !s.pi_tab() || s.pi.draining ||
-            s.pi.pending || !(s.pi.phase is .Idle | .Running) || s.pi.identity.is_none() { return .None }
-        epoch = .Some(s.pi.epoch?)
+            s.pi.connection.pending || !(s.pi.connection.phase is .Idle | .Running) || s.pi.drafts.identity.is_none() { return .None }
+        epoch = .Some(s.pi.connection.epoch?)
         s.pi.directory.clone()
     } else if buffer.path().is_empty() { launch.clone() } else { (std.path.parent(buffer.path()) ?? "") }
     if !marrow.prompt.path_absolute(base) { return .None }
-    .Some(PathOrigin { caret: s.picker_origin(), tab: s.workspace.active_tab(), base: move base, epoch })
+    .Some(PathOrigin { caret: s.document_origin(), tab: s.workspace.active_tab(), base: move base, epoch })
 }
 
 fn PathOrigin.attached(origin: PathOrigin, roam: marrow.roam.Client) -> bool {
@@ -47,9 +46,9 @@ fn PathOrigin.attached(origin: PathOrigin, roam: marrow.roam.Client) -> bool {
 }
 
 fn Session.path_menu_current(s: Session, menu: InsertMenu, paths: InsertPaths) -> bool {
-    menu.origin == s.picker_origin() && paths.destination.tab == s.workspace.active_tab() &&
-        (paths.destination.epoch.is_none() || paths.destination.epoch == s.pi.epoch &&
-            !s.pi.draining && !s.pi.pending && (s.pi.phase is .Idle | .Running) && paths.destination.base == s.pi.directory)
+    menu.origin.same_caret(s.document_origin()) && paths.destination.tab == s.workspace.active_tab() &&
+        (paths.destination.epoch.is_none() || paths.destination.epoch == s.pi.connection.epoch &&
+            !s.pi.draining && !s.pi.connection.pending && (s.pi.connection.phase is .Idle | .Running) && paths.destination.base == s.pi.directory)
 }
 
 fn Session.cancel_path_queue(mut s: Session) {
@@ -108,28 +107,26 @@ fn Session.install_insert_paths(mut s: Session, ticket: u64, move rows: Vec<marr
     true
 }
 
-fn Session.dispatch_path_work(mut s: Session, requests: std.sync.Channel<InputWork>, t: TerminalUi,
-    roam: marrow.roam.Client, now: u64) {
+fn Session.take_path_work(mut s: Session, t: TerminalUi, roam: marrow.roam.Client, now: u64) -> Option<InputWork> {
     if s.paths.due != 0 && now >= s.paths.due {
         s.paths.due = 0
         if move s.paths.queued.take() is .Some(job) && s.completion_owner(t.jobs.focused().is_some()) &&
             s.completion.menu is .Some(menu) && menu.waiting && menu.paths is .Some(paths) && paths.ticket == job.ticket &&
             s.path_menu_current(menu, paths) && paths.destination.attached(roam) {
-            assert requests.try_send(.InsertPath(move job)).is_ok()
-            s.paths.busy = true
-            return
+            return .Some(.InsertPath(move job))
         }
     }
-    if !s.completion.focused || s.picker.active() || (!s.close_ui.naming() &&
-        (s.pi_tab() || s.workspace.quickfix().focused || t.jobs.focused().is_some())) { return }
+    if s.picker.active() || (!s.close_ui.naming() &&
+        (s.pi_tab() || s.workspace.quickfix().focused || t.jobs.focused().is_some())) { return .None }
     if move s.command.take() is .Some(prompt) {
-        if move prompt.request_paths(t.launch_dir, s.paths.ticket + 1) is .Some(job) {
-            s.paths.ticket += 1
-            assert requests.try_send(.CommandPath(move job)).is_ok()
-            s.paths.busy = true
-        }
+        let request = prompt.request_paths(t.launch_dir, s.paths.ticket + 1)
         s.command = .Some(move prompt)
+        if move request is .Some(job) {
+            s.paths.ticket += 1
+            return .Some(.CommandPath(move job))
+        }
     }
+    .None
 }
 
 fn PickerUi.path_only(p: PickerUi) -> bool {

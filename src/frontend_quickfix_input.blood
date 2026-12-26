@@ -17,7 +17,7 @@ fn Session.quickfix_input(mut s: Session, mut t: TerminalUi, mut roam: marrow.ro
     event: terminal.Event, data: [u8], now: u64) -> bool
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys, std.sys.Process, std.sys.Clock }
 {
-    if s.quickfix.visit.is_some() {
+    if s.quickfix.opening.visit.is_some() {
         if event is .Key { code, mods, .. } && cancel_key(code, mods) { s.cancel_quickfix_visit(now) }
         return true
     }
@@ -94,7 +94,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
         if prefix == 's' {
             if code == 'k' && no_modifier(mods) {
                 s.hit(.Quickfix, marrow.usage.chord("sk"), 'n')
-                s.consumed_suffix = .Some(code)
+                s.keys.consume(code)
                 s.begin_keymaps(marrow.keymaps.Scope { context: .QuickfixWindow }, true, now)
             } else if !cancel_key(code, mods) {
                 // Preserve the refused substitute's input fence. A queued
@@ -126,7 +126,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
                 s.set_quickfix_prefix(0)
                 if move marrow.windows.navigation_key('g', code.to_u8(), optional_count(digits)) is .Some(command) {
                     if (modal_count(digits) ?? 1) <= 10_000 { s.hit_key(.Quickfix, code, mods, marrow.usage.chord("g"), 'n') }
-                    s.quickfix.offer = .None
+                    s.quickfix.opening.dismiss()
                     s.window_command(command, body, now)
                     s.quickfix.draining = true
                 }
@@ -146,7 +146,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
     if normal && count.is_some() {
         if pending.is_empty() && code == 's' && mods == 0 {
             if kind == terminal.KEY_PRESS {
-                s.quickfix.offer = .None
+                s.quickfix.opening.dismiss()
                 s.set_quickfix_prefix('s')
             }
             return
@@ -172,7 +172,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
         }
         if no_modifier(mods) && code is ':' | '/' | '?' {
             if kind == terminal.KEY_PRESS {
-                s.quickfix.offer = .None
+                s.quickfix.opening.dismiss()
                 s.set_quickfix_prefix(0)
                 s.hit_key(.Quickfix, code, mods, 0, 'n')
                 if code == ':' { s.begin_command("") }
@@ -192,7 +192,7 @@ fn Session.quickfix_key(mut s: Session, code: u32, mods: u8, kind: u8, body: mar
         }
     }
     // Numeric prefixes can be part of a fresh repeated [q/]q visit.
-    if !(normal && count.is_some() && no_modifier(mods) && code >= '0' && code <= '9') { s.quickfix.offer = .None }
+    if !(normal && count.is_some() && no_modifier(mods) && code >= '0' && code <= '9') { s.quickfix.opening.dismiss() }
     if move document_key(code, mods, mode) is .Some(key) {
         let q = s.workspace.take_quickfix()
         if move q.list.take() is .Some(list) {
