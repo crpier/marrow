@@ -287,7 +287,7 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Interaction and external changes remain open.
 
-**Agreed target — every manual highlight and note change is undoable.** This includes creating, editing, removing and clearing annotations. Undoing a text edit restores the affected highlight ranges and notes together with the text, even after deleting the entire passage. How annotation-only operations fit into undo history remains open.
+**Agreed target — unified undo history.** Within a buffer, `u` and `Ctrl-r` undo and redo text edits and manual annotation changes in the order they were made, rather than using separate histories. Creating, editing, removing or clearing highlights and notes is undoable without changing the source buffer’s modified state or requiring a file save. Undoing a text edit restores affected ranges and notes together with the text, even after deleting the entire passage. The scope of undo for a cross-file clear remains open.
 
 **Agreed target — deleting text trims a manual highlight.** Keep only the surviving passage highlighted, with its note. Deleting the entire passage removes the highlight and note rather than keeping an unresolved annotation.
 

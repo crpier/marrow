@@ -136,7 +136,7 @@ A deliberate departure from one document location to another, as distinct from r
 
 **Jumplist**:
 The sequence of buffer locations a window can revisit by going backward and forward through jumps.
-_Avoid_: Undo history (which records text changes)
+_Avoid_: Undo history (which tracks changes rather than navigation)
 
 **Symbol occurrence**:
 A location in the current buffer that language tooling identifies as the same symbol as the one at the caret. The validated occurrences form the `Ctrl-n` / `Ctrl-p` cycle and are the only locations eligible for idle occurrence highlighting.
