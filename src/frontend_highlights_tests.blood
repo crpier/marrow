@@ -1,0 +1,46 @@
+namespace marrow.frontend
+
+test "highlight motion counts distinct starts in source order without wrapping" {
+    let e = marrow.editing.Editor.new("one two three four")
+    assert e.add_highlight(8, 13, "third")
+    assert e.add_highlight(4, 13, "two words")
+    assert e.add_highlight(4, 7, "second")
+    assert highlight_stop(e, false, 1) == .Some(4)
+    assert highlight_stop(e, false, 2) == .Some(8)
+    assert highlight_stop(e, false, 3).is_none()
+    e.jump_to(8)
+    assert highlight_stop(e, false, 1).is_none()
+    assert highlight_stop(e, true, 1) == .Some(4)
+    assert highlight_stop(e, true, 2).is_none()
+}
+
+test "clear all is one undo per buffer and never writes or dirties source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("highlight-clear")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("first.txt")?
+        let other = dir.join("second.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("one two"))?
+        std.sys.Fs.write(other, std.bytes.of_str("three"))?
+        let buffers = marrow.buffers.Store.new()
+        let first = buffers.open(path)?
+        let second = buffers.open(other)?
+        let s = Session.new(move buffers, first)
+        assert s.buffers.add_highlight(first, 0, 3, "A")
+        assert s.buffers.add_highlight(first, 4, 7, "B")
+        assert s.buffers.add_highlight(second, 0, 5, "C")
+        assert !s.highlight_ex("highlightclear!", "unexpected", 1, true)
+        assert s.highlight_ex("highlightclear", "", 2, true)
+        assert s.buffers.get(first) is .Some(a) && a.editor().highlights().is_empty()
+        assert s.buffers.get(second) is .Some(b) && b.editor().highlights().len() == 1
+        s.document_input(.Text("u"), 3)
+        assert s.buffers.get(first) is .Some(c) && c.editor().highlights().len() == 2
+        assert s.highlight_ex("highlightclear!", "", 4, true)
+        s.document_input(.Text("u"), 5)
+        assert s.buffers.get(first) is .Some(d) && d.editor().highlights().len() == 2 && !d.dirty()
+        assert s.buffers.get(second) is .Some(f) && f.editor().highlights().is_empty() && !f.dirty()
+        s.select(second)
+        s.document_input(.Text("u"), 6)
+        assert s.buffers.get(second) is .Some(g) && g.editor().highlights().len() == 1 && g.editor().highlights()[0].note == "C"
+    }
+}

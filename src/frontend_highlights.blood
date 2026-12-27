@@ -1,0 +1,80 @@
+namespace marrow.frontend
+
+pub fn Session.highlight_action(mut s: Session, annotate: bool, now: u64) {
+    let buffer = s.active.id
+    s.buffers.cancel_pending(buffer)
+    let .Some(b) = s.buffers.get(buffer) else { return }
+    let editor = b.editor()
+    if editor.mode() is .Visual(.Blockwise) {
+        s.notify("Highlight a characterwise or linewise selection", now)
+        return
+    }
+    if editor.selection() is .Some(selection) {
+        let span = selection.range(editor.source())
+        if span.start == span.end { s.notify("Empty selection", now); return }
+        let _ = s.buffers.handle(buffer, .Escape)
+        if annotate { s.edit_highlight(span.start, span.end, .None) }
+        else if !s.buffers.add_highlight(buffer, span.start, span.end, "") { s.notify("Cannot add highlight", now) }
+        return
+    }
+    let caret = editor.cursor()
+    let target: Option<(u64, u64, u64)> = .None
+    for h in editor.highlights() {
+        if h.start <= caret && caret < h.end {
+            if target.is_some() { s.highlight_picker(.Some(annotate), now); return }
+            target = .Some((h.id, h.start, h.end))
+        }
+    }
+    let .Some((id, start, end)) = target else { s.notify("No highlight under cursor", now); return }
+    if annotate { s.edit_highlight(start, end, .Some(id)) }
+    else if !s.buffers.remove_highlights(buffer, [id]) { s.notify("Cannot remove highlight", now) }
+}
+
+// Creation order is unrelated to document order. Nested passages with the
+// same start are a single stop; the local picker distinguishes their notes.
+priv fn highlight_stop(editor: marrow.editing.Editor, previous: bool, count: u64) -> Option<u64> {
+    let stops: Vec<u64> = []
+    let at = editor.cursor()
+    for h in editor.highlights() {
+        if (previous && h.start < at) || (!previous && h.start > at) { stops.push(h.start) }
+    }
+    stops.sort_by(|a, b| a.cmp(b))
+    let left = count
+    let last = at
+    for i in 0..stops.len() {
+        let offset = stops[if previous { stops.len() - 1 - i } else { i }]
+        if last == offset { continue }
+        if left <= 1 { return .Some(offset) }
+        left -= 1
+        last = offset
+    }
+    .None
+}
+
+pub fn Session.jump_highlight(mut s: Session, previous: bool, count: u64, now: u64) {
+    if count > 10_000 { s.notify(marrow.windows.Error.CountLimit.message(), now); return }
+    let .Some(b) = s.buffers.get(s.active.id) else { return }
+    let .Some(at) = highlight_stop(b.editor(), previous, count) else {
+        s.notify(if previous { "No previous highlight" } else { "No next highlight" }, now)
+        return
+    }
+    let origin = s.here()
+    s.land_navigation(marrow.windows.Visit { item: s.active.id, position: marrow.windows.Position { cursor: at } })
+    s.record_jump(origin)
+}
+
+pub fn Session.highlight_ex(mut s: Session, name: str, arg: str, now: u64, interactive: bool) -> bool {
+    if !arg.trim_view().is_empty() { s.recall_notice(":$name takes no arguments", now); return false }
+    s.hit_ex(name, interactive)
+    if name == "highlights" { s.highlight_picker(.None, now); return true }
+    let all = name == "highlightclear!"
+    let cleared = false
+    if all { cleared = s.buffers.clear_parked_highlights() }
+    for id in s.buffers.open_ids() {
+        if (all || id == s.active.id) && s.buffers.get(id) is .Some(b) && !b.editor().highlights().is_empty() {
+            if s.buffers.remove_highlights(id, []) { cleared = true }
+        }
+    }
+    s.recall_notice(if cleared { "Highlights cleared" } else { "No highlights to clear" }, now)
+    true
+}
