@@ -1,0 +1,125 @@
+namespace marrow.frontend
+
+priv const NOTE_OVERSIZE: str = "Over 16 KiB · Shorten note or Ctrl-c cancels"
+
+priv fn highlight_note(editor: marrow.editing.Editor, id: u64) -> Option<view str> {
+    for item in editor.highlights().view_of() {
+        if item.id == id { return .Some(item.note) }
+    }
+    .None
+}
+
+pub struct NoteUi {
+    priv draft: Option<NoteDraft> = .None,
+    priv keys: marrow.interaction.RepeatGuard = marrow.interaction.RepeatGuard.new(),
+    priv draining: bool = false,
+}
+
+priv struct NoteDraft {
+    priv buffer: marrow.buffers.Id,
+    priv revision: u64,
+    priv start: u64,
+    priv end: u64,
+    priv id: Option<u64>,
+    priv original: str,
+    priv box: FloatingEditor,
+}
+
+// A Visual selection is only a pending range until commit. In particular,
+// canceling it must not create even a transient entry in source undo history.
+pub fn Session.edit_highlight(mut s: Session, start: u64, end: u64, id: Option<u64>) {
+    let .Some(buffer) = s.buffers.get(s.active.id) else { return }
+    let source = buffer.editor()
+    let original = ""
+    if id is .Some(target) {
+        let .Some(item) = highlight_note(source, target) else { return }
+        original = item.to_owned()
+    } else if start >= end || end > source.source().len() { return }
+    let editor = marrow.editing.Editor.new(original.clone())
+    if original.is_empty() { let _ = editor.handle(.Text("i")) }
+    s.note.draft = .Some(NoteDraft { buffer: s.active.id, revision: buffer.revision(), start, end, id,
+        original: move original, box: FloatingEditor { editor: move editor } })
+    s.note.keys.arm()
+    s.note.draining = true
+}
+
+priv fn Session.keep_note(mut s: Session, draft: NoteDraft) -> bool {
+    if draft.box.editor.source().len() > marrow.editing.MAX_HIGHLIGHT_NOTE_BYTES { return false }
+    if s.active.id != draft.buffer { return false }
+    let .Some(buffer) = s.buffers.get(draft.buffer) else { return false }
+    if buffer.revision() != draft.revision { return false }
+    let body = draft.box.editor.text()
+    if draft.id is .Some(id) {
+        let .Some(original) = highlight_note(buffer.editor(), id) else { return false }
+        if original != draft.original { return false }
+        return body == draft.original || s.buffers.note_highlight(draft.buffer, id, body)
+    }
+    s.buffers.add_highlight(draft.buffer, draft.start, draft.end, body)
+}
+
+pub fn NoteUi.resize(mut ui: NoteUi) {
+    if move ui.draft.take() is .Some(draft) {
+        draft.box.visible = .None
+        ui.draft = .Some(move draft)
+        ui.keys.forget()
+        ui.draining = true
+    }
+}
+
+priv enum NoteAction { Edit, Keep, Cancel }
+
+priv fn NoteDraft.input(mut draft: NoteDraft, event: terminal.Event, data: [u8],
+    mut keys: marrow.interaction.RepeatGuard, method: ui.tokens.WidthMethod) -> NoteAction
+{
+    let visible = draft.box.visible.is_some()
+    if event is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE || keys.suppress(code, mods, kind) { return .Edit }
+        if kind == terminal.KEY_PRESS && mods == terminal.MOD_CTRL && code == 'c' { return .Cancel }
+        if !visible { return .Edit }
+        let escape = no_modifier(mods) && code == terminal.KEY_ESCAPE
+        let editor: view marrow.editing.Editor = draft.box.editor
+        if escape && kind != terminal.KEY_PRESS { return .Edit }
+        if !editor.discarding_insert_body() && kind == terminal.KEY_PRESS &&
+            ((mods == terminal.MOD_CTRL && code == 's') ||
+            (escape && editor.mode() == .Normal && editor.pending().is_empty())) {
+            // Finalize counted and mirrored inserts before reading their text.
+            if editor.mode() == .Insert { draft.box.key(terminal.KEY_ESCAPE, 0, method) }
+            return .Keep
+        }
+        draft.box.key(code, mods, method)
+    } else if visible && event is .Paste { span } &&
+        (draft.box.editor.mode() == .Insert || pending_replace(draft.box.editor.pending())) {
+        draft.box.paste(span, data, "Note paste did not fit; draft kept")
+    }
+    .Edit
+}
+
+pub fn Session.note_input(mut s: Session, event: terminal.Event, data: [u8]) {
+    let .Some(draft) = s.note.draft.take() else { return }
+    let action = draft.input(event, data, mut s.note.keys, s.width_method)
+    if action is .Edit { s.note.draft = .Some(move draft); return }
+    s.note.keys.forget()
+    s.note.draining = true
+    if action is .Keep && !s.keep_note(draft) {
+        draft.box.problem = if draft.box.editor.source().len() > marrow.editing.MAX_HIGHLIGHT_NOTE_BYTES {
+            NOTE_OVERSIZE
+        } else { "Cannot apply note · Ctrl-c cancels" }
+        s.note.draft = .Some(move draft)
+    }
+}
+
+pub fn Session.paint_note(mut s: Session, mut grid: terminal.Grid, body: marrow.layout.Area,
+    parent: Option<marrow.view.ScreenCaret>, mut status: marrow.view.Status,
+    mut shape: terminal.CursorShape) -> Option<marrow.view.ScreenCaret>
+{
+    let .Some(draft) = s.note.draft.take() else { return parent }
+    let active = marrow.view.InputStatus.from_editor(draft.box.editor)
+    status = marrow.view.Status { mode: "NOTE · ${active.mode}", pending: move active.pending, recording: move active.recording,
+        path: if !draft.box.problem.is_empty() { draft.box.problem.clone() }
+            else if draft.box.editor.source().len() > marrow.editing.MAX_HIGHLIGHT_NOTE_BYTES { NOTE_OVERSIZE }
+            else { "Ctrl-s keeps · Ctrl-c cancels" } }
+    let caret = draft.box.paint(mut grid, body, parent, "Highlight note", s.theme, mut status, mut shape)
+    if draft.box.visible.is_none() { status.path = "Resize to see note · Ctrl-c cancels"; shape = .Default }
+    s.note.draft = .Some(move draft)
+    caret
+}

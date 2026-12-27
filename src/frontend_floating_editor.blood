@@ -1,0 +1,87 @@
+namespace marrow.frontend
+
+// Pi quote snapshots and highlight notes both use a private modal editor.
+// The owner decides when to publish its text, not its local undo history.
+pub struct FloatingEditor {
+    priv editor: marrow.editing.Editor,
+    priv viewport: marrow.view.Viewport = marrow.view.Viewport.new(),
+    priv visible: Option<marrow.layout.Area> = .None,
+    priv problem: str = "",
+}
+
+pub fn FloatingEditor.paste(mut box: FloatingEditor, span: std.bytes.Span, data: [u8], failure: str) {
+    let at = span.off.to_u64()
+    let len = span.len.to_u64()
+    if at <= data.len && len <= data.len - at {
+        let pasted: Option<str> = (try std.bytes.to_str(data[at..at + len])).ok()
+        if move pasted is .Some(text) {
+            let cleaned = clean_quote(text)
+            if pending_replace(box.editor.pending()) && !valid_replacement(cleaned) {
+                box.editor.cancel_pending()
+                box.problem = "Replace needs one complete grapheme"
+            } else {
+                let before = box.editor.text_revision()
+                let _ = box.editor.handle(.Text(move cleaned))
+                if len > 0 && before == box.editor.text_revision() && !box.editor.discarding_insert_body() {
+                    box.problem = failure.clone()
+                } else { box.edited_since(before) }
+            }
+        } else { box.problem = "Paste is not UTF-8" }
+    }
+}
+
+pub fn FloatingEditor.key(mut box: FloatingEditor, code: u32, mods: u8, method: ui.tokens.WidthMethod) {
+    let area = box.visible ?? marrow.layout.Area { width: 0, height: 0 }
+    if area.width == 0 || area.height == 0 { return }
+    let mode = box.editor.mode()
+    let width = area.width - marrow.view.document_gutter(box.editor.source().line_count(), area.width)
+    let space = marrow.display_rows.Space { width, method }
+    let wrap = marrow.editing.DisplayInput { space, hint: box.viewport.wrap_hint(space) }
+    let pending = box.editor.pending()
+    let old = box.editor.text_revision()
+    if mode != .Insert && mods == terminal.MOD_CTRL && code is 'b' | 'd' | 'f' | 'u' {
+        if modal_count(pending).is_some() {
+            let distance = if code is 'd' | 'u' { std.num.max(1, area.height / 2) } else { std.num.max(1, area.height - 1) }
+            box.editor.display_page(wrap, code is 'f' | 'd', distance)
+        }
+    } else if no_modifier(mods) || (mods == terminal.MOD_CTRL && code is 'r' | 'v' | 'a' | 'e' | 'w' | 'u' | 'x') {
+        if move document_key(code, mods, mode) is .Some(key) {
+            let _ = box.editor.handle_in_display_rows(key, wrap)
+            // No clipboard requests cross this overlay, including explicit
+            // system-register commands in the private editor.
+            let _ = box.editor.take_clipboard_request()
+        }
+    }
+    box.edited_since(old)
+}
+
+pub fn FloatingEditor.edited_since(mut box: FloatingEditor, revision: u64) {
+    if box.editor.text_revision() != revision {
+        box.problem = ""
+        box.viewport.set_top_line(box.viewport.top_line())
+    }
+}
+
+pub fn FloatingEditor.paint(mut box: FloatingEditor, mut grid: terminal.Grid, body: marrow.layout.Area,
+    parent: Option<marrow.view.ScreenCaret>, title: str, palette: marrow.theme.Theme,
+    mut status: marrow.view.Status, mut shape: terminal.CursorShape) -> Option<marrow.view.ScreenCaret>
+{
+    box.visible = .None
+    if parent is .Some(at) {
+        let want = std.num.max(5, body.height / 2)
+        if marrow.view.inspection_box(body, at, want) is .Some(bounds) {
+            marrow.view.inspection_border(mut grid, bounds, title, .None, false, palette)
+            let area = marrow.layout.Area { x: bounds.x + 1, y: bounds.y + 1, width: bounds.width - 2, height: bounds.height - 2 }
+            box.visible = .Some(area)
+            let theme = marrow.theme.Theme { foreground: palette.overlay_foreground, background: palette.overlay_background, ..palette }
+            let empty: [marrow.syntax.Span; 0] = []
+            let drawn = marrow.view.draw_editor_with_syntax(mut grid, area, mut box.viewport, box.editor, theme, .None,
+                marrow.view.SourcePaint { spans: empty[..], wrap: true, guides: .Off })
+            status.line = drawn.line
+            status.column = drawn.column
+            shape = marrow.view.editor_shape(box.editor, status.pending)
+            return drawn.cell
+        }
+    }
+    .None
+}

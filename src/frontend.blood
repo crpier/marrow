@@ -28,6 +28,7 @@ pub struct Session {
     // The command input never owns or changes the document caret.
     priv command: Option<marrow.prompt.Prompt> = .None,
     priv history: Option<HistoryBrowser> = .None,
+    priv note: NoteUi = NoteUi {},
     priv reports: Reports = Reports {},
     priv usage: Usage = Usage {},
     priv compare: CompareUi = CompareUi {},
@@ -903,7 +904,7 @@ priv fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut ro
             // burst spans multiple OS reads. If a sequence straddles the boundary,
             // wait on the decoder's deadline instead of spinning or leaking it.
             let register_wait = s.picker.registers is .Some(regs) && regs.input is .Unpainted | .Painted
-            let due = if drain || register_wait || s.git_link.ready.is_some() || s.compare.drain_due() || s.close_ui.waits() || s.explorer.approval_wait() || s.refactor.draining || s.diff.draining || s.pi.draining || s.quickfix.draining || s.quickfix.opening.ready.is_some() || s.bookmarks.ready.is_some() || t.projects.ready.is_some() || s.project_visit_ready() ||
+            let due = if drain || register_wait || s.git_link.ready.is_some() || s.compare.drain_due() || s.close_ui.waits() || s.explorer.approval_wait() || s.refactor.draining || s.diff.draining || s.pi.draining || s.note.draining || s.quickfix.draining || s.quickfix.opening.ready.is_some() || s.bookmarks.ready.is_some() || t.projects.ready.is_some() || s.project_visit_ready() ||
                     ((s.picker.preview.queued.is_some() || t.projects.resolve.is_some()) && s.worker.idle()) ||
                     (shell_task.is_none() && (t.projects.spawn.is_some() || t.jobs.retiring())) {
                     std.num.max(now, screen.wait_deadline(0))
@@ -990,10 +991,11 @@ priv fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut ro
                     s.explorer.last = .None
                     s.invalidate_refactor_view()
                     s.invalidate_annotation_view()
+                    s.note.resize()
                     s.invalidate_registers()
                     s.pi.stash_from = .None
                     if move s.pi.quote.take() is .Some(quote) {
-                        quote.visible = .None
+                        quote.draft.visible = .None
                         quote.commit = false
                         s.pi.quote = .Some(move quote)
                         s.pi.quote_keys.forget()
@@ -1019,7 +1021,7 @@ priv fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut ro
                     s.annotation_key(code, mods, kind, now)
                     screen.dirty = true
                 }
-                if !s.keys.discarded && !s.picker.input.draining && !s.compare.draining && !s.refactor.draining && !s.diff.draining && !s.follow.draining && !s.web.draining && !s.pi.draining && !s.quickfix.draining && input_event {
+                if !s.keys.discarded && !s.picker.input.draining && !s.compare.draining && !s.refactor.draining && !s.diff.draining && !s.follow.draining && !s.web.draining && !s.pi.draining && !s.note.draining && !s.quickfix.draining && input_event {
                     s.inbox.pin = .None
                     s.feedback.clear_notice()
                     s.navigation.stamp = wall + (now - started)
@@ -1116,6 +1118,7 @@ priv fn drive(mut host: terminal.Host, mut s: Session, mut t: TerminalUi, mut ro
                 }
                 if s.explorer_review_idle(t, host.now()) { screen.dirty = true }
                 s.quickfix.draining = false
+                s.note.draining = false
                 s.pi.draining = false
                 if s.quickfix.opening.ready.is_some() && s.inbox.live.is_some() && s.pi.connection.poll_at != 0 {
                     s.pi.connection.wake(host.now())

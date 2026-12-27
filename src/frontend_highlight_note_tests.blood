@@ -1,0 +1,101 @@
+namespace marrow.frontend
+
+priv fn note_key(mut s: Session, code: u32, mods: u8 = 0, kind: u8 = terminal.KEY_PRESS) {
+    s.note_input(.Key { code, mods, kind }, [])
+}
+
+priv fn show_note(mut s: Session, mode: str) {
+    s.note.draining = false
+    let grid = terminal.new_grid(40, 16)
+    let body = marrow.layout.Area { width: 40, height: 16 }
+    let status = marrow.view.Status { mode: "SOURCE", dirty: true, pin: "not a note" }
+    let shape: terminal.CursorShape = .Default
+    let caret = s.paint_note(mut grid, body, .Some(marrow.view.ScreenCaret { x: 0, y: 1 }), mut status, mut shape)
+    assert caret is .Some(at) && at.y > 2 && at.y < 9
+    assert status.mode == "NOTE · $mode" && !status.dirty && status.pin.is_empty()
+    assert (shape == .Bar) == (mode == "INSERT")
+    assert terminal.verify_invariants(grid)
+}
+
+test "highlight note: modal multiline edits and local undo publish as one source undo step" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("highlight-note")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("one two"))?
+        let s = fixture(path)?
+        let buffer = s.active.id
+        s.edit_highlight(4, 7, .None)
+        assert !s.can_present_frame()
+        show_note(mut s, "INSERT")
+        note_key(mut s, 'a', 0, terminal.KEY_REPEAT)
+        note_key(mut s, 'A')
+        note_key(mut s, terminal.KEY_ENTER)
+        note_key(mut s, '界')
+        note_key(mut s, terminal.KEY_ESCAPE)
+        show_note(mut s, "NORMAL")
+        note_key(mut s, 'x')
+        note_key(mut s, 'u')
+        note_key(mut s, 'd')
+        note_key(mut s, terminal.KEY_ESCAPE)
+        assert s.buffers.get(buffer) is .Some(before) && before.editor().highlights().is_empty()
+        note_key(mut s, terminal.KEY_ESCAPE)
+        assert s.note.draft.is_none() && s.note.draining
+        let .Some(saved) = s.buffers.get(buffer) else { assert false; return }
+        assert !saved.dirty() && saved.editor().text() == "one two"
+        let item = saved.editor().highlights()[0]
+        assert item.start == 4 && item.end == 7 && item.note == "A\n界"
+        let id = item.id
+        s.edit_highlight(4, 7, .Some(id))
+        show_note(mut s, "NORMAL")
+        note_key(mut s, 'A')
+        note_key(mut s, '!')
+        note_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.buffers.get(buffer) is .Some(changed) && changed.editor().highlights()[0].note == "A!\n界"
+        // Closing an unchanged draft must not consume another undo step.
+        s.edit_highlight(4, 7, .Some(id))
+        show_note(mut s, "NORMAL")
+        note_key(mut s, terminal.KEY_ESCAPE)
+        assert s.note.draft.is_none()
+        s.document_input(.Text("u"), 1)
+        assert s.buffers.get(buffer) is .Some(old) && old.editor().highlights()[0].note == "A\n界"
+        s.document_input(.Text("u"), 2)
+        assert s.buffers.get(buffer) is .Some(clean) && clean.editor().highlights().is_empty() && !clean.dirty()
+        s.document_input(.Redo, 3)
+        assert s.buffers.get(buffer) is .Some(again) && again.editor().highlights()[0].note == "A\n界"
+    }
+}
+
+test "highlight note: refuse blind commits, preserve rejected drafts and cancel without changing the source" {
+    provide { std.sys.Host } {
+        let s = fixture("")?
+        let buffer = s.active.id
+        s.document_input(.Text("i"), 1)
+        s.document_input(.Text("one"), 2)
+        s.document_input(.Escape, 3)
+        s.edit_highlight(0, 3, .None)
+        show_note(mut s, "INSERT")
+        let long = ""
+        for _ in 0..1025 { long.push("0123456789abcdef") }
+        s.note_input(.Paste { span: std.bytes.Span { off: 0, len: long.len().to_u32() } }, long)
+        note_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.note.draft is .Some(draft) && draft.box.editor.text() == long && draft.box.problem.contains("16 KiB")
+        note_key(mut s, 'c', terminal.MOD_CTRL)
+        assert s.note.draft.is_none() && s.buffers.get(buffer) is .Some(b) && b.editor().highlights().is_empty()
+        assert s.buffers.add_highlight(buffer, 0, 3, "")
+        let .Some(source) = s.buffers.get(buffer) else { assert false; return }
+        let id = source.editor().highlights()[0].id
+        s.edit_highlight(0, 3, .Some(id))
+        show_note(mut s, "INSERT")
+        note_key(mut s, 'z')
+        s.note.resize()
+        note_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.note.draft.is_some()
+        show_note(mut s, "INSERT")
+        assert s.buffers.note_highlight(buffer, id, "newer")
+        note_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.note.draft is .Some(stale) && stale.box.editor.text() == "z" && !stale.box.problem.is_empty()
+        note_key(mut s, 'c', terminal.MOD_CTRL)
+        assert s.note.draft.is_none() && s.buffers.get(buffer) is .Some(kept) && kept.editor().highlights()[0].note == "newer"
+    }
+}
