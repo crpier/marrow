@@ -287,7 +287,9 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Lifetime, interaction and handling edits remain open.
 
-**Preference — show Quickfix destinations while browsing.** Indicate both files a list points to and the locations within them, so a reader can recognize a destination without opening Quickfix. These indicators reflect list membership, not manual highlights. Which lists contribute and where to show the indicators remain open.
+**Preference — show Quickfix destinations while browsing.** Indicate both files a list points to and the locations within them, so a reader can recognize a destination without opening Quickfix. These indicators reflect list membership, not manual highlights. Exact placement remains open.
+
+**Agreed target — only the tab’s active Quickfix list contributes indicators.** Keep them visible when the Quickfix window is closed. Switching lists replaces the indicators rather than accumulating markers from saved lists. Two tabs viewing the same file can therefore mark different lines.
 
 **Deferred — event subscriptions.** Keep the initial interface request-response only. Agents can inspect current state on demand without the complexity of maintaining a live event stream.
 
