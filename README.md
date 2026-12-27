@@ -248,14 +248,14 @@ Use `sd` to search current diagnostics in loaded local buffers, including hidden
 
 Select text with `v` or whole lines with `V` in an editable document. Press `Space h` to highlight the passage or `Space a` to attach a note. Neither changes the source file. In the note editor, Enter inserts a line break, Ctrl-S accepts and Ctrl-C cancels. Escape returns to Normal mode; Escape in Normal mode accepts the note.
 
-1. **Read.** Notes appear above the passage. `yov` toggles notes and all manual highlights in this window. `[ov` hides them and `]ov` shows them. Split the same file to keep one view clean.
+1. **Read.** Notes appear above the passage. `yov` toggles notes and all manual highlights in this window. Git comparisons show the tint but omit note rows to keep changes aligned. `[ov` hides them and `]ov` shows them. Split the same file to keep one view clean.
 2. **Revisit.** `]h` and `[h` jump to distinct highlight starts in this buffer; counts work and Ctrl-O returns. Use `sH` or `:highlights` to search filenames, highlighted text and notes across the instance. Enter visits a result. Use Ctrl-Q to pin file locations to Quickfix or Ctrl-X to collect them in a named list. Removing Quickfix entries does not remove highlights.
 3. **Revise.** In Normal mode `Space a` edits the note under the cursor and `Space h` removes the highlight and its note. When several passages overlap, choose one from the picker. In the global highlights picker, Normal `dd` removes marked results or the selected result.
 4. **Clear.** `:highlightclear` clears this buffer; `:highlightclear!` clears the instance. `u` and Ctrl-R undo and redo highlight changes alongside text edits. After clearing multiple files, undo in each buffer separately. Deleting the entire highlighted passage also deletes its note; undo restores both.
 
 Highlights belong to this task. Closing and reopening a saved file keeps them. To retain them between runs, start with `--restore` and return with `--restore`. The private workspace snapshot stores notes and fingerprints, not copies of highlighted text. Only eligible files inside the saved project are restored. An unchanged file retains its highlights; in changed files Marrow keeps only confidently relocated passages. **Ambiguous, missing or substantially rewritten passages lose their notes.** A fresh instance starts without highlights.
 
-Limits: 4,096 highlights per buffer, 16 KiB per note. The picker has a 64 MiB results budget. It skips closed files whose text did not fit the 64 MiB in-memory cache until reopened. Blockwise selections are not supported.
+Limits: 4,096 highlights per buffer, 16 KiB per note. External relocation uses unique exact matches with a 128 MiB scan budget per file; highlights beyond the budget need unchanged file contents. The picker has a 64 MiB results budget. It skips closed files whose text did not fit the 64 MiB in-memory cache until reopened. Blockwise selections are not supported.
 
 ### Explorations
 
