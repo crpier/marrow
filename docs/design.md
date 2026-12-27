@@ -285,7 +285,9 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Implemented — project context follows the focused document.** An explicit project root pin overrides automatic selection. Otherwise, when an application’s Jenkinsfile and shared pipeline configuration are open in separate windows, focusing either window selects its document’s project for project tools. This works across windows in one tab or across tabs, regardless of the launch directory.
 
-**Open proposal — [editor highlights first](https://github.com/crpier/marrow/issues/18).** The preference is to let users temporarily highlight code ranges with optional annotations for their own reading before exposing the same feature to agents guiding a tour. The interaction and lifetime are open.
+**Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Lifetime, interaction and handling edits remain open.
+
+**Preference — show Quickfix destinations while browsing.** Indicate both files a list points to and the locations within them, so a reader can recognize a destination without opening Quickfix. These indicators reflect list membership, not manual highlights. Which lists contribute and where to show the indicators remain open.
 
 **Deferred — event subscriptions.** Keep the initial interface request-response only. Agents can inspect current state on demand without the complexity of maintaining a live event stream.
 

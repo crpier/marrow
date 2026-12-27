@@ -145,6 +145,9 @@ _Avoid_: Text match (which need not refer to the same symbol)
 **Symbol breadcrumbs**:
 The trail of enclosing code symbols at a **Window**’s caret, from the outermost scope to the innermost. It describes the current location, not the path through files or past jumps.
 
+**Manual highlight**:
+A passage a reader marks for attention, optionally with a note, without changing the source. It exists independently of any **Quickfix list**.
+
 **Quickfix list**:
 An ordered working list of pinned source locations. An unnamed list belongs to a **Tab**. A named list belongs to the **Marrow instance**, with a separate selection in each tab. A **Picker** or a dedicated **Widget** can show it; the list itself is not a **Buffer**.
 _Avoid_: Jumplist (which records where a window has already navigated)
