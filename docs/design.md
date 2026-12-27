@@ -289,7 +289,7 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — virtual lines for every highlight note.** Show each note on its own display-only row immediately above the first line of the highlighted passage, even when the note would fit beside the code. This replaces placement below the passage so readers encounter the explanation before the code, as with a leading comment. Readers can see notes without moving the caret, and overlapping highlights keep distinct notes. This replaces the proposal to use end-of-line text with virtual lines only for overflow. Unified Git diffs already use virtual rows for removed lines; general annotation rows are not implemented. Wrapping long notes remains open.
 
-**Agreed target — one virtual-lines toggle.** Turning virtual lines off hides notes and their highlights together so the reader can return to clean code without deleting annotations. Turning them on restores both. No separate annotation toggle or highlights-only mode. Whether highlights without notes also disappear remains open.
+**Agreed target — one virtual-lines toggle.** Turning virtual lines off hides all manual highlights, including those without notes, and all their notes. Turning them on restores everything. Readers can return to clean code without deleting annotations. No separate annotation toggle or highlights-only mode.
 
 **Preference — keep overlapping highlights independent.** A reader may annotate a whole function and an expression inside it for different reasons. Allow nested and partially overlapping passages without merging their ranges or notes. How to choose among highlights at the caret remains open.
 
