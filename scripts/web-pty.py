@@ -190,8 +190,10 @@ def startup(binary, work, log):
         markdown.windows.caret(marrow, buffer=f"{BASE}/app.ts", position="1:1", dirty=False, side="right")
         assert urls(log) == [url]
         command(marrow, "tabnew")
-        marrow.wait(lambda: marrow.screen.display[0].endswith(f" [1] {BASE}/app.ts -  [2*] [No Name 1] "),
-                    "parked tab has only the safe web identity and read-only flag")
+        # The web document retains slot 1 even when a new tab opens scratch.
+        marrow.wait(lambda: marrow.screen.display[0].startswith(f" {BASE}/app.ts -  [No Name 2] ") and
+                    marrow.screen.display[0].endswith(f" [1] {BASE}/app.ts -  [2*] [No Name 2] "),
+                    "shared buffer row and parked tab use only the safe web identity and read-only flag")
         assert SECRET.encode() not in marrow.output and b"#private" not in marrow.output
         markdown.quit(marrow)
     for operand, diagnostic in [(f"{BASE}/missing", "HTTP 404"), ("https://name:password@fixture.invalid/a", "Credentials"),
