@@ -29,13 +29,15 @@ Use absolute paths in the **user's checkout**. Relative paths resolve from the e
 
 ## Leave a Quickfix tour
 
-Inspect `ctl quickfix inspect` in the intended tab first. Send a JSON array on stdin to `ctl quickfix set` for a new tour, or `ctl quickfix append` only when the current list is the one you mean to extend. Set keeps the previous list in normal history. Each entry requires `path`, `line`, `column` and a single-line `description`. Explain why each stop matters, in reading order.
+For a named tour, use `ctl quickfix list` to check for existing names, then `ctl quickfix create --name NAME` and `ctl quickfix append --id LIST_ID` with the returned ID. Verify with `ctl quickfix inspect --id LIST_ID`. This leaves the current list alone. Tell the user to open the tour from `:qlists`; use `ctl quickfix activate --id LIST_ID [--tab TAB_ID]` only when asked to make it current. Never substitute a different list on a name collision or stale ID.
+
+For an ordinary tour, inspect `ctl quickfix inspect` in the intended tab first. Send a JSON array on stdin to `ctl quickfix set` for a new tour, or `ctl quickfix append` only when the current list is the one you mean to extend. Set keeps the previous list in normal history. Each entry requires `path`, `line`, `column` and a single-line `description`. Explain why each stop matters, in reading order.
 
 ```json
 [{"path":"/checkout/src/main.blood","line":1,"column":1,"description":"Start here to see how launch options reach the editor."}]
 ```
 
-Substitute verified locations. Inspect the result, then tell the user `Ctrl-Q` shows the list and `]q` / `[q` step through it. Publishing does not focus the list.
+Substitute verified locations. Inspect the result. For the current list, tell the user `Ctrl-Q` shows the list and `]q` / `[q` step through it. Publishing does not focus the list.
 
 ## Respect active editing
 
