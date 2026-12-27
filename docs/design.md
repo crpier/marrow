@@ -287,7 +287,7 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Start with one highlight color, without a color picker or categories. Multiple colors are deferred. Interaction and external changes remain open.
 
-**Agreed target — notes visible while reading.** Readers should not have to move the caret onto each highlight to see its note. Prefer inline virtual text for this, without editing the source. Placement, overflow and several notes on one line remain open.
+**Agreed target — notes visible while reading.** Readers should not have to move the caret onto each highlight to see its note. Prefer inline virtual text for this, without editing the source. **Open proposal:** If a note does not fit beside the code, show it on a non-editable virtual line below the passage, as unified Git diffs already do for removed lines. General annotation rows are not implemented. Placement and several notes on one line remain open.
 
 **Preference — keep overlapping highlights independent.** A reader may annotate a whole function and an expression inside it for different reasons. Allow nested and partially overlapping passages without merging their ranges or notes. How to choose among highlights at the caret remains open.
 
