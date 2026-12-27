@@ -189,12 +189,22 @@ pub fn ProjectShells.forget(mut p: ProjectShells, id: marrow.terminals.TerminalI
     }
 }
 
-priv fn ProjectShells.prune(mut p: ProjectShells, w: marrow.windows.Workspace, terms: marrow.terminals.Terminals) -> Vec<marrow.terminals.TerminalId> {
+priv fn ProjectShells.prune(mut p: ProjectShells, w: marrow.windows.Workspace, buffers: marrow.buffers.Store,
+    terms: marrow.terminals.Terminals) -> Vec<marrow.terminals.TerminalId> {
     let i = p.views.len()
     while i != 0 {
         i -= 1
         let v = p.views[i]
-        if !(w.window(v.pane) is .Some(win) && win.current.item == v.document) { p.hide(v.pane) }
+        if w.window(v.pane) is .Some(win) {
+            if win.current.item == v.document { continue }
+            // A global :bd may replace the document parked behind this job
+            // from another window. Keep the terminal visible over its fallback.
+            if buffers.get(v.document).is_none() {
+                p.views[i].document = win.current.item
+                continue
+            }
+        }
+        p.hide(v.pane)
     }
     // A further file switch supersedes the earlier terminal alternate.
     p.alternates.retain(|v| w.window(v.pane) is .Some(win) && win.current.item == v.document)
@@ -251,7 +261,7 @@ pub fn ProjectShells.reusable(p: ProjectShells, terms: marrow.terminals.Terminal
 }
 
 pub fn TerminalUi.sync_project(mut t: TerminalUi, mut s: Session) {
-    if !t.projects.jobs.is_empty() { for id in t.projects.prune(s.workspace, t.jobs) { t.retire_job(id) } }
+    if !t.projects.jobs.is_empty() { for id in t.projects.prune(s.workspace, s.buffers, t.jobs) { t.retire_job(id) } }
     s.workspace.reserve_auxiliary_item_row(s.terminal_item_row(t.projects))
     if t.projects.jobs.is_empty() && t.projects.focused.is_none() { return }
     let focus = t.jobs.focused()

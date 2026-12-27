@@ -117,8 +117,6 @@ def independent_views(binary, root):
         marrow.send(b":q\r")
         marrow.wait(lambda: not any(VERTICAL in row for row in marrow.screen.display), "one surviving pane")
         marrow.send(b":close\r")
-        marrow.see("Cannot close the last pane")
-        marrow.send(b":q\r")
         marrow.see("s Save · d Discard")
         marrow.send(b"\x03")
         caret(marrow, position="1:3", dirty=True)
@@ -172,17 +170,14 @@ def file_and_tab_commands(binary, root):
         marrow.see("[2*]")
         caret(marrow, position="1:1", buffer="[No Name]")
         marrow.send(b":bn\r")
-        # Await a real response by inserting into the scratch and checking the row.
+        marrow.status("NORMAL", dirty=False, buffer="left/main.txt")
+        marrow.send(ALT)
+        caret(marrow, position="1:1", buffer="[No Name]")
         marrow.send(b"iDRAFT" + ESC)
         caret(marrow, position="1:5", dirty=True, buffer="[No Name]")
         buffers, tabs = marrow.screen.display[0].split("[1]", 1)
-        assert "DRAFT" in marrow.screen.display[1] and "right/main.txt" not in buffers
+        assert "DRAFT" in marrow.screen.display[1] and "right/main.txt +" in buffers
         assert "right/main.txt +" in tabs, tabs
-        marrow.send(b":tabclose\r")
-        marrow.see("Close tab: unsaved changes")
-        marrow.see("s Save · d Discard")
-        marrow.send(b"\x03")
-        caret(marrow, position="1:5", dirty=True, buffer="[No Name]")
         marrow.send(b"gt")
         caret(marrow, position="3:8", dirty=True, buffer="right/main.txt")
         marrow.see("[1*]")
@@ -193,7 +188,12 @@ def file_and_tab_commands(binary, root):
         caret(marrow, position="1:1", dirty=True, buffer="right/main.txt")
         marrow.send(b":tabclose\r")  # The dirty file is still reachable from tab one.
         caret(marrow, position="1:5", dirty=True, buffer="[No Name]")
-        marrow.send(b":q!\r")  # Force-closes the dirty scratch tab, not Marrow.
+        marrow.send(b":q!\r")  # Even a forced view close keeps the scratch.
+        caret(marrow, position="3:8", dirty=True, buffer="right/main.txt")
+        marrow.send(b"]b")
+        caret(marrow, position="1:5", dirty=True, buffer="[No Name]")
+        marrow.see("DRAFT")
+        marrow.send(b":bd!\r")
         caret(marrow, position="3:8", dirty=True, buffer="right/main.txt")
 
         marrow.send(b":new\r")
@@ -237,10 +237,9 @@ def tab_row_layout(binary, root):
         marrow.see("ACTIVE TEXT")
         assert marrow.screen.display[1].startswith("1 ACTIVE TEXT")
         marrow.send(b":tabnew second.txt\r")
-        marrow.wait(lambda: marrow.screen.display[0].startswith(" second.txt ")
+        marrow.wait(lambda: marrow.screen.display[0].startswith(f" first.txt +  {displayed}  second.txt ")
                     and marrow.screen.display[0].endswith(f" [1] {displayed} +  [2*] second.txt "),
                     "left and right labels, with hidden dirty sibling on parked tab")
-        assert first.name not in marrow.screen.display[0]
         marrow.send(b":vsplit first.txt\r")
         caret(marrow, position="1:1", buffer=first.name, side="right", dirty=True)
         marrow.wait(lambda: marrow.screen.display[0].endswith("[2*] first.txt + "), "focused split label")
@@ -340,9 +339,9 @@ def project_status_paths(binary, root):
         marrow.send(W + b"l")
         label(marrow, f"[pin: {tree}] nested/plain.txt")
         command(marrow, "project!")
-        label(marrow, "nested/plain.txt")
+        label(marrow, "tree/nested/plain.txt")
         command(marrow, "e", source)
-        label(marrow, str(source), dirty=True)  # Explorer wins over the file's checkout.
+        label(marrow, "src/draft.md", dirty=True)  # A visible tree cannot override the focused checkout.
         command(marrow, "project", repo)
         label(marrow, f"[pin: {repo}] src/draft.md", dirty=True)
         command(marrow, "w")
@@ -788,36 +787,40 @@ def last_access_close(binary, root):
         marrow.see("[2*]")
         marrow.see(VERTICAL)
         marrow.send(b":bdelete\r")
-        marrow.status("NORMAL", dirty=False, buffer="[No Name]")
-        assert any(VERTICAL in row for row in marrow.screen.display)
-        marrow.send(b"gt")
-        marrow.status("NORMAL", dirty=True, buffer=shared.name)
-        marrow.see("shared!")
-        assert shared.read_bytes() == b"shared"
-        marrow.send(b"u")
-        marrow.status("NORMAL", dirty=False, buffer=shared.name)
-        marrow.send(REDO + b"gtQ")  # Close a split, not its tab or the dirty shared file.
-        marrow.wait(lambda: "[2*]" in marrow.screen.display[0]
-                    and not any(VERTICAL in row for row in marrow.screen.display), "surviving tab pane")
-        marrow.send(b"iEXCLUSIVE" + ESC)
-        marrow.status("NORMAL", dirty=True, buffer="[No Name]")
-        marrow.send(W + b"q")
-        close_choice(marrow, "EXCLUSIVE")
+        close_choice(marrow, shared.name)
         marrow.send(b"\x03")
-        marrow.status("NORMAL", dirty=True, buffer="[No Name]")
-        marrow.send(b"ZZ")  # Z consumes only its suffix; ZZ does not write or quit.
-        marrow.send(b":tabclose\r")
-        close_choice(marrow, "EXCLUSIVE")
-        marrow.send(b"d")
         marrow.status("NORMAL", dirty=True, buffer=shared.name)
-        marrow.see("shared!")
-        marrow.send(b":tabnew\riFORCE" + ESC)
-        marrow.status("NORMAL", dirty=True, buffer="[No Name]")
-        marrow.send(b"ZQ")
+        marrow.send(b"gtu")
+        marrow.status("NORMAL", dirty=False, buffer=shared.name)
+        marrow.send(REDO + b"gt")
         marrow.status("NORMAL", dirty=True, buffer=shared.name)
-        marrow.send(b"Q")  # Last access now includes the dirty file.
+        marrow.send(b":bd\r")
         close_choice(marrow, shared.name)
         marrow.send(b"s")
+        marrow.status("NORMAL", dirty=False, buffer="[No Name]")
+        assert any(VERTICAL in row for row in marrow.screen.display)
+        assert shared.read_bytes() == b"shared!"
+        marrow.send(b"iEXCLUSIVE" + ESC)
+        marrow.status("NORMAL", dirty=True, buffer="[No Name]")
+        marrow.send(b"gt")
+        marrow.wait(lambda: "[1*]" in marrow.screen.display[0] and "EXCLUSIVE" in marrow.screen.display[1],
+                    "same scratch replaced the last document in the inactive tab")
+        marrow.send(b"gtQ")  # Close a split, not its tab or the dirty scratch.
+        marrow.wait(lambda: "[2*]" in marrow.screen.display[0]
+                    and not any(VERTICAL in row for row in marrow.screen.display), "surviving tab pane")
+        marrow.send(W + b"q")
+        marrow.wait(lambda: "[2" not in marrow.screen.display[0] and "EXCLUSIVE" in marrow.screen.display[0],
+                    "one surviving tab")
+        marrow.send(b":tabnew\riFORCE" + ESC)
+        marrow.see("FORCE")
+        marrow.status("NORMAL", dirty=True, buffer="[No Name]")
+        marrow.send(b"ZQ")
+        marrow.see("EXCLUSIVE")
+        marrow.send(b"Q")
+        close_choice(marrow, "EXCLUSIVE")
+        marrow.send(b"d")
+        close_choice(marrow, "FORCE")
+        marrow.send(b"d")
         marrow.finish()
     assert shared.read_bytes() == b"shared!"
 
@@ -940,6 +943,12 @@ def close_tab_save_all(binary, root):
         marrow.send(b"A!" + ESC)
         marrow.status("NORMAL", dirty=True, buffer=edit.name)
         marrow.send(b":tabclose\r")
+        marrow.status("NORMAL", dirty=False, buffer=home.name)
+        marrow.send(b"s edit.txt")
+        marrow.see("1/3")
+        marrow.send(b"\r")
+        marrow.status("NORMAL", dirty=True, buffer=edit.name)
+        marrow.send(b":close\r")
         close_choice(marrow, edit.name)
         marrow.send(b"a")
         marrow.see("Enter Save · Esc Cancel")
@@ -952,10 +961,8 @@ def close_tab_save_all(binary, root):
         marrow.send(b"a")
         marrow.see("Enter Save · Esc Cancel")
         marrow.send(scratch.name.encode() + b"\r")
-        marrow.status("NORMAL", dirty=False, buffer=home.name)
-        assert scratch.read_bytes() == b"HIDDEN SCRATCH"
-        marrow.send(b":qa\r")
         marrow.finish()
+        assert scratch.read_bytes() == b"HIDDEN SCRATCH"
 
 
 def close_progress_and_name_resize(binary, root):

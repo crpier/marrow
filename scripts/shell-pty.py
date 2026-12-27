@@ -660,8 +660,19 @@ def project_shell_tab_close(binary, root):
         assert len(shell_starts(starts)) == 1 and not gone(pid), shell_starts(starts)
         marrow.send(b"printf 'TAB-%s\\n' \"$CHECK\"\r")
         marrow.see("TAB-survived")
-        marrow.send(INSPECT + b":bdelete\r")
+        # Delete the parked document from a different tab. The job still
+        # occupies the original window, now with two.txt behind it.
+        marrow.send(INSPECT + b"gt")
+        marrow.status("NORMAL", dirty=False, buffer="two.txt")
+        marrow.send(b"[b")
         marrow.status("NORMAL", dirty=False, buffer="one.txt")
+        marrow.send(b":bd\r")
+        marrow.status("NORMAL", dirty=False, buffer="two.txt")
+        marrow.send(b"gt")
+        marrow.status("TERMINAL INPUT", dirty=False, buffer="project shell")
+        marrow.see("TAB-survived")
+        marrow.send(INSPECT + b":bdelete\r")
+        marrow.status("NORMAL", dirty=False, buffer="two.txt")
         marrow.wait(lambda: gone(pid), "last owning tab closed the project shell")
         marrow.send(b":qa\r")
         marrow.finish()
@@ -767,7 +778,7 @@ def open_terminal_buffers(binary, root):
         marrow.send(INSPECT + b":tabnew other.txt\r")
         marrow.status("NORMAL", dirty=False, buffer="other.txt")
         row = marrow.screen.display[0]
-        assert row.startswith(" other.txt ") and "[1] project shell #1 +" in row, row
+        assert row.startswith(" source.txt +  other.txt ") and "[1] project shell #1 +" in row, row
         marrow.send(b"s #1")
         marrow.see("[1*] project shell #1 · running")
         marrow.send(b"\x0fprintf BAD > leaked\r")
@@ -1005,8 +1016,7 @@ def project_shell_lifecycle(binary, root):
         marrow.status("NORMAL", dirty=False, buffer="file.txt")
         marrow.wait(lambda: gone(project_pid), "project :stop reaped its child")
 
-        # A visible Explorer supplies the scope after the pin is cleared;
-        # removing the sidebar returns automatic scope to the local file.
+        # A visible Explorer does not override the focused file after unpinning.
         (pin / "tree-marker.txt").write_text("Explorer fixture\n")
         marrow.send(b":exploreleft\r")
         marrow.see("tree-marker.txt")
@@ -1016,8 +1026,8 @@ def project_shell_lifecycle(binary, root):
         marrow.status("NORMAL", dirty=False, buffer="file.txt")
         marrow.send(b"mg")
         marrow.status("TERMINAL INPUT", dirty=False, buffer="project shell")
-        marrow.wait(lambda: len(shell_starts(starts)) == 5, "Explorer-scoped shell")
-        assert shell_starts(starts)[4][1] == pin.resolve()
+        marrow.wait(lambda: len(shell_starts(starts)) == 5, "file-scoped shell alongside Explorer")
+        assert shell_starts(starts)[4][1] == repo.resolve()
         marrow.see("MG> ")  # EOF must reach the interactive shell after it initializes.
         marrow.send(b"\x04")
         marrow.status("NORMAL", dirty=False, buffer="file.txt")
@@ -1312,14 +1322,14 @@ while True:
         marrow.send(INSPECT + b":tabnew\r")
         marrow.status("NORMAL", dirty=False, buffer="[No Name]")
         marrow.send(b":bp\r")
-        marrow.status("NORMAL", dirty=False, buffer="[No Name]")
+        marrow.status("NORMAL", dirty=False, buffer="work.txt")
         assert not any("LG-READY" in row for row in marrow.screen.display) and not gone(third)
         marrow.send(b"gT")
         marrow.status("TERMINAL INPUT", dirty=False, buffer="LazyGit")
         marrow.send(INSPECT + b":bd\r")
         marrow.status("NORMAL", dirty=False, buffer="work.txt")
         marrow.wait(lambda: gone(third), "closing the last membership stopped LazyGit")
-        marrow.send(b":bn\r")
+        marrow.send(b"2]b")  # Cross the scratch from the other tab to reach the job.
         marrow.status("NORMAL", dirty=False, buffer="LazyGit · exited")
         marrow.see("LG-RETAINED")
         marrow.send(b":stop\r")

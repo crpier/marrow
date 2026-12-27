@@ -189,7 +189,7 @@ pub fn Workspace.tab_window(w: Workspace, id: TabId) -> Option<Window> {
 
 /// Listed items are in first-open order; a Markdown pair uses the source slot.
 /// Returns an empty list for a stale tab ID.
-pub fn Workspace.open_items(w: Workspace, id: TabId) -> Vec<marrow.buffers.Id> {
+pub fn Workspace.visited_items(w: Workspace, id: TabId) -> Vec<marrow.buffers.Id> {
     let ids: Vec<marrow.buffers.Id> = []
     if w.tab_index(id) is .Some(i) { for entry in w.tabs[i].listed_visits() { ids.push(entry.item) } }
     ids
@@ -440,9 +440,31 @@ pub fn Workspace.alternate(mut w: Workspace) -> Result<(), Error> {
     .Ok(())
 }
 
+// Merge the tab's own tools with the instance's documents. The store's
+// monotonic IDs give one stable order even when tabs visit files in opposite
+// orders. Landing still consults this window's alternate and local positions.
+priv fn Workspace.listed_visits(w: Workspace, index: u64) -> Vec<Visit> {
+    let visits: Vec<Visit> = []
+    let seen = Set.new<u64>()
+    for i in 0..w.tabs.len() {
+        let t = w.tabs[i]
+        for v in t.listed_visits() {
+            if (i == index || v.item.document()) && seen.insert(v.item.number()) {
+                visits.push(if i == index { v } else { t.known_visit(v) })
+            }
+        }
+    }
+    visits.sort_by(|a, b| a.item.number().cmp(b.item.number()))
+    move visits
+}
+
+pub fn Workspace.open_items(w: Workspace, tab: TabId) -> Vec<marrow.buffers.Id> {
+    let .Some(index) = w.tab_index(tab) else { return [] }
+    [v.item for v in w.listed_visits(index)]
+}
+
 pub fn Workspace.cycle_visits(w: Workspace) -> Vec<Visit> {
-    let t = w.tabs[w.active_index]
-    [visit for visit in t.listed_visits() if !t.owns_review(visit.item)]
+    [v for v in w.listed_visits(w.active_index) if w.reusable(v.item)]
 }
 
 pub fn Workspace.cycle_item(mut w: Workspace, backward: bool, count: u64) {
@@ -579,61 +601,92 @@ pub fn Workspace.cycle_tab(mut w: Workspace, backward: bool, number: Option<u64>
     .Ok(())
 }
 
-/// Last-access candidates for close review, focused first (including hidden items).
-pub fn Workspace.exclusive_items(w: Workspace) -> Vec<marrow.buffers.Id> {
-    let ids: Vec<marrow.buffers.Id> = []
-    let first = w.active().current.item
-    if !w.open_elsewhere(first) { ids.push(first) }
-    for entry in w.tabs[w.active_index].items {
-        if entry.item != first && !w.open_elsewhere(entry.item) { ids.push(entry.item) }
-    }
-    ids
+/// Only tools can lose their last owner when a tab closes.
+pub fn Workspace.exclusive_tools(w: Workspace) -> Vec<marrow.buffers.Id> {
+    [v.item for v in w.tabs[w.active_index].items if !v.item.document() && !w.open_elsewhere(v.item)]
 }
 
-/// Commit an approved close. The caller may release the returned buffers in
-/// its Store; shared members are not returned. Focus the successor, else predecessor.
+/// Focus the successor, else predecessor. Retain the last visit to each
+/// document for the item row, cycling, cursor remapping and session restore.
+/// Inherited visits must not outrank the successor's own recent visits.
 pub fn Workspace.close_tab(mut w: Workspace) -> Result<Vec<marrow.buffers.Id>, Error> {
     if w.tabs.len() == 1 { return .Err(.LastTab) }
-    let released = w.exclusive_items()
-    let _ = w.tabs.try_remove(w.active_index)
+    let released = w.exclusive_tools()
+    let .Some(closed) = move w.tabs.try_remove(w.active_index) else { return .Err(.NoSuchTab) }
     w.active_index = std.num.min(w.active_index, w.tabs.len() - 1)
+    let inherited: Vec<marrow.buffers.Id> = []
+    for visit in closed.items {
+        let id = visit.item
+        if !id.document() || w.has_item(id) || w.open_elsewhere(id) { continue }
+        w.tabs[w.active_index].items.push(closed.known_visit(visit))
+        inherited.push(id)
+    }
+    if !inherited.is_empty() {
+        for pair in closed.markdown {
+            if w.has_item(pair.source) && w.has_item(pair.reader) && w.tabs[w.active_index].markdown_pair(pair.source).is_none() {
+                w.tabs[w.active_index].markdown.push(pair)
+            }
+        }
+        for id in w.tabs[w.active_index].recent { inherited.push(id) }
+        w.tabs[w.active_index].recent = move inherited
+    }
     .Ok(move released)
 }
 
-/// Commit the removal of one tab membership. Every window showing it first
-/// tries its own alternate, then the tab's most recently used remaining item.
-/// For the last item supply a fresh scratch Visit; None refuses without mutation.
-/// True means the Store may release the buffer (it is not open in another tab).
-pub fn Workspace.close_item(mut w: Workspace, id: marrow.buffers.Id, fallback: Option<Visit>) -> Result<bool, Error> {
-    let at = w.active_index
-    let .Some(slot) = w.tabs[at].item_index(id) else { return .Err(.NotOpen) }
-    let recent_index = w.tabs[at].recent.len()
-    let next: Option<Visit> = .None
-    for i in 0..w.tabs[at].recent.len() {
-        let candidate = w.tabs[at].recent[i]
-        if candidate == id { recent_index = i }
-        else if !w.tabs[at].owns_review(candidate) && w.tabs[at].item_index(candidate) is .Some(i) {
-            next = .Some(w.tabs[at].items[i])
+priv fn Tab.replacement(t: Tab, id: marrow.buffers.Id) -> Option<Visit> {
+    let i = t.recent.len()
+    while i > 0 {
+        i -= 1
+        let candidate = t.recent[i]
+        if candidate != id && !t.owns_review(candidate) && t.item_index(candidate) is .Some(slot) {
+            return .Some(t.known_visit(t.items[slot]))
         }
     }
-    let .Some(remembered) = (if next is .Some(_) { next } else { fallback }) else { return .Err(.NeedReplacement) }
-    if remembered.item == id { return .Err(.NeedReplacement) }
-    let replacement = w.tabs[at].known_visit(remembered)
-    if next is .None { w.tabs[at].touch(replacement) }
-    let _ = w.tabs[at].items.try_remove(slot)
-    let _ = w.tabs[at].recent.try_remove(recent_index)
-    for window in mut w.tabs[at].windows {
+    .None
+}
+
+priv fn Tab.remove_item(mut t: Tab, id: marrow.buffers.Id, replacement: Visit) {
+    if t.item_index(replacement.item).is_none() { t.touch(replacement) }
+    if t.item_index(id) is .Some(i) { let _ = t.items.try_remove(i) }
+    for i in 0..t.recent.len() { if t.recent[i] == id { let _ = t.recent.try_remove(i); break } }
+    for window in mut t.windows {
         if window.before_review is .Some(visit) && visit.item == id { window.before_review = .None }
         if window.current.item == id {
-            window.current = window.alternate ?? replacement
+            window.current = if window.before_review is .Some(prior) { prior }
+                else if window.alternate is .Some(previous) && previous.item != id { previous }
+                else { replacement }
+            window.before_review = .None
             window.alternate = .None
         } else if window.alternate is .Some(visit) && visit.item == id {
             window.alternate = .None
         }
     }
-    let active = w.active().current
-    w.tabs[at].touch(active)
-    w.tabs[at].forget_markdown(id)
+    let active = t.active_window().current
+    t.touch(active)
+    t.forget_markdown(id)
+}
+
+/// Remove documents everywhere, tools only in their owning tab. Preflight
+/// every affected tab before changing any window. A single fresh scratch is
+/// sufficient when the last document occupies several layouts.
+pub fn Workspace.close_item(mut w: Workspace, id: marrow.buffers.Id, fallback: Option<Visit>) -> Result<bool, Error> {
+    if !w.has_item(id) { return .Err(.NotOpen) }
+    let other = fallback
+    for tab in w.tabs {
+        for v in tab.items {
+            if v.item != id && v.item.document() { other = .Some(v); break }
+        }
+        if other.is_some() { break }
+    }
+    let replacements: Vec<(u64, Visit)> = []
+    for i in 0..w.tabs.len() {
+        let tab = w.tabs[i]
+        if (!id.document() && i != w.active_index) || tab.item_index(id).is_none() { continue }
+        let next = tab.replacement(id) ?? other ?? { return .Err(.NeedReplacement) }
+        if next.item == id { return .Err(.NeedReplacement) }
+        replacements.push((i, next))
+    }
+    for (i, next) in replacements { w.tabs[i].remove_item(id, next) }
     .Ok(!w.open_elsewhere(id))
 }
 

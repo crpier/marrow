@@ -177,7 +177,7 @@ test "close review never releases a newer staged discard or a newly dirty hidden
     }
 }
 
-test "close review refuses a stale tab target and preserves its staged buffer" {
+test "close review refuses a stale shared document target and preserves its staged buffer" {
     provide { std.sys.SystemFs, std.sys.Env.Empty, pty.PtySys, std.os.Libc } {
         let s = close_test_scratch()?
         let dirty = s.active.id
@@ -185,9 +185,10 @@ test "close review refuses a stale tab target and preserves its staged buffer" {
         let t = close_test_terminal()?
         defer marrow.terminals.Terminals.shutdown(move t.jobs)
         s.window_command(.NewTab(""), CLOSE_TEST_FRAME, 4)
+        s.select(dirty)
         s.window_command(.CycleTab { backward: true, number: .None }, CLOSE_TEST_FRAME, 5)
         assert s.workspace.active_tab() == tab
-        s.window_command(.CloseTab, CLOSE_TEST_FRAME, 6)
+        s.window_command(.CloseItem(false), CLOSE_TEST_FRAME, 6)
         assert s.close_idle(mut t, 7)
         close_test_paint(mut s)
         close_test_key(mut s, t, 'd')
@@ -210,5 +211,52 @@ test "close review labels only a scalar-aligned prefix of a scratch and preserve
         s.request_close(.Session, false, 20)
         assert s.close_ui.review.is_none() && !s.quit && s.feedback.notice.starts_with("Waiting for Pi Roam receipt")
         assert s.buffers.get(s.active.id) is .Some(draft) && draft.dirty()
+    }
+}
+
+test "closing the only view of ten dirty documents retains every edit until instance quit" {
+    provide { std.sys.Host } {
+        let buffers = marrow.buffers.Store.new()
+        let home = buffers.open("")?
+        let s = Session.new(move buffers, home)
+        s.window_command(.NewTab(""), CLOSE_TEST_FRAME, 1)
+        for i in 0..10 {
+            if i != 0 { s.window_command(.Open { path: "", split: .None }, CLOSE_TEST_FRAME, 2) }
+            close_test_edit(mut s, "edit $i")
+        }
+        s.window_command(.Close, CLOSE_TEST_FRAME, 3)
+        assert s.workspace.tab_count() == 1 && s.active.id == home && s.close_ui.review.is_none()
+        for i in 0..10 {
+            s.window_command(.CycleItem { backward: false, count: 1 }, CLOSE_TEST_FRAME, 4)
+            assert s.buffers.get(s.active.id) is .Some(b) && b.dirty() && b.editor().text() == "edit $i"
+        }
+        s.window_command(.CycleItem { backward: false, count: 1 }, CLOSE_TEST_FRAME, 5)
+        assert s.active.id == home
+        s.window_command(.Close, CLOSE_TEST_FRAME, 6)
+        assert !s.quit && s.close_ui.review is .Some(r) && r.scope == .Session && r.rows.len() == 10
+    }
+}
+
+test "quit review can reveal a hidden document even when only the Pi layout remains" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let s = close_test_scratch()?
+        let dirty = s.active.id
+        let editor = s.workspace.active_tab()
+        let reader = s.buffers.insert_pi_transcript()
+        let prompt = s.buffers.insert_pi_prompt()
+        let .Ok(tab) = s.workspace.new_tab(marrow.windows.Visit { item: reader }) else { assert false; return }
+        s.pi.tab = .Some(PiTab { tab, reader, reader_pane: s.workspace.active().id, prompt, return_tab: editor })
+        assert s.workspace.focus_tab(editor)
+        s.window_command(.CloseTab, CLOSE_TEST_FRAME, 4)
+        assert s.pi_tab() && s.active.id == reader && s.workspace.tab_count() == 1
+        let t = close_test_terminal()?
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        s.request_close(.Session, false, 5)
+        assert s.close_idle(mut t, 6)
+        close_test_paint(mut s)
+        close_test_key(mut s, t, terminal.KEY_ENTER)
+        assert s.close_idle(mut t, 7)
+        assert s.active.id == dirty && s.workspace.tab_count() == 2 && !s.pi_tab()
+        assert s.workspace.tab_window(tab) is .Some(w) && w.current.item == reader
     }
 }

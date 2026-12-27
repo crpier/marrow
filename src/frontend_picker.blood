@@ -38,8 +38,14 @@ pub struct PickerUi {
 
 pub fn PickerUi.active(p: PickerUi) -> bool { p.launch.is_some() || p.control.active() || p.named.is_some() }
 
+pub fn Session.project_source(s: Session) -> view str from { s } {
+    if s.markdown.by_reader(s.active.id) is .Some(i) { return s.markdown.readers[i].path }
+    if s.buffers.get(s.active.id) is .Some(buffer) { return buffer.path() }
+    ""
+}
+
 pub fn Session.project_facts(s: Session, launch: str) -> marrow.project.Facts {
-    let source = if s.buffers.get(s.active.id) is .Some(buffer) { buffer.path().to_owned() } else { "" }
+    let source = s.project_source().to_owned()
     let explorer = if s.project_explorer() is .Some(i) { s.explorer.trees[i].root.path().to_owned() } else { "" }
     marrow.project.Facts { launch: launch.clone(), source: move source, explorer: move explorer, pin: s.picker.pin.clone() }
 }
@@ -64,6 +70,8 @@ pub fn Session.project_command(mut s: Session, clear: bool, path: str, launch: s
             move resolved
         } catch { e => { s.recall_notice("Project directory: ${e.kind.message()}", now); return } }
     }
+    // Gutter rows depend on the project used for named marks.
+    if clear || !path.is_empty() { for entry in mut s.navigation.loaded { entry.gutter = .None } }
     if s.picker.pin.is_empty() { s.recall_notice("Project scope follows the focused document", now) }
     else { s.report_notice("Project pinned: ${s.picker.pin}", "Project pinned", now) }
 }
@@ -300,7 +308,7 @@ priv fn Session.open_buffer_rows(s: Session, terminals: ProjectShells) -> Vec<ma
         prefix = if parent.is_empty() || parent.ends_with("/") { move parent } else { "$parent/" }
     }
     let memberships: Vec<Vec<marrow.buffers.Id>> = []
-    if tabs.len() > 1 { for tab in tabs { memberships.push(s.workspace.open_items(tab)) } }
+    if tabs.len() > 1 { for tab in tabs { memberships.push(s.workspace.visited_items(tab)) } }
     for row in mut rows {
         let .Buffer(id) = row.target else { continue }
         if !prefix.is_empty() && s.buffers.get(id) is .Some(buffer) && buffer.path().starts_with(prefix) {

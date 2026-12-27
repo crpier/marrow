@@ -397,6 +397,49 @@ def make_checkout(path, name, text, *, git_dir=None):
     return path
 
 
+def focus_scopes(binary, root):
+    shared = make_checkout(root.parent / "shared", "pipeline.txt", "SHARED CONFIG\n")
+    launch = root.parent / "launch"
+    launch.mkdir()
+    with Pty(binary, launch, root / "origin.txt", columns=145, rows=32) as marrow:
+        def files(path, preview):
+            marrow.send(b"sf" + bracket(path))
+            marrow.see("Git Files")
+            marrow.see(preview)
+            marrow.send(CANCEL)
+
+        status(marrow, "NORMAL", "origin.txt")
+        marrow.send(b":exploreleft\r")
+        status(marrow, "NORMAL", "Explorer")
+        marrow.send(b"\x17l:vsplit ../shared/pipeline.txt\r")
+        status(marrow, "NORMAL", "pipeline.txt")
+        (shared / "shared-only.txt").write_text("ONLY IN PIPELINE REPO\n")
+        files("shared-only", "ONLY IN PIPELINE REPO")
+        status(marrow, "NORMAL", "pipeline.txt")
+        marrow.send(b"\x17h")
+        status(marrow, "NORMAL", "origin.txt")
+        files("alpha.txt", "ALPHA PREVIEW")
+        status(marrow, "NORMAL", "origin.txt")
+        marrow.send(b":tabnew ../shared/pipeline.txt\r")
+        marrow.see("[2*]")
+        files("shared-only", "ONLY IN PIPELINE REPO")
+        status(marrow, "NORMAL", "pipeline.txt")
+        marrow.send(b":project ../repo\r")
+        marrow.see("Project pinned:")
+        files("alpha.txt", "ALPHA PREVIEW")
+        status(marrow, "NORMAL", "pipeline.txt")
+        marrow.send(b":project!\r")
+        marrow.see("Project scope follows")
+        files("shared-only", "ONLY IN PIPELINE REPO")
+        status(marrow, "NORMAL", "pipeline.txt")
+        marrow.send(b"[b")  # Other documents cycle across tabs; the Explorer doesn't.
+        status(marrow, "NORMAL", "origin.txt")
+        assert "[2*]" in marrow.screen.display[0]
+        marrow.send(b"\x1e")
+        status(marrow, "NORMAL", "pipeline.txt")
+        quit(marrow)
+
+
 def project_defaults(binary, root):
     home = Path(os.environ["HOME"])
     for path in ("Projects/default-alpha", ".config/nvim", ".dotfiles", "vault"):
@@ -1304,7 +1347,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="marrow-picker-pty-") as temp:
         parent = Path(temp).resolve()
         for case in (git_and_modal, marks_and_split, invalid_name_atomic, grep_and_tabs,
-                     bookmark_projects, bookmark_picker, project_defaults, project_override, project_cancel,
+                     bookmark_projects, bookmark_picker, focus_scopes, project_defaults, project_override, project_cancel,
                      todo_motion, todo_picker, todo_cancel,
                      live_grep_marks, fallback_and_root, contextual_keymaps, structural_keymaps, contextual_keymaps_picker,
                      discovered_after_resize, scope_rejected, scope_timeout, discovery_timeout,

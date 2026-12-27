@@ -2465,6 +2465,10 @@ def review_inbox(binary, parent):
             marrow.see(INBOX_LATER)
             marrow.send(b"q")
             marrow.status("NORMAL", dirty=True, buffer=source.name)
+            command(marrow, "bd")  # Last public command for the replay check below.
+            marrow.see("Close buffer: unsaved changes")
+            marrow.send(b"\x03")
+            marrow.status("NORMAL", dirty=True, buffer=source.name)
             command(marrow, "pireply " + INBOX_REPLY)
             request = {"type": "reviewReply", "id": 1, "comment": INBOX_ID, "body": INBOX_REPLY}
             assert actions(marrow, root, 3)[-1] == request
@@ -2476,7 +2480,7 @@ def review_inbox(binary, parent):
             receipt(root, 1)
             marrow.see("Review draft saved on Roam")
             marrow.send(b"@:")  # Replays the last public close, never the private Roam reply.
-            marrow.see("Close tab: unsaved changes")
+            marrow.see("Close buffer: unsaved changes")
             marrow.see("s Save · d Discard")
             assert actions(marrow, root, 3)[-1] == request
             marrow.send(b"\x03")

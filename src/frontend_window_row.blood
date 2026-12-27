@@ -1,6 +1,7 @@
 namespace marrow.frontend
 
 priv struct ItemLabel {
+    priv item: Option<marrow.buffers.Id> = .None,
     priv name: str,
     priv dirty: bool = false,
     priv readonly: bool = false,
@@ -62,7 +63,7 @@ priv fn Session.item_label(s: Session, items: [marrow.buffers.Id], index: u64) -
         let suffix: view str = path[start..]
         if reader { "$suffix [Rendered]" } else { suffix.to_owned() }
     }
-    ItemLabel { name: row_label(name), dirty: buffer.dirty(), readonly }
+    ItemLabel { item: .Some(id), name: row_label(name), dirty: buffer.dirty(), readonly }
 }
 
 priv fn Session.duplicate_suffix(s: Session, items: [marrow.buffers.Id], id: marrow.buffers.Id, suffix: str, reader: bool) -> bool {
@@ -79,12 +80,12 @@ priv fn Session.duplicate_suffix(s: Session, items: [marrow.buffers.Id], id: mar
 
 pub fn Session.row_items(s: Session, t: TerminalUi, tab: marrow.windows.TabId) -> (Vec<ItemLabel>, u64) {
     let items = s.workspace.open_items(tab)
+    if s.hidden_placeholder(t.projects) is .Some(id) { items.retain(|item| item != id) }
     let .Some(window) = s.workspace.tab_window(tab) else { return ([], 0) }
     let focused = t.projects.view_for(window.id, window.current.item)
     let labels: Vec<ItemLabel> = []
     let current = 0u64
     for i in 0..items.len() {
-        if s.covered_placeholder(t.projects, tab, items[i]) { continue }
         if items[i] == window.current.item { current = labels.len() }
         labels.push(s.item_label(items.view_of(), i))
     }
@@ -106,7 +107,7 @@ priv fn TabLabel.new(item: ItemLabel, number: str, dirty: bool) -> TabLabel {
 }
 
 priv fn Session.row_tabs(s: Session, t: TerminalUi, tabs: [marrow.windows.TabId], active: marrow.windows.TabId,
-    active_label: ItemLabel) -> (Vec<TabLabel>, u64)
+    items: [ItemLabel], focused: u64) -> (Vec<TabLabel>, u64)
 {
     let labels: Vec<TabLabel> = []
     let selected = 0u64
@@ -122,18 +123,20 @@ priv fn Session.row_tabs(s: Session, t: TerminalUi, tabs: [marrow.windows.TabId]
         } else { false }
         if current {
             selected = labels.len()
-            labels.push(TabLabel.new(active_label, number, dirty))
+            labels.push(TabLabel.new(items[focused], number, dirty))
         } else {
             let .Some(window) = s.workspace.tab_window(tab) else { continue }
             let id = window.current.item
-            let label = if t.projects.view_for(window.id, id) is .Some(v) && t.jobs.kind(v.job) is .Some(kind) {
-                ItemLabel { name: v.job.label(kind) }
+            if t.projects.view_for(window.id, id) is .Some(v) && t.jobs.kind(v.job) is .Some(kind) {
+                labels.push(TabLabel.new(ItemLabel { name: v.job.label(kind) }, number, dirty))
             } else {
-                let items = s.workspace.open_items(tab)
-                let index = for j in 0..items.len() { if items[j] == id { break j } } else { items.len() }
-                if index < items.len() { s.item_label(items.view_of(), index) } else { ItemLabel { name: "[Closed]" } }
+                // Reuse document labels and numbering. Only tab-local tools
+                // need a label that isn't already on the shared item row.
+                let label = for item in items {
+                    if item.item == .Some(id) { break TabLabel.new(item, number, dirty) }
+                } else { TabLabel.new(s.item_label([id], 0), number, dirty) }
+                labels.push(move label)
             }
-            labels.push(TabLabel.new(label, number, dirty))
         }
     }
     (move labels, selected)
@@ -199,7 +202,7 @@ pub fn Session.paint_open_items(s: Session, t: TerminalUi, mut grid: terminal.Gr
     let room = body.width
     let tabs = s.workspace.tab_ids()
     if tabs.len() > 1 {
-        let (names, active) = s.row_tabs(t, tabs.view_of(), tab, labels[current])
+        let (names, active) = s.row_tabs(t, tabs.view_of(), tab, labels.view_of(), current)
         let full_width = 0u64
         for label in names { full_width += ui.tokens.str_width_with(label.full, method) }
         let full = full_width <= room / 2

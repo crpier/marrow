@@ -2,7 +2,12 @@ namespace marrow.buffers;
 
 /// Stable for the lifetime of a Store; closing a buffer never reuses its ID.
 @derive(Copy, Eq)
-pub struct Id { priv serial: u64 }
+pub struct Id { priv serial: u64, priv document: bool = true }
+
+/// The workspace needs this invariant even without access to the Store.
+/// File, scratch and web documents (including their Markdown views) outlive
+/// tabs. Generated tools and private Pi items keep their own lifetimes.
+pub fn Id.document(id: Id) -> bool { id.document }
 
 @derive(Copy)
 priv enum SnapshotKind { Git, Markdown, Web, Pi, PiQueue, PiInfo, Explorer }
@@ -313,7 +318,7 @@ pub fn Store.open_snapshot(mut s: Store, move label: str, move edit: marrow.edit
 priv fn Store.insert_snapshot(mut s: Store, move file: marrow.files.File, move label: str,
     move edit: marrow.editing.Editor, kind: SnapshotKind) -> Id
 {
-    let id = Id { serial: s.next }
+    let id = Id { serial: s.next, document: kind is .Web | .Markdown }
     s.next += 1
     s.entries.push(Buffer { id, file: move file, edit: move edit, snapshot_label: move label, snapshot_kind: .Some(kind) })
     id
@@ -356,7 +361,7 @@ pub fn Store.insert_pi_queue(mut s: Store) -> Id {
 }
 
 pub fn Store.insert_pi_prompt(mut s: Store) -> Id {
-    let id = Id { serial: s.next }
+    let id = Id { serial: s.next, document: false }
     s.next += 1
     s.entries.push(Buffer { id, file: marrow.files.unnamed(), edit: marrow.editing.Editor.draft("", [], marrow.roam.MAX_DRAFT_BYTES),
         snapshot_label: "Pi prompt", pi_prompt: true })

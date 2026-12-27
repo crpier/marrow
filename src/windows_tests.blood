@@ -142,7 +142,7 @@ test "windows cycles include displayed and hidden items and alternate is local" 
     }
 }
 
-test "windows removing shared membership rebinds every pane to its own alternate" {
+test "windows removing a document rebinds every pane including inactive tabs" {
     provide { std.sys.Host } {
         let store = marrow.buffers.Store.new()
         let a = store.open("")?
@@ -156,19 +156,22 @@ test "windows removing shared membership rebinds every pane to its own alternate
         assert w.focus(left)
         w.select(visit(shared, 8))
         let other_tab = tab_ok(w.new_tab(visit(shared, 3)))?
-        assert w.open_items(other_tab) == [shared]
+        assert w.open_items(other_tab) == [a, b, shared]
         assert w.focus_tab(first_tab)
-        assert w.close_item(shared, .None) is .Ok(false)
+        assert w.close_item(shared, .None) is .Ok(true)
         assert w.active().id == left && w.active().current.item == a && cursor(w, left) == 2
         assert w.window(right) is .Some(next) && next.current.item == b && next.current.position.cursor == 4
         assert w.active().alternate is .None
         assert w.open_items(first_tab) == [a, b]
-        assert w.focus_tab(other_tab) && w.active().current.item == shared
-        assert w.close_item(shared, .None) is .Err(.NeedReplacement)
-        assert w.active().current.item == shared && w.open_items(other_tab) == [shared]
+        assert w.focus_tab(other_tab) && w.active().current.item == a
+        assert w.close_item(a, .None) is .Ok(true) && w.active().current.item == b
+        assert w.close_item(b, .None) is .Err(.NeedReplacement)
+        assert w.active().current.item == b && w.open_items(other_tab) == [b]
         let scratch = store.open("")?
-        assert w.close_item(shared, .Some(visit(scratch, 0))) is .Ok(true)
+        assert w.close_item(b, .Some(visit(scratch, 0))) is .Ok(true)
         assert w.active().current.item == scratch && w.open_items(other_tab) == [scratch]
+        assert w.focus_tab(first_tab) && w.active().current.item == scratch
+        assert w.window(right) is .Some(next) && next.current.item == scratch && next.alternate.is_none()
     }
 }
 
@@ -197,7 +200,7 @@ test "windows close and only retain hidden dirty items and use sibling focus" {
     }
 }
 
-test "windows tab traversal and close preserve layout and expose only exclusive items" {
+test "windows tab traversal and close preserve layouts and hidden documents" {
     provide { std.sys.Host } {
         let store = marrow.buffers.Store.new()
         let shared = store.open("")?
@@ -216,22 +219,25 @@ test "windows tab traversal and close preserve layout and expose only exclusive 
         let third_tab = tab_ok(w.new_tab(visit(shared, 7)))?
         let third = w.active().id
         assert w.tab_ids() == [first_tab, second_tab, third_tab]
-        assert w.open_items(first_tab) == [shared] && w.open_items(third_tab) == [shared]
+        assert w.open_items(first_tab) == [shared, hidden, shown] && w.open_items(third_tab) == w.open_items(first_tab)
         assert w.cycle_tab(false, .Some(4)) is .Err(.NoSuchTab) && w.active().id == third
         assert w.cycle_tab(false, .Some(1)) is .Ok(_) && w.active().id == first
         assert w.cycle_tab(true, .Some(2)) is .Ok(_) && w.active_tab() == second_tab
         assert w.active().id == right && placement(w.geometry(BODY), right) == old
-        assert w.exclusive_items() == [shown, hidden]
+        assert w.exclusive_tools().is_empty()
         assert w.apply(.CloseTab, BODY, CELL) is .Ok(.CloseTab(false))
         assert w.tab_count() == 3 && w.active().id == right // review has not committed
-        assert w.close_tab() is .Ok(ids) && ids == [shown, hidden]
+        assert w.close_tab() is .Ok(ids) && ids.is_empty()
         assert w.active().id == third && w.window(second) is .None && w.window(right) is .None
         assert w.tab_window(second_tab) is .None && !w.focus_tab(second_tab)
         assert w.apply(.Close, BODY, CELL) is .Ok(.CloseTab(false))
         assert w.close_tab() is .Ok(ids) && ids.is_empty()
-        assert w.active().id == first && !w.show_item_row()
+        assert w.active().id == first && w.show_item_row()
         assert w.close_tab() is .Err(.LastTab)
-        assert w.open_items(first_tab) == [shared]
+        assert w.open_items(first_tab) == [shared, hidden, shown]
+        w.cycle_item(true, 1)
+        assert w.active().current.item == shown && w.active().current.position.cursor == 4
+        assert w.apply(.Close, BODY, CELL) is .Ok(.Quit(false))
     }
 }
 
@@ -456,4 +462,24 @@ test "windows command parsing and counted Ctrl-w suffix dispatch" {
     assert keys.feed(122) is .Rejected(.UnknownWindowKey) && !keys.pending()
     assert window_key(124, .None, .None) is .Ok(.Size { axis: .Columns, cells: 65535 })
     assert window_key(60, .Some(3), .None) is .Ok(.Resize { axis: .Columns, delta: -3 })
+}
+
+test "document cycle excludes tools from other tabs and only releases tools on tab close" {
+    provide { std.sys.Host } {
+        let store = marrow.buffers.Store.new()
+        let a = store.open("")?
+        let tool = store.insert_explorer("Explorer", marrow.editing.Editor.new("tree"))
+        let b = store.open("")?
+        let w = Workspace.new(visit(a, 2))
+        let first = w.active_tab()
+        w.select(visit(tool, 0))
+        let second = tab_ok(w.new_tab(visit(b, 3)))?
+        assert w.open_items(first) == [a, tool, b] && w.open_items(second) == [a, b]
+        w.cycle_item(true, 1)
+        assert w.active_tab() == second && w.active().current.item == a
+        assert w.alternate() is .Ok(_) && w.active().current.item == b
+        assert w.focus_tab(first) && w.active().current.item == tool
+        assert w.close_tab() is .Ok(ids) && ids == [tool]
+        assert w.active_tab() == second && w.open_items(second) == [a, b]
+    }
 }

@@ -72,7 +72,7 @@ pub fn Session.select(mut s: Session, id: marrow.buffers.Id) {
     s.select_visit(visit)
     // Only retire the initial empty placeholder, not a deliberately opened
     // scratch or a startup buffer that occupies a different window.
-    if s.startup == .Some(old) && !s.workspace.is_displayed(old)
+    if s.startup == .Some(old) && s.workspace.displaying(old).is_none()
         && s.buffers.get(old) is .Some(buffer) && buffer.path().is_empty()
         && buffer.editor().source().len() == 0 && !buffer.dirty()
         && s.workspace.close_item(old, .None) is .Ok(true) {
@@ -120,19 +120,21 @@ pub fn Session.release_buffer(mut s: Session, id: marrow.buffers.Id, discard: bo
 }
 
 pub fn Session.commit_buffer_close(mut s: Session, id: marrow.buffers.Id, discard: bool, now: u64) needs { std.sys.Fs } {
-    let items = s.workspace.open_items(s.workspace.active_tab())
-    let reusable = for item in items { if item != id && s.workspace.reusable(item) { break true } } else { false }
-    let fallback: Option<marrow.windows.Visit> = if !reusable {
-        let .Some(scratch) = s.load_document("", now) else { return }
-        .Some(marrow.windows.Visit { item: scratch })
-    } else { .None }
-    match s.workspace.close_item(id, fallback) {
+    let result = match s.workspace.close_item(id, .None) {
+        .Err(.NeedReplacement) => {
+            let .Some(scratch) = s.load_document("", now) else { return }
+            let retry = s.workspace.close_item(id, .Some(marrow.windows.Visit { item: scratch }))
+            if retry is .Err(_) { s.release_buffer(scratch, false) }
+            retry
+        },
+        result => result,
+    }
+    match result {
         .Ok(release) => {
             s.activate_document()
             if release { s.release_buffer(id, discard) }
         },
         .Err(reason) => {
-            if fallback is .Some(visit) { s.release_buffer(visit.item, false) }
             s.notify(reason.message(), now)
         },
     }

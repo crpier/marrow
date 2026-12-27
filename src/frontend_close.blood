@@ -53,8 +53,8 @@ pub fn CloseUi.naming(ui: CloseUi) -> bool {
 
 priv fn Session.close_candidates(s: Session, scope: CloseScope) -> Vec<marrow.buffers.Id> {
     match scope {
-        .Buffer(id) => if s.workspace.open_elsewhere(id) { [] } else { [id] },
-        .Tab => s.workspace.exclusive_items(),
+        .Buffer(id) => if !id.document() && s.workspace.open_elsewhere(id) { [] } else { [id] },
+        .Tab => s.workspace.exclusive_tools(),
         .Session => s.buffers.dirty_ids(),
     }
 }
@@ -201,7 +201,7 @@ priv fn CloseReview.resolve(mut r: CloseReview, discard: bool, revision: u64) {
     r.phase = if r.rows.is_empty() { .Finish } else if r.save_all { .SaveRemaining } else { .Paint }
 }
 
-priv fn Session.visit_close_row(mut s: Session, mut t: TerminalUi, id: marrow.buffers.Id) {
+priv fn Session.visit_close_row(mut s: Session, mut t: TerminalUi, id: marrow.buffers.Id, now: u64) {
     t.show_document()
     if s.workspace.quickfix().focused { s.leave_quickfix(false) }
     if !s.focus_existing_window(id, t.projects) {
@@ -210,7 +210,15 @@ priv fn Session.visit_close_row(mut s: Session, mut t: TerminalUi, id: marrow.bu
             let _ = s.workspace.focus_tab(tab)
             s.activate_document()
         }
-        if !s.pi_tab() { s.select(id) }
+        if s.pi_tab() && id.document() {
+            // Pi may be the only tab left when the last editor view closes.
+            // Reveal the hidden document without replacing a private pane.
+            s.prepare_workspace()
+            match s.workspace.new_tab(s.resumed_visit(id)) {
+                .Ok(_) => s.activate_document(),
+                .Err(reason) => s.notify(reason.message(), now),
+            }
+        } else if !s.pi_tab() { s.select(id) }
     }
     // The chosen dirty document can be parked under a different project
     // shell view. Reveal that exact window without stopping its job.
@@ -258,7 +266,7 @@ pub fn Session.close_idle(mut s: Session, mut t: TerminalUi, now: u64) -> bool n
                 return true
             }
             if r.phase is .Approved(.Visit) {
-                s.visit_close_row(mut t, id)
+                s.visit_close_row(mut t, id, now)
                 return true
             }
             if r.phase is .Approved(.Discard) { r.resolve(true, row.revision) }
@@ -266,7 +274,7 @@ pub fn Session.close_idle(mut s: Session, mut t: TerminalUi, now: u64) -> bool n
                 if r.phase is .Approved(.SaveAll) { r.save_all = true }
                 let path = if r.phase is .Named(path) { path.clone() } else { "" }
                 if s.explorer.index(id).is_some() {
-                    s.visit_close_row(mut t, id)
+                    s.visit_close_row(mut t, id, now)
                     if s.active.id == id {
                         s.review_explorer(t, now)
                         s.notify("Review the Explorer plan explicitly, then retry ${r.scope.command()}", now)
@@ -281,13 +289,13 @@ pub fn Session.close_idle(mut s: Session, mut t: TerminalUi, now: u64) -> bool n
                 }
                 let result = try { s.buffers.save(id, path)? } catch {
                     e => {
-                        s.visit_close_row(mut t, id)
+                        s.visit_close_row(mut t, id, now)
                         s.report_notice("Save failed: ${e.message()}", "Save failed during close review", now)
                         return true
                     },
                 }
                 if !(result is .Saved(_) && s.buffers.get(id) is .Some(b) && b.revision() == row.revision && !b.dirty()) {
-                    s.visit_close_row(mut t, id)
+                    s.visit_close_row(mut t, id, now)
                     s.notify("Save did not resolve this buffer; retry ${r.scope.command()}", now)
                     return true
                 }
