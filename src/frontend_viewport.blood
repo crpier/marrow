@@ -80,6 +80,7 @@ pub fn Session.position_viewport(mut s: Session, t: TerminalUi, place: marrow.vi
     let .Some(area) = s.document_area(t) else { s.buffers.cancel_pending(id); return }
     let .Some(buffer) = s.buffers.get(id) else { return }
     let editor = buffer.editor()
+    let manual = marrow.view.ManualPaint.new(editor, s.workspace.active().virtual_lines)
     let text = editor.source()
     let row = if count is .Some(n) { std.num.min(n, text.line_count()) - 1 }
         else { text.line_of(replay ?? editor.cursor()) }
@@ -92,8 +93,8 @@ pub fn Session.position_viewport(mut s: Session, t: TerminalUi, place: marrow.vi
     }
     if wrap && s.buffers.get(id) is .Some(after) {
         let landed = after.editor()
-        s.active.viewport.place_wrapped(landed.source(), replay ?? landed.cursor(), pane.input.space, pane.height, place, landed.verbatim())
-    } else { s.active.viewport.place_line(row, area.height, place) }
+        s.active.viewport.place_wrapped(landed.source(), replay ?? landed.cursor(), pane.input.space, pane.height, place, landed.verbatim(), manual.rows())
+    } else { s.active.viewport.place_line(row, area.height, place, manual.rows()) }
     if count.is_some() && normal { s.record_jump(origin) }
     s.finish_viewport_motion()
 }
@@ -108,6 +109,7 @@ pub fn Session.follow_macro(mut s: Session, t: TerminalUi, now: u64) {
     let editor = buffer.editor()
     let turns = editor.macro_turns()
     if turns.len < 2 { return }
+    let manual = marrow.view.ManualPaint.new(editor, s.workspace.active().virtual_lines)
     let text = editor.source()
     let pane = s.display_pane(t)
     let viewport = s.active.viewport
@@ -116,10 +118,13 @@ pub fn Session.follow_macro(mut s: Session, t: TerminalUi, now: u64) {
     for i in 0..turns.len - 1 {
         let at = text.caret(std.num.min(turns[i], text.len()), false)
         if pane is .Some(wrapped) {
-            viewport.follow_wrapped(text, at, wrapped.input.space, area.height, editor.verbatim())
+            viewport.follow_wrapped(text, at, wrapped.input.space, area.height, editor.verbatim(), manual.rows())
         } else {
-            let top = viewport.followed_line(text.line_of(at), area.height, text.line_count() - 1)
-            viewport.set_top_line(top)
+            let notes = manual.rows()
+            let row = marrow.display_rows.source_row(notes, text.line_of(at))
+            let top = viewport.project(notes).followed_line(row, area.height, text.line_count() + marrow.display_rows.note_height(notes) - 1,
+                marrow.display_rows.note_count(notes, text.line_of(at)))
+            viewport.set_display_top(notes, top)
         }
     }
     s.active.viewport = viewport
@@ -159,6 +164,7 @@ pub fn Session.viewport_navigation_key(mut s: Session, t: TerminalUi, code: u32,
 
     let id = s.active.id
     if operator.is_none() { s.hit_key(.Document, code, mods, 0, editor.mode().usage_mode()) }
+    let manual = marrow.view.ManualPaint.new(editor, s.workspace.active().virtual_lines)
     let text = editor.source()
     let cursor = editor.cursor()
     let height = area.height
@@ -167,7 +173,7 @@ pub fn Session.viewport_navigation_key(mut s: Session, t: TerminalUi, code: u32,
         let row = if wrap {
             let pane = s.wrapped_pane(buffer, area)
             let part = s.active.viewport.wrapped_screen_row(text, cursor, pane.input.space, height,
-                position, count, operator.is_none(), .Some(editor.verbatim()))
+                position, count, operator.is_none(), .Some(editor.verbatim()), manual.rows())
             if operator.is_none() {
                 s.buffers.display_jump(id, pane.input, part)
                 s.finish_viewport_motion()
@@ -176,7 +182,7 @@ pub fn Session.viewport_navigation_key(mut s: Session, t: TerminalUi, code: u32,
             part.start.row
         } else {
             s.active.viewport.line_screen_target(text.line_of(cursor), text.line_count(), height,
-                position, count, operator.is_none())
+                position, count, operator.is_none(), manual.rows())
         }
         if operator.is_some() {
             s.document_input(.Text(std.text.from_scalar(code)), now, .None, .Some(row))
@@ -189,10 +195,10 @@ pub fn Session.viewport_navigation_key(mut s: Session, t: TerminalUi, code: u32,
         if wrap {
             let pane = s.wrapped_pane(buffer, area)
             let distance = half ?? std.num.min(10_000, marrow.view.full_page_stride(height, height + 1) * count)
-            s.buffers.display_page(id, pane.input, down, distance)
+            let steps = s.active.viewport.page_steps(text, cursor, pane.input.space, down, distance, editor.verbatim(), manual.rows())
+            s.buffers.display_page(id, pane.input, down, steps)
         } else {
-            let (top, row) = s.active.viewport.line_page(text.line_of(cursor), text.line_count(), height, down, half, count)
-            s.active.viewport.set_top_line(top)
+            let row = s.active.viewport.page_lines(text.line_of(cursor), text.line_count(), height, down, half, count, manual.rows())
             s.buffers.viewport_move(id, row, false)
         }
     }

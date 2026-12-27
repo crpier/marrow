@@ -1,0 +1,42 @@
+namespace marrow.display_rows
+
+/// Display-only rows before a logical line. Keep one descriptor per note,
+/// not per newline. `first` counts all note rows preceding this one.
+@derive(Copy)
+pub struct Note { pub row: u64, pub index: u64, pub first: u64, pub count: u64 }
+
+pub fn note_height(notes: Vec<Note>) -> u64 {
+    if notes.is_empty() { return 0 }
+    let last = notes[notes.len() - 1]
+    last.first + last.count
+}
+
+/// Count note rows before a logical line, excluding its own notes.
+pub fn note_floor(notes: Vec<Note>, line: u64) -> u64 {
+    let lo = 0u64
+    let hi = notes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if notes[mid].row < line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < notes.len() { notes[lo].first } else { note_height(notes) }
+}
+
+pub fn note_count(notes: Vec<Note>, line: u64) -> u64 { note_floor(notes, line + 1) - note_floor(notes, line) }
+
+/// The unwrapped screen row of the source line, after its leading notes.
+pub fn source_row(notes: Vec<Note>, line: u64) -> u64 { line + note_floor(notes, line + 1) }
+
+/// The logical line at or immediately after a display row, and how many of
+/// that line's leading notes lie above the requested row.
+pub fn anchor(notes: Vec<Note>, row: u64) -> (u64, u64) {
+    let lo = 0u64
+    let hi = notes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let note = notes[mid]
+        if note.row + note.first + note.count <= row { lo = mid + 1 } else { hi = mid }
+    }
+    let line = if lo < notes.len() { std.num.min(notes[lo].row, row - notes[lo].first) } else { row - note_height(notes) }
+    (line, row - line - note_floor(notes, line))
+}

@@ -567,14 +567,17 @@ priv fn Session.paint_workspace(mut s: Session, t: TerminalUi, mut grid: termina
             }
             continue
         }
+        let manual = marrow.view.ManualPaint.new(buffer.editor(), window.virtual_lines, if comparison.is_none() { .Above } else { .Comparison })
         let center = active && focused && s.search.center && area.height > 0
         let keep_search_top = active && focused && s.keep_search_top()
         if active && focused && !keep_search_top { s.search.direct_landing = .None }
-        let row = if center && !wrap { buffer.editor().source().line_of(buffer.editor().cursor()) } else { 0u64 }
-        let top = viewport.top_line()
+        let row = if center && !wrap {
+            marrow.display_rows.source_row(manual.rows(), buffer.editor().source().line_of(buffer.editor().cursor()))
+        } else { 0u64 }
+        let top = viewport.project(manual.rows()).top_line()
         let offscreen = center && !wrap && (row < top || row - top >= area.height)
         if center {
-            if offscreen { viewport.set_top_line(row - std.num.min(row, area.height / 2)) }
+            if offscreen { viewport.set_display_top(manual.rows(), row.saturating_sub(area.height / 2)) }
             s.search.center = false
         }
         let reader = s.markdown.by_reader(window.current.item)
@@ -593,6 +596,7 @@ priv fn Session.paint_workspace(mut s: Session, t: TerminalUi, mut grid: termina
             .Some(pulse.shape)
         } else { .None }
         let source = marrow.view.SourcePaint { spans, language: syntax.language, guides, match_brackets: highlight_focus, yank,
+            manual: manual.layer(buffer.editor()),
             visits: if comparison.is_none() { s.exploration_colors(window.current.item, buffer.revision()) } else { .None },
             review_visits: if comparison is .Some(v) { s.review_colors(v, buffer.revision()) } else { .None },
             semantic: s.lsp.colors(window.current.item, buffer.revision(), buffer.path()),

@@ -1,0 +1,135 @@
+namespace marrow.view
+
+/// Coalesce only the paint spans. Note rows retain their source highlight
+/// and line count; neither overlapping passages nor their notes are merged.
+pub struct ManualPaint {
+    priv tint: Vec<marrow.search.Span> = [],
+    priv notes: Vec<marrow.display_rows.Note> = [],
+}
+
+@derive(Copy)
+pub enum NoteLayout { Above, Comparison }
+
+pub fn ManualPaint.new(editor: marrow.editing.Editor, enabled: bool, layout: NoteLayout = .Above) -> ManualPaint {
+    let paint = ManualPaint {}
+    let items: view Vec<marrow.editing.Highlight> = editor.highlights()
+    if !enabled || items.is_empty() { return move paint }
+    let order = [i for i in 0..items.len()]
+    order.sort_by(|a, b| if items[a].start == items[b].start { a.cmp(b) } else { items[a].start.cmp(items[b].start) })
+    for i in order {
+        let h: view marrow.editing.Highlight = items[i]
+        let n = paint.tint.len()
+        if n != 0 && h.start <= paint.tint[n - 1].end {
+            paint.tint[n - 1].end = std.num.max(paint.tint[n - 1].end, h.end)
+        } else { paint.tint.push(marrow.search.Span { start: h.start, end: h.end }) }
+        if layout is .Comparison || h.note.is_empty() { continue }
+        let row = editor.source().line_of(h.start)
+        let count = std.bytes.count_byte(h.note, 10) + if h.note.ends_with("\n") { 0u64 } else { 1u64 }
+        let first = marrow.display_rows.note_height(paint.notes)
+        paint.notes.push(marrow.display_rows.Note { row, index: i, first, count })
+    }
+    move paint
+}
+
+pub fn ManualPaint.rows(p: ManualPaint) -> view Vec<marrow.display_rows.Note> { p.notes }
+
+/// Bind the display index to the matching note bodies for this frame.
+@derive(Copy)
+pub struct ManualLayer {
+    priv paint: view ManualPaint,
+    priv items: view Vec<marrow.editing.Highlight>,
+}
+
+pub fn ManualPaint.layer(p: ManualPaint, editor: marrow.editing.Editor) -> Option<ManualLayer> {
+    if p.tint.is_empty() { .None } else { .Some(ManualLayer { paint: p, items: editor.highlights() }) }
+}
+
+@derive(Copy)
+priv struct NoteCursor { priv index: u64 = 0, priv offset: u64, priv byte: u64 = 0 }
+
+pub fn NoteCursor.at(notes: Vec<marrow.display_rows.Note>, offset: u64) -> NoteCursor {
+    let lo = 0u64
+    let hi = notes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if notes[mid].first + notes[mid].count <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    NoteCursor { index: lo, offset }
+}
+
+priv fn paint_note(mut c: NoteCursor, mut g: terminal.Grid, area: marrow.layout.Area, gutter: u64, y: u64,
+    theme: marrow.theme.Theme, note: marrow.display_rows.Note, highlights: Vec<marrow.editing.Highlight>)
+{
+    let text: view str = highlights[note.index].note
+    if c.byte == 0 {
+        for _ in note.first..c.offset { c.byte = line_feed(text, c.byte) + 1 }
+    }
+    let from = c.byte
+    let lf = line_feed(text, from)
+    let to = line_content_end(text, from, lf)
+    c.offset += 1
+    c.byte = lf + 1
+    if c.offset == note.first + note.count { c.index += 1; c.byte = 0 }
+    let clip = scissor_row(g, y)
+    if clip.w == 0 { return }
+    terminal.clear_rect(mut g, clip, style(theme.foreground, theme.background))
+    let ink = style(theme.highlight_note, theme.background)
+    let x = area.x + gutter
+    let width = area.width - gutter
+    let lead = if width > 2 { 2u64 } else { 0u64 }
+    if lead != 0 { let _ = terminal.put_str(mut g, x, y, "│", ink) }
+    paint_line(mut g, Row { x: x + lead, y, width: width - lead, left: 0 }, text, from, to, ink)
+}
+
+/// Keep a logical viewport anchor across edits and visibility changes;
+/// ordinary line scrolling uses projected coordinates only transiently.
+pub fn Viewport.project(v: Viewport, notes: Vec<marrow.display_rows.Note>) -> Viewport {
+    if notes.is_empty() { return v }
+    let top = v.top + marrow.display_rows.note_floor(notes, v.top) +
+        std.num.min(v.skipped_notes, marrow.display_rows.note_count(notes, v.top))
+    Viewport { top, ..v }
+}
+
+pub fn Viewport.set_display_top(mut v: Viewport, notes: Vec<marrow.display_rows.Note>, row: u64) {
+    if notes.is_empty() { v.set_top_line(row); return }
+    let (line, skipped) = marrow.display_rows.anchor(notes, row)
+    v.set_top_line(line)
+    v.skipped_notes = skipped
+}
+
+pub fn Viewport.page_lines(mut v: Viewport, row: u64, lines: u64, height: u64, down: bool,
+    half: Option<u64>, count: u64, notes: Vec<marrow.display_rows.Note>) -> u64
+{
+    let source = marrow.display_rows.source_row(notes, row)
+    let (top, target) = v.project(notes).line_page(source, lines + marrow.display_rows.note_height(notes), height, down, half, count)
+    v.set_display_top(notes, top)
+    let (line, _) = marrow.display_rows.anchor(notes, target)
+    if !down && target < marrow.display_rows.source_row(notes, line) { line.saturating_sub(1) } else { line }
+}
+
+/// Count actual text stops for wrapped paging. A page ending inside a note
+/// lands on the source beyond it in the direction of travel.
+pub fn Viewport.page_steps(v: Viewport, text: marrow.text_store.Text, cursor: u64, space: marrow.display_rows.Space,
+    down: bool, distance: u64, blocks: marrow.display_rows.Blocks, notes: Vec<marrow.display_rows.Note>) -> u64
+{
+    if notes.is_empty() { return distance }
+    let scratch = ""
+    let current = marrow.display_rows.containing(text, space, cursor, .None, v.wrap_hint(space), mut scratch, .Some(blocks))
+    let start = current.start
+    if !down {
+        let back = marrow.display_rows.before(text, space, start, distance, .None, v.wrap_hint(space), mut scratch, .Some(blocks), notes)
+        let crossed = marrow.display_rows.note_floor(notes, start.row + 1) - marrow.display_rows.note_floor(notes, back.start.row + 1)
+        return distance.saturating_sub(crossed + back.leading) + if back.leading == 0 { 0u64 } else { 1u64 }
+    }
+    let walk = marrow.display_rows.Walker.at(text, space, start, .Some(blocks))
+    let remaining = distance
+    let steps = 0u64
+    while remaining > 0 {
+        let _ = walk.next(text, space, .None, mut scratch, .Some(blocks))
+        let .Some(next) = walk.next_start else { break }
+        steps += 1
+        remaining -= 1
+        if next.byte == walk.line.start { remaining = remaining.saturating_sub(marrow.display_rows.note_count(notes, next.row)) }
+    }
+    std.num.max(steps, 1)
+}

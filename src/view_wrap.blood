@@ -15,6 +15,7 @@ priv struct WrappedFrame {
     priv y: u64,
     priv visible: u64,
     priv end: u64,
+    priv eof: bool,
 }
 
 pub fn document_gutter(lines: u64, width: u64) -> u64 {
@@ -43,25 +44,31 @@ pub fn Viewport.wrap_splice(mut v: Viewport, start: u64) {
 }
 
 @derive(Copy)
-priv struct WrapSurvey { y: Option<u64> = .None, visible: u64 = 0, end: u64 = 0 }
+priv struct WrapSurvey { y: Option<u64> = .None, visible: u64 = 0, end: u64 = 0, eof: bool = false }
 
 priv fn survey(text: marrow.text_store.Text, space: marrow.display_rows.Space, top: marrow.display_rows.Start,
-    caret: marrow.display_rows.Start, height: u64, insert: Option<u64>, mut scratch: str, verbatim: Option<marrow.display_rows.Blocks>) -> WrapSurvey
+    caret: marrow.display_rows.Start, height: u64, insert: Option<u64>, mut scratch: str, verbatim: Option<marrow.display_rows.Blocks>,
+    notes: Vec<marrow.display_rows.Note>, leading: u64) -> WrapSurvey
 {
     let result = WrapSurvey {}
     let walk = marrow.display_rows.Walker.at(text, space, top, verbatim)
-    for i in 0..height {
+    while result.visible < height {
         let .Some(start) = walk.next_start else { break }
-        if start.row == caret.row && start.byte == caret.byte { result.y = .Some(i) }
+        if !notes.is_empty() && start.byte == walk.line.start {
+            result.visible += if start.row == top.row { leading } else { marrow.display_rows.note_count(notes, start.row) }
+            if result.visible >= height { result.visible = height; break }
+        }
+        if start.row == caret.row && start.byte == caret.byte { result.y = .Some(result.visible) }
         result.end = walk.next(text, space, insert, mut scratch, verbatim).end
         result.visible += 1
     }
+    result.eof = walk.next_start.is_none()
     result
 }
 
 priv fn fit_wrap(mut v: Viewport, text: marrow.text_store.Text, cursor: u64, space: marrow.display_rows.Space,
     height: u64, insert: Option<u64>, mut scratch: str, center: bool = false, verbatim: Option<marrow.display_rows.Blocks> = .None,
-    keep_visible_top: bool = false) -> WrappedFrame
+    keep_visible_top: bool = false, notes: Vec<marrow.display_rows.Note> = []) -> WrappedFrame
 {
     let hint = v.wrap_hint(space)
     let current = marrow.display_rows.containing(text, space, cursor, insert, v.wrap_hint_at(space, cursor), mut scratch, verbatim)
@@ -75,28 +82,37 @@ priv fn fit_wrap(mut v: Viewport, text: marrow.text_store.Text, cursor: u64, spa
         else if old_top is .Some(old) && old.byte <= cursor {
             marrow.display_rows.containing(text, space, old.byte, insert, v.wrap_hint_at(space, old.byte), mut scratch, verbatim).start
         } else { marrow.display_rows.first(text, logical) }
-    let visible = survey(text, space, start, current.start, height, insert, mut scratch, verbatim)
+    let leading = if !notes.is_empty() && start.byte == (text.line_start(start.row) ?? text.len()) {
+        marrow.display_rows.note_count(notes, start.row).saturating_sub(v.skipped_notes)
+    } else { 0u64 }
+    let visible = survey(text, space, start, current.start, height, insert, mut scratch, verbatim, notes, leading)
     let above = logical > current.start.row || (old_top is .Some(old) && old.row == current.start.row && old.byte > cursor)
     let offset = visible.y ?? height
     let keep = keep_visible_top && !above && near_line && visible.y.is_some()
+    // Prefer the caret line's own explanation to the ordinary scroll margin.
+    let own = if current.start.byte == current.line.start {
+        std.num.min(height - 1, marrow.display_rows.note_count(notes, current.start.row))
+    } else { 0u64 }
     let target: Option<u64> = if keep { .None }
         else if center && (above || !near_line || visible.y.is_none()) { .Some(height / 2) }
         else if above { .Some(near) }
         else if !near_line || offset >= height - below { .Some(height - 1 - below) }
-        else if offset < near && start.byte != 0 { .Some(near) } else { .None }
-    let back = marrow.display_rows.Back { start, checkpoint: start }
+        else if offset < std.num.max(near, own) && (start.byte != 0 || v.skipped_notes != 0) { .Some(near) } else { .None }
+    let back = marrow.display_rows.Back { start, checkpoint: start, leading }
     if target is .Some(rows) {
-        back = marrow.display_rows.before(text, space, current.start, rows, insert, hint, mut scratch, verbatim)
-        if back.start != start { visible = survey(text, space, back.start, current.start, height, insert, mut scratch, verbatim) }
+        back = marrow.display_rows.before(text, space, current.start, std.num.max(rows, own), insert, hint, mut scratch, verbatim, notes)
+        if back.start != start || back.leading != leading {
+            visible = survey(text, space, back.start, current.start, height, insert, mut scratch, verbatim, notes, back.leading)
+        }
     }
     let placed = v.wrap is .Some(w) && w.placed && w.space == space && w.top == back.start
     // Automatic following avoids EOF filler; an explicit z anchor may keep it.
-    if !keep && !placed && visible.visible < height && back.start.byte != 0 {
-        let extra = marrow.display_rows.before(text, space, back.start, height - visible.visible, insert,
-            .Some(back.checkpoint), mut scratch, verbatim)
-        if extra.start != back.start {
+    if !keep && !placed && visible.visible < height && (back.start.byte != 0 || v.skipped_notes != 0) {
+        let extra = marrow.display_rows.before(text, space, back.start, height - visible.visible + back.leading, insert,
+            .Some(back.checkpoint), mut scratch, verbatim, notes)
+        if extra.start != back.start || extra.leading != back.leading {
             back = extra
-            visible = survey(text, space, back.start, current.start, height, insert, mut scratch, verbatim)
+            visible = survey(text, space, back.start, current.start, height, insert, mut scratch, verbatim, notes, back.leading)
         }
     }
     let top = back.start
@@ -109,45 +125,66 @@ priv fn fit_wrap(mut v: Viewport, text: marrow.text_store.Text, cursor: u64, spa
         checkpoint = w.top
     }
     v.top = top.row
+    v.skipped_notes = marrow.display_rows.note_count(notes, top.row).saturating_sub(back.leading)
     v.left = 0
     v.width = space.width
     v.wrap = .Some(WrapMemory { space, top, checkpoint, insert, placed })
-    WrappedFrame { top, row: move current, y: visible.y ?? 0, visible: visible.visible, end: visible.end }
+    WrappedFrame { top, row: move current, y: visible.y ?? 0, visible: visible.visible, end: visible.end, eof: visible.eof }
 }
 
 pub fn Viewport.follow_wrapped(mut v: Viewport, text: marrow.text_store.Text, cursor: u64, space: marrow.display_rows.Space,
-    height: u64, verbatim: marrow.display_rows.Blocks)
+    height: u64, verbatim: marrow.display_rows.Blocks, notes: Vec<marrow.display_rows.Note> = [])
 {
     let scratch = ""
-    let _ = fit_wrap(mut v, text, cursor, space, height, .None, mut scratch, false, .Some(verbatim))
+    let _ = fit_wrap(mut v, text, cursor, space, height, .None, mut scratch, false, .Some(verbatim), false, notes)
 }
 
 pub fn Viewport.place_wrapped(mut v: Viewport, text: marrow.text_store.Text, cursor: u64, space: marrow.display_rows.Space,
-    height: u64, position: Placement, verbatim: marrow.display_rows.Blocks)
+    height: u64, position: Placement, verbatim: marrow.display_rows.Blocks, notes: Vec<marrow.display_rows.Note> = [])
 {
     let scratch = ""
     let current = marrow.display_rows.containing(text, space, cursor, .None, v.wrap_hint_at(space, cursor), mut scratch, .Some(verbatim))
     let back = marrow.display_rows.before(text, space, current.start, position.row_in_pane(height), .None,
-        v.wrap_hint(space), mut scratch, .Some(verbatim))
+        v.wrap_hint(space), mut scratch, .Some(verbatim), notes)
     v.top = back.start.row
+    v.skipped_notes = marrow.display_rows.note_count(notes, v.top).saturating_sub(back.leading)
     v.wrap = .Some(WrapMemory { space, top: back.start, checkpoint: back.checkpoint, placed: true })
 }
 
 /// The screen-line keys use the same prepared projection as paint, even if a
 /// preceding key moved the caret without drawing a frame.
 pub fn Viewport.wrapped_screen_row(mut v: Viewport, text: marrow.text_store.Text, cursor: u64, space: marrow.display_rows.Space,
-    height: u64, position: Placement, count: u64, context: bool, verbatim: Option<marrow.display_rows.Blocks>) -> marrow.display_rows.Row
+    height: u64, position: Placement, count: u64, context: bool, verbatim: Option<marrow.display_rows.Blocks>,
+    notes: Vec<marrow.display_rows.Note> = []) -> marrow.display_rows.Row
 {
     let scratch = ""
-    let view = fit_wrap(mut v, text, cursor, space, height, .None, mut scratch, false, verbatim)
+    let view = fit_wrap(mut v, text, cursor, space, height, .None, mut scratch, false, verbatim, false, notes)
     let bottom = view.visible - 1
     let index = position.screen_offset(bottom, count)
     if context {
-        let last = marrow.display_rows.forward(text, space, view.top, bottom, .None, mut scratch, verbatim)
         let (above, below) = scroll_context(height)
-        let least = if view.top.byte == 0 { 0u64 } else { above }
-        let most = if last.last && last.start.row + 1 == text.line_count() { bottom } else { bottom.saturating_sub(below) }
+        let least = if view.top.byte == 0 && v.skipped_notes == 0 { 0u64 } else { above }
+        let most = if view.eof { bottom } else { bottom.saturating_sub(below) }
         index = std.num.clamp(index, std.num.min(least, most), most)
+    }
+    if !notes.is_empty() {
+        // A virtual target resolves to the next visible source row. When
+        // only its note fits at the bottom, keep the last visible source.
+        let walk = marrow.display_rows.Walker.at(text, space, view.top, verbatim)
+        let offset = 0u64
+        let prior = view.top
+        while walk.next_start is .Some(next) {
+            if next.byte == walk.line.start {
+                let skip = if next.row == view.top.row { v.skipped_notes } else { 0u64 }
+                offset += marrow.display_rows.note_count(notes, next.row).saturating_sub(skip)
+            }
+            if offset > bottom { break }
+            if offset >= index { return walk.next(text, space, .None, mut scratch, verbatim) }
+            prior = next
+            let _ = walk.next(text, space, .None, mut scratch, verbatim)
+            offset += 1
+        }
+        return marrow.display_rows.forward(text, space, prior, 0, .None, mut scratch, verbatim)
     }
     marrow.display_rows.forward(text, space, view.top, index, .None, mut scratch, verbatim)
 }
@@ -166,27 +203,30 @@ priv fn wrap_distance(text: marrow.text_store.Text, space: marrow.display_rows.S
 }
 
 pub fn Viewport.wrapped_caret(v: Viewport, text: marrow.text_store.Text, cursor: u64, area: marrow.layout.Area,
-    method: ui.tokens.WidthMethod, flow: marrow.display_rows.Flow = .Source, verbatim: Option<marrow.display_rows.Blocks> = .None) -> marrow.layout.Caret
+    method: ui.tokens.WidthMethod, flow: marrow.display_rows.Flow = .Source, verbatim: Option<marrow.display_rows.Blocks> = .None,
+    notes: Vec<marrow.display_rows.Note> = []) -> marrow.layout.Caret
 {
     if area.width == 0 || area.height == 0 { return marrow.layout.Caret {} }
     let gutter = document_gutter(text.line_count(), area.width)
     let space = marrow.display_rows.Space { width: area.width - gutter, method, flow }
     let scratch = ""
     let viewport = v
-    let layout = fit_wrap(mut viewport, text, cursor, space, area.height, .None, mut scratch, false, verbatim)
+    let layout = fit_wrap(mut viewport, text, cursor, space, area.height, .None, mut scratch, false, verbatim, false, notes)
     let point = marrow.display_rows.point(text, space, layout.row, cursor, mut scratch)
     marrow.layout.Caret { column: gutter + std.num.min(space.width - 1, layout.row.cell(point.column)), row: layout.y }
 }
 
 pub fn Viewport.mark_row(v: Viewport, text: marrow.text_store.Text, line: u64, height: u64, wrapped: bool,
-    blocks: Option<marrow.display_rows.Blocks> = .None) -> Option<u64> {
+    blocks: Option<marrow.display_rows.Blocks> = .None, notes: Vec<marrow.display_rows.Note> = []) -> Option<u64> {
     if line < v.top || line - v.top >= height { return .None }
+    let extra = (marrow.display_rows.note_floor(notes, line + 1) - marrow.display_rows.note_floor(notes, v.top)).saturating_sub(v.skipped_notes)
     if wrapped && v.wrap is .Some(w) {
         let scratch = ""
         let start = marrow.display_rows.first(text, line)
         let y = wrap_distance(text, w.space, w.top, start, height, w.insert, mut scratch, blocks)
-        if y >= height { .None } else { .Some(y) }
-    } else { .Some(line - v.top) }
+        let row = y + extra
+        if row >= height { .None } else { .Some(row) }
+    } else if line - v.top + extra < height { .Some(line - v.top + extra) } else { .None }
 }
 
 @derive(Copy)
@@ -201,7 +241,10 @@ priv fn paint_wrapped(mut g: terminal.Grid, area: marrow.layout.Area, mut viewpo
     let gutter = document_gutter(info.count, area.width)
     let space = marrow.display_rows.Space { width: area.width - gutter, method: g.width_method, flow: source.flow }
     let scratch = ""
-    let layout = fit_wrap(mut viewport, text, cursor, space, area.height, caret.insert, mut scratch, source.wrap_center, source.verbatim, source.keep_visible_top)
+    let empty: Vec<marrow.display_rows.Note> = []
+    let notes: view Vec<marrow.display_rows.Note> = if source.manual is .Some(p) { p.paint.rows() } else { empty }
+    let layout = fit_wrap(mut viewport, text, cursor, space, area.height, caret.insert, mut scratch, source.wrap_center,
+        source.verbatim, source.keep_visible_top, notes)
     let actual = marrow.display_rows.point(text, space, layout.row, cursor, mut scratch)
     let block_col = caret.block_column ?? actual.column
     let left = if layout.row.horizontal { block_col.saturating_sub(space.width - 1) } else { 0u64 }
@@ -219,8 +262,16 @@ priv fn paint_wrapped(mut g: terminal.Grid, area: marrow.layout.Area, mut viewpo
         brackets.pair = marrow.editing.visible_brackets(text, cursor, bounds, caret.insert.is_some())
     }
     let walk = marrow.display_rows.Walker.at(text, space, layout.top, source.verbatim)
+    let note = NoteCursor.at(notes, if layout.top.byte == walk.line.start {
+        marrow.display_rows.note_floor(notes, layout.top.row) + viewport.skipped_notes
+    } else { marrow.display_rows.note_floor(notes, layout.top.row + 1) })
     for i in 0..area.height {
         let at_y = area.y + i
+        if note.index < notes.len() && walk.next_start is .Some(next) && notes[note.index].row == next.row && source.manual is .Some(layer) {
+            let index = note.index
+            paint_note(mut note, mut g, area, gutter, at_y, theme, notes[index], layer.items)
+            continue
+        }
         let clip = scissor_row(g, at_y)
         if clip.w > 0 { terminal.clear_rect(mut g, clip, ink.plain) }
         if walk.next_start.is_none() { continue }

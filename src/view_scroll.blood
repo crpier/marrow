@@ -25,17 +25,19 @@ priv fn follow_line(top: u64, row: u64, height: u64, last: u64) -> u64 {
     std.num.clamp(top, earliest, if row == last { std.num.max(latest, std.num.min(top, last)) } else { latest })
 }
 
-pub fn Viewport.followed_line(v: Viewport, row: u64, height: u64, last: u64) -> u64 {
+pub fn Viewport.followed_line(v: Viewport, row: u64, height: u64, last: u64, leading: u64 = 0) -> u64 {
     // A taller pane should reveal earlier rows instead of turning the old
     // top into an EOF placement. At the same height, keep deliberate filler.
     let top = if v.line_height != 0 && height > v.line_height {
         std.num.min(v.top, last.saturating_sub(height - 1))
     } else { v.top }
-    follow_line(top, row, height, last)
+    let next = follow_line(top, row, height, last)
+    std.num.min(next, row.saturating_sub(std.num.min(leading, height.saturating_sub(1))))
 }
 
-pub fn Viewport.place_line(mut v: Viewport, row: u64, height: u64, position: Placement) {
-    v.set_top_line(row.saturating_sub(position.row_in_pane(height)))
+pub fn Viewport.place_line(mut v: Viewport, row: u64, height: u64, position: Placement,
+    notes: Vec<marrow.display_rows.Note> = []) {
+    v.set_display_top(notes, marrow.display_rows.source_row(notes, row).saturating_sub(position.row_in_pane(height)))
     v.line_height = height
 }
 
@@ -53,15 +55,17 @@ pub fn Placement.screen_offset(position: Placement, bottom: u64, count: u64) -> 
 }
 
 pub fn Viewport.line_screen_target(mut v: Viewport, row: u64, lines: u64, height: u64,
-    position: Placement, count: u64, context: bool) -> u64
+    position: Placement, count: u64, context: bool, notes: Vec<marrow.display_rows.Note> = []) -> u64
 {
-    let last = lines - 1
+    let last = lines + marrow.display_rows.note_height(notes) - 1
     // Earlier keys in the same input burst may have moved before paint.
-    let top = follow_line(v.top, row, height, last)
-    v.set_top_line(top)
+    let top = v.project(notes).followed_line(marrow.display_rows.source_row(notes, row), height, last, marrow.display_rows.note_count(notes, row))
+    v.set_display_top(notes, top)
     let bottom = std.num.min(top + height - 1, last)
     let target = top + position.screen_offset(bottom - top, count)
-    if context { line_in_context(target, top, height, last) } else { target }
+    let at = if context { line_in_context(target, top, height, last) } else { target }
+    let (line, _) = marrow.display_rows.anchor(notes, at)
+    if marrow.display_rows.source_row(notes, line) > bottom { line.saturating_sub(1) } else { line }
 }
 
 priv fn line_in_context(row: u64, top: u64, height: u64, last: u64) -> u64 {

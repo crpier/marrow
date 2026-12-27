@@ -1,0 +1,139 @@
+namespace marrow.view
+
+priv fn annotated(mut g: terminal.Grid, mut viewport: Viewport, editor: marrow.editing.Editor, wrap: bool,
+    enabled: bool = true, search: Option<SearchPaint> = .None) -> DocumentCaret
+{
+    let area = marrow.layout.Area { width: g.cols, height: g.rows }
+    let manual = ManualPaint.new(editor, enabled)
+    let syntax = [marrow.syntax.Span { start: 0, end: editor.source().len(), role: .String }]
+    let source = SourcePaint { spans: syntax[..], manual: manual.layer(editor), wrap, scroll_context: true }
+    draw_editor_with_syntax(mut g, area, mut viewport, editor, marrow.theme.Theme.macchiato(), search, source)
+}
+
+test "independent note rows above overlapping passages, unified tint below active overlays" {
+    let editor = marrow.editing.Editor.new("abc界d\n\nend")
+    assert editor.add_highlight(2, 10, "inner")
+    assert editor.add_highlight(1, 6, "outer\r\nmore")
+    assert editor.add_highlight(11, 12, "")
+    let theme = marrow.theme.Theme.macchiato()
+    let gold = grid_color(theme.manual_highlight)
+    let grid = terminal.new_grid(24, 9)
+    for wrap in [false, true] {
+        let v = Viewport.new()
+        let caret = annotated(mut grid, mut v, editor, wrap)
+        assert caret.cell is .Some(ScreenCaret { x: 2, y: 3, .. })
+        for (row, initial) in [(0u64, "o"), (1, "m"), (2, "i")] {
+            assert terminal.cell_text(grid, 0, row) == " " && terminal.cell_text(grid, 2, row) == "│"
+            assert terminal.cell_text(grid, 4, row) == initial
+            assert terminal.cell_style(grid, 4, row).fg == grid_color(theme.highlight_note)
+        }
+        assert terminal.cell_style(grid, 2, 3).bg != gold
+        for x in [3u64, 4, 5, 7] {
+            let ink = terminal.cell_style(grid, x, 3)
+            assert ink.bg == gold && ink.fg == grid_color(theme.syntax.string)
+        }
+        assert terminal.cell_style(grid, 2, 4).bg == gold
+        assert terminal.cell_style(grid, 2, 5).bg == gold
+        assert terminal.cell_style(grid, 3, 5).bg != gold
+        assert terminal.cell_style(grid, 4, 5).bg == gold
+        highlight_key(mut editor, "lv")
+        let hits = [marrow.search.Span { start: 3, end: 6 }]
+        let _ = annotated(mut grid, mut v, editor, wrap, true, .Some(SearchPaint { spans: hits[..] }))
+        assert terminal.cell_style(grid, 3, 3).bg == grid_color(theme.selection)
+        assert terminal.cell_style(grid, 5, 3).bg == grid_color(theme.search_match)
+        let _ = editor.handle(.Escape)
+        editor.jump_to(0)
+        let clean = annotated(mut grid, mut v, editor, wrap, false)
+        assert clean.cell is .Some(ScreenCaret { y: 0, .. })
+        assert terminal.cell_text(grid, 2, 0) == "a" && terminal.cell_style(grid, 3, 0).bg != gold
+        assert terminal.verify_invariants(grid)
+    }
+}
+
+test "annotations keep wrapped and horizontal carets on source through resize and scrolling" {
+    let editor = marrow.editing.Editor.new("a\n0123456789abcd\nxyz\nend")
+    assert editor.add_highlight(3, 15, "first\nsecond")
+    assert editor.add_highlight(17, 18, "x\ny\nz")
+    let manual = ManualPaint.new(editor, true)
+    let notes = manual.rows()
+    for wrap in [true, false] {
+        let v = Viewport.new()
+        for height in [10u64, 5, 2, 1, 3, 10] {
+            let grid = terminal.new_grid(8, height)
+            for i in [0u64, 2, 9, 15, 17, 22, 21, 17, 14, 2, 0] {
+                editor.jump_to(i)
+                let caret = annotated(mut grid, mut v, editor, wrap)
+                let .Some(cell) = caret.cell else { assert false; return }
+                assert terminal.cell_text(grid, cell.x, cell.y) == editor.text()[i..i+1]
+                assert terminal.verify_invariants(grid)
+                if height == 10 && i == 2 {
+                    assert cell.y == 3 && terminal.cell_text(grid, 4, 1) == "f"
+                    assert v.mark_row(editor.source(), 1, height, wrap, .None, notes) == .Some(3)
+                    assert v.mark_row(editor.source(), 2, height, wrap, .None, notes) == .Some(if wrap { 9u64 } else { 7u64 })
+                }
+            }
+        }
+    }
+}
+
+test "notes stay bounded and clipped, sanitize hazards, never become caret stops" {
+    let editor = marrow.editing.Editor.new("a\nb\nc\nd\ne\nf")
+    let note = "\n".repeat(16_360)
+    note.push("X\u{1b}[1m\n界界界界界")
+    assert editor.add_highlight(2, 3, note)
+    let manual = ManualPaint.new(editor, true)
+    let rows = manual.rows()
+    assert rows.len() == 1 && marrow.display_rows.note_height(rows) == 16_362
+    let grid = terminal.new_grid(9, 3)
+    let space = marrow.display_rows.Space { width: 7 }
+    for wrap in [false, true] {
+        let v = Viewport.new()
+        editor.jump_to(2)
+        let caret = annotated(mut grid, mut v, editor, wrap)
+        assert caret.cell is .Some(ScreenCaret { y: 2, .. })
+        assert terminal.cell_text(grid, 4, 0) == "X" && terminal.cell_text(grid, 5, 0) == "�"
+        assert terminal.cell_text(grid, 4, 1) == "界" && terminal.cell_text(grid, 8, 1) == " "
+        assert terminal.verify_invariants(grid)
+        if wrap {
+            let to = v.wrapped_screen_row(editor.source(), 2, space, 3, .Top, 1, false, .None, rows)
+            assert to.start.row == 1
+            assert v.page_steps(editor.source(), 2, space, false, 2, editor.verbatim(), rows) == 1
+        } else {
+            assert v.line_screen_target(1, 6, 3, .Top, 1, false, rows) == 1
+            assert v.page_lines(1, 6, 3, false, .Some(2), 1, rows) == 0
+        }
+        editor.jump_to(0)
+        let first = annotated(mut grid, mut v, editor, wrap)
+        assert first.cell is .Some(ScreenCaret { y: 0, .. })
+        if wrap {
+            let end = v.wrapped_screen_row(editor.source(), 0, space, 3, .Bottom, 1, false, .None, rows)
+            assert end.start.row == 0
+            assert v.page_steps(editor.source(), 0, space, true, 2, editor.verbatim(), rows) == 1
+        } else {
+            assert v.line_screen_target(0, 6, 3, .Bottom, 1, false, rows) == 0
+        }
+    }
+}
+
+test "inactive split paints shared manual spans without changing the clean pane" {
+    let editor = marrow.editing.Editor.new("\tcall()\nnext")
+    assert editor.add_highlight(0, 5, "check this long note")
+    let grid = terminal.new_grid(28, 4)
+    let left = marrow.layout.Area { width: 14, height: 4 }
+    let right = marrow.layout.Area { x: 14, width: 14, height: 4 }
+    let first = Viewport.new()
+    let second = Viewport.new()
+    let theme = marrow.theme.Theme.macchiato()
+    let manual = ManualPaint.new(editor, true)
+    let source = SourcePaint { spans: [], manual: manual.layer(editor) }
+    let clean = draw_editor_themed(mut grid, right, mut second, editor, theme, .None)
+    let at = draw_storage_with_syntax(mut grid, left, mut first, editor.source(), 8, theme, source)
+    assert clean.cell is .Some(ScreenCaret { x: 16, y: 0, .. })
+    assert at.cell is .Some(ScreenCaret { x: 2, y: 2, .. })
+    assert terminal.cell_text(grid, 4, 0) == "c" && terminal.cell_text(grid, 18, 0) == "c"
+    for i in 2..8 {
+        assert terminal.cell_style(grid, i, 1).bg == grid_color(theme.manual_highlight)
+        assert terminal.cell_style(grid, 14 + i, 0).bg == grid_color(theme.background)
+    }
+    assert terminal.cell_text(grid, 14, 0) == "1"
+}

@@ -178,7 +178,7 @@ pub fn source_position(g: terminal.Grid, text: marrow.text_store.Text, cursor: u
 
 /// Layout counterpart for directional focus before another frame is drawn.
 pub fn Viewport.storage_caret(v: Viewport, text: marrow.text_store.Text, cursor: u64, area: marrow.layout.Area,
-    scroll_context: bool = false) -> marrow.layout.Caret
+    scroll_context: bool = false, notes: Vec<marrow.display_rows.Note> = []) -> marrow.layout.Caret
 {
     if area.width == 0 || area.height == 0 { return marrow.layout.Caret {} }
     let row = text.line_of(cursor)
@@ -186,12 +186,15 @@ pub fn Viewport.storage_caret(v: Viewport, text: marrow.text_store.Text, cursor:
     let numbers = std.num.min(7, digits(lines))
     let gutter = if area.width > numbers + 1 { numbers + 1 } else { 0 }
     let width = area.width - gutter
-    let top = if scroll_context { v.followed_line(row, area.height, lines - 1) }
-        else { std.num.min(keep_visible(v.top, area.height, row, 1), lines.saturating_sub(area.height)) }
+    let display = marrow.display_rows.source_row(notes, row)
+    let count = lines + marrow.display_rows.note_height(notes)
+    let projected = v.project(notes)
+    let top = if scroll_context { projected.followed_line(display, area.height, count - 1, marrow.display_rows.note_count(notes, row)) }
+        else { std.num.min(keep_visible(projected.top, area.height, display, 1), count.saturating_sub(area.height)) }
     let .Some(line) = text.line(row) else { return marrow.layout.Caret {} }
     let col = text.column_at(line.start, std.num.min(cursor, line.end))
     let span = if cursor < line.end { text.cell_width(cursor, text.next(cursor), col) } else { 1u64 }
     let left = if width > v.width { v.left - std.num.min(v.left, width - v.width) } else { v.left }
     let first = keep_visible(left, width, col, std.num.min(span, width))
-    marrow.layout.Caret { column: gutter + col - first, row: row - top }
+    marrow.layout.Caret { column: gutter + col - first, row: display - top }
 }
