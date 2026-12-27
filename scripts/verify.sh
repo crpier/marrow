@@ -192,6 +192,7 @@ run_python_script_on_path "$picker_path" picker-pty.py "$without_lsp"
 # Explorer isolates the child PATH further and never runs the system gio.
 UV_OFFLINE=1 run_python_script_on_path "$picker_path" explorer-pty.py "$without_lsp"
 UV_OFFLINE=1 run_python_script_on_path "$picker_path" quickfix-pty.py "$without_lsp"
+UV_OFFLINE=1 run_python_script_on_path "$picker_path" highlights-pty.py "$without_lsp"
 run_python_script_on_path "$picker_path" git-pty.py "$without_lsp"
 run_python_script_on_path "$picker_path" git-diff-pty.py "$without_lsp"
 run_python_script_on_path "$picker_path" git-staged-pty.py "$without_lsp"
