@@ -505,7 +505,13 @@ pub fn Editor.finish_insert(mut e: Editor, expand: bool) {
 priv fn Editor.commit_insert(mut e: Editor, move group: InsertGroup) {
     let InsertGroup { before, recipe } = move group
     let changed = e.record_insert_spans(before)
-    if changed || e.import_group { e.last_edit = .Some(move recipe) }
+    if changed || e.import_group {
+        e.last_edit = .Some(move recipe)
+        Passages.record_text(mut e.passages, e.history.current_id())
+    } else if !e.passages.states.is_empty() {
+        // Restoring the original Insert bytes also restores trimmed passages.
+        let index = e.passages.current; Passages.load(mut e.passages, index)
+    }
     if e.import_group {
         e.history.finish_live_group(e.cursor())
         e.import_group = false
@@ -544,6 +550,7 @@ priv fn Editor.expand_insert(mut e: Editor, recipe: Recipe) {
     let before = e.cursor
     let change_base = e.changes.len()
     let quotes: Vec<QuoteSlot> = if e.draft_state() is .Some(d) { d.slots.clone() } else { [] }
+    let passages = e.passages.items.clone()
     e.rollback = .Some([])
     let span = e.insert_span.clone()
     let old_visual = e.previous_visual
@@ -559,6 +566,7 @@ priv fn Editor.expand_insert(mut e: Editor, recipe: Recipe) {
         if iteration == repeats - 1 { e.rollback = .None; return }
     }
     e.revert_expansion(change_base)
+    e.passages.items = move passages
     if move e.draft.try_pop() is .Some(d) {
         d.slots = move quotes
         d.rebuild_wire(e.storage)

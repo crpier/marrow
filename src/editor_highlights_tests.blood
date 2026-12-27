@@ -1,0 +1,59 @@
+namespace marrow.editing
+
+test "manual highlights share undo with text without modifying the saved revision" {
+    let e = Editor.new("abcdef")
+    assert e.add_highlight(1, 5, "outer")
+    assert e.add_highlight(2, 4, "inner")
+    assert e.note_highlight(2, "line\ntwo")
+    assert !e.note_highlight(2, "line\ntwo")
+    assert e.current_revision() == 0 && e.text_revision() == 0 && !e.is_dirty()
+    assert e.replace_range(2, 4, "", 2)
+    assert e.highlights().len() == 1 && e.highlights()[0].end == 3
+    assert e.remove_highlights([])
+    assert e.is_dirty() && e.highlights().is_empty()
+    type_text(mut e, "2"); type_text(mut e, "u")
+    assert !e.is_dirty() && e.text() == "abcdef"
+    assert e.highlights().len() == 2 && e.highlights()[1].note == "line\ntwo"
+    assert e.highlights()[0].end == 5
+    type_text(mut e, "u")
+    assert e.highlights()[1].note == "inner"
+    assert e.handle(.Redo) && e.highlights()[1].note == "line\ntwo"
+    assert e.handle(.Redo) && e.text() == "abef" && e.highlights().len() == 1
+    assert e.handle(.Redo) && e.highlights().is_empty()
+}
+
+test "manual highlight bulk removal restores the entire batch, independently of other branches" {
+    let e = Editor.new("abc")
+    assert e.add_highlight(0, 3, "a") && e.add_highlight(1, 3, "b") && e.add_highlight(0, 2, "c")
+    assert e.remove_highlights([1, 3]) && e.highlights().len() == 1
+    assert e.highlights()[0].id == 2 && !e.remove_highlights([3])
+    type_text(mut e, "x"); type_text(mut e, "u")
+    let first = 1u64
+    type_text(mut e, "u")
+    assert e.highlights().len() == 3
+    assert e.note_highlight(1, "branch")
+    assert !e.redo_change()
+    type_text(mut e, "x")
+    let second = e.current_revision()
+    assert e.visit_revision(first) && e.highlights().len() == 1
+    assert e.visit_revision(second) && e.highlights()[0].note == "branch"
+    type_text(mut e, "2"); type_text(mut e, "u")
+    assert e.highlights()[0].note == "a" && e.text() == "abc"
+}
+
+test "manual highlights restore over saved text history and reject invalid ranges atomically" {
+    let history = marrow.history.History.new("λz")
+    assert history.record_change("λz", 0, "xλz", 1)?
+    history.mark_saved()
+    let e = Editor.new("xλz")
+    assert e.install_history(move history)
+    let a = Highlight { id: 8, start: 1, end: 3, note: "lambda" }
+    assert e.restore_highlights([a.clone()])
+    assert !e.restore_highlights([a.clone(), a.clone()])
+    assert !e.add_highlight(1, 2, "") && !e.add_highlight(3, 3, "") && !e.add_highlight(0, 5, "")
+    assert !e.note_highlight(8, std.text.repeat("n", MAX_HIGHLIGHT_NOTE_BYTES + 1))
+    type_text(mut e, "u")
+    assert e.text() == "λz" && e.highlights()[0].start == 0 && e.highlights()[0].end == 2
+    assert e.handle(.Redo) && e.highlights()[0].start == 1
+    assert e.add_highlight(1, 3, "") && e.highlights()[1].id == 9
+}

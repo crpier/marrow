@@ -137,7 +137,7 @@ pub fn Editor.finish_splice(mut e: Editor, before_caret: u64, move before: Optio
     e.repair_previous_visual()
     if move before is .Some(span) {
         e.clamp_normal()
-        let _ = e.record_span(before_caret, move span)
+        if e.record_span(before_caret, move span) { Passages.record_text(mut e.passages, e.history.current_id()) }
     }
     e.desired_column = .None
 }
@@ -160,6 +160,7 @@ pub fn Editor.undo_change(mut e: Editor) -> bool { e.navigate_history(.Undo) }
 pub fn Editor.redo_change(mut e: Editor) -> bool { e.navigate_history(.Redo) }
 
 priv fn Editor.navigate_history(mut e: Editor, target: HistoryTarget) -> bool {
+    if Passages.navigate(mut e.passages, target) is .Some(done) { return done }
     let revision: Option<u64> = match target {
         .Undo => e.history.parent(),
         .Redo => e.history.preferred_child(),
@@ -169,6 +170,7 @@ priv fn Editor.navigate_history(mut e: Editor, target: HistoryTarget) -> bool {
     let base = e.changes.len()
     if !e.explorer_rows.is_empty() && target is .Revision(_) { return false }
     let node = if target is .Undo { e.history.current_id() } else { id }
+    let from = e.current_revision()
     let step = try { e.history.visit_storage(mut e.storage, id, mut e.changes)? } catch {
         marrow.history.Error.Invalid | marrow.history.Error.Limit | marrow.history.Error.StaleText |
             marrow.history.Error.Unsaved | marrow.history.Error.InvalidPath | marrow.history.Error.UnsafeStorage => .None,
@@ -184,6 +186,7 @@ priv fn Editor.navigate_history(mut e: Editor, target: HistoryTarget) -> bool {
         }
     }
     e.text_revision += e.changes.len() - base
+    Passages.visit(mut e.passages, e.history, from, e.changes[base..])
     e.restore_quotes(id, base)
     e.cursor = e.storage.caret(caret, false)
     e.clamp_normal()

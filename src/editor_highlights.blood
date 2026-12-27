@@ -1,0 +1,187 @@
+namespace marrow.editing
+
+pub const MAX_HIGHLIGHTS: u64 = 4096
+pub const MAX_HIGHLIGHT_NOTE_BYTES: u64 = 16 * 1024
+
+/// Byte offsets in the live document, excluding the end. IDs are local to the editor.
+pub struct Highlight { pub id: u64, pub start: u64, pub end: u64, pub note: str }
+
+pub fn Editor.highlights(e: Editor) -> view Vec<Highlight> { e.passages.items }
+
+priv fn Editor.valid_passage(e: Editor, start: u64, end: u64) -> bool {
+    start < end && e.storage.is_boundary(start) && e.storage.is_boundary(end)
+}
+
+pub fn Editor.add_highlight(mut e: Editor, start: u64, end: u64, note: str) -> bool {
+    if e.mode is .Insert || !e.valid_passage(start, end) || e.passages.next == u64.MAX { return false }
+    if e.passages.items.len() >= MAX_HIGHLIGHTS || note.len() > MAX_HIGHLIGHT_NOTE_BYTES { return false }
+    let id = e.passages.next
+    e.passages.next += 1
+    e.passages.items.push(Highlight { id, start, end, note: note.clone() })
+    e.passages.record_manual()
+    true
+}
+
+pub fn Editor.note_highlight(mut e: Editor, id: u64, note: str) -> bool {
+    if e.mode is .Insert || note.len() > MAX_HIGHLIGHT_NOTE_BYTES { return false }
+    for i in 0..e.passages.items.len() {
+        if e.passages.items[i].id != id { continue }
+        if e.passages.items[i].note == note { return false }
+        e.passages.items[i].note = note.clone()
+        e.passages.record_manual()
+        return true
+    }
+    false
+}
+
+/// An empty selection means all passages. One transaction regardless of count.
+pub fn Editor.remove_highlights(mut e: Editor, ids: [u64]) -> bool {
+    if e.mode is .Insert || e.passages.items.is_empty() { return false }
+    let before = e.passages.items.len()
+    let selected = Set.new<u64>()
+    for id in ids { let _ = selected.insert(id) }
+    e.passages.items.retain(|item| ids.len != 0 && !selected.contains(item.id))
+    if before == e.passages.items.len() { return false }
+    e.passages.record_manual()
+    true
+}
+
+/// Install task state on the opened text, without adding an undo step or
+/// embedding notes in the file's persistent text history.
+pub fn Editor.restore_highlights(mut e: Editor, move items: Vec<Highlight>) -> bool {
+    if e.mode is .Insert || items.len() > MAX_HIGHLIGHTS { return false }
+    let next = 1u64
+    let seen = Set.new<u64>()
+    for item in items {
+        if item.note.len() > MAX_HIGHLIGHT_NOTE_BYTES { return false }
+        if item.id == 0 || item.id == u64.MAX || !seen.insert(item.id) || !e.valid_passage(item.start, item.end) { return false }
+        next = std.num.max(next, item.id + 1)
+    }
+    e.passages = Passages { items: move items, next }
+    if !e.passages.items.is_empty() { e.passages.current = e.passages.snapshot() }
+    true
+}
+
+// A splice keeps only surviving text. Insertions strictly inside a passage
+// expand it; insertions exactly at either boundary stay outside.
+pub fn Passages.splice(mut p: Passages, start: u64, end: u64, inserted: u64) {
+    if p.items.is_empty() { return }
+    for item in mut p.items {
+        if item.end <= start { continue }
+        if item.start >= start { item.start = std.num.max(end, item.start) - end + start + inserted }
+        item.end = if item.end <= end { start } else { item.end - end + start + inserted }
+    }
+    p.items.retain(|item| item.start < item.end)
+}
+
+// Keep the text tree's revision IDs, saved baseline and branch picker intact.
+// A text edge connects two exact annotation states. Between edges a chain of
+// manual edits can be traversed without publishing a text change. Snapshot
+// only coordinates and note indices, never copy note bodies per keystroke.
+@derive(Copy)
+priv struct Anchor { id: u64, start: u64, end: u64, note: u64 }
+
+@derive(Copy)
+priv enum PassageRedo { Text, Manual(u64), None }
+
+priv struct PassageState {
+    anchors: Vec<Anchor> = [],
+    previous: Option<u64> = .None,
+    redo: PassageRedo = .Text,
+}
+
+@derive(Copy)
+priv struct PassageEdge { before: u64, after: u64 }
+
+priv struct Passages {
+    items: Vec<Highlight> = [],
+    next: u64 = 1,
+    notes: Vec<str> = [],
+    states: Vec<PassageState> = [],
+    edges: Map<u64, PassageEdge> = Map.new(),
+    current: u64 = 0,
+}
+
+priv fn Passages.snapshot(mut p: Passages) -> u64 {
+    if p.states.is_empty() { p.states.push(PassageState {}) }
+    let prior = p.states[p.current].anchors
+    let anchors = Vec.with_capacity<Anchor>(p.items.len())
+    // Inserts append and removals preserve order, including for overlapping ranges.
+    let i = 0u64
+    for item in p.items {
+        while i < prior.len() && prior[i].id != item.id { i += 1 }
+        let note = if i < prior.len() && p.notes[prior[i].note] == item.note { prior[i].note }
+            else { p.notes.push(item.note.clone()); p.notes.len() - 1 }
+        anchors.push(Anchor { id: item.id, start: item.start, end: item.end, note })
+    }
+    p.states.push(PassageState { anchors: move anchors })
+    p.states.len() - 1
+}
+
+pub fn Passages.load(mut p: Passages, index: u64) {
+    p.current = index
+    p.items.clear()
+    for a in p.states[index].anchors {
+        p.items.push(Highlight { id: a.id, start: a.start, end: a.end, note: p.notes[a.note].clone() })
+    }
+}
+
+priv fn Passages.record_manual(mut p: Passages) {
+    let index = p.snapshot()
+    p.states[p.current].redo = .Manual(index)
+    p.states[index].previous = .Some(p.current)
+    p.states[index].redo = .None
+    p.current = index
+}
+
+pub fn Passages.record_text(mut p: Passages, revision: u64) {
+    if p.states.is_empty() { return }
+    let after = p.snapshot()
+    let before = p.current
+    p.states[before].redo = .Text
+    p.edges.insert(revision, PassageEdge { before, after })
+    p.current = after
+}
+
+pub fn Passages.navigate(mut p: Passages, target: HistoryTarget) -> Option<bool> {
+    if p.states.is_empty() { return .None }
+    let index = match target {
+        .Undo => p.states[p.current].previous?,
+        .Redo => match p.states[p.current].redo {
+            .Manual(i) => i,
+            .None => return .Some(false),
+            .Text => return .None,
+        },
+        .Revision(_) => return .None,
+    }
+    p.load(index)
+    .Some(true)
+}
+
+// A revision picker visit can cross many branches. Walk the successful
+// route backwards from its destination. Edges predating the first highlight
+// (including saved undo history) acquire mappings lazily on first traversal.
+pub fn Passages.visit(mut p: Passages, history: marrow.history.History, from: u64, changes: [marrow.history.LiveSplice]) {
+    if p.states.is_empty() { return }
+    let reverse = try { history.route(from, u64.MAX)? } catch { _ => { assert false; return } }
+    let start = 0u64
+    for i in 0..reverse.len() {
+        let edge = reverse[reverse.len() - 1 - i]
+        let end = start + history.live_change_count(edge.id)
+        let undo = edge.forward
+        if p.edges.lookup(edge.id) is .Some(saved) {
+            p.load(if undo { saved.before } else { saved.after })
+        } else {
+            let old = p.current
+            for j in start..end {
+                let c = changes[j]
+                p.splice(c.start, c.start + c.removed, c.inserted)
+            }
+            p.current = p.snapshot()
+            p.edges.insert(edge.id, if undo { PassageEdge { before: p.current, after: old } }
+                else { PassageEdge { before: old, after: p.current } })
+        }
+        if undo { p.states[p.current].redo = .Text }
+        start = end
+    }
+}
