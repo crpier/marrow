@@ -2,6 +2,12 @@
 
 Use [the verifier](../scripts/verify.sh) to check Marrow in a controlling PTY with disposable user directories. Tests distinguish what appeared during input from the final frame. See [visual comparison and evidence](#visual-comparison-and-evidence) for offscreen Ghostty checks.
 
+## Manual highlights
+
+The [highlight PTY](../scripts/highlights-pty.py) exercises note editing and cancellation, source undo, split visibility, overlapping selections, picker removal, Quickfix collection and workspace relocation. Linux `cdfdae8` passed 814 Blood tests, 33 external suites and 106/106 archived comparisons. The archived editor is a regression reference, not a reference for the new highlight feature.
+
+A separate Ghostty capture on private headless Weston (1280×640, JetBrainsMono Nerd Font 12 pt, 144 frames at 12 fps) used a synthetic shipping-cost function. `5GV` then `Space a` and Ctrl-S placed a note above line 5. A two-line note above line 6 and a word highlighted with `viw` then `Space h` remained visible on the left after `:vsplit` and `yov` hid all three on the right. After closing that split, `sH` showed three passages with a source preview. Filtering for `Express` and pressing Enter returned to line 6.
+
 ## Post-migration Pi workflows
 
 Linux `37a873f` passed the full local verifier: 778 Blood tests, 42 benchmark checks and 106/106 archived Rust comparisons, with 87 advisory `unwired_export` warnings. The [offline Pi suite](../scripts/pi-pty.py) covers `session_info` and `transcript_follow`. All eight [Roam tests](roam.md#maintenance-and-tests) passed with the release editor and disposable servers. The message scenario opens the report, reads the model and context window, returns to the reply and follows its file reference. No production account or macOS run.
