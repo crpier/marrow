@@ -44,3 +44,30 @@ test "clear all is one undo per buffer and never writes or dirties source" {
         assert s.buffers.get(second) is .Some(g) && g.editor().highlights().len() == 1 && g.editor().highlights()[0].note == "C"
     }
 }
+
+test "highlight action remembers the visual range, including the last Unicode grapheme" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("highlight-selection")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("article.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str("a界e\u{301}z"))?
+        let s = fixture(path)?
+        let id = s.active.id
+        assert s.buffers.jump_to(id, 1)
+        for key in ["v", "l", " "] { s.document_input(.Text(key.clone()), 1) }
+        s.highlight_action(false, 2)
+        assert s.document_mode() == .Normal
+        let .Some(b) = s.buffers.get(id) else { assert false; return }
+        let h = b.editor().highlights()
+        assert h.len() == 1 && h[0].start == 1 && h[0].end == 7 && !b.dirty()
+        assert s.buffers.jump_to(id, 7)
+        s.highlight_action(false, 3)
+        assert s.buffers.get(id) is .Some(c) && c.editor().highlights().len() == 1
+        assert s.buffers.jump_to(id, 1)
+        s.highlight_action(false, 4)
+        assert s.buffers.get(id) is .Some(d) && d.editor().highlights().is_empty()
+        s.document_input(.Text("g"), 5)
+        s.document_input(.Text("v"), 6)
+        assert s.document_mode() is .Visual(.Characterwise)
+    }
+}
