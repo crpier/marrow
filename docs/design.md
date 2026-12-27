@@ -285,7 +285,9 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Implemented — project context follows the focused document.** An explicit project root pin overrides automatic selection. Otherwise, when an application’s Jenkinsfile and shared pipeline configuration are open in separate windows, focusing either window selects its document’s project for project tools. This works across windows in one tab or across tabs, regardless of the launch directory.
 
-**Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Lifetime, interaction and handling edits remain open.
+**Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Interaction and handling edits remain open.
+
+**Agreed target — manual highlights belong to the task, not the repository.** All tabs and windows in an instance share highlights and their notes. Closing and reopening a file preserves them. `--restore` brings them back with the task; a fresh instance starts without them, even in the same repository.
 
 **Preference — show Quickfix destinations while browsing.** Indicate both files a list points to and the locations within them, so a reader can recognize a destination without opening Quickfix. These indicators reflect list membership, not manual highlights. Exact placement remains open.
 
