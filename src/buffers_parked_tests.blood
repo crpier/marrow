@@ -1,0 +1,88 @@
+namespace marrow.buffers
+
+priv fn highlighted(s: Store, id: Id, start: u64, end: u64, note: str) -> bool {
+    let .Some(b) = s.get(id) else { return false }
+    let items = b.editor().highlights()
+    items.len() == 1 && items[0].start == start && items[0].end == end && items[0].note == note
+}
+
+test "manual highlights follow a unique passage on idle and explicit reload, not a duplicate or replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-reload-highlights")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source")?
+        std.sys.write_text(path, "before\ncafé\nafter")?
+        let s = Store.new()
+        let id = s.open(path)?
+        assert s.entries[0].edit.add_highlight(7, 12, "note")
+        let stamp = s.entries[0].disk_stamp()
+        std.sys.write_text(path, "café\nbefore\nafter")?
+        let refresh = Refresh.new(marrow.files.DiskTarget.read(s.entries[0].disk_target())?, true)
+        s.refresh_snapshot(stamp, move refresh)?
+        assert highlighted(s, id, 0, 5, "note")
+        std.sys.write_text(path, "! café")?
+        s.reload(id, false)?
+        assert highlighted(s, id, 2, 7, "note")
+        std.sys.write_text(path, "café café")?
+        s.reload(id, false)?
+        assert s.entries[0].edit.highlights().is_empty()
+        assert s.entries[0].edit.add_highlight(0, 5, "first")
+        s.reload(id, false)?
+        assert highlighted(s, id, 0, 5, "first")
+        // One survivor is not enough: we don't know which was deleted.
+        std.sys.write_text(path, "café")?
+        s.reload(id, false)?
+        assert s.entries[0].edit.highlights().is_empty()
+        assert s.entries[0].edit.add_highlight(0, 5, "obsolete")
+        std.sys.write_text(path, "lunch")?
+        s.reload(id, false)?
+        assert s.entries[0].edit.highlights().is_empty()
+    }
+}
+
+test "parked highlight removals replay as separate undo steps only in the reopened document" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-parked-highlights")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source")?
+        std.sys.write_text(path, "read this")?
+        let s = Store.new()
+        let id = s.open(path)?
+        assert s.entries[0].edit.add_highlight(0, 9, "outer")
+        assert s.entries[0].edit.add_highlight(5, 9, "inner")
+        assert s.close(id, false) == .Closed
+        assert s.open_ids().is_empty() && s.parked_highlights().len() == 1
+        let outer = s.parked_highlights()[0].items[0].id
+        let target = s.parked_highlights()[0].path.clone()
+        assert s.remove_parked_highlights(target, [outer])
+        assert s.clear_parked_highlights() && !s.clear_parked_highlights()
+        std.sys.write_text(path, "now read this")?
+        let reopened = s.open(path)?
+        assert s.parked_highlights().is_empty() && s.entries[0].edit.highlights().is_empty()
+        assert s.handle(reopened, .Text("u")) && highlighted(s, reopened, 9, 13, "inner")
+        assert s.handle(reopened, .Text("u")) && s.entries[0].edit.highlights().len() == 2
+        assert !s.entries[0].dirty()
+    }
+}
+
+test "forced close excludes discarded edits from the preview and requires line evidence for a tiny selection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-parked-highlight-discard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("source")?
+        std.sys.write_text(path, "let x = 1")?
+        let s = Store.new()
+        let id = s.open(path)?
+        assert s.entries[0].edit.add_highlight(4, 5, "value")
+        assert s.replace_range(id, s.entries[0].revision(), 0, 0, "discarded\n", 0)
+        assert s.close(id, false) == .Dirty && s.parked_highlights().is_empty()
+        assert s.close(id, true) == .Closed
+        assert s.parked_highlights().len() == 1 && s.parked_highlights()[0].text == "let x = 1"
+        std.sys.write_text(path, "new line\nlet x = 1")?
+        let reopened = s.open(path)?
+        assert highlighted(s, reopened, 13, 14, "value")
+        std.sys.write_text(path, "different x")?
+        s.reload(reopened, false)?
+        assert s.entries[0].edit.highlights().is_empty()
+    }
+}

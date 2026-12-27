@@ -5,6 +5,7 @@ priv const MAX_TEXT: u64 = 64 * 1024 * 1024
 priv const MAX_LAYOUT: u64 = 512 * 1024
 // Additional space for named Quickfix payloads and bounded record headers.
 priv const MAX_STATE: u64 = 48 * 1024 * 1024
+priv const HIGHLIGHT_MAGIC: str = "MARROWL3"
 priv const NAMED_MAGIC: str = "MARROWL2"
 priv const MAGIC: str = "MARROWL1"
 priv const NO_FOCUS: u8 = 255
@@ -24,6 +25,7 @@ pub struct SavedTab {
 pub struct Snapshot {
     priv paths: Vec<str> = [],
     priv tabs: Vec<SavedTab> = [],
+    priv highlights: Vec<SavedHighlights> = [],
     priv named: marrow.windows.NamedSnapshot = marrow.windows.NamedSnapshot {},
 }
 
@@ -38,8 +40,9 @@ priv fn write_place(mut bytes: std.bytes.Bytes, p: Place) {
 
 pub fn Snapshot.encode(s: Snapshot) -> std.bytes.Bytes {
     let bytes = std.bytes.Bytes.new()
-    let named = s.named.next_id != 1 || !s.named.lists.is_empty()
-    bytes.push_str(if named { NAMED_MAGIC } else { MAGIC })
+    let highlights = !s.highlights.is_empty()
+    let named = highlights || s.named.next_id != 1 || !s.named.lists.is_empty()
+    bytes.push_str(if highlights { HIGHLIGHT_MAGIC } else if named { NAMED_MAGIC } else { MAGIC })
     bytes.push_byte(s.paths.len().to_u8())
     for path in s.paths {
         bytes.push_u16_le(path.len().to_u16())
@@ -70,6 +73,7 @@ pub fn Snapshot.encode(s: Snapshot) -> std.bytes.Bytes {
         }
     }
     if named { write_named(mut bytes, s.named) }
+    if highlights { write_highlights(mut bytes, s.highlights.view_of()) }
     bytes
 }
 
@@ -129,7 +133,8 @@ priv fn decode_snapshot(data: [u8]) -> Snapshot fails { Error } {
     if data.len > MAX_STATE { fail .Limit }
     let reader = std.bytes.Reader.new(data)
     let magic = reader.take(MAGIC.len()) ?? fail .Invalid
-    let has_named = std.bytes.eq(magic, NAMED_MAGIC)
+    let has_highlights = std.bytes.eq(magic, HIGHLIGHT_MAGIC)
+    let has_named = has_highlights || std.bytes.eq(magic, NAMED_MAGIC)
     if !has_named && !std.bytes.eq(magic, MAGIC) { fail .Invalid }
     let files = (reader.u8() ?? fail .Invalid).to_u64()
     if files > MAX_FILES { fail .Limit }
@@ -157,6 +162,7 @@ priv fn decode_snapshot(data: [u8]) -> Snapshot fails { Error } {
     if data.len - reader.remaining() > MAX_LAYOUT { fail .Limit }
     let named = if has_named { read_named(mut reader, std.num.max(1, count))? }
         else { marrow.windows.NamedSnapshot {} }
+    let highlights = if has_highlights { read_highlights(mut reader, paths.view_of(), mut used)? } else { [] }
     if reader.remaining() != 0 || used != declared { fail .Invalid }
-    Snapshot { paths: move paths, tabs: move tabs, named: move named }
+    Snapshot { paths: move paths, tabs: move tabs, named: move named, highlights: move highlights }
 }

@@ -1,0 +1,206 @@
+namespace marrow.buffers
+
+// A closed document no longer owns an Editor or undo history. Keep its
+// anchors independently of the bounded preview cache. A workspace snapshot
+// carries just the anchors and notes, never the source or pending removals.
+pub struct ParkedHighlights {
+    pub path: str,
+    pub text: str = "",
+    pub items: Vec<marrow.editing.Highlight> = [],
+    pub digest: [u8; 32],
+    pub anchors: Map<u64, HighlightAnchor> = Map.new(),
+    priv removed: Vec<Vec<marrow.editing.Highlight>> = [],
+}
+
+@derive(Copy)
+pub struct HighlightAnchor {
+    pub width: u64,
+    pub inset: u64,
+    pub unique: bool,
+    pub filter: u32,
+    pub digest: [u8; 32],
+}
+
+priv const CACHE_BYTES: u64 = 64 * 1024 * 1024
+priv const SCAN_BYTES: u64 = 128 * 1024 * 1024
+
+// A rolling filter avoids a SHA-256 per byte. Never accept a filter hit
+// without checking the full digest and looking for a second occurrence.
+@overflow(wrap)
+priv fn rolling(text: str) -> u32 {
+    let hash = 0u64
+    for i in 0..text.len() { hash = hash * 257 + text.byte(i).to_u64() }
+    tag(hash)
+}
+
+// Store a lossy prefilter rather than the rolling value itself (for
+// short passages the latter would be little more than packed bytes).
+@overflow(wrap)
+priv fn tag(hash: u64) -> u32 { (hash * 11400714819323198485u64 >> 32).to_u32() }
+
+priv fn anchor(text: str, item: marrow.editing.Highlight, mut budget: u64) -> HighlightAnchor {
+    if text.len() > budget {
+        // Still restorable by position on identical files.
+        return HighlightAnchor { width: item.end - item.start, inset: 0, unique: false, filter: 0, digest: [0u8; 32] }
+    }
+    budget -= text.len()
+    // Tiny selections need evidence from the surrounding line. Otherwise a
+    // deleted identifier could jump to a stray letter elsewhere in the file.
+    let tiny = item.end - item.start < 4
+    let start = if tiny { marrow.editing.line_start(text, item.start) } else { item.start }
+    let end = if tiny { std.num.max(item.end, marrow.editing.line_end(text, item.end - 1)) } else { item.end }
+    let passage = text[start..end]
+    let next = start + std.text.decode_char(text, start).len
+    let unique = (text.find(passage) ?? text.len()) == start && (try text.find_from(passage, next)).is_err()
+    HighlightAnchor { width: passage.len(), inset: item.start - start, unique,
+        filter: rolling(passage), digest: std.crypto.sha256(passage) }
+}
+
+@overflow(wrap)
+priv fn HighlightAnchor.locate(a: HighlightAnchor, text: str, mut budget: u64) -> Option<u64> {
+    if !a.unique || a.width > text.len() || text.len() > budget { return .None }
+    budget -= text.len()
+    let power = 1u64
+    for _ in 1..a.width { power *= 257 }
+    let hash = 0u64
+    let hit: Option<u64> = .None
+    for i in 0..text.len() {
+        if i >= a.width { hash -= power * text.byte(i - a.width).to_u64() }
+        hash = hash * 257 + text.byte(i).to_u64()
+        if tag(hash) != a.filter || i + 1 < a.width { continue }
+        let at = i + 1 - a.width
+        if !text.is_char_boundary(at) || !text.is_char_boundary(i + 1) { continue }
+        if a.width > budget { return .None }
+        budget -= a.width
+        if std.crypto.sha256(text[at..i + 1]) != a.digest { continue }
+        if hit.is_some() { return .None }
+        hit = .Some(at + a.inset)
+    }
+    hit
+}
+
+pub fn Buffer.capture_highlights(b: Buffer) -> ParkedHighlights {
+    let text = b.edit.text()
+    let digest = std.crypto.sha256(text)
+    let anchors = Map.new<u64, HighlightAnchor>()
+    let budget = SCAN_BYTES
+    for item in b.edit.highlights().view_of() { anchors.insert(item.id, anchor(text, item, mut budget)) }
+    ParkedHighlights { path: b.path().to_owned(), digest, anchors: move anchors,
+        items: b.edit.highlights().to_owned(), text: move text }
+}
+
+priv fn relocate(mut item: marrow.editing.Highlight, a: HighlightAnchor, text: str, same: bool, mut budget: u64) -> bool {
+    let width = item.end - item.start
+    if !same {
+        let .Some(at) = a.locate(text, mut budget) else { return false }
+        item.start = at
+        item.end = at + width
+        if width < 4 && (marrow.editing.line_start(text, at) != at - a.inset ||
+            std.num.max(item.end, marrow.editing.line_end(text, item.end - 1)) != at - a.inset + a.width) { return false }
+    }
+    if item.end > text.len() || !text.is_char_boundary(item.start) || !text.is_char_boundary(item.end) { return false }
+    true
+}
+
+priv fn ParkedHighlights.relocated(mut saved: ParkedHighlights, text: str, same: bool, mut budget: u64) -> Vec<marrow.editing.Highlight> {
+    let items = Vec.new<marrow.editing.Highlight>()
+    for item in move std.mem.take(mut saved.items) {
+        let .Ok(a) = try saved.anchors.get(item.id) else { continue }
+        if relocate(mut item, a, text, same, mut budget) { items.push(move item) }
+    }
+    move items
+}
+
+priv fn install_highlights(move saved: ParkedHighlights, mut edit: marrow.editing.Editor, text: str) {
+    let same = std.crypto.sha256(text) == saved.digest
+    let budget = SCAN_BYTES
+    let items = saved.relocated(text, same, mut budget)
+    let removals = Vec.new<Vec<u64>>()
+    // Replay removals made while parked, one undo step per batch, only for
+    // passages that can still be identified on reopen.
+    for batch in move saved.removed {
+        let ids = Vec.new<u64>()
+        for item in move batch {
+            let .Ok(a) = try saved.anchors.get(item.id) else { continue }
+            if !relocate(mut item, a, text, same, mut budget) { continue }
+            ids.push(item.id)
+            items.push(move item)
+        }
+        if !ids.is_empty() { removals.push(move ids) }
+    }
+    if items.is_empty() || !edit.restore_highlights(move items) { return }
+    for ids in removals { let _ = edit.remove_highlights(ids.view_of()) }
+}
+
+priv fn transfer_highlights(b: Buffer, mut edit: marrow.editing.Editor, text: str) {
+    if b.edit.highlights().is_empty() { return }
+    let saved = b.capture_highlights()
+    install_highlights(move saved, mut edit, text)
+}
+
+pub fn Store.parked_highlights(s: Store) -> view Vec<ParkedHighlights> { s.parked }
+
+priv fn park_highlights(mut s: Store, move saved: ParkedHighlights) {
+    let available = CACHE_BYTES
+    for other in s.parked { available -= other.text.len() }
+    if saved.text.len() > available { saved.text = "" }
+    s.parked.push(move saved)
+}
+
+priv fn take_parked(mut s: Store, path: str) -> Option<ParkedHighlights> {
+    for i in 0..s.parked.len() {
+        if s.parked[i].path == path { return s.parked.try_remove(i) }
+    }
+    .None
+}
+
+// Restore closed files without allocating a buffer or reading undo sidecars.
+// Open files consume the original anchors when publish_open installs them.
+pub fn Store.restore_file_highlights(mut s: Store, file: marrow.files.File, parked: bool, move saved: ParkedHighlights) {
+    saved.path = file.path().to_owned()
+    if parked && !align_parked(mut saved, file.text()) { return }
+    park_highlights(mut s, move saved)
+}
+
+priv fn align_parked(mut saved: ParkedHighlights, text: view str) -> bool {
+    let digest = std.crypto.sha256(text)
+    let budget = SCAN_BYTES
+    let items = saved.relocated(text, saved.digest == digest, mut budget)
+    if items.is_empty() { return false }
+    saved.digest = digest
+    saved.items = move items
+    saved.text = text.to_owned()
+    true
+}
+
+priv fn ParkedHighlights.remove(mut p: ParkedHighlights, ids: [u64]) -> bool {
+    let removed = Vec.new<marrow.editing.Highlight>()
+    for item in move std.mem.take(mut p.items) {
+        let selected = for id in ids { if id == item.id { break true } } else { ids.len == 0 }
+        if selected { removed.push(move item) }
+        else { p.items.push(move item) }
+    }
+    if removed.is_empty() { return false }
+    p.removed.push(move removed)
+    if p.items.is_empty() { p.text = "" }
+    true
+}
+
+pub fn Store.remove_parked_highlights(mut s: Store, path: str, ids: [u64]) -> bool {
+    for p in mut s.parked { if p.path == path { return p.remove(ids) } }
+    false
+}
+
+pub fn Store.clear_parked_highlights(mut s: Store) -> bool {
+    let changed = false
+    for p in mut s.parked { if p.remove([]) { changed = true } }
+    changed
+}
+
+pub fn ParkedHighlights.empty(digest: [u8; 32]) -> ParkedHighlights {
+    ParkedHighlights { path: "", digest }
+}
+
+pub fn ParkedHighlights.snapshot(p: ParkedHighlights) -> ParkedHighlights {
+    ParkedHighlights { path: "", digest: p.digest, items: p.items.clone(), anchors: p.anchors.clone() }
+}

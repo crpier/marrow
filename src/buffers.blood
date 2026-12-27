@@ -76,6 +76,7 @@ pub fn Buffer.saved_baseline(b: Buffer) -> Option<view str> {
 /// Owns open document buffers, independently of any window or viewport.
 pub struct Store {
     priv entries: Vec<Buffer> = [],
+    priv parked: Vec<ParkedHighlights> = [],
     priv next: u64 = 0,
     priv state_root: Option<str> = .None,
     priv history_warning: Option<HistoryWarning> = .None,
@@ -275,6 +276,7 @@ priv fn Store.publish_open(mut s: Store, move file: marrow.files.File, move stor
     move history: marrow.history.History) -> Id {
     let edit = marrow.editing.Editor.from_disk_snapshot(file.text(), move storage, move history)
     edit.set_file_path(file.path())
+    if move take_parked(mut s, file.path()) is .Some(saved) { install_highlights(move saved, mut edit, file.text()) }
     let id = Id { serial: s.next }
     s.next += 1
     s.entries.push(Buffer { id, file: move file, edit: move edit })
@@ -742,7 +744,9 @@ pub fn Store.reload(mut s: Store, id: Id, discard: bool) needs { std.sys.Fs } fa
         let file = try { marrow.files.open_raw(raw)? } catch { e => fail .File(move e) }
         if s.bank_owner == .Some(id) { s.park_bank() }
         s.entries[i].revision_base = s.entries[i].revision() + 1
-        s.entries[i].edit = reload_editor("", file.text())
+        let edit = reload_editor("", file.text())
+        transfer_highlights(s.entries[i], mut edit, file.text())
+        s.entries[i].edit = move edit
         s.entries[i].file = move file
         return
     }
@@ -763,7 +767,9 @@ pub fn Store.reload(mut s: Store, id: Id, discard: bool) needs { std.sys.Fs } fa
     if s.bank_owner == .Some(id) { s.park_bank() }
     // Explicit reload is a reset even if disk bytes match the latest sidecar.
     s.entries[i].revision_base = s.entries[i].revision() + 1
-    s.entries[i].edit = reload_editor(file.path(), file.text())
+    let edit = reload_editor(file.path(), file.text())
+    transfer_highlights(s.entries[i], mut edit, file.text())
+    s.entries[i].edit = move edit
     s.entries[i].file = move file
 }
 
@@ -833,6 +839,13 @@ pub fn Store.close(mut s: Store, id: Id, discard: bool) -> Close {
     let .Some(i) = s.index(id) else { return .Gone }
     if s.entries[i].dirty() && !discard { return .Dirty }
     if s.bank_owner == .Some(id) { s.park_bank() }
+    if s.entries[i].workspace_file() && !s.entries[i].edit.highlights().is_empty() {
+        let saved = s.entries[i].capture_highlights()
+        // A forced close must not retain discarded edits in picker previews.
+        if !s.entries[i].dirty() || align_parked(mut saved, s.entries[i].file.text()) {
+            park_highlights(mut s, move saved)
+        }
+    }
     let _ = s.entries.try_remove(i)
     .Closed
 }

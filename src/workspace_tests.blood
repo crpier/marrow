@@ -278,3 +278,46 @@ test "workspace named codec rejects malformed references and truncated records" 
     snap.named.lists = []
     assert decode_snapshot(snap.encode().view_of())?.named.next_id == 14
 }
+
+test "workspace v3 saves private notes but no source and restores open and closed highlights on current disk text" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("marrow-workspace-highlights")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let state = std.path.join(root, "state")
+        let path = std.path.join(root, "visible")
+        let closed = std.path.join(root, "closed")
+        std.sys.write_text(path, "unpublished")?
+        std.sys.write_text(closed, "private source")?
+        let store = marrow.buffers.Store.new()
+        let open = store.open(path)?
+        let hidden = store.open(closed)?
+        let w = marrow.windows.Workspace.new(marrow.windows.Visit { item: open })
+        assert store.add_highlight(open, 0, 11, "one\ntwo")
+        assert store.add_highlight(hidden, 0, 14, "remember")
+        assert store.close(hidden, false) == .Closed
+        let snap = Snapshot.capture(w, store, root)?
+        let encoded = snap.encode()
+        assert std.bytes.eq(encoded.view_of()[0..8], HIGHLIGHT_MAGIC)
+        assert std.bytes.find(encoded.view_of(), 0, encoded.len(), "unpublished") == encoded.len()
+        assert std.bytes.find(encoded.view_of(), 0, encoded.len(), "private source") == encoded.len()
+        for n in 0..encoded.len() { assert (try decode_snapshot(encoded.view_of()[0..n])).is_err() }
+        let (owner, _) = Store.open(state, root)?
+        owner.save(snap)?
+        std.sys.write_text(path, "new unpublished")?
+        std.sys.write_text(closed, "new private source")?
+        let fresh = marrow.buffers.Store.new()
+        let (session, saved) = Store.open(state, root)?
+        let restored = session.restore(move saved, mut fresh)?
+        assert restored.skipped.is_empty() && fresh.open_ids().len() == 1
+        let .Some(b) = fresh.get(fresh.open_ids()[0]) else { assert false; return }
+        let items = b.editor().highlights()
+        assert items.len() == 1 && items[0].note == "one\ntwo" && items[0].start == 4 && items[0].end == 15
+        assert fresh.parked_highlights().len() == 1
+        let reopened = fresh.open(closed)?
+        let .Some(other) = fresh.get(reopened) else { assert false; return }
+        let remembered = other.editor().highlights()
+        assert remembered.len() == 1 && remembered[0].note == "remember" && remembered[0].start == 4 && remembered[0].end == 18
+        assert fresh.parked_highlights().is_empty()
+    }
+}

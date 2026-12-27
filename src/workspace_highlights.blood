@@ -1,0 +1,111 @@
+namespace marrow.workspace
+
+// L3 reuses L2's layout and named lists. Highlight-only paths can appear in
+// the shared file table without appearing in a tab. They still go through
+// the same no-follow file reader and share its aggregate read budget.
+pub struct SavedHighlights {
+    priv file: u8,
+    priv parked: bool,
+    priv saved: marrow.buffers.ParkedHighlights,
+}
+
+// Charge before cloning any notes, rather than discovering a huge workspace
+// only after serializing it. The complete file still has the MAX_STATE cap.
+priv fn charge_highlights(items: [marrow.editing.Highlight], mut remaining: u64) fails { Error } {
+    for item in items {
+        let size = 79 + item.note.len()
+        if size > remaining { fail .Limit }
+        remaining -= size
+    }
+}
+
+priv fn capture_highlights(buffers: marrow.buffers.Store, root: str, mut paths: Vec<str>, files: [marrow.buffers.Id]) -> Vec<SavedHighlights> fails { Error } {
+    let records = Vec.new<SavedHighlights>()
+    let remaining = MAX_STATE
+    for i in 0..files.len {
+        let .Some(b) = buffers.get(files[i]) else { continue }
+        if b.editor().highlights().is_empty() { continue }
+        charge_highlights(b.editor().highlights().view_of(), mut remaining)?
+        let saved = b.capture_highlights()
+        saved.text = ""
+        records.push(SavedHighlights { file: i.to_u8(), parked: false, saved: move saved })
+    }
+    for p in buffers.parked_highlights().view_of() {
+        if p.items.is_empty() { continue }
+        let .Some(relative) = move file_relative(root, p.path) else { continue }
+        if paths.len() == MAX_FILES { fail .Limit }
+        if paths.contains(relative) { fail .Invalid }
+        charge_highlights(p.items.view_of(), mut remaining)?
+        let saved = p.snapshot()
+        records.push(SavedHighlights { file: paths.len().to_u8(), parked: true, saved: move saved })
+        paths.push(move relative)
+    }
+    move records
+}
+
+priv fn write_highlights(mut bytes: std.bytes.Bytes, records: [SavedHighlights]) {
+    bytes.push_byte(records.len.to_u8())
+    for record in records {
+        bytes.push_byte(record.file)
+        bytes.push_bytes(record.saved.digest)
+        bytes.push_u16_le(record.saved.items.len().to_u16())
+        for item in record.saved.items {
+            let .Ok(a) = try record.saved.anchors.get(item.id) else { assert false; return }
+            bytes.push_u64_le(item.id)
+            bytes.push_u64_le(item.start)
+            bytes.push_u64_le(item.end)
+            bytes.push_u64_le(a.width)
+            bytes.push_u64_le(a.inset)
+            bytes.push_byte(if a.unique { 1 } else { 0 })
+            bytes.push_u32_le(a.filter)
+            bytes.push_bytes(a.digest)
+            write_field(mut bytes, item.note)
+        }
+    }
+}
+
+priv fn digest32(mut reader: std.bytes.Reader) -> [u8; 32] fails { Error } {
+    let raw = reader.take(32) ?? fail .Invalid
+    let hash = [0u8; 32]
+    for i in 0..32 { hash[i] = raw[i] }
+    hash
+}
+
+priv fn read_highlights(mut reader: std.bytes.Reader, paths: [str], mut used: u64) -> Vec<SavedHighlights> fails { Error } {
+    let count = (reader.u8() ?? fail .Invalid).to_u64()
+    if count == 0 || count > paths.len { fail .Invalid }
+    let seen = 0u64
+    let records = Vec.new<SavedHighlights>()
+    for _ in 0..count {
+        let file = reader.u8() ?? fail .Invalid
+        if file.to_u64() >= paths.len { fail .Invalid }
+        let mask = 1u64 << file.to_u64()
+        if seen & mask != 0 { fail .Invalid }
+        seen |= mask
+        let digest = digest32(mut reader)?
+        let size = (reader.u16_le() ?? fail .Invalid).to_u64()
+        if size == 0 || size > marrow.editing.MAX_HIGHLIGHTS { fail .Limit }
+        let saved = marrow.buffers.ParkedHighlights.empty(digest)
+        for _ in 0..size {
+            let id = reader.u64_le() ?? fail .Invalid
+            let start = reader.u64_le() ?? fail .Invalid
+            let end = reader.u64_le() ?? fail .Invalid
+            let width = reader.u64_le() ?? fail .Invalid
+            let inset = reader.u64_le() ?? fail .Invalid
+            let unique = reader.u8() ?? fail .Invalid
+            let filter = reader.u32_le() ?? fail .Invalid
+            let hash = digest32(mut reader)?
+            if id == 0 || id == std.u64.MAX || saved.anchors.contains(id) || start >= end || inset > start ||
+                width < inset || end - start > width - inset || unique > 1 { fail .Invalid }
+            let length = (reader.u16_le() ?? fail .Invalid).to_u64()
+            if length > marrow.editing.MAX_HIGHLIGHT_NOTE_BYTES { fail .Limit }
+            let raw = reader.take(length) ?? fail .Invalid
+            let note = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail .Invalid }
+            saved.items.push(marrow.editing.Highlight { id, start, end, note: move note })
+            saved.anchors.insert(id, marrow.buffers.HighlightAnchor { width, inset, unique: unique != 0, filter, digest: hash })
+        }
+        records.push(SavedHighlights { file, parked: used & mask == 0, saved: move saved })
+    }
+    used |= seen
+    move records
+}

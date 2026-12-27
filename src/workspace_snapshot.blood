@@ -72,7 +72,8 @@ pub fn Snapshot.capture(w: marrow.windows.Workspace, buffers: marrow.buffers.Sto
     let named = w.snapshot_named()
     project_tabs(mut named, kept.view_of(), focused)
     project_named(mut named)
-    Snapshot { paths: move paths, tabs: move tabs, named: move named }
+    let highlights = capture_highlights(buffers, root, mut paths, files.view_of())?
+    Snapshot { paths: move paths, tabs: move tabs, named: move named, highlights: move highlights }
 }
 
 pub struct Skipped { priv path: str, priv reason: str }
@@ -130,6 +131,16 @@ pub fn Store.restore(s: Store, move snap: Snapshot, mut buffers: marrow.buffers.
             let path = std.path.join(s.root, relative)
             match move (try marrow.files.read_workspace_file(root, path, relative, mut text_budget)) {
                 .Ok((file, observed)) => {
+                    let index = files.len()
+                    let parked = false
+                    for j in 0..snap.highlights.len() {
+                        if snap.highlights[j].file.to_u64() != index { continue }
+                        let .Some(record) = move snap.highlights.try_remove(j) else { fail Error.Invalid }
+                        parked = record.parked
+                        buffers.restore_file_highlights(file, parked, move record.saved)
+                        break
+                    }
+                    if parked { files.push(.None); continue }
                     let digest = std.crypto.sha256(file.text())
                     let storage = marrow.text_store.Text.copy_open_text(file.text())
                     let id = buffers.insert_open_budgeted(move file, move storage, digest, .Some(observed), mut history_budget)
