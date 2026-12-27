@@ -199,6 +199,11 @@ pub fn Session.picker_chord(mut s: Session, code: u32, mods: u8, kind: u8, pendi
             if !cancel_key(code, mods) { s.document_input(.Text("s"), now) }
             return true
         }
+        if prefix == 's' && no_modifier(mods) && code == 'H' && !s.web_active() {
+            s.hit_document(marrow.usage.chord("sH"))
+            s.highlight_picker(.None, now)
+            return true
+        }
         if prefix == 's' && no_modifier(mods) && code == 'h' && s.outline_space().is_some() {
             s.hit_document(marrow.usage.chord("sh"))
             s.open_markdown_outline(now)
@@ -277,6 +282,8 @@ pub fn Session.picker_action(mut s: Session, move action: marrow.picker_ui.Actio
             } else if work.source is .Quickfix {
                 let rows = s.quickfix_rows()
                 let _ = s.picker.control.install(work.ticket, move rows)
+            } else if work.source is .Highlights(choice) {
+                s.install_highlights(work.ticket, choice)
             } else if work.source is .Diagnostics {
                 let rows = s.diagnostic_picker_rows()
                 let _ = s.picker.control.install(work.ticket, move rows)
@@ -329,8 +336,7 @@ priv fn Session.open_buffer_rows(s: Session, terminals: ProjectShells) -> Vec<ma
 }
 
 priv fn picker_rows(body: marrow.layout.Area, control: marrow.picker_ui.Controller, path_only: bool = false) -> u64 {
-    let full = path_only || control.picker().source() is .Some(source) && source.pi_choices() && !(source is .PiFind { .. })
-    marrow.picker_view.geometry(body, control.grep_prompt().is_some(), if full { .FullList } else { .Preview }, control.search_matches().len()).list.height
+    marrow.picker_view.controller_geometry(body, control, path_only).list.height
 }
 
 pub fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], body: marrow.layout.Area, now: u64) {
@@ -340,7 +346,7 @@ pub fn Session.picker_event(mut s: Session, event: terminal.Event, data: [u8], b
             // only give the picker known controls and actual text scalars.
             if code >= 57344 && code <= 57454 && document_key(code, mods, .Insert).is_none() { return }
             if kind != terminal.KEY_PRESS && (code == terminal.KEY_ENTER || code == terminal.KEY_TAB
-                || code == terminal.KEY_ESCAPE || code == 'd' && s.picker.control.picker().source() is .Some(.Quickfix)
+                || code == terminal.KEY_ESCAPE || code == 'd' && s.picker.control.picker().source() is .Some(.Quickfix | .Highlights(.None))
                 || (code is 'd' | 'J' | 'K') && s.picker.control.picker().source() is .Some(.Bookmarks(_))
                     && s.picker.control.editor().mode() == .Normal
                 || (mods & terminal.MOD_CTRL) != 0 && code is 'q' | 'Q' | 'x'

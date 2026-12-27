@@ -110,9 +110,13 @@ priv fn fuzzy_rows(rows: Vec<Candidate>, search_bytes: u64, query: str, narrow: 
     for i in 0..count {
         let id = if narrow { ranks[i].id } else { i }
         let row = rows[id]
-        let best = fuzzy_score(mut matcher, terms.view_of(), row.label)
+        // A filename and a passage/note can be separate terms of the same
+        // highlight query. Test exclusions against the whole result too.
+        let combined = row.target is .Highlight(_) && (terms.len() > 1 || terms.len() == 1 && terms[0].negate)
+        let best = if combined { fuzzy_score(mut matcher, terms.view_of(), "${row.label} ${row.detail}") }
+            else { fuzzy_score(mut matcher, terms.view_of(), row.label) }
         let length = row.label.len()
-        if !row.detail.is_empty() && fuzzy_score(mut matcher, terms.view_of(), row.detail) is .Some(detail) {
+        if !combined && !row.detail.is_empty() && fuzzy_score(mut matcher, terms.view_of(), row.detail) is .Some(detail) {
             let label_score = best.unwrap_or(detail)
             if best.is_none() || detail > label_score || (detail == label_score && row.detail.len() < length) {
                 best = .Some(detail)
@@ -251,7 +255,7 @@ pub fn Picker.restore_anchors(mut p: Picker) {
         // A dismissed fallback is not a new confirmed selection. Preserve the
         // warning across another sr, but never resurrect missing marks.
         p.anchor_check = saved.check || saved.selected is .Some(.Terminal(_)) ||
-            p.active is .Some(.Explorations(_) | .MarkdownHeadings(_) | .Quickfix | .Diagnostics | .Bookmarks(_) | .Projects(_) | .Branches(_))
+            p.active is .Some(.Explorations(_) | .MarkdownHeadings(_) | .Quickfix | .Diagnostics | .Highlights(_) | .Bookmarks(_) | .Projects(_) | .Branches(_))
     }
 }
 

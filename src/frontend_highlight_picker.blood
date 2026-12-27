@@ -1,0 +1,176 @@
+namespace marrow.frontend
+
+/// The two caret-local choosers are transient. Only the instance inventory
+/// supports marks, Quickfix, split opens and resume.
+pub fn Session.highlight_picker(mut s: Session, action: Option<bool>, now: u64) {
+    s.begin_picker_input(now)
+    let origin = s.document_origin()
+    let work = s.picker.control.begin(.Highlights(action), origin)
+    s.install_highlights(work.ticket, action)
+}
+
+pub fn Session.install_highlights(mut s: Session, ticket: marrow.picker.Ticket, action: Option<bool>) {
+    match move try s.highlight_rows(action.is_some()) {
+        .Ok(rows) => { let _ = s.picker.control.install(ticket, move rows) },
+        .Err(problem) => { let _ = s.picker.control.reject(ticket, problem.message) },
+    }
+}
+
+priv fn Session.highlight_rows(s: Session, local: bool) -> Vec<marrow.picker.Candidate> fails { marrow.picker.Error } {
+    let rows: Vec<marrow.picker.Candidate> = []
+    // Overlapping passages can multiply the amount of text the picker owns.
+    let budget = 64u64 * 1024 * 1024
+    for id in s.picker.ids {
+        if local && id != s.active.id { continue }
+        let .Some(b) = s.buffers.get(id) else { continue }
+        if b.pi_private() || b.read_only() || b.editor().highlights().is_empty() { continue }
+        let caret: Option<u64> = if local { .Some(b.editor().cursor()) } else { .None }
+        append_highlights(mut rows, mut budget, b.path(), .Some(id), b.revision(), b.editor().source(), b.editor().highlights(), caret)?
+    }
+    if local {
+        rows.sort_by_key(|row| if row.target is .Highlight(hit) { hit.end - hit.start } else { 0u64 })
+    } else {
+        for parked in s.buffers.parked_highlights().view_of() {
+            if parked.text.is_empty() || parked.items.is_empty() { continue }
+            let text = marrow.text_store.Text.copy_open_text(parked.text)
+            append_highlights(mut rows, mut budget, parked.path, .None, 0, text, parked.items, .None)?
+        }
+    }
+    move rows
+}
+
+priv fn append_highlights(mut rows: Vec<marrow.picker.Candidate>, mut budget: u64, name: str,
+    item: Option<marrow.buffers.Id>, revision: u64, text: marrow.text_store.Text,
+    items: Vec<marrow.editing.Highlight>, caret: Option<u64>) fails { marrow.picker.Error } {
+    let path = std.path.OsPath.from_str(name)
+    let label = if name.is_empty() { "[No Name]" } else { marrow.project.path_label(path) }
+    for h in items {
+        if caret is .Some(at) && !(h.start <= at && at < h.end) { continue }
+        let line = text.line_of(h.start)
+        let .Some(row) = text.line(line) else { continue }
+        let complete = row.end - row.start <= marrow.quickfix.MAX_LINE_BYTES
+        let cost = label.len() + h.end - h.start + h.note.len() + (if complete { row.end - row.start } else { 0u64 })
+        if cost > budget || rows.len() == marrow.picker.MAX_ROWS { fail picker_open_error("Too much highlight text to search") }
+        budget -= cost
+        let location = marrow.picker.Location { path: path.clone(), line, column: h.start - row.start, complete,
+            expected: if complete { text.slice(row.start, row.end) } else { "" } }
+        let detail = h.note.replace("\n", " ")
+        if !detail.is_empty() { detail.push(" · ") }
+        detail.push(text.slice(h.start, h.end).replace("\n", " "))
+        let last = text.line_of(h.end)
+        let .Some(end) = text.line(last) else { continue }
+        let hit = marrow.picker.HighlightTarget { item, revision, id: h.id, start: h.start, end: h.end,
+            end_line: last, end_column: h.end - end.start, note_bytes: h.note.len(), location: move location }
+        let range = if caret.is_some() {
+            "${line + 1}:${h.start - row.start + 1}–${last + 1}:${h.end - end.start + 1}"
+        } else { label.clone() }
+        rows.push(marrow.picker.Candidate { target: .Highlight(move hit), label: move range, detail: move detail })
+    }
+}
+
+pub fn Session.highlight_pick_current(s: Session, hit: marrow.picker.HighlightTarget) -> bool {
+    if hit.item is .Some(id) {
+        let .Some(b) = s.buffers.get(id) else { return false }
+        return b.revision() == hit.revision && hit.location.path.eq_bytes(b.path()) &&
+            b.editor().highlights().any(|h| h.id == hit.id && h.start == hit.start && h.end == hit.end)
+    }
+    for parked in s.buffers.parked_highlights().view_of() {
+        if hit.location.path.eq_bytes(parked.path) {
+            return hit.end <= parked.text.len() && parked.items.any(|h| h.id == hit.id && h.start == hit.start && h.end == hit.end)
+        }
+    }
+    false
+}
+
+priv fn changed_highlights() -> marrow.picker.Error { picker_open_error("Highlights changed; reopen the picker") }
+
+priv struct Removal {
+    priv item: Option<marrow.buffers.Id>,
+    priv path: str,
+    priv ids: Vec<u64> = [],
+}
+
+pub fn Session.remove_highlight_pick(mut s: Session, plan: marrow.picker.OpenPlan, height: u64) fails { marrow.picker.Error } {
+    // Preflight the entire selection, including marks hidden by the filter.
+    // Submit one nonempty ID set per document for buffer-local undo.
+    let groups: Vec<Removal> = []
+    for target in plan.targets() {
+        let .Highlight(hit) = target else { fail changed_highlights() }
+        if !s.highlight_pick_current(hit) { fail changed_highlights() }
+        if hit.item is .Some(id) && s.buffers.get(id) is .Some(b) && b.editor().mode() == .Insert {
+            fail picker_open_error("Leave Insert mode before removing highlights")
+        }
+        let index = for i in 0..groups.len() {
+            if groups[i].item == hit.item && hit.location.path.eq_bytes(groups[i].path) { break i }
+        } else { groups.len() }
+        if index == groups.len() {
+            let path = try { hit.location.path.to_str()? } catch { std.Malformed { .. } => fail changed_highlights() }
+            groups.push(Removal { item: hit.item, path: move path })
+        }
+        groups[index].ids.push(hit.id)
+    }
+    for group in groups {
+        if group.item is .Some(id) { let _ = s.buffers.remove_highlights(id, group.ids.view_of()) }
+        else { let _ = s.buffers.remove_parked_highlights(group.path, group.ids.view_of()) }
+    }
+    let rows = s.highlight_rows(false)?
+    s.picker.control.replace_managed_rows(move rows, .None, height)
+    s.clear_picker_preview()
+}
+
+pub fn Session.open_highlight_pick(mut s: Session, plan: marrow.picker.OpenPlan, action: Option<bool>, body: marrow.layout.Area)
+    needs { std.sys.Fs } fails { marrow.picker.Error } {
+    let targets = plan.targets()
+    if targets.len == 0 { fail changed_highlights() }
+    let .Highlight(first) = targets[0] else { fail changed_highlights() }
+    if action is .Some(annotate) {
+        if first.item != .Some(s.active.id) || !s.highlight_pick_current(first) { fail changed_highlights() }
+        if annotate { s.edit_highlight(first.start, first.end, .Some(first.id)) }
+        else { let _ = s.buffers.remove_highlights(s.active.id, [first.id]) }
+        return
+    }
+    // Opening a parked file consumes its snapshot, so capture the original
+    // passage for every selected ID (including other marks in the same file).
+    let passages: Vec<str> = []
+    for target in targets {
+        let .Highlight(hit) = target else { fail changed_highlights() }
+        if !s.highlight_pick_current(hit) { fail changed_highlights() }
+        let passage = ""
+        if hit.item.is_none() {
+            for parked in s.buffers.parked_highlights().view_of() {
+                if hit.location.path.eq_bytes(parked.path) { passage = parked.text[hit.start..hit.end].clone(); break }
+            }
+        }
+        passages.push(move passage)
+    }
+    let ids: Vec<marrow.buffers.Id> = []
+    let at = first.start
+    let axis = picker_open_axis(plan.mode)
+    let adds = targets.any(|target| target is .Highlight(hit) && !(hit.item is .Some(id) && s.workspace.has_item(id)))
+    if !s.workspace.fits_picker_batch(axis, adds, body) { fail picker_open_error("Not enough room for the pane layout") }
+    let added: Vec<marrow.buffers.Id> = []
+    try {
+        for i in 0..targets.len {
+            let .Highlight(hit) = targets[i] else { fail changed_highlights() }
+            let id = if hit.item is .Some(live) { live } else {
+                let path = try { hit.location.path.to_str()? } catch { std.Malformed { .. } => fail changed_highlights() }
+                let opened = try { s.buffers.open(path)? } catch { e => fail picker_open_error(e.message()) }
+                if !s.picker.ids.contains(opened) && !added.contains(opened) { added.push(opened) }
+                let .Some(b) = s.buffers.get(opened) else { fail changed_highlights() }
+                if b.path() != path { fail changed_highlights() }
+                let offset = for h in b.editor().highlights().view_of() {
+                    if h.id == hit.id && b.editor().source().range_equals(marrow.text_store.Span { start: h.start, end: h.end }, passages[i]) {
+                        break h.start
+                    }
+                } else { fail changed_highlights() }
+                if i == 0 { at = offset }
+                opened
+            }
+            if !ids.contains(id) { ids.push(id) }
+        }
+        s.publish_picker_batch(ids.view_of(), .Some(at), axis, adds, body)?
+    } catch { e => {
+        for id in added { let _ = s.buffers.close(id, false) }
+        fail e
+    } }
+}

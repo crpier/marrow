@@ -23,7 +23,7 @@ pub fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roa
             snapshot.owner != t.owner() {
             fail picker_open_error("Picker input owner changed; reopen Open Buffers")
         }
-        if handoff.intent is .Pin(_) | .Collect(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) && t.jobs.focused().is_some() {
+        if handoff.intent is .Pin(_) | .Collect(_) | .RemoveHighlights(_) | .RemoveQuickfix(_) | .EditBookmark(_, _) && t.jobs.focused().is_some() {
             fail picker_open_error("Picker input owner changed")
         }
         let rows = picker_rows(body, s.picker.control, s.picker.path_only())
@@ -44,6 +44,8 @@ pub fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roa
                 s.open_picked_terminal(mut t, id, plan.mode, now)?
             } else if s.picker.control.picker().source() is .Some(.LanguageLocations(kind)) {
                 s.open_lsp_pick(kind, plan, body)?
+            } else if s.picker.control.picker().source() is .Some(.Highlights(action)) {
+                s.open_highlight_pick(plan, action, body)?
             } else if s.picker.control.picker().source() is .Some(.Diagnostics) {
                 s.open_diagnostic_pick(plan, body)?
             } else if s.picker.control.picker().source() is .Some(.MarkdownHeadings(_)) {
@@ -52,6 +54,10 @@ pub fn Session.commit_picker(mut s: Session, mut t: TerminalUi, roam: marrow.roa
             .InsertPath(path) => s.insert_picked_path(path, t, roam, now)?,
             .EditBookmark(path, edit) => {
                 s.edit_bookmark(path, edit, rows)?
+                let _ = s.picker.control.keep_open(handoff)
+            },
+            .RemoveHighlights(plan) => {
+                s.remove_highlight_pick(plan, rows)?
                 let _ = s.picker.control.keep_open(handoff)
             },
             .RemoveQuickfix(key) => {
@@ -194,7 +200,7 @@ priv fn Session.stage_picker_landing(mut s: Session, landing: marrow.picker.Land
         .Buffer(_) => fail picker_open_error("Buffer is no longer open"),
         .Terminal(_) => fail picker_open_error("Terminal jobs are not files"),
         .Heading(_) => fail picker_open_error("Markdown headings are local to their window"),
-        .Exploration(_) | .Branch(_) | .NamedList(_) | .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) | .Project(_) | .Keymap(_) => fail picker_open_error("This choice does not open a file"),
+        .Exploration(_) | .Branch(_) | .NamedList(_) | .PiChoice { .. } | .Register(_) | .Pinned(_) | .Diagnostic(_) | .Highlight(_) | .Project(_) | .Keymap(_) => fail picker_open_error("This choice does not open a file"),
     }
     let text = try { path.to_str()? } catch {
         std.Malformed { .. } => return try { s.buffers.open_raw(path)? } catch { e => fail picker_open_error(e.message()) },

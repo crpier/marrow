@@ -63,8 +63,18 @@ pub fn geometry(body: marrow.layout.Area, grep_prompt: bool, footprint: Footprin
 pub fn for_grid(g: terminal.Grid, body: marrow.layout.Area, controller: marrow.picker_ui.Controller, path_only: bool = false) -> Geometry {
     let a = terminal.rect_intersect(rect(body), terminal.clip_rect(g))
     let actual = marrow.layout.Area { x: a.x.to_u64(), y: a.y.to_u64(), width: a.w.to_u64(), height: a.h.to_u64() }
+    controller_geometry(actual, controller, path_only)
+}
+
+pub fn controller_geometry(body: marrow.layout.Area, controller: marrow.picker_ui.Controller, path_only: bool) -> Geometry {
+    if controller.picker().source() is .Some(.Highlights(.Some(_))) {
+        // A short chooser over the source, not a second preview of this pane.
+        let width = std.num.min(body.width, 84)
+        let height = std.num.min(body.height, 6 + std.num.clamp(controller.total(), 1, 8))
+        return geometry(centered(body, width, height), false, .FullList)
+    }
     let full = path_only || controller.picker().source() is .Some(source) && source.pi_choices() && !(source is .PiFind { .. })
-    geometry(actual, controller.grep_prompt().is_some(), if full { .FullList } else { .Preview }, controller.search_matches().len())
+    geometry(body, controller.grep_prompt().is_some(), if full { .FullList } else { .Preview }, controller.search_matches().len())
 }
 
 priv fn empty() -> marrow.layout.Area { marrow.layout.Area { x: 0, y: 0, width: 0, height: 0 } }
@@ -180,6 +190,8 @@ priv fn heading(p: marrow.picker.Picker) -> str {
         .Some(.Explorations(page)) => match page { 1 => "Exploration files", 2 => "Exclude from exploration", _ => "Explorations" },
         .Some(.Recent) => "Recent Files", .Some(.Quickfix) => "Quickfix", .Some(.Locations) => "Locations",
         .Some(.LanguageLocations(kind)) => kind.title(), .Some(.Diagnostics) => "Diagnostics",
+        .Some(.Highlights(.None)) => "Highlights",
+        .Some(.Highlights(.Some(annotate))) => if annotate { "Annotate highlight" } else { "Remove highlight" },
         .Some(.MarkdownHeadings(_)) => "Markdown headings",
         .Some(.PiSessions(all)) => if all { "Pi sessions · All local" } else { "Pi sessions · This folder" },
         .Some(.PiAgents) => "Pi agents", .Some(.Registers) => "Registers", .Some(.Keymaps(_, _)) => "Keymaps",
@@ -221,6 +233,7 @@ priv fn separator(p: marrow.picker.Picker, columns: u64) -> str {
                 .Buffer(id) => if !buffers.contains(id) { buffers.push(id) },
                 .Pinned(hit) => { let _ = files.insert(hit.location.path.clone()) },
                 .Diagnostic(hit) => { let _ = files.insert(hit.location.path.clone()); pins += 1 },
+                .Highlight(hit) => { let _ = files.insert(hit.location.path.clone()); pins += 1 },
                 .Exploration(_) | .Branch(_) | .NamedList(_) | .Terminal(_) | .Heading(_) | .PiChoice { .. } | .Register(_) | .Project(_) | .Keymap(_) => (),
             }
         }
@@ -235,6 +248,8 @@ priv fn separator(p: marrow.picker.Picker, columns: u64) -> str {
         .Some(.Grep(_)) => "Ctrl-o query · Ctrl-y case · Ctrl-d disk",
         .Some(.Files(scope)) if scope.checkout().is_none() => "Ctrl-f filesystem",
         .Some(.Files(_) | .Filesystem(_) | .Changed(_) | .Recent) => "Insert path · Ctrl-y",
+        .Some(.Highlights(.Some(_))) => "Enter: choose · Ctrl-c: cancel",
+        .Some(.Highlights(.None)) => "Normal: dd remove · Ctrl-q pin · Ctrl-x collect",
         .Some(.Bookmarks(_)) => "Normal: dd remove · J/K reorder",
         .Some(.Projects(_)) => "Enter: Git files",
         .Some(.NamedLists(true)) => if columns >= 52 { "Enter append · Ctrl-n create from query · Ctrl-c back" } else { "Enter append · Ctrl-n new" },

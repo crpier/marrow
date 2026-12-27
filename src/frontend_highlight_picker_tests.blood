@@ -1,0 +1,116 @@
+namespace marrow.frontend
+
+test "local highlight chooser requires a choice, puts the shortest containing passage first and preserves resume" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-local-highlights")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = navigation_edit_fixture(tmp.join("one.txt")?, "alpha beta gamma")?
+        let id = s.active.id
+        assert s.buffers.add_highlight(id, 0, 16, "outer")
+        assert s.buffers.add_highlight(id, 0, 6, "ends here")
+        assert s.buffers.add_highlight(id, 6, 10, "inner\nnote")
+        assert s.buffers.jump_to(id, 6)
+        s.highlight_picker(.None, 1)
+        s.picker_input(.Paste("outer"), NAV_TEST_BODY, 2)
+        s.picker.control.close()
+        s.highlight_picker(.Some(true), 3)
+        assert s.picker.control.total() == 2
+        assert s.picker.control.picker().selected() is .Some(row) && row.detail == "inner note · beta"
+        assert !s.picker.control.picker().can_mark() && !s.picker.control.picker().pinnable()
+        let g = terminal.new_grid(80, 24)
+        let layout = marrow.picker_view.for_grid(g, NAV_TEST_BODY, s.picker.control)
+        assert layout.list.height == 2 && layout.preview.height == 0
+        let _ = marrow.picker_view.draw(mut g, layout, s.picker.control, .None, marrow.theme.Theme.macchiato())
+        let .Some(edit) = move s.picker.control.picker().plan(.Current) else { assert false; return }
+        s.open_highlight_pick(edit, .Some(true), NAV_TEST_BODY)?
+        s.picker.control.close()
+        assert s.note.draft is .Some(draft) && draft.original == "inner\nnote"
+        s.note.draining = false
+        s.note_input(.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+        assert s.note.draft.is_none()
+        assert s.buffers.get(id) is .Some(b) && b.editor().highlights().len() == 3
+        s.highlight_picker(.Some(false), 4)
+        let .Some(plan) = move s.picker.control.picker().plan(.Current) else { assert false; return }
+        s.open_highlight_pick(plan, .Some(false), NAV_TEST_BODY)?
+        assert s.buffers.get(id) is .Some(b) && b.editor().highlights().len() == 2 && b.editor().cursor() == 6
+        s.picker.control.close()
+        let action = s.picker.control.resume(s.document_origin())
+        s.picker_action(move action, 5)
+        assert s.picker.control.picker().query() == "outer" && s.picker.control.picker().count() == 1
+    }
+}
+
+test "marked highlights across buffers pin exact lines, collect and delete with one undo per buffer" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-marked-highlights")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = navigation_edit_fixture(tmp.join("one.txt")?, "first\nwhy now")?
+        let id = s.active.id
+        let second = tmp.join("two.txt")?
+        std.sys.write_text(second, "here")?
+        let other = s.buffers.open(second)?
+        assert s.buffers.add_highlight(id, 0, 5, "alpha")
+        assert s.buffers.add_highlight(id, 10, 13, "beta")
+        assert s.buffers.add_highlight(other, 1, 4, "gamma")
+        let frame = marrow.layout.Area { width: 132, height: 32 }
+        let t = TerminalUi { launch_dir: tmp.path(), config: marrow.config.Config.load()?, frame }
+        defer marrow.terminals.Terminals.shutdown(move t.jobs)
+        let roam = marrow.roam.Client.new()
+        defer marrow.roam.Client.close(move roam)
+        let body = document_body(t)
+        assert s.picker_chord('s', 0, terminal.KEY_PRESS, "", t, 1)
+        assert s.picker_chord('H', terminal.MOD_SHIFT, terminal.KEY_PRESS, "", t, 1)
+        assert s.picker.control.total() == 3
+        for _ in 0..3 { s.picker_input(.Edit(.Tab), body, 2) }
+        assert s.picker.control.picker().mark_count() == 3
+        let .Some(pin) = s.picker.control.picker().plan_pin() else { assert false; return }
+        let entries = s.pin_entries(pin, tmp.path())?
+        assert entries.len() == 3 && entries[1].captured == .Some("why now") && entries[1].column == 4
+        assert entries[1].excerpt.contains("beta") && entries[1].line == 1
+        s.picker_input(.Control('x'), body, 3)
+        s.commit_picker(mut t, roam, 4)
+        assert s.picker.named.is_some()
+        s.named_event(.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, "", body, tmp.path(), 5)
+        s.picker_input(.Paste("gamma"), body, 6)
+        assert s.picker.control.picker().count() == 1
+        s.picker_input(.Edit(.Escape), body, 7)
+        for _ in 0..2 { s.picker_input(.Edit(.Text("d")), body, 8) }
+        s.commit_picker(mut t, roam, 9)
+        assert s.picker.active() && s.picker.control.total() == 0
+        assert s.buffers.get(id) is .Some(b) && b.editor().highlights().is_empty()
+        assert s.buffers.get(other) is .Some(b) && b.editor().highlights().is_empty()
+        s.picker.control.close()
+        s.document_input(.Text("u"), 10)
+        assert s.buffers.get(id) is .Some(b) && b.editor().highlights().len() == 2 && !b.dirty()
+        assert s.buffers.get(other) is .Some(b) && b.editor().highlights().is_empty()
+    }
+}
+
+test "instance highlights search filenames, passage and note and reopen a parked source through jump history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("marrow-highlight-jump")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = navigation_edit_fixture(tmp.join("one.txt")?, "origin")?
+        let origin = s.here()
+        let path = tmp.join("zebra.txt")?
+        std.sys.write_text(path, "head\nbody\ntail")?
+        let other = s.buffers.open(path)?
+        assert s.buffers.add_highlight(other, 5, 14, "watch\ncarefully")
+        assert s.buffers.close(other, false) == .Closed
+        for query in ["zebra", "tail", "zebra tail watch", "carefully"] {
+            s.highlight_picker(.None, 1)
+            s.picker_input(.Paste(query.clone()), NAV_TEST_BODY, 2)
+            assert s.picker.control.picker().count() == 1
+            let .Some(request) = move s.picker.control.picker().preview_request() else { assert false; return }
+            let reply = request.read(s.buffers, s.picker.ids.view_of(), 8)?
+            assert reply.preview.focus == .Some(1u64) && reply.preview.lines[1] == "body"
+            if query != "carefully" { s.picker.control.close() }
+        }
+        let .Some(plan) = move s.picker.control.picker().plan(.Current) else { assert false; return }
+        // The closed-file snapshot may have moved on disk while choosing.
+        std.sys.write_text(path, "new\nhead\nbody\ntail")?
+        s.open_highlight_pick(plan, .None, NAV_TEST_BODY)?
+        assert s.buffers.get(s.active.id) is .Some(b) && b.editor().cursor() == 9 && b.editor().highlights().len() == 1
+        assert s.navigation.jumps.previous(s.active.pane) == .Some(origin)
+    }
+}

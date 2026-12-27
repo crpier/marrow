@@ -10,7 +10,7 @@ pub enum Source {
     PiFind { projection: u64, tools: bool, replies: bool },
     Branches(marrow.project.Scope), NamedLists(bool),
     Files(marrow.project.Scope), Filesystem(marrow.project.Scope), Changed(marrow.project.Scope),
-    Buffers, Recent, Projects(str), Bookmarks(str), Quickfix, Diagnostics, Grep(marrow.project.Grep), MarkdownHeadings(HeadingOwner),
+    Buffers, Recent, Projects(str), Bookmarks(str), Quickfix, Diagnostics, Highlights(Option<bool>), Grep(marrow.project.Grep), MarkdownHeadings(HeadingOwner),
     /// A transient location chooser (e.g. references) does not replace `sr`.
     Locations, LanguageLocations(marrow.lsp.Navigation),
     PiSessions(bool), PiAgents, Registers, Keymaps(marrow.keymaps.Scope, bool),
@@ -30,6 +30,19 @@ pub struct Location {
 
 @derive(Eq)
 pub struct PinnedTarget { pub key: marrow.quickfix.Key, pub location: Location, pub review: bool = false, pub bookmark: bool = false }
+
+@derive(Eq)
+pub struct HighlightTarget {
+    pub item: Option<marrow.buffers.Id>,
+    pub revision: u64,
+    pub id: u64,
+    pub start: u64,
+    pub end: u64,
+    pub end_line: u64,
+    pub end_column: u64,
+    pub note_bytes: u64,
+    pub location: Location,
+}
 
 @derive(Eq)
 pub struct DiagnosticTarget {
@@ -58,12 +71,12 @@ pub enum Target {
     Branch(marrow.git.Branch), NamedList(u64),
     File(std.path.OsPath), Project(marrow.project.Checkout), Bookmark(std.path.OsPath), Buffer(marrow.buffers.Id), Location(Location), Heading(HeadingTarget),
     Terminal(marrow.terminals.TerminalId),
-    PiChoice { key: str, accent: bool }, Register(u8), Pinned(PinnedTarget), Diagnostic(DiagnosticTarget), Keymap(u64),
+    PiChoice { key: str, accent: bool }, Register(u8), Pinned(PinnedTarget), Diagnostic(DiagnosticTarget), Highlight(HighlightTarget), Keymap(u64),
 }
 
 pub fn Target.location(t: view Target) -> Option<view Location> from { t } {
     match t { .Location(loc) => .Some(loc), .Pinned(hit) => .Some(hit.location),
-        .Diagnostic(issue) => .Some(issue.location), _ => .None }
+        .Highlight(hit) => .Some(hit.location), .Diagnostic(issue) => .Some(issue.location), _ => .None }
 }
 
 pub fn Source.pi_choices(source: Source) -> bool { source is .PiSessions(_) | .PiAgents | .PiFind { .. } | .PiOptions(_) | .PiCommands(_, _) }
@@ -168,6 +181,7 @@ pub fn Picker.install(mut p: Picker, ticket: Ticket, move rows: Vec<Candidate>) 
     p.restore_anchors()
     if p.rows.is_empty() && p.source_problem.is_empty() {
         if p.active is .Some(.MarkdownHeadings(_)) { p.source_problem = "No Markdown headings" }
+        else if p.active is .Some(.Highlights(_)) { p.source_problem = "No highlights" }
         else if p.active is .Some(.Projects(_)) { p.source_problem = "No Git projects found" }
         else if p.active is .Some(.Branches(_)) { p.source_problem = "No local branches found" }
     }
@@ -182,7 +196,7 @@ pub fn Picker.replace_rows(mut p: Picker, move rows: Vec<Candidate>) {
     p.refilter(false)
 }
 
-pub fn Picker.replace_bookmarks(mut p: Picker, move rows: Vec<Candidate>, keep: Option<Target>) {
+pub fn Picker.replace_managed_rows(mut p: Picker, move rows: Vec<Candidate>, keep: Option<Target>) {
     let cursor = if p.review { p.filtered_cursor } else { p.cursor }
     let first = if p.review { p.filtered_first } else { p.first }
     p.clear_marks()
@@ -219,7 +233,7 @@ pub fn Picker.close(mut p: Picker) {
     if p.active.is_none() { return }
     let source = std.mem.replace(mut p.active, Option<Source>.None)
     let .Some(source) = move source else { return }
-    if !(source is .Explorations(_) | .Locations | .LanguageLocations(_) | .Registers) && !source.pi_choices() {
+    if !(source is .Highlights(.Some(_)) | .Explorations(_) | .Locations | .LanguageLocations(_) | .Registers) && !source.pi_choices() {
         let anchors = p.anchors()
         let query = p.query().to_owned()
         let mode = p.filter
@@ -373,6 +387,7 @@ pub fn Picker.plan(p: Picker, mode: OpenMode) -> Option<OpenPlan> {
         return .None
     }
     if p.active is .Some(source) && (source.pi_choices() || source is .Explorations(_) | .Registers | .Projects(_) | .Branches(_) | .NamedLists(_) | .Keymaps(_, _)) { return .None }
+    if p.active is .Some(.Highlights(.Some(_))) && mode != .Current { return .None }
     if p.active is .Some(.MarkdownHeadings(_)) && (mode != .Current || p.marks.len() > 1) { return .None }
     let targets: Vec<Target> = []
     if p.marks.is_empty() {

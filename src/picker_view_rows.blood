@@ -114,6 +114,13 @@ priv fn paint_result(mut g: terminal.Grid, area: marrow.layout.Area, row: marrow
         }
         return
     }
+    if picker.source() is .Some(.Highlights(.Some(_))) {
+        x = terminal.put_str_clipped(mut g, x, area.y, end - x, row.label, muted)
+        if end > x + 1 {
+            paint_excerpt(mut g, marrow.layout.Area { x: x + 1, width: end - x - 1, ..area }, row, picker, ordinary, theme)
+        }
+        return
+    }
     if row.target is .Register(_) {
         x = terminal.put_str_clipped(mut g, x, area.y, end - x, row.label, accent)
         if end - x > 2 {
@@ -270,6 +277,20 @@ priv fn paint_excerpt(mut g: terminal.Grid, area: marrow.layout.Area, row: marro
     if area.width == 0 { return }
     let .Some(loc) = row.target.location() else { return }
     let text = row.detail
+    if row.target is .Highlight(highlight) && highlight.note_bytes > 0 {
+        // Keep both fields visible even when the note runs to several lines.
+        let note = text[..highlight.note_bytes]
+        let source = text[highlight.note_bytes + " · ".len()..text.len()]
+        let note_matches = filter_matches(p, note)
+        let x = paint_text(mut g, marrow.layout.Area { width: area.width / 2, ..area }, note, 0,
+            TextStyle { ink: ordinary, accent: color(theme.picker_accent), matches: note_matches.view_of(), roles: [] }, [])
+        let end = area.x + area.width
+        x = terminal.put_str_clipped(mut g, x, area.y, end - x, " · ", terminal.Style { fg: color(theme.picker_muted), ..ordinary })
+        let matches = filter_matches(p, source)
+        let _ = paint_text(mut g, marrow.layout.Area { x, width: end - x, ..area }, source, 0,
+            TextStyle { ink: ordinary, accent: color(theme.picker_accent), matches: matches.view_of(), roles: [], code: true }, [])
+        return
+    }
     let hit = match_at(p, loc)
     let offset = if row.target is .Location(_) && loc.column < text.len() && text.is_char_boundary(loc.column) { loc.column } else { 0u64 }
     // Keep room for the hit when a long prefix would otherwise clip it. Back
@@ -335,7 +356,11 @@ priv fn paint_preview(mut g: terminal.Grid, area: marrow.layout.Area, preview: O
             let line = doc.lines[i]
             let number = doc.first.saturating_add(i)
             let focused = doc.focus == .Some(number)
-            let hit: Option<marrow.search.Span> = if focused && row.target is .Location(loc) { match_at(p, loc) } else { .None }
+            let hit: Option<marrow.search.Span> = if focused && row.target is .Location(loc) { match_at(p, loc) }
+                else if row.target is .Highlight(h) && h.location.line <= number && number <= h.end_line {
+                    .Some(marrow.search.Span { start: if focused { h.location.column } else { 0u64 },
+                        end: if number == h.end_line { h.end_column } else { line.len() } })
+                } else { .None }
             let spans = roles.view_of()
             while span_idx < spans.len && spans[span_idx].end <= base { span_idx += 1 }
             paint_preview_line(mut g, marrow.layout.Area { y: area.y + i, height: 1, ..area }, number, digits, line,
