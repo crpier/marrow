@@ -28,7 +28,7 @@ pub fn Editor.note_highlight(mut e: Editor, id: u64, note: str) -> bool {
         if e.passages.items[i].id != id { continue }
         if e.passages.items[i].note == note { return false }
         e.passages.items[i].note = note.clone()
-        e.passages.record_manual()
+        e.passages.record_manual(id)
         return true
     }
     false
@@ -76,16 +76,18 @@ pub fn Passages.splice(mut p: Passages, start: u64, end: u64, inserted: u64) {
 
 // Keep the text tree's revision IDs, saved baseline and branch picker intact.
 // A text edge connects two exact annotation states. Between edges a chain of
-// manual edits can be traversed without publishing a text change. Snapshot
-// only coordinates and note indices, never copy note bodies per keystroke.
+// manual edits can be traversed without publishing a text change.
+// Consecutive items moved by the same amounts share one run into the pool
+// of immutable highlight versions. Appending N highlights needs O(N) space,
+// and shifting all of them by typing above them needs just one more run.
 @derive(Copy)
-priv struct Anchor { id: u64, start: u64, end: u64, note: u64 }
+priv struct PassageRun { first: u64, end: u64, start_shift: i64, end_shift: i64 }
 
 @derive(Copy)
 priv enum PassageRedo { Text, Manual(u64), None }
 
 priv struct PassageState {
-    anchors: Vec<Anchor> = [],
+    runs: Vec<PassageRun> = [],
     previous: Option<u64> = .None,
     redo: PassageRedo = .Text,
 }
@@ -96,38 +98,67 @@ priv struct PassageEdge { before: u64, after: u64 }
 priv struct Passages {
     items: Vec<Highlight> = [],
     next: u64 = 1,
-    notes: Vec<str> = [],
+    pool: Vec<Highlight> = [],
     states: Vec<PassageState> = [],
     edges: Map<u64, PassageEdge> = Map.new(),
     current: u64 = 0,
 }
 
-priv fn Passages.snapshot(mut p: Passages) -> u64 {
+priv fn Passages.snapshot(mut p: Passages, changed_note: u64 = 0) -> u64 {
     if p.states.is_empty() { p.states.push(PassageState {}) }
-    let prior = p.states[p.current].anchors
-    let anchors = Vec.with_capacity<Anchor>(p.items.len())
+    let runs: Vec<PassageRun> = []
     // Inserts append and removals preserve order, including for overlapping ranges.
-    let i = 0u64
-    for item in p.items {
-        while i < prior.len() && prior[i].id != item.id { i += 1 }
-        let note = if i < prior.len() && p.notes[prior[i].note] == item.note { prior[i].note }
-            else { p.notes.push(item.note.clone()); p.notes.len() - 1 }
-        anchors.push(Anchor { id: item.id, start: item.start, end: item.end, note })
+    let next = 0u64
+    for run in p.states[p.current].runs {
+        for i in run.first..run.end {
+            if next == p.items.len() { break }
+            let item = p.items[next]
+            let old = p.pool[i]
+            if old.id != item.id { continue }
+            if old.id != changed_note {
+                append_run(mut runs, i, item.start.to_i64() - old.start.to_i64(), item.end.to_i64() - old.end.to_i64())
+            } else {
+                append_run(mut runs, p.pool.len(), 0, 0)
+                p.pool.push(item.clone())
+            }
+            next += 1
+        }
     }
-    p.states.push(PassageState { anchors: move anchors })
+    for i in next..p.items.len() {
+        append_run(mut runs, p.pool.len(), 0, 0)
+        p.pool.push(p.items[i].clone())
+    }
+    p.states.push(PassageState { runs: move runs })
     p.states.len() - 1
+}
+
+priv fn append_run(mut runs: Vec<PassageRun>, index: u64, start: i64, end: i64) {
+    if !runs.is_empty() {
+        let last = runs.len() - 1
+        let prior = runs[last]
+        if prior.end == index && prior.start_shift == start && prior.end_shift == end {
+            runs[last].end += 1
+            return
+        }
+    }
+    runs.push(PassageRun { first: index, end: index + 1, start_shift: start, end_shift: end })
 }
 
 pub fn Passages.load(mut p: Passages, index: u64) {
     p.current = index
     p.items.clear()
-    for a in p.states[index].anchors {
-        p.items.push(Highlight { id: a.id, start: a.start, end: a.end, note: p.notes[a.note].clone() })
+    for run in p.states[index].runs {
+        for i in run.first..run.end {
+            let item = p.pool[i].clone()
+            item.start = (item.start.to_i64() + run.start_shift).to_u64()
+            item.end = (item.end.to_i64() + run.end_shift).to_u64()
+            p.items.push(move item)
+        }
     }
 }
 
-priv fn Passages.record_manual(mut p: Passages) {
-    let index = p.snapshot()
+priv fn Passages.record_manual(mut p: Passages, changed_note: u64 = 0) {
+    let index = p.snapshot(changed_note)
     p.states[p.current].redo = .Manual(index)
     p.states[index].previous = .Some(p.current)
     p.states[index].redo = .None
@@ -154,6 +185,7 @@ pub fn Passages.navigate(mut p: Passages, target: HistoryTarget) -> Option<bool>
         },
         .Revision(_) => return .None,
     }
+    if target is .Undo { p.states[index].redo = .Manual(p.current) }
     p.load(index)
     .Some(true)
 }
@@ -165,14 +197,25 @@ pub fn Passages.visit(mut p: Passages, history: marrow.history.History, from: u6
     if p.states.is_empty() { return }
     let reverse = try { history.route(from, u64.MAX)? } catch { _ => { assert false; return } }
     let start = 0u64
+    let loaded = true
     for i in 0..reverse.len() {
         let edge = reverse[reverse.len() - 1 - i]
-        let end = start + history.live_change_count(edge.id)
+        let end = if i + 1 == reverse.len() { changes.len } else { start + history.live_change_count(edge.id) }
         let undo = edge.forward
         if p.edges.lookup(edge.id) is .Some(saved) {
-            p.load(if undo { saved.before } else { saved.after })
+            // Only materialize the landing state, not every note en route.
+            p.current = if undo { saved.before } else { saved.after }
+            loaded = false
         } else {
+            // An unvisited edge predates this session's manual edits. A
+            // direct branch visit must cross those edits just like repeated u.
+            while p.states[p.current].previous is .Some(prior) {
+                p.states[prior].redo = .Manual(p.current)
+                p.current = prior
+                loaded = false
+            }
             let old = p.current
+            if !loaded { p.load(old); loaded = true }
             for j in start..end {
                 let c = changes[j]
                 p.splice(c.start, c.start + c.removed, c.inserted)
@@ -184,4 +227,5 @@ pub fn Passages.visit(mut p: Passages, history: marrow.history.History, from: u6
         if undo { p.states[p.current].redo = .Text }
         start = end
     }
+    if !loaded { let index = p.current; p.load(index) }
 }

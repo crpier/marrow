@@ -57,3 +57,47 @@ test "manual highlights restore over saved text history and reject invalid range
     assert e.handle(.Redo) && e.highlights()[0].start == 1
     assert e.add_highlight(1, 3, "") && e.highlights()[1].id == 9
 }
+
+test "manual highlight live Insert follows boundaries and restores no-op deletions" {
+    let e = Editor.new("abcd")
+    assert e.add_highlight(1, 3, "keep")
+    e.jump_to(1)
+    type_text(mut e, "i")
+    assert e.handle(.Delete) && e.handle(.Delete) && e.highlights().is_empty()
+    type_text(mut e, "bc")
+    assert e.handle(.Escape) && !e.is_dirty()
+    assert e.highlights().len() == 1 && e.highlights()[0].note == "keep"
+    e.jump_to(1)
+    type_text(mut e, "i")
+    type_text(mut e, "λ")
+    assert e.highlights()[0].start == 3 && e.highlights()[0].end == 5
+    assert e.handle(.Escape)
+    assert e.replace_range(5, 5, "!", 0) && e.highlights()[0].end == 5
+    assert e.replace_range(4, 4, "λ", 0) && e.highlights()[0].end == 7
+    type_text(mut e, "3")
+    type_text(mut e, "u")
+    assert e.text() == "abcd" && e.highlights()[0].start == 1 && e.highlights()[0].end == 3
+}
+
+test "manual highlights trim both ends across grouped source splices" {
+    let e = Editor.new("0123456789")
+    assert e.add_highlight(1, 9, "middle") && e.add_highlight(0, 3, "left") && e.add_highlight(7, 9, "right")
+    let edits: Vec<RangeEdit> = [RangeEdit { span: SelectedSpan { start: 0, end: 3 }, text: "A" },
+        RangeEdit { span: SelectedSpan { start: 7, end: 9 }, text: "" }]
+    assert e.replace_ranges(0, move edits, 0) && e.text() == "A34569"
+    assert e.highlights().len() == 1 && e.highlights()[0].start == 1 && e.highlights()[0].end == 5
+    type_text(mut e, "u")
+    assert e.highlights().len() == 3 && e.highlights()[2].note == "right"
+    assert e.handle(.Redo) && e.highlights().len() == 1 && e.highlights()[0].end == 5
+}
+
+test "manual highlight direct revision visits traverse older text and subsequent notes in order" {
+    let e = Editor.new("abc")
+    type_text(mut e, "x")
+    type_text(mut e, "x")
+    assert e.add_highlight(0, 1, "last")
+    assert e.visit_revision(0) && e.highlights().is_empty()
+    assert e.handle(.Redo) && e.text() == "bc"
+    assert e.handle(.Redo) && e.text() == "c" && e.highlights().is_empty()
+    assert e.handle(.Redo) && e.highlights()[0].note == "last"
+}
