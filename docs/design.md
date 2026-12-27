@@ -285,7 +285,9 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Implemented — project context follows the focused document.** An explicit project root pin overrides automatic selection. Otherwise, when an application’s Jenkinsfile and shared pipeline configuration are open in separate windows, focusing either window selects its document’s project for project tools. This works across windows in one tab or across tabs, regardless of the launch directory.
 
-**Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Interaction, undo and external changes remain open.
+**Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Interaction and external changes remain open.
+
+**Agreed target — every manual highlight and note change is undoable.** This includes creating, editing, removing and clearing annotations. Undoing a text edit restores the affected highlight ranges and notes together with the text, even after deleting the entire passage. How annotation-only operations fit into undo history remains open.
 
 **Agreed target — deleting text trims a manual highlight.** Keep only the surviving passage highlighted, with its note. Deleting the entire passage removes the highlight and note rather than keeping an unresolved annotation.
 
