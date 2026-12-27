@@ -287,6 +287,8 @@ These entries keep the reason and the alternative that would otherwise look equa
 
 **Agreed target — [manual highlights](https://github.com/crpier/marrow/issues/18).** A reader can mark a passage and optionally explain why it matters without editing the source or choosing a Quickfix list. Highlights stand alone: switching or deleting a list leaves them untouched. Prioritize personal reading before agent-guided tours. Start with one highlight color, without a color picker or categories. Multiple colors are deferred. Interaction and external changes remain open.
 
+**Preference — keep overlapping highlights independent.** A reader may annotate a whole function and an expression inside it for different reasons. Allow nested and partially overlapping passages without merging their ranges or notes. How to choose among highlights at the caret remains open.
+
 **Agreed target — unified undo history.** Within a buffer, `u` and `Ctrl-r` undo and redo text edits and manual annotation changes in the order they were made, rather than using separate histories. Creating, editing, removing or clearing highlights and notes is undoable without changing the source buffer’s modified state or requiring a file save. Undoing a text edit restores affected ranges and notes together with the text, even after deleting the entire passage. The scope of undo for a cross-file clear remains open.
 
 **Agreed target — deleting text trims a manual highlight.** Keep only the surviving passage highlighted, with its note. Deleting the entire passage removes the highlight and note rather than keeping an unresolved annotation.
